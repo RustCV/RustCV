@@ -1,0 +1,121 @@
+# RustCV — Complete Technical Reference for LLMs
+
+> Canonical URL: https://rustcv.org
+> Repository: https://github.com/RustCV/RustCV
+> License: MIT
+> Language: Rust (Edition 2021)
+
+## 1. Overview
+
+RustCV is a pure-Rust, zero-copy computer vision framework designed as the spiritual successor to OpenCV in the Rust ecosystem. Unlike C++ FFI bindings such as `opencv-rust`, RustCV requires no system OpenCV installation, no CMake/Clang C++ header setup, and no hidden async Tokio runtime.
+
+### Workspace Structure (3 Crates)
+1. `rustcv` — OpenCV-compatible facade (`VideoCapture`, `Mat`, `imgproc`, `imgcodecs`, `highgui`). Supports Linux, macOS, Windows, and `wasm32-unknown-unknown` (`Mat`, `imgproc`, `imgcodecs`).
+2. `rustcv-camera` — Standalone synchronous, zero-copy cross-platform camera capture engine.
+3. `rustcv-simulation` — Pure-Rust synthetic camera frame generator (`BGR24`, `RGB24`, `BGRA32`, `YUYV`, `NV12` with configurable `row_padding`) for hardware-free CI testing.
+
+## 2. Installation
+
+```toml
+[dependencies]
+rustcv = "0.1"
+
+# Optional SIMD-accelerated JPEG decoding:
+# rustcv = { version = "0.1", features = ["turbojpeg"] }
+
+# Compact WebAssembly build (disables embedded 8MB TTF font, uses 5x7 bitmap font):
+# rustcv = { version = "0.1", default-features = false }
+```
+
+Standalone zero-copy capture crate:
+```toml
+[dependencies]
+rustcv-camera = "0.1"
+```
+
+## 3. Core APIs
+
+### 3.1 OpenCV-Style Synchronous API (`rustcv::VideoCapture`)
+
+`VideoCapture::read(&mut mat)` reuses `mat.data` directly inside `rustcv-camera` with zero per-frame heap allocation after the first frame. `set_resolution(w, h)` stops, releases, and re-opens the hardware stream cleanly.
+
+```rust
+use anyhow::Result;
+use rustcv::{highgui, imgproc, prelude::*};
+
+fn main() -> Result<()> {
+    let mut cap = VideoCapture::new(0)?;
+    cap.set_resolution(640, 480)?;
+    let mut frame = Mat::empty();
+
+    while cap.read(&mut frame)? {
+        imgproc::rectangle(
+            &mut frame,
+            imgproc::Rect::new(200, 150, 240, 240),
+            imgproc::Scalar::new(0, 255, 0),
+            2,
+        );
+        imgproc::put_text(
+            &mut frame,
+            "RustCV",
+            imgproc::Point::new(10, 30),
+            1.0,
+            imgproc::Scalar::new(0, 0, 255),
+        );
+        highgui::imshow("RustCV", &frame)?;
+        if highgui::wait_key(1)? == 27 { break; }
+    }
+    highgui::destroy_all_windows()?;
+    Ok(())
+}
+```
+
+### 3.2 Zero-Copy Native API (`rustcv::Camera` / `rustcv_camera::Camera`)
+
+`Camera::next_frame(&mut self) -> Result<Frame<'_>>` ties the frame slice lifetime to `&mut self` at compile time, preventing kernel `mmap` buffer overwrite while a frame is borrowed.
+
+```rust
+use rustcv::Camera;
+
+let mut cam = Camera::open(0)?;
+while let Ok(frame) = cam.next_frame() {
+    println!(
+        "{}x{} {:?} stride={} ({} bytes)",
+        frame.width(),
+        frame.height(),
+        frame.pixel_format(),
+        frame.stride(),
+        frame.data().len(),
+    );
+}
+```
+
+Use `frame.to_owned()` to detach into an `OwnedFrame` that can be sent across threads.
+
+## 4. Pixel Formats, Stride & Decoding
+
+All decoders in `rustcv_camera::decode` convert into tightly packed BGR24 and respect hardware row stride/padding (`frame.stride()`):
+- `PixelFormat::Yuyv` — YUV 4:2:2 packed (BT.601 integer math, stride-aware)
+- `PixelFormat::Nv12` — YUV 4:2:0 semi-planar (stride-aware)
+- `PixelFormat::Bgra32` — 32-bit BGRA (macOS native, stride-aware)
+- `PixelFormat::Rgb24` — 24-bit RGB (channel swap, stride-aware)
+- `PixelFormat::Bgr24` — 24-bit BGR (row copy, stride-aware)
+- `PixelFormat::Mjpeg` — Reusable `turbojpeg::Decompressor` when `turbojpeg` feature is enabled; pure-Rust `jpeg-decoder` fallback otherwise. Linux and Windows format negotiation automatically prefers uncompressed formats when `turbojpeg` is disabled.
+
+## 5. Platform Backends (Compile-Time Selection)
+
+- **Linux (`V4l2Backend`)**: Direct kernel V4L2 `ioctl` + `mmap` via `v4l2-sys-mit` and `libc` (no `libv4l` C library dependency). Single-syscall blocking `VIDIOC_DQBUF`, slices only `bytesused`, propagates `bytesperline` stride, and disables `V4L2_CID_EXPOSURE_AUTO_PRIORITY` to prevent low-light FPS drops.
+- **macOS (`AvfBackend`)**: Thin Objective-C ARC bridge (`bridge.m`) compiled via `cc`. Uses `kCVPixelFormatType_32BGRA`, SIMD-accelerated `vImageScale_ARGB8888` from `Accelerate.framework` when native hardware resolution differs, and row-by-row copy when `CVPixelBufferGetBytesPerRow > width * 4`.
+- **Windows (`MsmfBackend`)**: Pure-synchronous Media Foundation (`windows = "0.62"`) using `IMFSourceReaderCallback` + `std::sync::{Mutex, Condvar}`. Deterministic sorted device indexing, ref-counted COM/MF lifecycle, and `IMF2DBuffer2` 2D stride handling (positive and negative pitch, packed and NV12 planar).
+- **WebAssembly (`wasm32-unknown-unknown`)**: `rustcv` compiles `Mat`, `imgproc`, and `imgcodecs` cleanly to WASM. With `default-features = false`, the compiled WASM demo bundle is ~45 KB.
+
+## 6. Hardware-Free Testing (`rustcv-simulation`)
+
+`SimulatedCamera` generates synthetic `SolidBgr`, `ColorBars`, or `Checkerboard` frames in `BGR24`, `RGB24`, `BGRA32`, `YUYV`, or `NV12` with optional `row_padding`. Pair it with `rustcv::videoio::FrameSource` and `VideoCapture::from_source` to run full end-to-end tests in headless CI via `cargo test --workspace --lib`.
+
+## 7. Frequently Asked Questions (FAQ)
+
+- **Does RustCV require OpenCV or C++ installed?** No. It is written in Rust and links only standard OS camera APIs.
+- **Does RustCV use Tokio?** No. Since the convergence onto `rustcv-camera`, RustCV is 100% synchronous with zero Tokio dependency.
+- **Can RustCV run in the browser?** Yes. `Mat`, `imgproc`, and `imgcodecs` compile to `wasm32-unknown-unknown`. Browser camera capture uses `getUserMedia()`, while frame processing runs locally in RustCV WebAssembly.
+- **Where are the legacy `rustcv-core` and `rustcv-backend-*` crates?** They are archived at Git tag `archive/legacy-async-backends`.

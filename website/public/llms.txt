@@ -1,0 +1,40 @@
+# RustCV
+
+> RustCV is a modern, pure-Rust, zero-copy computer vision framework for Linux, macOS, Windows, and WebAssembly (wasm32). It combines OpenCV-familiar ergonomics (`VideoCapture`, `Mat`, `imgproc`, `imgcodecs`, `highgui`) with a synchronous, zero-copy native camera capture engine (`rustcv-camera`)—requiring no C++ OpenCV installation and no hidden async runtime.
+
+- Website: https://rustcv.org
+- Repository: https://github.com/RustCV/RustCV
+- License: MIT
+- Full single-file documentation for LLMs: https://rustcv.org/llms-full.txt
+
+## Workspace Crates
+
+- `rustcv`: OpenCV-compatible facade (`VideoCapture`, `Mat`, `imgproc`, `imgcodecs`, `highgui`, plus `wasm32` support for `Mat`, `imgproc`, and `imgcodecs`).
+- `rustcv-camera`: Cross-platform synchronous zero-copy camera capture engine (Linux V4L2 direct `ioctl`+`mmap`, macOS AVFoundation ObjC bridge + Accelerate `vImage`, Windows pure-synchronous Media Foundation).
+- `rustcv-simulation`: Hardware-free synthetic frame generator (`BGR24`, `RGB24`, `BGRA32`, `YUYV`, `NV12` with configurable row stride padding) for deterministic CI testing.
+
+## Documentation (English)
+
+- [Introduction](https://rustcv.org/guides/introduction/): Project overview and comparison with `opencv-rust`.
+- [Installation](https://rustcv.org/guides/installation/): Cargo dependencies, `turbojpeg` feature, and `wasm32` configuration.
+- [Quick Start](https://rustcv.org/guides/quick-start/): Complete live camera capture, drawing, HUD, and resolution hot-reload example.
+- [VideoCapture API](https://rustcv.org/guides/videocapture/): OpenCV-style synchronous capture with zero-copy `Mat` buffer reuse.
+- [Zero-Copy Camera API](https://rustcv.org/guides/zero-copy-camera/): Direct `Camera::next_frame() -> Frame<'_>` compile-time lifetime safety and `OwnedFrame`.
+- [Pixel Formats & Decoding](https://rustcv.org/guides/pixel-formats/): Stride-aware `YUYV`, `NV12`, `BGRA32`, `RGB24`, `BGR24`, and `MJPEG` decoding (`turbojpeg` + pure-Rust `jpeg-decoder` fallback).
+- [Mat, Drawing & HighGUI](https://rustcv.org/guides/mat-drawing-highgui/): `Mat` layout, `imgproc::rectangle`, `imgproc::put_text`, `imread`/`imwrite`, and `minifb` windowing.
+- [Architecture Overview](https://rustcv.org/architecture/overview/): 3-crate workspace architecture and design decisions.
+- [Linux (V4L2)](https://rustcv.org/platforms/linux-v4l2/): Direct kernel `ioctl` + `mmap`, zero `libv4l` C dependency, automatic low-light FPS fix.
+- [macOS (AVFoundation)](https://rustcv.org/platforms/macos-avf/): Objective-C ARC bridge, `32BGRA`, Accelerate `vImage` scaling, and stride-safe copying.
+- [Windows (MSMF)](https://rustcv.org/platforms/windows-msmf/): Pure-synchronous Media Foundation (`IMFSourceReaderCallback` + `Mutex`/`Condvar`) and 2D stride handling.
+- [Simulation & Testing](https://rustcv.org/testing/simulation/): Hardware-free end-to-end testing with `rustcv-simulation` and `FrameSource`.
+- [Changelog](https://rustcv.org/reference/changelog/): Release history and 0.2.0 architecture convergence notes.
+- [Contributing](https://rustcv.org/reference/contributing/): Local verification commands and contribution workflow.
+
+## Documentation (简体中文)
+
+- [中文首页](https://rustcv.org/zh/): RustCV 中文官网与浏览器实时 WASM 摄像头演示。
+- [项目简介](https://rustcv.org/zh/guides/introduction/): 项目定位与设计理念。
+- [安装指南](https://rustcv.org/zh/guides/installation/): Cargo 配置、可选特性与平台要求。
+- [快速开始](https://rustcv.org/zh/guides/quick-start/): 完整摄像头采集与热重载示例。
+- [架构总览](https://rustcv.org/zh/architecture/overview/): 三 Crate 零拷贝同步架构说明。
+- [仿真与无硬件测试](https://rustcv.org/zh/testing/simulation/): 使用 `rustcv-simulation` 编写无摄像头 CI 测试。

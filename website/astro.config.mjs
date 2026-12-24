@@ -2,12 +2,58 @@ import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
 import sitemap from '@astrojs/sitemap';
 
+const structuredData = {
+  '@context': 'https://schema.org',
+  '@graph': [
+    {
+      '@type': 'WebSite',
+      '@id': 'https://rustcv.org/#website',
+      url: 'https://rustcv.org/',
+      name: 'RustCV',
+      description:
+        'Modern, zero-copy computer vision framework for the Rust era — OpenCV-familiar API with native Linux V4L2, macOS AVFoundation, Windows MSMF, and WebAssembly support.',
+      inLanguage: ['en', 'zh-CN'],
+      publisher: {
+        '@id': 'https://rustcv.org/#organization',
+      },
+    },
+    {
+      '@type': 'Organization',
+      '@id': 'https://rustcv.org/#organization',
+      name: 'RustCV',
+      url: 'https://rustcv.org/',
+      logo: 'https://rustcv.org/apple-touch-icon.png',
+      sameAs: [
+        'https://github.com/RustCV/RustCV',
+        'https://discord.gg/HkskXFgWAE',
+      ],
+    },
+    {
+      '@type': 'SoftwareSourceCode',
+      '@id': 'https://rustcv.org/#software',
+      name: 'RustCV',
+      alternateName: ['rustcv', 'rustcv-camera'],
+      description:
+        'Pure-Rust, zero-copy, cross-platform computer vision library and camera capture framework compatible with OpenCV workflows.',
+      codeRepository: 'https://github.com/RustCV/RustCV',
+      programmingLanguage: 'Rust',
+      license: 'https://opensource.org/licenses/MIT',
+      operatingSystem: ['Linux', 'macOS', 'Windows', 'WebAssembly'],
+      applicationCategory: 'DeveloperApplication',
+      url: 'https://rustcv.org/',
+      keywords:
+        'RustCV, Rust computer vision, OpenCV Rust, zero-copy camera capture, V4L2, AVFoundation, Media Foundation, WebAssembly computer vision',
+    },
+  ],
+};
+
 export default defineConfig({
   site: 'https://rustcv.org',
   integrations: [
     starlight({
       title: 'RustCV',
-      description: 'Modern, zero-copy computer vision framework for the Rust era.',
+      description:
+        'Modern, zero-copy computer vision framework for the Rust era — OpenCV-compatible API with native Linux V4L2, macOS AVFoundation, Windows MSMF, and WebAssembly support.',
       logo: {
         src: './src/assets/logo.png',
         alt: 'RustCV Logo',
@@ -35,8 +81,92 @@ export default defineConfig({
         {
           tag: 'meta',
           attrs: {
+            name: 'keywords',
+            content:
+              'RustCV, Rust computer vision, OpenCV Rust, rustcv-camera, zero-copy camera, V4L2, AVFoundation, Media Foundation, WebAssembly CV, wasm32',
+          },
+        },
+        {
+          tag: 'meta',
+          attrs: {
+            name: 'author',
+            content: 'RustCV Contributors',
+          },
+        },
+        {
+          tag: 'meta',
+          attrs: {
+            name: 'robots',
+            content:
+              'index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1',
+          },
+        },
+        {
+          tag: 'meta',
+          attrs: {
+            name: 'theme-color',
+            content: '#0b0f17',
+          },
+        },
+        {
+          tag: 'link',
+          attrs: {
+            rel: 'apple-touch-icon',
+            sizes: '180x180',
+            href: '/apple-touch-icon.png',
+          },
+        },
+        {
+          tag: 'link',
+          attrs: {
+            rel: 'alternate',
+            type: 'text/plain',
+            href: 'https://rustcv.org/llms.txt',
+            title: 'LLMs.txt — AI-friendly documentation index',
+          },
+        },
+        {
+          tag: 'link',
+          attrs: {
+            rel: 'alternate',
+            type: 'text/plain',
+            href: 'https://rustcv.org/llms-full.txt',
+            title: 'LLMs Full — Complete single-file RustCV reference',
+          },
+        },
+        {
+          tag: 'meta',
+          attrs: {
+            property: 'og:site_name',
+            content: 'RustCV',
+          },
+        },
+        {
+          tag: 'meta',
+          attrs: {
             property: 'og:image',
             content: 'https://rustcv.org/og-image.png',
+          },
+        },
+        {
+          tag: 'meta',
+          attrs: {
+            property: 'og:image:width',
+            content: '1200',
+          },
+        },
+        {
+          tag: 'meta',
+          attrs: {
+            property: 'og:image:height',
+            content: '630',
+          },
+        },
+        {
+          tag: 'meta',
+          attrs: {
+            property: 'og:image:alt',
+            content: 'RustCV — Modern, zero-copy computer vision framework for Rust',
           },
         },
         {
@@ -52,6 +182,13 @@ export default defineConfig({
             name: 'twitter:image',
             content: 'https://rustcv.org/og-image.png',
           },
+        },
+        {
+          tag: 'script',
+          attrs: {
+            type: 'application/ld+json',
+          },
+          content: JSON.stringify(structuredData),
         },
       ],
       customCss: ['./src/styles/custom.css'],
