@@ -83,12 +83,23 @@
   margin-bottom: 0.85rem;
 }
 
+.wasm-controls > * {
+  margin-top: 0 !important;
+  margin-bottom: 0 !important;
+}
+
 .wasm-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.35rem;
+  height: 36px;
+  line-height: 1;
   cursor: pointer;
   border: 1px solid var(--sl-color-hairline);
   background: var(--sl-color-bg);
   color: var(--sl-color-text);
-  padding: 0.45rem 0.9rem;
+  padding: 0 0.9rem;
   border-radius: 8px;
   font-size: 0.85rem;
   font-weight: 600;
@@ -124,9 +135,11 @@
   display: inline-flex;
   align-items: center;
   gap: 0.35rem;
+  height: 36px;
+  line-height: 1;
   font-size: 0.85rem;
   cursor: pointer;
-  padding: 0.35rem 0.6rem;
+  padding: 0 0.7rem;
   border-radius: 8px;
   border: 1px solid var(--sl-color-hairline);
   background: var(--sl-color-bg);
