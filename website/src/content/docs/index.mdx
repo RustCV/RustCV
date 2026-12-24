@@ -101,18 +101,7 @@ fn main() -> rustcv_camera::Result<()> {
   </Card>
 </CardGrid>
 
-## Architecture & Platform Support
-
-```text
-User App ─► rustcv (VideoCapture / Mat / imgproc / imgcodecs / highgui)
-               │
-               ├──► rustcv-camera (Zero-Copy Synchronous Engine)
-               │       ├── Linux:   Direct V4L2 ioctl + mmap (no libv4l C dep)
-               │       ├── macOS:   AVFoundation ObjC bridge + vImage scaling
-               │       └── Windows: Pure synchronous Media Foundation (MSMF)
-               │
-               └──► rustcv-simulation (Hardware-free synthetic FrameSource for CI)
-```
+## Platform Support
 
 | Platform | Backend | Status | Key Capabilities |
 | :--- | :--- | :--- | :--- |

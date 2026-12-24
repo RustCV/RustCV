@@ -101,18 +101,7 @@ fn main() -> rustcv_camera::Result<()> {
   </Card>
 </CardGrid>
 
-## 架构与平台支持
-
-```text
-用户应用 ─► rustcv (VideoCapture / Mat / imgproc / imgcodecs / highgui)
-               │
-               ├──► rustcv-camera (跨平台零拷贝同步采集引擎)
-               │       ├── Linux:   直接 V4L2 ioctl + mmap (无需 libv4l C 库)
-               │       ├── macOS:   AVFoundation ObjC 桥接 + vImage 硬件缩放
-               │       └── Windows: 纯同步 Media Foundation (MSMF)
-               │
-               └──► rustcv-simulation (无硬件模拟帧源，用于 CI 自动化测试)
-```
+## 平台支持
 
 | 平台 | 后端技术 | 状态 | 核心能力 |
 | :--- | :--- | :--- | :--- |
