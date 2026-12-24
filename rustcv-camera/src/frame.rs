@@ -62,6 +62,10 @@ pub struct Frame<'a> {
     /// 图像高度（像素）。
     height: u32,
 
+    /// Row stride in bytes (`0` means tightly packed).
+    /// 行步长（字节，`0` 表示紧密排列）。
+    stride: usize,
+
     /// Pixel format of the raw data (e.g., MJPEG, YUYV).
     /// 原始数据的像素格式（如 MJPEG、YUYV）。
     pixel_format: PixelFormat,
@@ -83,12 +87,13 @@ pub struct Frame<'a> {
 }
 
 impl<'a> Frame<'a> {
-    /// Create a new Frame (crate-internal constructor).
-    /// 创建新的 Frame（crate 内部构造函数）。
-    pub(crate) fn new(
+    /// Create a new Frame from a borrowed byte slice.
+    /// 从借用的字节切片创建新的 Frame。
+    pub fn from_slice(
         data: &'a [u8],
         width: u32,
         height: u32,
+        stride: usize,
         pixel_format: PixelFormat,
         sequence: u64,
         timestamp_us: u64,
@@ -97,11 +102,34 @@ impl<'a> Frame<'a> {
             data,
             width,
             height,
+            stride,
             pixel_format,
             sequence,
             timestamp_us,
             _marker: PhantomData,
         }
+    }
+
+    /// Create a new Frame (crate-internal constructor).
+    /// 创建新的 Frame（crate 内部构造函数）。
+    pub(crate) fn new(
+        data: &'a [u8],
+        width: u32,
+        height: u32,
+        stride: usize,
+        pixel_format: PixelFormat,
+        sequence: u64,
+        timestamp_us: u64,
+    ) -> Self {
+        Self::from_slice(
+            data,
+            width,
+            height,
+            stride,
+            pixel_format,
+            sequence,
+            timestamp_us,
+        )
     }
 
     /// Access the raw pixel data (zero-copy).
@@ -130,6 +158,12 @@ impl<'a> Frame<'a> {
     /// 图像高度（像素）。
     pub fn height(&self) -> u32 {
         self.height
+    }
+
+    /// Row stride in bytes (`0` means tightly packed).
+    /// 行步长（字节，`0` 表示紧密排列）。
+    pub fn stride(&self) -> usize {
+        self.stride
     }
 
     /// Pixel format of the raw data.
@@ -167,10 +201,17 @@ impl<'a> Frame<'a> {
             data: self.data.to_vec(),
             width: self.width,
             height: self.height,
+            stride: self.stride,
             pixel_format: self.pixel_format,
             sequence: self.sequence,
             timestamp_us: self.timestamp_us,
         }
+    }
+
+    /// Decode this frame into an existing reusable BGR [`Mat`].
+    /// 将此帧解码到现有的可复用 BGR [`Mat`]。
+    pub fn decode_into(&self, mat: &mut Mat) -> Result<()> {
+        crate::decode::decode_frame(self, mat, None)
     }
 
     /// Decode this frame into a BGR [`Mat`].
@@ -206,6 +247,7 @@ pub struct OwnedFrame {
     data: Vec<u8>,
     width: u32,
     height: u32,
+    stride: usize,
     pixel_format: PixelFormat,
     sequence: u64,
     timestamp_us: u64,
@@ -221,6 +263,9 @@ impl OwnedFrame {
     pub fn height(&self) -> u32 {
         self.height
     }
+    pub fn stride(&self) -> usize {
+        self.stride
+    }
     pub fn pixel_format(&self) -> PixelFormat {
         self.pixel_format
     }
@@ -229,5 +274,19 @@ impl OwnedFrame {
     }
     pub fn timestamp_us(&self) -> u64 {
         self.timestamp_us
+    }
+
+    /// Borrow this owned frame as a zero-copy [`Frame`].
+    /// 将拥有的帧借用为零拷贝 [`Frame`]。
+    pub fn as_frame(&self) -> Frame<'_> {
+        Frame::from_slice(
+            &self.data,
+            self.width,
+            self.height,
+            self.stride,
+            self.pixel_format,
+            self.sequence,
+            self.timestamp_us,
+        )
     }
 }

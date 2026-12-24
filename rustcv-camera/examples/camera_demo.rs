@@ -68,7 +68,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
 /// Convert BGR byte slice to u32 display buffer (0x00RRGGBB).
 /// 将 BGR 字节切片转换为 u32 显示缓冲区（0x00RRGGBB）。
 fn bgr_to_u32(bgr: &[u8], buf: &mut [u32]) {
-    for (pixel, chunk) in buf.iter_mut().zip(bgr.chunks_exact(3)) {
+    for (pixel, chunk) in buf.iter_mut().zip(bgr.as_chunks::<3>().0.iter()) {
         let b = chunk[0] as u32;
         let g = chunk[1] as u32;
         let r = chunk[2] as u32;

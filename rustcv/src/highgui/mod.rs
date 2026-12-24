@@ -121,20 +121,39 @@ pub fn destroy_all_windows() -> Result<()> {
     Ok(())
 }
 
-// --- 内部辅助函数 (保持不变) ---
-fn mat_to_u32_buffer(mat: &Mat) -> Result<Vec<u32>> {
-    let pixel_count = (mat.rows * mat.cols) as usize;
-    // 提前分配并初始化，避免 debug 模式下的 capacity/push 检查开销
+// --- 内部辅助函数 (支持 Stride/Padding) ---
+pub(crate) fn mat_to_u32_buffer(mat: &Mat) -> Result<Vec<u32>> {
+    let width = mat.cols.max(0) as usize;
+    let height = mat.rows.max(0) as usize;
+    let pixel_count = width * height;
     let mut buffer = vec![0u32; pixel_count];
 
-    // 使用 chunks_exact 配合 zip，编译器会自动进行 SIMD 展开和去边界检查
-    for (src_chunk, dst_pixel) in mat.data.chunks_exact(3).zip(buffer.iter_mut()) {
-        let b = src_chunk[0] as u32;
-        let g = src_chunk[1] as u32;
-        let r = src_chunk[2] as u32;
-
-        // Pack: 00 | R | G | B
-        *dst_pixel = (r << 16) | (g << 8) | b;
+    let packed_row = width * 3;
+    if mat.step == packed_row {
+        // Fast path: tightly packed BGR24
+        for (src_chunk, dst_pixel) in mat.data[..pixel_count * 3]
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .zip(buffer.iter_mut())
+        {
+            let b = src_chunk[0] as u32;
+            let g = src_chunk[1] as u32;
+            let r = src_chunk[2] as u32;
+            *dst_pixel = (r << 16) | (g << 8) | b;
+        }
+    } else {
+        // Strided path: respect `mat.step` and skip row-end padding
+        for r in 0..height {
+            let row = mat.row_bytes(r as i32);
+            let dst_row = &mut buffer[r * width..(r + 1) * width];
+            for (src_chunk, dst_pixel) in row.as_chunks::<3>().0.iter().zip(dst_row.iter_mut()) {
+                let b = src_chunk[0] as u32;
+                let g = src_chunk[1] as u32;
+                let r = src_chunk[2] as u32;
+                *dst_pixel = (r << 16) | (g << 8) | b;
+            }
+        }
     }
 
     Ok(buffer)

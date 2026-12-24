@@ -85,6 +85,10 @@ pub(crate) struct V4l2Backend {
     /// 协商后的图像高度（像素）。
     height: u32,
 
+    /// Bytes per line reported by V4L2 (`fmt.pix.bytesperline`).
+    /// V4L2 报告的每行字节数（`fmt.pix.bytesperline`）。
+    bytes_per_line: usize,
+
     /// Negotiated pixel format.
     /// 协商后的像素格式。
     pixel_format: PixelFormat,
@@ -104,6 +108,7 @@ impl V4l2Backend {
             pending_queue: None,
             width: 0,
             height: 0,
+            bytes_per_line: 0,
             pixel_format: PixelFormat::Mjpeg,
             streaming: false,
         }
@@ -229,6 +234,7 @@ impl V4l2Backend {
             data,
             width: self.width,
             height: self.height,
+            stride: self.bytes_per_line,
             pixel_format: self.pixel_format,
             sequence: v4l2_buf.sequence as u64,
             timestamp_us: v4l2_buf.timestamp.tv_sec as u64 * 1_000_000
@@ -346,18 +352,16 @@ impl V4l2Backend {
                     let resolution_score = dw + dh;
 
                     // Format preference penalty.
-                    // 格式偏好惩罚。
-                    let format_penalty: i64 = if target_fps >= 60 {
-                        // High fps: prefer raw formats (lower decode overhead).
-                        // 高帧率：优先无压缩格式（解码开销更低）。
+                    // Without turbojpeg, prefer uncompressed formats (YUYV/NV12)
+                    // since pure-Rust JPEG decode has higher CPU cost.
+                    let prefer_uncompressed = target_fps >= 60 || !cfg!(feature = "turbojpeg");
+                    let format_penalty: i64 = if prefer_uncompressed {
                         match f {
                             PixelFormat::Yuyv | PixelFormat::Nv12 => 0,
                             PixelFormat::Mjpeg => 100,
                             _ => 200,
                         }
                     } else {
-                        // Normal fps: prefer MJPEG (lower USB bandwidth).
-                        // 普通帧率：优先 MJPEG（USB 带宽更低）。
                         match f {
                             PixelFormat::Mjpeg => 0,
                             PixelFormat::Yuyv | PixelFormat::Nv12 => 50,
@@ -378,6 +382,7 @@ impl V4l2Backend {
         let actual_pix = unsafe { &applied.fmt.pix };
         self.width = actual_pix.width;
         self.height = actual_pix.height;
+        self.bytes_per_line = actual_pix.bytesperline as usize;
         self.pixel_format = PixelFormat::from_fourcc(actual_pix.pixelformat);
 
         Ok(ResolvedConfig {

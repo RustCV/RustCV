@@ -15,6 +15,7 @@ turbojpeg = ["dep:turbojpeg"]
 
 [dependencies]
 thiserror = "2"
+jpeg-decoder = "0.3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
@@ -25,7 +26,12 @@ v4l2-sys-mit = "0.3"
 # No extra Rust runtime dependencies — frameworks linked via cargo:rustc-link-lib.
 
 [target.'cfg(target_os = "windows")'.dependencies]
-# TODO: Windows Media Foundation backend (stub for CI/CD compilation)
+windows = { version = "0.62", features = [
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_Foundation",
+] }
+windows-core = "0.62"
 
 [build-dependencies]
 cc = "1"

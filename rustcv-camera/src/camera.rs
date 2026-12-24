@@ -37,13 +37,26 @@ use crate::mat::Mat;
 /// - [`read_decoded()`](Self::read_decoded)：解码到可复用的 Mat
 /// - RAII 缓冲区管理（帧 drop 时自动归还缓冲区）
 pub struct Camera {
-    /// Platform-specific backend (V4L2 on Linux).
-    /// 平台特定后端（Linux 上为 V4L2）。
+    /// Device index used to open this camera (retained for hot-reloading).
+    /// 打开此摄像头使用的设备索引（保留用于热重载）。
+    index: u32,
+
+    /// Last requested configuration (retained for hot-reloading).
+    /// 上一次请求的配置（保留用于热重载）。
+    requested_config: CameraConfig,
+
+    /// Platform-specific backend (V4L2 on Linux, AVFoundation on macOS, MSMF on Windows).
+    /// 平台特定后端（Linux 上为 V4L2，macOS 上为 AVFoundation，Windows 上为 MSMF）。
     backend: backend::PlatformBackend,
 
     /// The actual configuration negotiated with the driver.
     /// 与驱动协商后的实际配置。
     config: ResolvedConfig,
+
+    /// Reusable TurboJPEG decompressor (avoids per-frame allocation).
+    /// 可复用的 TurboJPEG 解压器（避免每帧重新分配）。
+    #[cfg(feature = "turbojpeg")]
+    decompressor: Option<turbojpeg::Decompressor>,
 }
 
 impl Camera {
@@ -73,23 +86,56 @@ impl Camera {
     /// ).unwrap();
     /// ```
     pub fn open_with(index: u32, config: CameraConfig) -> Result<Self> {
-        // Linux: V4L2 uses /dev/videoN device paths.
-        // macOS / Windows: backends use the numeric index as a string.
-        // Linux：V4L2 使用 /dev/videoN 设备路径。
-        // macOS / Windows：后端使用数字索引的字符串形式。
-        #[cfg(target_os = "linux")]
-        let device_path = format!("/dev/video{}", index);
-        #[cfg(not(target_os = "linux"))]
-        let device_path = format!("{}", index);
+        let device_path = Self::device_path_for(index);
 
         let mut backend = backend::PlatformBackend::new();
         let resolved = backend.open(&device_path, &config)?;
         backend.start()?;
 
         Ok(Self {
+            index,
+            requested_config: config,
             backend,
             config: resolved,
+            #[cfg(feature = "turbojpeg")]
+            decompressor: None,
         })
+    }
+
+    fn device_path_for(index: u32) -> String {
+        #[cfg(target_os = "linux")]
+        {
+            format!("/dev/video{}", index)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            format!("{}", index)
+        }
+    }
+
+    /// Dynamically change the capture resolution (hot-reloading).
+    /// 动态切换采集分辨率（热重载）。
+    ///
+    /// Stops and releases the current backend handle, then re-opens the camera
+    /// with the new resolution while preserving the existing FPS, format, and
+    /// buffer count settings.
+    pub fn set_resolution(&mut self, width: u32, height: u32) -> Result<()> {
+        let _ = self.backend.stop();
+        // Replace with an empty backend first so the old OS handle is dropped
+        // and released before re-opening the device.
+        self.backend = backend::PlatformBackend::new();
+
+        let new_config = self.requested_config.clone().resolution(width, height);
+        let device_path = Self::device_path_for(self.index);
+
+        let mut new_backend = backend::PlatformBackend::new();
+        let resolved = new_backend.open(&device_path, &new_config)?;
+        new_backend.start()?;
+
+        self.backend = new_backend;
+        self.requested_config = new_config;
+        self.config = resolved;
+        Ok(())
     }
 
     /// Capture the next frame (zero-copy).
@@ -116,6 +162,7 @@ impl Camera {
             raw.data,
             raw.width,
             raw.height,
+            raw.stride,
             raw.pixel_format,
             raw.sequence,
             raw.timestamp_us,
@@ -131,8 +178,34 @@ impl Camera {
     /// 将 `next_frame()` + 解码合并为单次调用。
     /// `Mat` 跨调用复用以避免每帧分配。
     pub fn read_decoded(&mut self, mat: &mut Mat) -> Result<bool> {
-        let frame = self.next_frame()?;
-        crate::decode::decode_frame(&frame, mat, None)?;
+        let raw = self.backend.dequeue()?;
+        let frame = Frame::new(
+            raw.data,
+            raw.width,
+            raw.height,
+            raw.stride,
+            raw.pixel_format,
+            raw.sequence,
+            raw.timestamp_us,
+        );
+
+        #[cfg(feature = "turbojpeg")]
+        {
+            if frame.pixel_format() == crate::pixel_format::PixelFormat::Mjpeg
+                && self.decompressor.is_none()
+            {
+                self.decompressor = Some(turbojpeg::Decompressor::new().map_err(|e| {
+                    crate::error::CameraError::DecodeError(format!("turbojpeg init: {}", e))
+                })?);
+            }
+            crate::decode::decode_frame(&frame, mat, self.decompressor.as_mut())?;
+        }
+
+        #[cfg(not(feature = "turbojpeg"))]
+        {
+            crate::decode::decode_frame(&frame, mat, None)?;
+        }
+
         Ok(true)
     }
 
