@@ -1,24 +1,29 @@
-//! OpenCV-compatible video capture backed by `rustcv-camera`.
-//! 基于 `rustcv-camera` 的 OpenCV 风格视频采集模块（纯同步零拷贝，无 Tokio 后台线程）。
+//! OpenCV-compatible synchronous video capture backed by `rustcv-camera`.
+//!
+//! Unlike async-channel wrappers, [`VideoCapture`] runs directly on the caller's thread
+//! with zero hidden background threads and reuses the caller's [`Mat`] allocation across
+//! frames after the first decode.
 
 use crate::core::mat::{ColorRange, ColorSpace, ElementType, Mat};
 use crate::error::{Result, RustCvError};
 use rustcv_camera::{Camera, CameraConfig, OwnedFrame};
 
-/// Pluggable frame source trait (used by `rustcv-simulation` and custom capture pipelines).
-/// 可插拔帧源 Trait（用于 `rustcv-simulation` 仿真和自定义采集管线）。
+/// Pluggable frame producer trait used by `rustcv-simulation` and custom capture pipelines.
 pub trait FrameSource {
-    /// Produce the next frame, or `Ok(None)` at end-of-stream.
+    /// Produce the next encoded/raw frame, or `Ok(None)` at end-of-stream.
     fn next_frame(&mut self) -> Result<Option<OwnedFrame>>;
 
-    /// Optionally reconfigure resolution (hot-reloading).
+    /// Optionally reconfigure capture resolution (hot-reloading).
     fn set_resolution(&mut self, _width: u32, _height: u32) -> Result<()> {
         Err(RustCvError::UnsupportedFormat(
             "set_resolution is not supported by this frame source".to_string(),
         ))
     }
 
+    /// Return the current frame width in pixels.
     fn width(&self) -> u32;
+
+    /// Return the current frame height in pixels.
     fn height(&self) -> u32;
 }
 
@@ -27,8 +32,7 @@ enum CaptureSource {
     Custom(Box<dyn FrameSource>),
 }
 
-/// OpenCV-style synchronous video capture.
-/// OpenCV 风格的同步视频采集器。
+/// OpenCV-style synchronous video capture device.
 pub struct VideoCapture {
     source: CaptureSource,
     width: i32,
@@ -37,8 +41,8 @@ pub struct VideoCapture {
 }
 
 impl VideoCapture {
-    /// Open a hardware camera by device index (0 = first camera).
-    /// 按设备索引打开硬件摄像头（0 = 第一个摄像头）。
+    /// Open a hardware camera by device index (`0` = first camera) using safe defaults
+    /// (`640x480 @ 30fps`).
     pub fn new(index: u32) -> Result<Self> {
         let camera = Camera::open(index)?;
         let width = camera.width() as i32;
@@ -51,8 +55,8 @@ impl VideoCapture {
         })
     }
 
-    /// Open a hardware camera with an explicit [`CameraConfig`].
-    /// 使用自定义 [`CameraConfig`] 打开硬件摄像头。
+    /// Open a hardware camera with an explicit [`CameraConfig`] (e.g., custom resolution,
+    /// fixed FPS, or [`CameraConfig::max_fps`]).
     pub fn with_config(index: u32, config: CameraConfig) -> Result<Self> {
         let camera = Camera::open_with(index, config)?;
         let width = camera.width() as i32;
@@ -66,7 +70,6 @@ impl VideoCapture {
     }
 
     /// Create a `VideoCapture` backed by a custom [`FrameSource`] (e.g. `rustcv-simulation`).
-    /// 使用自定义 [`FrameSource`]（如仿真帧源）创建 `VideoCapture`。
     pub fn from_source(source: Box<dyn FrameSource>) -> Self {
         let width = source.width() as i32;
         let height = source.height() as i32;
@@ -78,8 +81,16 @@ impl VideoCapture {
         }
     }
 
-    /// Read and decode the next frame into `mat` (BGR24), reusing `mat.data` without extra copies.
-    /// 读取并解码下一帧到 `mat`（BGR24），直接复用 `mat.data` 避免额外拷贝与分配。
+    /// Read and decode the next frame into `mat` (packed BGR24), reusing `mat.data` without
+    /// extra copies or per-frame heap allocations.
+    ///
+    /// ## Buffer-Reuse Principle
+    ///
+    /// Because `rustcv::Mat` and `rustcv_camera::Mat` are distinct structs across crate
+    /// boundaries, we temporarily transfer ownership of `mat.data` via `std::mem::take` into
+    /// a `rustcv_camera::Mat` wrapper (`Mat::from_buf`), decode straight into that buffer,
+    /// and unconditionally move the `Vec<u8>` back via `into_vec()` before propagating any
+    /// decode error so the caller never loses their pre-allocated capacity.
     pub fn read(&mut self, mat: &mut Mat) -> Result<bool> {
         if !self.is_opened {
             return Ok(false);
@@ -122,8 +133,8 @@ impl VideoCapture {
         Ok(has_frame)
     }
 
-    /// Dynamically change the capture resolution (hot-reloading).
-    /// 动态切换采集分辨率（热重载）。
+    /// Dynamically change the capture resolution (hot-reloading) while preserving the
+    /// existing FPS, format, and buffer-count policy.
     pub fn set_resolution(&mut self, width: u32, height: u32) -> Result<()> {
         if !self.is_opened {
             return Err(RustCvError::Camera(
@@ -146,14 +157,17 @@ impl VideoCapture {
         Ok(())
     }
 
+    /// Returns `true` if the underlying capture source is currently open.
     pub fn is_opened(&self) -> bool {
         self.is_opened
     }
 
+    /// Return the negotiated capture width in pixels.
     pub fn get_width(&self) -> i32 {
         self.width
     }
 
+    /// Return the negotiated capture height in pixels.
     pub fn get_height(&self) -> i32 {
         self.height
     }

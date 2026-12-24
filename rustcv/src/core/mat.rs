@@ -1,4 +1,19 @@
-//! Multi-type, stride-aware image matrix (`Mat`) and zero-copy ROI views (`MatView` / `MatViewMut`).
+//! Multi-type, stride-aware image matrix ([`Mat`]) and zero-copy ROI views
+//! ([`MatView`] / [`MatViewMut`]).
+//!
+//! ## Memory Layout
+//!
+//! Pixel storage is row-major and channel-interleaved (HWC). Row `r` begins at byte offset
+//! `r * step`, and its active pixel payload spans `cols * channels * elem_type.byte_size()`
+//! bytes. When `step > row_byte_width()`, the trailing bytes on each row are alignment
+//! padding (common in hardware DMA / V4L2 / CoreVideo / Media Foundation buffers) and must
+//! never be interpreted as pixel data.
+//!
+//! ## Zero-Panic & Overflow Defense
+//!
+//! Every allocation and index computation uses `checked_mul` / `checked_add`, enforces
+//! Rust's `isize::MAX` slice-length ceiling, and allocates via `Vec::try_reserve_exact` so
+//! malformed or untrusted dimensions return [`RustCvError`] instead of panicking or aborting.
 
 use std::fmt;
 
@@ -31,31 +46,42 @@ impl ElementType {
 /// Color space metadata carried alongside pixel data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ColorSpace {
+    /// Standard sRGB / IEC 61966-2-1 color space (default for decoded BGR/RGB images).
     #[default]
     Srgb,
+    /// ITU-R BT.601 color matrix (standard-definition video and most UVC YUYV cameras).
     Bt601,
+    /// ITU-R BT.709 color matrix (high-definition video streams, 720p/1080p).
     Bt709,
 }
 
 /// Dynamic range metadata for pixel values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ColorRange {
+    /// Full-range quantization (`[0, 255]` for 8-bit channels).
     #[default]
     Full,
+    /// Studio / video-range quantization (`Y ∈ [16, 235]`, `Cb/Cr ∈ [16, 240]` for 8-bit).
     Limited,
 }
 
 /// Reusable scratch buffer for zero-allocation `*_into` image processing operators.
+///
+/// Operators that require temporary workspace (e.g., separable convolution intermediate rows
+/// or temporary plane buffers) borrow `&mut ScratchBuf` so steady-state frame loops perform
+/// zero heap allocations after warmup.
 #[derive(Debug, Default, Clone)]
 pub struct ScratchBuf {
     buf: Vec<u8>,
 }
 
 impl ScratchBuf {
+    /// Create an empty scratch buffer with zero initial capacity.
     pub fn new() -> Self {
         Self { buf: Vec::new() }
     }
 
+    /// Create a scratch buffer pre-allocated with at least `bytes` bytes of capacity.
     pub fn with_capacity(bytes: usize) -> Self {
         Self {
             buf: Vec::with_capacity(bytes),
@@ -78,15 +104,23 @@ impl ScratchBuf {
         slice
     }
 
+    /// Return the current allocated capacity in bytes.
     pub fn capacity(&self) -> usize {
         self.buf.capacity()
     }
 
+    /// Clear logical length to zero while preserving allocated capacity for reuse.
     pub fn clear(&mut self) {
         self.buf.clear();
     }
 }
 
+/// Validate matrix dimensions, channel count, and byte-size arithmetic.
+///
+/// In addition to preventing `usize` multiplication overflow, we explicitly reject any
+/// total byte size exceeding `isize::MAX` because Rust's `Vec` / slice invariants forbid
+/// single allocations larger than `isize::MAX` bytes (which would otherwise panic inside
+/// `RawVec` with `capacity overflow` on 64-bit targets for e.g. `i32::MAX * i32::MAX * 4`).
 fn validate_mat_params(
     rows: i32,
     cols: i32,
@@ -126,14 +160,21 @@ fn validate_mat_params(
 /// OpenCV-compatible owned image matrix with stride, multi-type, and colorimetry support.
 #[derive(Clone)]
 pub struct Mat {
+    /// Raw backing byte buffer in row-major, channel-interleaved (HWC) order.
     pub data: Vec<u8>,
+    /// Image height in pixels (number of rows).
     pub rows: i32,
+    /// Image width in pixels (number of columns).
     pub cols: i32,
     /// Bytes per row (stride). For tightly packed images, `step == cols * channels * elem_type.byte_size()`.
     pub step: usize,
+    /// Number of interleaved channels per pixel (`1`, `3`, or `4`; `0` for an empty matrix).
     pub channels: u8,
+    /// Primitive scalar type stored for each channel element (`U8`, `U16`, or `F32`).
     pub elem_type: ElementType,
+    /// Color space associated with the pixel values.
     pub color_space: ColorSpace,
+    /// Quantization dynamic range associated with the pixel values.
     pub color_range: ColorRange,
 }
 
@@ -490,6 +531,13 @@ impl Mat {
         Ok((start, end))
     }
 
+    /// Validate an ROI rectangle against this matrix and compute `(base_offset, byte_span)`.
+    ///
+    /// Principle: the sub-slice starts at `(rect.x, rect.y)` (`y * step + x * pixel_bytes`).
+    /// Its minimal contiguous span covering all `rect.height` rows is
+    /// `(rect.height - 1) * step + rect.width * pixel_bytes`—NOT `rect.height * step`—because
+    /// the last row of an ROI touching the right/bottom boundary does not require trailing
+    /// parent columns past `rect.x + rect.width`.
     fn validate_roi(&self, rect: Rect) -> Result<(usize, usize)> {
         if self.is_empty() {
             return Err(RustCvError::InvalidRoi(
@@ -551,30 +599,47 @@ pub struct MatView<'a> {
 }
 
 impl<'a> MatView<'a> {
+    /// Image height of this view in pixels (number of rows).
     pub fn rows(&self) -> i32 {
         self.rows
     }
+
+    /// Image width of this view in pixels (number of columns).
     pub fn cols(&self) -> i32 {
         self.cols
     }
+
+    /// Parent row stride in bytes between consecutive rows of this view.
     pub fn step(&self) -> usize {
         self.step
     }
+
+    /// Number of interleaved channels per pixel.
     pub fn channels(&self) -> u8 {
         self.channels
     }
+
+    /// Primitive element type of each channel.
     pub fn elem_type(&self) -> ElementType {
         self.elem_type
     }
+
+    /// Color space metadata inherited from the parent matrix.
     pub fn color_space(&self) -> ColorSpace {
         self.color_space
     }
+
+    /// Quantization range metadata inherited from the parent matrix.
     pub fn color_range(&self) -> ColorRange {
         self.color_range
     }
+
+    /// Returns `true` if this view contains no pixels.
     pub fn is_empty(&self) -> bool {
         self.data.is_empty() || self.rows <= 0 || self.cols <= 0
     }
+
+    /// Bytes per pixel (`channels * elem_type.byte_size()`).
     pub fn pixel_bytes(&self) -> usize {
         (self.channels as usize).saturating_mul(self.elem_type.byte_size())
     }
@@ -628,30 +693,47 @@ pub struct MatViewMut<'a> {
 }
 
 impl<'a> MatViewMut<'a> {
+    /// Image height of this view in pixels (number of rows).
     pub fn rows(&self) -> i32 {
         self.rows
     }
+
+    /// Image width of this view in pixels (number of columns).
     pub fn cols(&self) -> i32 {
         self.cols
     }
+
+    /// Parent row stride in bytes between consecutive rows of this view.
     pub fn step(&self) -> usize {
         self.step
     }
+
+    /// Number of interleaved channels per pixel.
     pub fn channels(&self) -> u8 {
         self.channels
     }
+
+    /// Primitive element type of each channel.
     pub fn elem_type(&self) -> ElementType {
         self.elem_type
     }
+
+    /// Color space metadata inherited from the parent matrix.
     pub fn color_space(&self) -> ColorSpace {
         self.color_space
     }
+
+    /// Quantization range metadata inherited from the parent matrix.
     pub fn color_range(&self) -> ColorRange {
         self.color_range
     }
+
+    /// Returns `true` if this view contains no pixels.
     pub fn is_empty(&self) -> bool {
         self.data.is_empty() || self.rows <= 0 || self.cols <= 0
     }
+
+    /// Bytes per pixel (`channels * elem_type.byte_size()`).
     pub fn pixel_bytes(&self) -> usize {
         (self.channels as usize).saturating_mul(self.elem_type.byte_size())
     }

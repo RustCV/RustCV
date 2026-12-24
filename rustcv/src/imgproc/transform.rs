@@ -1,16 +1,40 @@
-//! Geometric flip and 90-degree rotation operators (`flip`, `flip_into`, `rotate`, `rotate_into`).
+//! Geometric flip and 90-degree rotation operators ([`flip`], [`flip_into`], [`rotate`],
+//! [`rotate_into`]).
+//!
+//! ## Element-Type Agnosticism
+//!
+//! Every flip and orthogonal rotation is a pure coordinate permutation that never interprets
+//! channel arithmetic. Each pixel is moved as an opaque block of
+//! `pixel_bytes = channels * elem_type.byte_size()` raw bytes, so a single set of kernels
+//! handles [`crate::core::mat::ElementType::U8`], [`crate::core::mat::ElementType::U16`], and
+//! [`crate::core::mat::ElementType::F32`] across `1`, `3`, and `4` channels while preserving
+//! exact bit patterns (including floating-point `-0.0`, subnormals, and NaN payloads).
+//!
+//! ## Const-Generic Fast Paths
+//!
+//! All valid `(ElementType, channels)` combinations produce pixel widths in
+//! `{1, 2, 3, 4, 6, 8, 12, 16}` bytes. Dispatching on `pixel_bytes` into monomorphized
+//! `const N: usize` kernels using `slice::as_chunks::<N>()` lets the compiler emit fixed-size
+//! register/word moves instead of dynamic per-byte loops and bounds checks.
 
 use crate::core::mat::Mat;
 use crate::error::{Result, RustCvError};
 
-/// Axis along which to flip an image.
+/// Axis along which to mirror an image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlipCode {
     /// Mirror left-to-right around the vertical Y-axis (OpenCV `flipCode > 0`).
+    ///
+    /// Coordinate mapping: `dst[r, c] = src[r, cols - 1 - c]`.
     Horizontal,
     /// Mirror top-to-bottom around the horizontal X-axis (OpenCV `flipCode == 0`).
+    ///
+    /// Coordinate mapping: `dst[r, c] = src[rows - 1 - r, c]`.
     Vertical,
-    /// Mirror around both axes simultaneously (equivalent to 180-degree rotation).
+    /// Mirror around both axes simultaneously (OpenCV `flipCode < 0`, equivalent to 180-degree
+    /// rotation).
+    ///
+    /// Coordinate mapping: `dst[r, c] = src[rows - 1 - r, cols - 1 - c]`.
     Both,
 }
 
@@ -18,14 +42,28 @@ pub enum FlipCode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RotateCode {
     /// Rotate 90 degrees clockwise (`(rows, cols) -> (cols, rows)`).
+    ///
+    /// Coordinate mapping: `dst[c, rows - 1 - r] = src[r, c]`.
     Rotate90Cw,
     /// Rotate 180 degrees (`(rows, cols) -> (rows, cols)`).
+    ///
+    /// Coordinate mapping: `dst[rows - 1 - r, cols - 1 - c] = src[r, c]`.
     Rotate180,
     /// Rotate 90 degrees counter-clockwise (`(rows, cols) -> (cols, rows)`).
+    ///
+    /// Coordinate mapping: `dst[cols - 1 - c, r] = src[r, c]`.
     Rotate90Ccw,
 }
 
 /// Flip `src` along the axis specified by `code`, returning a newly allocated tightly packed [`Mat`].
+///
+/// Element-type agnostic (copies raw pixel bytes for `U8`, `U16`, and `F32` across 1/3/4
+/// channels). Prefer [`flip_into`] in loops to reuse an existing output buffer.
+///
+/// # Errors
+///
+/// Returns an error if `src` is empty ([`RustCvError::InvalidDimensions`]), has an unsupported
+/// channel count ([`RustCvError::UnsupportedChannels`]), or has a truncated backing buffer.
 pub fn flip(src: &Mat, code: FlipCode) -> Result<Mat> {
     let mut dst = Mat::empty();
     flip_into(src, &mut dst, code)?;
@@ -34,11 +72,20 @@ pub fn flip(src: &Mat, code: FlipCode) -> Result<Mat> {
 
 /// Flip `src` into `dst`, reusing `dst`'s backing allocation when capacity suffices.
 ///
-/// Works for all [`crate::core::mat::ElementType`]s (`U8`, `U16`, `F32`) and 1/3/4 channels,
-/// while respecting arbitrary `src.step` row padding.
+/// Because flipping is an element-type-agnostic raw pixel-byte permutation, this works
+/// identically for all [`crate::core::mat::ElementType`]s (`U8`, `U16`, `F32`) and `1`/`3`/`4`
+/// channels while respecting arbitrary `src.step` row padding. Output sizing delegates to
+/// [`Mat::ensure_size`], avoiding heap reallocation whenever `dst.data.capacity()` is already
+/// large enough.
+///
+/// # Errors
+///
+/// Returns an error if `src` is empty, has unsupported channels, has a truncated backing
+/// buffer, or if `dst` allocation fails.
 pub fn flip_into(src: &Mat, dst: &mut Mat, code: FlipCode) -> Result<()> {
     validate_src(src)?;
 
+    // Reuse `dst.data`'s backing capacity whenever possible; output is tightly packed.
     dst.ensure_size(src.rows, src.cols, src.channels, src.elem_type)?;
     dst.color_space = src.color_space;
     dst.color_range = src.color_range;
@@ -47,6 +94,7 @@ pub fn flip_into(src: &Mat, dst: &mut Mat, code: FlipCode) -> Result<()> {
     let pixel_bytes = src.pixel_bytes();
 
     match code {
+        // Horizontal mirror: `dst[r, c] = src[r, cols - 1 - c]`.
         FlipCode::Horizontal => {
             for r in 0..rows {
                 let src_row = src.try_row_bytes(r)?;
@@ -54,6 +102,8 @@ pub fn flip_into(src: &Mat, dst: &mut Mat, code: FlipCode) -> Result<()> {
                 copy_row_reversed(src_row, dst_row, pixel_bytes);
             }
         }
+        // Vertical mirror: `dst[r, c] = src[rows - 1 - r, c]`.
+        // Pixels keep their intra-row order, so each row lowers to a single contiguous memcpy.
         FlipCode::Vertical => {
             for r in 0..rows {
                 let src_row = src.try_row_bytes(rows - 1 - r)?;
@@ -61,6 +111,7 @@ pub fn flip_into(src: &Mat, dst: &mut Mat, code: FlipCode) -> Result<()> {
                 dst_row.copy_from_slice(src_row);
             }
         }
+        // Dual-axis mirror (180-degree rotation): `dst[r, c] = src[rows - 1 - r, cols - 1 - c]`.
         FlipCode::Both => {
             for r in 0..rows {
                 let src_row = src.try_row_bytes(rows - 1 - r)?;
@@ -74,6 +125,14 @@ pub fn flip_into(src: &Mat, dst: &mut Mat, code: FlipCode) -> Result<()> {
 }
 
 /// Rotate `src` by a multiple of 90 degrees, returning a newly allocated tightly packed [`Mat`].
+///
+/// Element-type agnostic (copies raw pixel bytes for `U8`, `U16`, and `F32` across 1/3/4
+/// channels). Prefer [`rotate_into`] in loops to reuse an existing output buffer.
+///
+/// # Errors
+///
+/// Returns an error if `src` is empty ([`RustCvError::InvalidDimensions`]), has an unsupported
+/// channel count ([`RustCvError::UnsupportedChannels`]), or has a truncated backing buffer.
 pub fn rotate(src: &Mat, code: RotateCode) -> Result<Mat> {
     let mut dst = Mat::empty();
     rotate_into(src, &mut dst, code)?;
@@ -82,12 +141,23 @@ pub fn rotate(src: &Mat, code: RotateCode) -> Result<Mat> {
 
 /// Rotate `src` into `dst`, reusing `dst`'s backing allocation when capacity suffices.
 ///
-/// Works for all [`crate::core::mat::ElementType`]s (`U8`, `U16`, `F32`) and 1/3/4 channels,
-/// while respecting arbitrary `src.step` row padding. Note that [`RotateCode::Rotate90Cw`]
-/// and [`RotateCode::Rotate90Ccw`] swap dimensions `(rows, cols) -> (cols, rows)`.
+/// Element-type agnostic across all [`crate::core::mat::ElementType`]s (`U8`, `U16`, `F32`)
+/// and `1`/`3`/`4` channels while respecting arbitrary `src.step` row padding. Note that
+/// [`RotateCode::Rotate90Cw`] and [`RotateCode::Rotate90Ccw`] swap dimensions
+/// `(rows, cols) -> (cols, rows)` while preserving the exact total byte count, so
+/// [`Mat::ensure_size`] reuses `dst`'s existing allocation without reallocating.
+///
+/// # Errors
+///
+/// Returns an error if `src` is empty, has unsupported channels, has a truncated backing
+/// buffer, or if `dst` allocation fails.
 pub fn rotate_into(src: &Mat, dst: &mut Mat, code: RotateCode) -> Result<()> {
     match code {
+        // 180-degree rotation is algebraically identical to flipping both axes:
+        // `dst[rows - 1 - r, cols - 1 - c] = src[r, c]`.
         RotateCode::Rotate180 => flip_into(src, dst, FlipCode::Both),
+        // 90-degree CW rotation swaps dimensions `(rows, cols) -> (cols, rows)` and maps:
+        // `dst[c, rows - 1 - r] = src[r, c]`.
         RotateCode::Rotate90Cw => {
             validate_src(src)?;
             dst.ensure_size(src.cols, src.rows, src.channels, src.elem_type)?;
@@ -95,6 +165,8 @@ pub fn rotate_into(src: &Mat, dst: &mut Mat, code: RotateCode) -> Result<()> {
             dst.color_range = src.color_range;
             dispatch_rotate_90_cw(src, dst)
         }
+        // 90-degree CCW rotation swaps dimensions `(rows, cols) -> (cols, rows)` and maps:
+        // `dst[cols - 1 - c, r] = src[r, c]`.
         RotateCode::Rotate90Ccw => {
             validate_src(src)?;
             dst.ensure_size(src.cols, src.rows, src.channels, src.elem_type)?;
@@ -105,6 +177,8 @@ pub fn rotate_into(src: &Mat, dst: &mut Mat, code: RotateCode) -> Result<()> {
     }
 }
 
+/// Pre-validates non-empty dimensions, channel count (`1`, `3`, or `4`), and last-row buffer
+/// coverage before any destination mutation occurs.
 fn validate_src(src: &Mat) -> Result<()> {
     if src.is_empty() {
         return Err(RustCvError::InvalidDimensions(
@@ -121,6 +195,11 @@ fn validate_src(src: &Mat) -> Result<()> {
     Ok(())
 }
 
+/// Reverses a row of `N`-byte pixels into `dst_row` using compile-time fixed chunks.
+///
+/// Reinterpreting both slices via `as_chunks::<N>()` / `as_chunks_mut::<N>()` gives the
+/// compiler a statically known element width `N`, eliminating per-byte copy loops and bounds
+/// checks so each `*d = *s` lowers to a single register/word move.
 fn copy_row_reversed_fixed<const N: usize>(src_row: &[u8], dst_row: &mut [u8]) {
     let (src_px, _) = src_row.as_chunks::<N>();
     let (dst_px, _) = dst_row.as_chunks_mut::<N>();
@@ -129,6 +208,10 @@ fn copy_row_reversed_fixed<const N: usize>(src_row: &[u8], dst_row: &mut [u8]) {
     }
 }
 
+/// Dispatches row reversal to a const-generic `N`-byte fast path covering all valid
+/// `(ElementType, channels)` pixel sizes:
+/// `1` (`U8×1`), `2` (`U16×1`), `3` (`U8×3`), `4` (`U8×4`/`F32×1`),
+/// `6` (`U16×3`), `8` (`U16×4`), `12` (`F32×3`), `16` (`F32×4`).
 fn copy_row_reversed(src_row: &[u8], dst_row: &mut [u8], pixel_bytes: usize) {
     match pixel_bytes {
         1 => copy_row_reversed_fixed::<1>(src_row, dst_row),
@@ -139,6 +222,7 @@ fn copy_row_reversed(src_row: &[u8], dst_row: &mut [u8], pixel_bytes: usize) {
         8 => copy_row_reversed_fixed::<8>(src_row, dst_row),
         12 => copy_row_reversed_fixed::<12>(src_row, dst_row),
         16 => copy_row_reversed_fixed::<16>(src_row, dst_row),
+        // Defensive fallback for any future pixel byte width outside the standard table.
         _ => {
             let n_px = src_row.len().checked_div(pixel_bytes).unwrap_or(0);
             for i in 0..n_px {
@@ -151,14 +235,22 @@ fn copy_row_reversed(src_row: &[u8], dst_row: &mut [u8], pixel_bytes: usize) {
     }
 }
 
+/// Rotates `src` 90 degrees clockwise into `dst` for compile-time pixel width `N`:
+/// `dst[c, rows - 1 - r] = src[r, c]`.
+///
+/// Iterates sequentially along each strided `src` row via `as_chunks::<N>()` (eliminating
+/// inner per-byte loops and source bounds checks) and scatters `N`-byte pixels down column
+/// `rows - 1 - r` of `dst`.
 fn rotate_90_cw_fixed<const N: usize>(src: &Mat, dst: &mut Mat) -> Result<()> {
     let src_rows = src.rows;
     let dst_step = dst.step;
     for r in 0..src_rows {
         let src_row = src.try_row_bytes(r)?;
         let (src_px, _) = src_row.as_chunks::<N>();
+        // Source row `r` becomes destination column `src_rows - 1 - r`.
         let dst_col_byte = ((src_rows - 1 - r) as usize) * N;
         for (c, px) in src_px.iter().enumerate() {
+            // Source column `c` becomes destination row `c`.
             let dst_off = c * dst_step + dst_col_byte;
             dst.data[dst_off..dst_off + N].copy_from_slice(px);
         }
@@ -166,6 +258,8 @@ fn rotate_90_cw_fixed<const N: usize>(src: &Mat, dst: &mut Mat) -> Result<()> {
     Ok(())
 }
 
+/// Dispatches 90-degree clockwise rotation to const-generic `as_chunks::<N>()` kernels for
+/// `{1, 2, 3, 4, 6, 8, 12, 16}`-byte pixels, with a generic fallback for other widths.
 fn dispatch_rotate_90_cw(src: &Mat, dst: &mut Mat) -> Result<()> {
     let pixel_bytes = src.pixel_bytes();
     match pixel_bytes {
@@ -177,6 +271,7 @@ fn dispatch_rotate_90_cw(src: &Mat, dst: &mut Mat) -> Result<()> {
         8 => rotate_90_cw_fixed::<8>(src, dst),
         12 => rotate_90_cw_fixed::<12>(src, dst),
         16 => rotate_90_cw_fixed::<16>(src, dst),
+        // Defensive fallback for any future pixel byte width outside the standard table.
         _ => {
             let src_rows = src.rows;
             let src_cols = src.cols as usize;
@@ -196,6 +291,11 @@ fn dispatch_rotate_90_cw(src: &Mat, dst: &mut Mat) -> Result<()> {
     }
 }
 
+/// Rotates `src` 90 degrees counter-clockwise into `dst` for compile-time pixel width `N`:
+/// `dst[cols - 1 - c, r] = src[r, c]`.
+///
+/// Reads each strided `src` row sequentially via `as_chunks::<N>()` and scatters `N`-byte
+/// pixels upward along destination column `r`.
 fn rotate_90_ccw_fixed<const N: usize>(src: &Mat, dst: &mut Mat) -> Result<()> {
     let src_rows = src.rows;
     let src_cols = src.cols as usize;
@@ -203,8 +303,10 @@ fn rotate_90_ccw_fixed<const N: usize>(src: &Mat, dst: &mut Mat) -> Result<()> {
     for r in 0..src_rows {
         let src_row = src.try_row_bytes(r)?;
         let (src_px, _) = src_row.as_chunks::<N>();
+        // Source row `r` becomes destination column `r`.
         let dst_col_byte = (r as usize) * N;
         for (c, px) in src_px.iter().enumerate() {
+            // Source column `c` becomes destination row `src_cols - 1 - c`.
             let dst_row = src_cols - 1 - c;
             let dst_off = dst_row * dst_step + dst_col_byte;
             dst.data[dst_off..dst_off + N].copy_from_slice(px);
@@ -213,6 +315,8 @@ fn rotate_90_ccw_fixed<const N: usize>(src: &Mat, dst: &mut Mat) -> Result<()> {
     Ok(())
 }
 
+/// Dispatches 90-degree counter-clockwise rotation to const-generic `as_chunks::<N>()` kernels
+/// for `{1, 2, 3, 4, 6, 8, 12, 16}`-byte pixels, with a generic fallback for other widths.
 fn dispatch_rotate_90_ccw(src: &Mat, dst: &mut Mat) -> Result<()> {
     let pixel_bytes = src.pixel_bytes();
     match pixel_bytes {
@@ -224,6 +328,7 @@ fn dispatch_rotate_90_ccw(src: &Mat, dst: &mut Mat) -> Result<()> {
         8 => rotate_90_ccw_fixed::<8>(src, dst),
         12 => rotate_90_ccw_fixed::<12>(src, dst),
         16 => rotate_90_ccw_fixed::<16>(src, dst),
+        // Defensive fallback for any future pixel byte width outside the standard table.
         _ => {
             let src_rows = src.rows;
             let src_cols = src.cols as usize;

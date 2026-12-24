@@ -1,3 +1,5 @@
+//! Core matrix data structures, basic geometry/color primitives, and timing utilities.
+
 pub mod mat;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod tick_meter;

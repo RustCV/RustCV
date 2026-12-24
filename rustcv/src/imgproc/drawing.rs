@@ -1,4 +1,12 @@
-//! 2D drawing primitives and text rendering (`rectangle`, `line`, `circle`, `polylines`, `put_text`).
+//! 2D raster drawing primitives and text rendering ([`rectangle`], [`line()`], [`circle`],
+//! [`polylines`], [`put_text`], plus optional `ttf-font` rendering via `Font` and
+//! `put_text_with_font`).
+//!
+//! All drawing functions mutate an 8-bit ([`ElementType::U8`]) 1-channel grayscale or
+//! 3-channel BGR [`Mat`] in-place, respecting padded row strides (`mat.step`). Intermediate
+//! geometry uses `i64` / `i128` / `u128` arithmetic and explicit canvas clipping so extreme
+//! coordinates (`i32::MIN`..=`i32::MAX`), huge thicknesses, or non-drawable matrices never
+//! panic or stall.
 
 use crate::core::mat::{ElementType, Mat};
 #[cfg(feature = "ttf-font")]
@@ -7,12 +15,15 @@ use crate::error::{Result, RustCvError};
 // Re-export geometric/color primitives for backwards compatibility.
 pub use crate::core::types::{Point, Rect, Scalar};
 
+/// 64-bit integer point used internally to prevent `i32` overflow during coordinate
+/// differences, rectangle extents, and clip-box expansion.
 #[derive(Clone, Copy)]
 struct Point64 {
     x: i64,
     y: i64,
 }
 
+/// Inclusive 64-bit axis-aligned clipping bounds `[x_min, x_max] × [y_min, y_max]`.
 #[derive(Clone, Copy)]
 struct Bounds64 {
     x_min: i64,
@@ -21,11 +32,13 @@ struct Bounds64 {
     y_max: i64,
 }
 
+/// Returns `true` if `mat` is a non-empty 8-bit 1-channel (grayscale) or 3-channel (BGR) image.
 #[inline]
 fn is_drawable(mat: &Mat) -> bool {
     !mat.is_empty() && mat.elem_type == ElementType::U8 && matches!(mat.channels, 1 | 3)
 }
 
+/// Writes a single pixel at `(x, y)` with bounds and checked-offset guards, respecting `mat.step`.
 #[inline]
 fn set_pixel(mat: &mut Mat, x: i32, y: i32, color: Scalar) {
     if x < 0 || x >= mat.cols || y < 0 || y >= mat.rows {
@@ -61,6 +74,7 @@ fn set_pixel(mat: &mut Mat, x: i32, y: i32, color: Scalar) {
     }
 }
 
+/// Clipped `i64`-coordinate wrapper around [`set_pixel`] for wide intermediate geometry.
 #[inline]
 fn set_pixel_i64(mat: &mut Mat, x: i64, y: i64, color: Scalar) {
     if x < 0 || x >= i64::from(mat.cols) || y < 0 || y >= i64::from(mat.rows) {
@@ -69,6 +83,10 @@ fn set_pixel_i64(mat: &mut Mat, x: i64, y: i64, color: Scalar) {
     set_pixel(mat, x as i32, y as i32, color);
 }
 
+/// Fills the half-open horizontal scanline span `[x0, x1)` on row `y`, clipped to `[0, mat.cols)`.
+///
+/// Uses `slice::fill` for 1-channel grayscale and `as_chunks_mut::<3>()` for 3-channel BGR so
+/// hot scanline loops avoid per-pixel stride multiplications and bounds checks.
 fn fill_hline(mat: &mut Mat, x0: i32, x1: i32, y: i32, color: Scalar) {
     if y < 0 || y >= mat.rows {
         return;
@@ -104,7 +122,12 @@ fn fill_hline(mat: &mut Mat, x0: i32, x1: i32, y: i32, color: Scalar) {
 /// Follows the OpenCV thickness convention:
 /// - `thickness < 0`: draws a filled rectangle (e.g., `-1`).
 /// - `thickness == 0`: no-op.
-/// - `thickness > 0`: draws an inward stroked border of width `thickness`.
+/// - `thickness > 0`: draws an inward stroked border of width `thickness` (collapsing to a
+///   solid fill when `2 * thickness >= width` or `2 * thickness >= height`).
+///
+/// Each border band is computed in unclipped `i64` coordinates before clamping to the canvas,
+/// ensuring edges outside the image are clipped away rather than drawn falsely along the frame
+/// boundary.
 pub fn rectangle(mat: &mut Mat, rect: Rect, color: Scalar, thickness: i32) {
     if !is_drawable(mat) || thickness == 0 || rect.width <= 0 || rect.height <= 0 {
         return;
@@ -127,6 +150,8 @@ pub fn rectangle(mat: &mut Mat, rect: Rect, color: Scalar, thickness: i32) {
     }
 
     let t = i64::from(thickness);
+    // Negative thickness (filled) or inward borders thick enough to meet in the middle both
+    // paint the entire visible rectangle in one scanline pass.
     if thickness < 0 || 2 * t >= i64::from(rect.width) || 2 * t >= i64::from(rect.height) {
         for y in cy0..cy1 {
             fill_hline(mat, cx0, cx1, y, color);
@@ -171,6 +196,21 @@ pub fn rectangle(mat: &mut Mat, rect: Rect, color: Scalar, thickness: i32) {
     }
 }
 
+/// Stamps a circular brush of diameter `thickness` centered on `(cx, cy)` using exact integer
+/// scanline spans.
+///
+/// ## Half-Pixel Centering for Even vs. Odd Diameters
+///
+/// Let `shift = (t - 1) & 1`:
+/// - For odd `t` (`shift = 0`), the disk is centered on the integer pixel `(cx, cy)`,
+///   spanning `[-(t - 1) / 2, t / 2]` symmetrically.
+/// - For even `t` (`shift = 1`), the disk is centered at the half-pixel `(cx + 0.5, cy + 0.5)`
+///   so its footprint still spans exactly `t` pixels along both axes.
+///
+/// Multiplying the Euclidean disk test `(dx - shift/2)^2 + (dy - shift/2)^2 <= (t/2)^2` by 4
+/// yields the exact integer inequality `(2*dx - shift)^2 + (2*dy - shift)^2 <= t^2`. For each
+/// visible row `py`, solving for `dx` via `u128::isqrt` gives a single contiguous horizontal
+/// span painted with [`fill_hline`].
 fn stamp_brush(mat: &mut Mat, cx: i64, cy: i64, thickness: i32, color: Scalar) {
     if thickness <= 1 {
         set_pixel_i64(mat, cx, cy, color);
@@ -200,6 +240,7 @@ fn stamp_brush(mat: &mut Mat, cx: i64, cy: i64, thickness: i32, color: Scalar) {
         if v_sq > t_sq {
             continue;
         }
+        // Solve |2*dx - shift| <= isqrt(t^2 - v^2) using Euclidean ceil/floor division by 2.
         let max_u = (t_sq - v_sq).isqrt() as i128;
         let lo_num = -max_u + shift_i128;
         let hi_num = max_u + shift_i128;
@@ -214,7 +255,27 @@ fn stamp_brush(mat: &mut Mat, cx: i64, cy: i64, thickness: i32, color: Scalar) {
     }
 }
 
+/// Clips the line segment `p1 -> p2` against `bounds` using the Liang-Barsky parametric algorithm.
+///
+/// ## Parametric Formulation (`p_k * t <= q_k` on `[0, 1]`)
+///
+/// Parameterize the segment as `P(t) = p1 + t * (p2 - p1)` for `t ∈ [0, 1]`, with
+/// `dx = p2.x - p1.x` and `dy = p2.y - p1.y`. The four box boundaries rewrite as linear
+/// inequalities `p_k * t <= q_k`:
+/// - Left   (`x >= x_min`): `(-dx) * t <= p1.x - x_min`
+/// - Right  (`x <= x_max`): `(+dx) * t <= x_max - p1.x`
+/// - Top    (`y >= y_min`): `(-dy) * t <= p1.y - y_min`
+/// - Bottom (`y <= y_max`): `(+dy) * t <= y_max - p1.y`
+///
+/// Maintaining the feasible parameter interval `[t0, t1]` initialized to `[0.0, 1.0]`:
+/// - `p_k == 0.0`: segment is parallel to edge `k`; reject immediately if `q_k < 0.0`.
+/// - `p_k < 0.0`: entering edge — tightens the lower bound `t0 = max(t0, q_k / p_k)`.
+/// - `p_k > 0.0`: leaving edge — tightens the upper bound `t1 = min(t1, q_k / p_k)`.
+///
+/// If `t0 > t1` at any step, the segment lies entirely outside `bounds` and `None` is returned.
+/// Segments already completely inside `bounds` bypass floating-point arithmetic via a fast path.
 fn clip_segment(p1: Point64, p2: Point64, bounds: Bounds64) -> Option<(Point64, Point64)> {
+    // Fast path: skip parametric clipping when both endpoints already lie within `bounds`.
     if p1.x >= bounds.x_min
         && p1.x <= bounds.x_max
         && p1.y >= bounds.y_min
@@ -232,6 +293,7 @@ fn clip_segment(p1: Point64, p2: Point64, bounds: Bounds64) -> Option<(Point64, 
     let mut t0 = 0.0_f64;
     let mut t1 = 1.0_f64;
 
+    // Four `(p_k, q_k)` half-space inequalities: left, right, top, bottom.
     let checks = [
         (-dx, (p1.x - bounds.x_min) as f64),
         (dx, (bounds.x_max - p1.x) as f64),
@@ -275,6 +337,14 @@ fn clip_segment(p1: Point64, p2: Point64, bounds: Bounds64) -> Option<(Point64, 
     Some((c1, c2))
 }
 
+/// Bounded image-space scan fallback for extremely thick lines (`thickness > 2 * (cols + rows)`).
+///
+/// Stamping a disk brush along every centerline pixel of a clipped segment of length `L`
+/// performs up to `O(L * thickness^2)` pixel work (and expanding the clip box by `thickness / 2`
+/// makes `L` itself scale with `thickness`, which would stall on inputs like `thickness = i32::MAX`).
+/// Scanning only the canvas pixels bounds work strictly to `O(cols * rows)`, testing each pixel's
+/// exact squared distance to the closest projected point on segment `pt1 -> pt2` against
+/// `(thickness / 2)^2`.
 fn draw_thick_line_scan(mat: &mut Mat, pt1: Point, pt2: Point, thickness: i32, color: Scalar) {
     let ax = f64::from(pt1.x);
     let ay = f64::from(pt1.y);
@@ -288,6 +358,7 @@ fn draw_thick_line_scan(mat: &mut Mat, pt1: Point, pt2: Point, thickness: i32, c
         let py = f64::from(y);
         for x in 0..mat.cols {
             let px = f64::from(x);
+            // Clamped orthogonal projection parameter `t ∈ [0, 1]` onto the segment.
             let t = if len_sq > 0.0 {
                 (((px - ax) * dx + (py - ay) * dy) / len_sq).clamp(0.0, 1.0)
             } else {
@@ -303,21 +374,28 @@ fn draw_thick_line_scan(mat: &mut Mat, pt1: Point, pt2: Point, thickness: i32, c
     }
 }
 
-/// Draw a line segment between `pt1` and `pt2` using Bresenham's algorithm with a circular brush.
+/// Draw a line segment between `pt1` and `pt2` using Liang-Barsky clipping and Bresenham's
+/// integer stepping algorithm with a circular brush.
 ///
 /// Supports 1-channel grayscale and 3-channel BGR `U8` images. Safe no-op if `thickness <= 0`
-/// or `mat` is not drawable; clips cleanly without panicking for out-of-bounds endpoints.
+/// or `mat` is not drawable; clips cleanly without panicking for out-of-bounds endpoints and
+/// falls back to a bounded `O(cols * rows)` canvas scan when `thickness` greatly exceeds the
+/// image dimensions.
 pub fn line(mat: &mut Mat, pt1: Point, pt2: Point, color: Scalar, thickness: i32) {
     if !is_drawable(mat) || thickness <= 0 {
         return;
     }
 
+    // Avoid `O(L * thickness^2)` brush-stamping blowup when `thickness` dwarfs the canvas by
+    // switching to a bounded `O(cols * rows)` image-space distance scan.
     let max_normal_thickness = (i64::from(mat.cols) + i64::from(mat.rows)) * 2;
     if i64::from(thickness) > max_normal_thickness {
         draw_thick_line_scan(mat, pt1, pt2, thickness, color);
         return;
     }
 
+    // Expand clipping bounds by the brush radius (`thickness / 2 + 1`) so strokes whose
+    // centerline passes just outside the canvas still paint their visible overlap.
     let pad = i64::from(thickness / 2) + 1;
     let bounds = Bounds64 {
         x_min: -pad,
@@ -339,6 +417,10 @@ pub fn line(mat: &mut Mat, pt1: Point, pt2: Point, color: Scalar, thickness: i32
         return;
     };
 
+    // Generalized all-octant integer Bresenham line algorithm:
+    // `dx >= 0`, `dy <= 0`, unit step signs `sx, sy ∈ {-1, +1}`, and combined decision variable
+    // `err = dx + dy`. Comparing `e2 = 2 * err` against `dy` and `dx` selects horizontal,
+    // vertical, or diagonal steps using only exact integer additions.
     let dx = (c2.x - c1.x).abs();
     let dy = -(c2.y - c1.y).abs();
     let sx: i64 = if c1.x < c2.x { 1 } else { -1 };
@@ -353,6 +435,7 @@ pub fn line(mat: &mut Mat, pt1: Point, pt2: Point, color: Scalar, thickness: i32
             break;
         }
         let e2 = 2 * err;
+        // `2 * err >= -|dy|`: advancing in `x` reduces residual vertical error.
         if e2 >= dy {
             if x == c2.x {
                 break;
@@ -360,6 +443,7 @@ pub fn line(mat: &mut Mat, pt1: Point, pt2: Point, color: Scalar, thickness: i32
             err += dy;
             x += sx;
         }
+        // `2 * err <= |dx|`: advancing in `y` reduces residual horizontal error.
         if e2 <= dx {
             if y == c2.y {
                 break;
@@ -370,6 +454,10 @@ pub fn line(mat: &mut Mat, pt1: Point, pt2: Point, color: Scalar, thickness: i32
     }
 }
 
+/// Fills a solid integer disk `dx^2 + dy^2 <= radius^2` via canvas-clamped scanline spans.
+///
+/// Clamping `py` to `[0, mat.rows - 1]` bounds work to `O(rows)` scanlines even for gigantic
+/// radii (such as `i32::MAX`), while `u128` squared-distance arithmetic prevents overflow.
 fn fill_disk(mat: &mut Mat, cx: i64, cy: i64, radius: i64, color: Scalar) {
     if radius < 0 {
         return;
@@ -399,12 +487,28 @@ fn fill_disk(mat: &mut Mat, cx: i64, cy: i64, radius: i64, color: Scalar) {
     }
 }
 
+/// Draws a 1-pixel circle outline using the integer midpoint circle algorithm with 8-way octant
+/// symmetry.
+///
+/// ## Midpoint Stepping and 8-Way Symmetry
+///
+/// Only the first octant (`x >= y >= 0`, starting at `(radius, 0)`) is traced; each step emits
+/// all 8 symmetric reflections `(cx ± x, cy ± y)` and `(cx ± y, cy ± x)`.
+///
+/// The integer decision variable `err` (initialized to `1 - radius`) tracks the sign of the
+/// implicit circle function at the next midpoint `(x - 0.5, y + 1)`:
+/// - Increment `y += 1`.
+/// - If `err < 0`, the midpoint lies inside the circle, so `x` stays fixed and
+///   `err += 2 * y + 1`.
+/// - If `err >= 0`, the midpoint lies on or outside the circle, so `x -= 1` and
+///   `err += 2 * (y - x) + 1`.
 fn draw_circle_midpoint(mat: &mut Mat, cx: i64, cy: i64, radius: i64, color: Scalar) {
     let mut x = radius;
     let mut y = 0i64;
     let mut err = 1 - x;
 
     while x >= y {
+        // 8-way octant symmetry around `(cx, cy)`.
         let pts = [
             (cx + x, cy + y),
             (cx + y, cy + x),
@@ -428,6 +532,20 @@ fn draw_circle_midpoint(mat: &mut Mat, cx: i64, cy: i64, radius: i64, color: Sca
     }
 }
 
+/// Draws a thick circular ring (annulus) by scanline-filling pixels satisfying the distance
+/// bounds `r_hole^2 < dx^2 + dy^2 <= r_outer^2` (where `r_hole = r_inner - 1`, covering
+/// `r_inner^2 <= dx^2 + dy^2 <= r_outer^2` without diagonal pinholes).
+///
+/// When `r_hole < 0` (the stroke width consumes the entire interior), this collapses directly to
+/// [`fill_disk`] of radius `r_outer`. Otherwise, for every visible row `py` clamped to
+/// `[0, mat.rows - 1]`:
+/// - If `dy^2 > r_hole^2`, the row lies entirely in the top/bottom cap and paints one continuous
+///   horizontal span `[cx - dx_out, cx + dx_out]`.
+/// - If `dy^2 <= r_hole^2`, the interior hole splits the row into two disjoint spans:
+///   left arc `[cx - dx_out, cx - dx_hole)` and right arc `[cx + dx_hole + 1, cx + dx_out + 1)`.
+///
+/// All squared distances are evaluated in `u128` and row iteration is bounded by `O(rows)`,
+/// avoiding both integer overflow and `O(radius)` stalls on extreme radii.
 fn draw_circle_annulus(mat: &mut Mat, cx: i64, cy: i64, r_outer: i64, r_hole: i64, color: Scalar) {
     if r_hole < 0 {
         fill_disk(mat, cx, cy, r_outer, color);
@@ -453,12 +571,14 @@ fn draw_circle_annulus(mat: &mut Mat, cx: i64, cy: i64, r_outer: i64, r_hole: i6
         }
         let dx_out = (r_out_sq - dy_sq).isqrt() as i128;
         if dy_sq > r_hole_sq {
+            // Top or bottom cap: no interior hole on this scanline.
             let x_start = (cx_i128 - dx_out).clamp(0, cols_i128) as i32;
             let x_end = (cx_i128 + dx_out + 1).clamp(0, cols_i128) as i32;
             if x_start < x_end {
                 fill_hline(mat, x_start, x_end, py as i32, color);
             }
         } else {
+            // Side arcs flanking the interior hole `|dx| <= dx_hole`.
             let dx_hole = (r_hole_sq - dy_sq).isqrt() as i128;
             let left_start = (cx_i128 - dx_out).clamp(0, cols_i128) as i32;
             let left_end = (cx_i128 - dx_hole).clamp(0, cols_i128) as i32;
@@ -476,10 +596,13 @@ fn draw_circle_annulus(mat: &mut Mat, cx: i64, cy: i64, r_outer: i64, r_hole: i6
 
 /// Draw a circle centered at `center` with the given `radius`.
 ///
-/// - `thickness < 0`: draws a filled disk (OpenCV `FILLED = -1` convention).
+/// - `thickness < 0`: draws a filled disk (OpenCV `FILLED = -1` convention) via bounded scanline
+///   fills.
 /// - `thickness == 0` or `radius < 0`: no-op.
-/// - `thickness == 1`: draws a crisp 1-pixel ring via the midpoint circle algorithm.
-/// - `thickness > 1`: draws a ring of width `thickness` centered on `radius`.
+/// - `thickness == 1`: draws a crisp 1-pixel ring via the 8-way midpoint circle algorithm (or
+///   falls back to the bounded scanline annulus if `radius` greatly exceeds the canvas size).
+/// - `thickness > 1`: draws an annulus of width `thickness` centered on `radius` spanning
+///   `r_inner = radius - (thickness - 1) / 2` to `r_outer = radius + thickness / 2`.
 pub fn circle(mat: &mut Mat, center: Point, radius: i32, color: Scalar, thickness: i32) {
     if !is_drawable(mat) || radius < 0 || thickness == 0 {
         return;
@@ -494,20 +617,24 @@ pub fn circle(mat: &mut Mat, center: Point, radius: i32, color: Scalar, thicknes
         return;
     }
 
+    // Use the O(radius) midpoint stepper for normal 1-px circles, but switch to the O(rows)
+    // scanline annulus when `r` dwarfs the canvas (e.g., `radius = i32::MAX`).
     let max_midpoint_radius = i64::from(mat.cols.max(mat.rows)) * 4;
     if thickness == 1 && r <= max_midpoint_radius {
         draw_circle_midpoint(mat, cx, cy, r, color);
         return;
     }
 
+    // Centered annulus bounds: `r_inner <= d <= r_outer` implemented via exclusive `r_hole = r_inner - 1`.
     let r_outer = r + i64::from(thickness / 2);
     let r_inner = r - i64::from((thickness - 1) / 2);
     draw_circle_annulus(mat, cx, cy, r_outer, r_inner - 1, color);
 }
 
-/// Draw connected line segments through `pts`.
+/// Draw connected line segments through `pts` using [`line()`].
 ///
 /// When `is_closed` is `true` and `pts.len() >= 2`, also connects the last point back to `pts[0]`.
+/// Safe no-op if `mat` is not drawable, `thickness <= 0`, or fewer than two vertices are given.
 pub fn polylines(mat: &mut Mat, pts: &[Point], is_closed: bool, color: Scalar, thickness: i32) {
     if !is_drawable(mat) || thickness <= 0 || pts.len() < 2 {
         return;
@@ -521,20 +648,32 @@ pub fn polylines(mat: &mut Mat, pts: &[Point], is_closed: bool, color: Scalar, t
     }
 }
 
-/// Render text onto `mat` using the lightweight built-in 5x7 printable ASCII bitmap font.
+/// Render text onto `mat` using the lightweight built-in 5×7 printable ASCII bitmap font.
+///
+/// ## Baseline Alignment and Metrics
+///
+/// Following OpenCV's `putText` convention, `org` specifies the **bottom-left baseline** of
+/// the first character. Each glyph is scaled by an integer pixel factor
+/// `scale = round(font_scale * 2.0)` (clamped to `[1, max(cols, rows, 1)]`), occupying a
+/// `5 * scale` by `7 * scale` bitmap cell with `1 * scale` horizontal spacing (`advance = 6 * scale`).
+/// The top row of every glyph therefore starts at `base_y = org.y - 7 * scale`, aligning the
+/// bottom edge of row 6 directly onto `org.y`.
 ///
 /// Supports both 1-channel grayscale and 3-channel BGR `U8` images and works identically
-/// across native and `wasm32` targets without requiring external font files.
+/// across native and `wasm32` targets without requiring external font files. Non-ASCII or
+/// control characters render as blank cells.
 pub fn put_text(mat: &mut Mat, text: &str, org: Point, font_scale: f32, color: Scalar) {
     if !is_drawable(mat) || text.is_empty() || !font_scale.is_finite() || font_scale <= 0.0 {
         return;
     }
 
+    // Cap integer pixel magnification to canvas extent to prevent runaway fills on huge scales.
     let max_scale = mat.cols.max(mat.rows).max(1) as f32;
     let scale = (font_scale * 2.0).round().clamp(1.0, max_scale) as i64;
     let cols = i64::from(mat.cols);
     let rows = i64::from(mat.rows);
 
+    // Baseline alignment: place the 7-row glyph box directly above `org.y` (`base_y = org.y - 7 * scale`).
     let mut cursor_x = i64::from(org.x);
     let base_y = i64::from(org.y) - 7 * scale;
     let glyph_w = 5 * scale;
@@ -556,6 +695,7 @@ pub fn put_text(mat: &mut Mat, text: &str, org: Point, font_scale: f32, color: S
                 if y_start >= y_end {
                     continue;
                 }
+                // Decode 5-bit MSB-first row: bit 4 is leftmost column (0), bit 0 is rightmost (4).
                 for col_idx in 0..5i64 {
                     if (bits >> (4 - col_idx)) & 1 == 1 {
                         let px0 = cursor_x + col_idx * scale;
@@ -591,6 +731,10 @@ impl std::fmt::Debug for Font {
 #[cfg(feature = "ttf-font")]
 impl Font {
     /// Parse a TrueType/OpenType font from owned bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RustCvError::UnsupportedFormat`] if `bytes` is not a valid TrueType/OpenType font.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
         let inner = rusttype::Font::try_from_vec(bytes).ok_or_else(|| {
             RustCvError::UnsupportedFormat("failed to parse TrueType font bytes".to_string())
@@ -599,6 +743,11 @@ impl Font {
     }
 
     /// Load a TrueType/OpenType font from a file on disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if reading `path` fails, or [`RustCvError::UnsupportedFormat`] if the
+    /// file contents cannot be parsed as a TrueType/OpenType font.
     pub fn from_file(path: impl AsRef<std::path::Path>) -> Result<Self> {
         let bytes = std::fs::read(path)?;
         Self::from_bytes(bytes)
@@ -607,7 +756,12 @@ impl Font {
 
 /// Render anti-aliased text onto `mat` using a user-supplied TrueType [`Font`].
 ///
-/// Supports both 1-channel grayscale and 3-channel BGR `U8` images with alpha blending.
+/// Anchors the text baseline at `org` with pixel height `font_scale * 20.0` (clamped to
+/// `4 * max(cols, rows, 1)`). Supports both 1-channel grayscale and 3-channel BGR `U8` images,
+/// compositing each glyph coverage sample `alpha ∈ [0.0, 1.0]` onto the opaque destination via
+/// Porter-Duff source-over alpha blending:
+///
+/// `out = round(fg * alpha + bg * (1 - alpha))`
 #[cfg(feature = "ttf-font")]
 pub fn put_text_with_font(
     mat: &mut Mat,
@@ -621,6 +775,7 @@ pub fn put_text_with_font(
         return;
     }
 
+    // Clamp rasterized pixel height relative to canvas size to prevent excessive glyph buffers.
     let max_px = (mat.cols.max(mat.rows).max(1) as f32) * 4.0;
     let scale = rusttype::Scale::uniform((font_scale * 20.0).min(max_px));
     let start = rusttype::point(org.x as f32, org.y as f32);
@@ -632,6 +787,7 @@ pub fn put_text_with_font(
     for glyph in font.inner.layout(text, scale, start) {
         if let Some(bounding_box) = glyph.pixel_bounding_box() {
             glyph.draw(|x, y, v| {
+                // Clamp anti-aliased glyph coverage to `[0.0, 1.0]`; skip transparent pixels.
                 let alpha = v.clamp(0.0, 1.0);
                 if alpha <= 0.0 {
                     return;
@@ -657,6 +813,8 @@ pub fn put_text_with_font(
                 else {
                     return;
                 };
+                // Porter-Duff source-over compositing onto an opaque destination (`alpha_bg = 1`):
+                // `out = fg * alpha + bg * (1 - alpha)`, rounded to nearest `u8`.
                 let inv_alpha = 1.0 - alpha;
                 match channels {
                     1 => {
@@ -691,8 +849,13 @@ pub fn put_text_with_font(
     }
 }
 
-/// Complete 5x7 bitmap table for printable ASCII characters `32..=126` (`' '` through `'~'`).
-/// Each row stores 5 pixels in bits `4..=0` (MSB = leftmost column).
+/// Complete 5×7 bitmap glyph table for printable ASCII characters `32..=126` (`' '` through `'~'`).
+///
+/// ## Bit-Packing Layout
+///
+/// Each entry holds 7 row bytes from top (`row 0`) to bottom (`row 6`). Within every row byte,
+/// the 5 horizontal pixels occupy bits `4..=0` in **MSB-first** order (`bit 4` = leftmost column
+/// `0x10`, `bit 0` = rightmost column `0x01`); upper bits `7..=5` are always `0`.
 const BITMAP_5X7_ASCII: [[u8; 7]; 95] = [
     [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], // 32 ' '
     [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04], // 33 '!'
@@ -791,6 +954,8 @@ const BITMAP_5X7_ASCII: [[u8; 7]; 95] = [
     [0x00, 0x00, 0x0D, 0x12, 0x00, 0x00, 0x00], // 126 '~'
 ];
 
+/// Looks up the 5×7 MSB-first bitmap rows for printable ASCII `32..=126`, returning a blank
+/// glyph (`[0x00; 7]`) for control or non-ASCII code points.
 fn bitmap_5x7(c: char) -> [u8; 7] {
     let code = c as u32;
     if (32..=126).contains(&code) {

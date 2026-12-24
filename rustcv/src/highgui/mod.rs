@@ -1,5 +1,28 @@
 //! OpenCV-compatible HighGUI window display and keyboard input backed by `minifb`.
 //!
+//! ## Pixel Packing & Framebuffer Reuse
+//!
+//! `minifb` expects a tightly packed row-major `Vec<u32>` framebuffer whose elements follow
+//! the opaque `0x00RRGGBB` word layout (high byte zeroed, `R << 16`, `G << 8`, `B`).
+//! [`imshow`] converts 1-channel grayscale (`U8`), 3-channel OpenCV `BGR24`, and 4-channel
+//! `BGRA32` (alpha discarded) [`Mat`] buffers—both tightly packed and stride-padded—into a
+//! per-window `Vec<u32>` that is reused across frames and even salvaged across resolution
+//! changes to eliminate steady-state heap allocations.
+//!
+//! ## Event Loop, Frame Pacing & Input
+//!
+//! - **No double-throttling**: Newly created windows disable `minifb`'s default 60 Hz sleep
+//!   limiter (`set_target_fps(0)`) so hardware camera pacing and [`wait_key`] delays never
+//!   fight an unsynchronized software timer.
+//! - **Single event pump per frame**: `imshow` records that `update_with_buffer` already
+//!   pumped native OS events (`frame_presented`), so an immediately following `wait_key(1)`
+//!   avoids issuing a redundant second `window.update()`.
+//! - **Clean window-close handling**: Windows closed by the user (`!is_open()`) are pruned
+//!   automatically during [`wait_key`]; when the last open window closes, [`wait_key`]
+//!   returns [`KEY_ESCAPE`] (`27`) so standard OpenCV loops exit cleanly.
+//! - **Edge-triggered keys**: Keyboard polling uses `KeyRepeat::No` so holding a key does
+//!   not flood resolution hot-reload or capture-control handlers with duplicate events.
+//!
 //! # Main-Thread Safety
 //! All windowing functions in this module ([`imshow`], [`wait_key`], [`is_window_open`],
 //! [`destroy_window`], [`destroy_all_windows`]) **must be called from the main thread**.
@@ -35,13 +58,16 @@ pub const KEY_RIGHT: i32 = 83;
 /// Key code returned by [`wait_key`] for the Down Arrow key (matches OpenCV GTK/X11 `0x54`).
 pub const KEY_DOWN: i32 = 84;
 
-/// Wrapper pairing a `minifb::Window` with a reusable `0RGB` (`u32`) framebuffer so hot
+/// Wrapper pairing a `minifb::Window` with a reusable `0x00RRGGBB` (`u32`) framebuffer so hot
 /// capture loops avoid per-frame multi-megabyte allocations.
 struct SendWindow {
+    /// Underlying native `minifb` window handle.
     window: Window,
+    /// Persistent `width * height` `0x00RRGGBB` pixel buffer reused across frames and window recreations.
     buffer: Vec<u32>,
-    /// Tracks whether `imshow` already pumped events via `update_with_buffer` for the
-    /// current iteration so `wait_key` avoids issuing a duplicate `window.update()`.
+    /// Tracks whether `imshow` already presented a frame and pumped native OS events via
+    /// `update_with_buffer` on the current loop iteration, allowing the immediately following
+    /// `wait_key` call to skip a redundant `window.update()`.
     frame_presented: bool,
 }
 
@@ -54,23 +80,34 @@ struct SendWindow {
 // background threads; `Send` solely satisfies `Mutex`'s static-storage trait bound.
 unsafe impl Send for SendWindow {}
 
+/// Process-global registry mapping HighGUI window titles to their live `minifb` handles and
+/// reusable framebuffers.
 static WINDOW_MANAGER: LazyLock<Mutex<HashMap<String, SendWindow>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Acquire the global window registry lock, translating mutex poisoning into a structured
+/// [`RustCvError::Window`] instead of panicking.
 fn lock_manager() -> Result<MutexGuard<'static, HashMap<String, SendWindow>>> {
     WINDOW_MANAGER
         .lock()
         .map_err(|_| RustCvError::Window("window manager mutex poisoned".to_string()))
 }
 
+/// Pre-validated geometric and byte-stride layout extracted from a displayable `U8` [`Mat`].
 struct DisplayLayout {
+    /// Active image width in pixels (`mat.cols`).
     width: usize,
+    /// Active image height in pixels (`mat.rows`).
     height: usize,
+    /// Total number of `u32` pixels in the packed `minifb` framebuffer (`width * height`).
     pixel_count: usize,
+    /// Active (non-padded) source bytes per scanline (`width * mat.channels`).
     packed_row: usize,
+    /// Minimum required backing byte length (`(height - 1) * mat.step + packed_row`).
     min_bytes: usize,
 }
 
+/// Validate that `mat` is a non-empty `U8` 1/3/4-channel image with sound stride and buffer bounds.
 fn validate_display_mat(mat: &Mat) -> Result<DisplayLayout> {
     if mat.is_empty() {
         return Err(RustCvError::InvalidDimensions(
@@ -108,6 +145,9 @@ fn validate_display_mat(mat: &Mat) -> Result<DisplayLayout> {
         )));
     }
 
+    // Only the active `packed_row` bytes are required on the final scanline (consistent with
+    // `Mat::from_raw_parts`), so ROI views or strided buffers that omit trailing alignment
+    // padding after the last row are accepted cleanly.
     let min_bytes = (height - 1)
         .checked_mul(mat.step)
         .and_then(|v| v.checked_add(packed_row))
@@ -184,7 +224,12 @@ pub fn imshow(winname: &str, mat: &Mat) -> Result<()> {
         )
         .map_err(|e| RustCvError::Window(format!("failed to create window '{winname}': {e}")))?;
 
-        // Disable minifb's built-in 60 Hz frame pacing so camera frame sync is not double-throttled.
+        // Disable `minifb`'s built-in 60 Hz frame limiter (~16.67 ms software sleep inside
+        // `update()` / `update_with_buffer()`). Hardware cameras are already paced by their own
+        // sensor exposure/VSYNC clock (30/60/90/120 fps); leaving the 60 Hz limiter enabled
+        // causes beat-frequency phase drift against 60 fps cameras (periodic frame drops and
+        // extra latency) and artificially caps >60 fps cameras or fast offline playback. Setting
+        // `0` disables internal sleeping so capture hardware or `wait_key(delay)` governs pacing.
         window.set_target_fps(0);
 
         fill_u32_buffer(mat, &layout, &mut buffer);
@@ -195,6 +240,9 @@ pub fn imshow(winname: &str, mat: &Mat) -> Result<()> {
                 RustCvError::Window(format!("initial update failed for window '{winname}': {e}"))
             })?;
 
+        // Mark `frame_presented = true`: `update_with_buffer` both presents the framebuffer and
+        // pumps the OS event loop, so an immediately following `wait_key(1)` need not call
+        // `window.update()` a second time for this frame.
         manager.insert(
             winname.to_string(),
             SendWindow {
@@ -211,6 +259,7 @@ pub fn imshow(winname: &str, mat: &Mat) -> Result<()> {
             .map_err(|e| {
                 RustCvError::Window(format!("window update failed for '{winname}': {e}"))
             })?;
+        // Record that OS events were already pumped by `update_with_buffer` for this iteration.
         entry.frame_presented = true;
     }
 
@@ -281,16 +330,24 @@ pub fn is_window_open(winname: &str) -> Result<bool> {
 pub fn wait_key(delay: i32) -> Result<i32> {
     let mut manager = lock_manager()?;
 
+    // Perform an immediate poll first so pending keystrokes or window closes from the preceding
+    // `imshow` frame are observed with zero sleep latency.
     match pump_and_poll(&mut manager) {
         PollOutcome::Key(code) => return Ok(code),
         PollOutcome::AllWindowsClosed => return Ok(KEY_ESCAPE),
         PollOutcome::None => {}
     }
 
+    // Never sleep when `delay <= 1` (standard OpenCV `wait_key(1)` loops would otherwise suffer
+    // 2–5 ms OS timer-coalescing oversleeps on macOS/Windows and drop camera frames) or when no
+    // windows are currently open.
     if delay <= 1 || manager.is_empty() {
         return Ok(-1);
     }
 
+    // For `delay > 1`, slice the wait into <=10 ms increments rather than sleeping the full
+    // duration at once so the OS event loop stays responsive (preventing unresponsive-window
+    // dialogs) and keystrokes or title-bar close clicks are detected within ~10 ms.
     let deadline = Instant::now() + Duration::from_millis(delay as u64);
     const POLL_SLICE: Duration = Duration::from_millis(10);
 
@@ -342,13 +399,26 @@ pub fn destroy_all_windows() -> Result<()> {
     Ok(())
 }
 
+/// Outcome of a single [`pump_and_poll`] iteration across all managed windows.
 enum PollOutcome {
+    /// A mapped key press was detected.
     Key(i32),
+    /// One or more windows closed during this poll and zero open windows remain.
     AllWindowsClosed,
+    /// No key press and no all-windows-closed transition occurred.
     None,
 }
 
+/// Pump native OS events for windows that have not already presented a frame on this iteration,
+/// prune closed windows, and inspect edge-triggered keyboard input.
 fn pump_and_poll(manager: &mut HashMap<String, SendWindow>) -> PollOutcome {
+    // Deduplicate `window.update()` inside `imshow(...)` + `wait_key(1)` loops:
+    // `imshow` calls `window.update_with_buffer(...)`, which already uploads pixels *and* pumps
+    // the OS event queue, setting `frame_presented = true`. Consuming that flag here skips a
+    // redundant second `window.update()` on the same frame (avoiding doubled Cocoa/Win32/X11
+    // pump overhead, redundant redraws, and extra latency). Subsequent `POLL_SLICE` iterations
+    // (for `delay > 1`) or standalone `wait_key` calls see `frame_presented == false` and pump
+    // events normally via `window.update()`.
     for entry in manager.values_mut() {
         if entry.frame_presented {
             entry.frame_presented = false;
@@ -357,6 +427,14 @@ fn pump_and_poll(manager: &mut HashMap<String, SendWindow>) -> PollOutcome {
         }
     }
 
+    // Handle window close events (`!is_open()`):
+    // When the user clicks the native close button (or uses Cmd+W / Alt+F4), `minifb` flips
+    // `window.is_open()` to `false`. `retain` immediately drops closed window handles and frees
+    // their framebuffers. Comparing `before_len` distinguishes "the last open window just closed"
+    // (`any_closed && manager.is_empty()` -> `AllWindowsClosed` -> `wait_key` returns `KEY_ESCAPE`)
+    // from "no windows were open when `wait_key` was entered" (`!any_closed && manager.is_empty()`
+    // -> `None` -> `-1`). In multi-window sessions where other windows remain open, only the
+    // closed window is pruned and polling continues for the surviving windows.
     let before_len = manager.len();
     manager.retain(|_, entry| entry.window.is_open());
     let any_closed = manager.len() < before_len;
@@ -372,9 +450,16 @@ fn pump_and_poll(manager: &mut HashMap<String, SendWindow>) -> PollOutcome {
     PollOutcome::None
 }
 
+/// Scan all currently open windows for newly pressed keys using strictly edge-triggered input.
 fn poll_pressed_key(manager: &HashMap<String, SendWindow>) -> Option<i32> {
     let mut first_key: Option<i32> = None;
     for entry in manager.values() {
+        // Use `KeyRepeat::No` (edge-triggered down transitions only) rather than `KeyRepeat::Yes`:
+        // OS auto-repeat ticks fire continuously while a key is held or while a blocking hardware
+        // operation (such as camera resolution hot-reload + window recreation on Space) is in
+        // flight, which would flood the queue with duplicate presses and trigger cascading camera
+        // restarts. `Key::Escape` short-circuits immediately so exit requests take priority
+        // regardless of `HashMap` iteration order across multiple windows.
         for key in entry.window.get_keys_pressed(KeyRepeat::No) {
             if key == Key::Escape {
                 return Some(KEY_ESCAPE);
@@ -387,6 +472,8 @@ fn poll_pressed_key(manager: &HashMap<String, SendWindow>) -> Option<i32> {
     first_key
 }
 
+/// Translate a `minifb::Key` into an OpenCV-compatible key code (lowercase ASCII for letters,
+/// ASCII for digits/punctuation/controls, GTK/X11 `81`–`84` for arrows, `None` if unmapped).
 fn map_key_to_code(key: Key) -> Option<i32> {
     match key {
         Key::Escape => Some(KEY_ESCAPE),
@@ -440,20 +527,36 @@ fn map_key_to_code(key: Key) -> Option<i32> {
     }
 }
 
+/// Pack an OpenCV `[B, G, R]` pixel into `minifb`'s opaque `0x00RRGGBB` `u32` pixel format
+/// (bits `31..24` = `0x00`, `23..16` = Red, `15..8` = Green, `7..0` = Blue).
 #[inline]
 fn pack_bgr(b: u8, g: u8, r: u8) -> u32 {
     (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b)
 }
 
+/// Replicate an 8-bit grayscale luminance byte `Y` across all three RGB channels (`0x00YYYYYY`)
+/// to render neutral gray in `minifb`'s `0x00RRGGBB` framebuffer.
 #[inline]
 fn pack_gray(gray: u8) -> u32 {
     let v = u32::from(gray);
     (v << 16) | (v << 8) | v
 }
 
-/// Converts a validated `U8` 1/3/4-channel [`Mat`] (packed or strided) into a `minifb`
-/// `0RGB` (`u32`) framebuffer, reusing `buffer`'s heap capacity when possible.
+/// Converts a validated `U8` 1/3/4-channel [`Mat`] (packed or strided) into a tightly packed
+/// `minifb` `0x00RRGGBB` (`u32`) framebuffer, reusing `buffer`'s heap capacity when possible.
+///
+/// # Mapping Rules
+/// - **1-channel grayscale (`U8`)**: Replicates each byte `Y` into `0x00YYYYYY`.
+/// - **3-channel `BGR24`**: Reorders `[B, G, R]` into `(R << 16) | (G << 8) | B` (`0x00RRGGBB`).
+/// - **4-channel `BGRA32`**: Reorders `[B, G, R, _a]` into `0x00RRGGBB` and discards alpha,
+///   because `minifb`'s `0RGB` framebuffer is opaque and ignores bits `31..24`.
+/// - **Packed vs. strided**: When `mat.step == layout.packed_row`, the entire frame is read as
+///   one contiguous slice (`mat.data[..layout.min_bytes]`) using `as_chunks::<N>()` to eliminate
+///   per-row slicing and per-pixel bounds checks (aiding LLVM auto-vectorization). When
+///   `mat.step > layout.packed_row`, each scanline is sliced to `start..start + layout.packed_row`
+///   at row offset `row_idx * mat.step`, cleanly skipping trailing row alignment padding.
 fn fill_u32_buffer(mat: &Mat, layout: &DisplayLayout, buffer: &mut Vec<u32>) {
+    // Only resize when dimensions change so steady-state frames perform zero heap allocations.
     if buffer.len() != layout.pixel_count {
         buffer.resize(layout.pixel_count, 0);
     }
@@ -463,11 +566,13 @@ fn fill_u32_buffer(mat: &Mat, layout: &DisplayLayout, buffer: &mut Vec<u32>) {
     match mat.channels {
         1 => {
             if is_packed {
+                // Fast path: contiguous grayscale raster mapped directly into `0x00YYYYYY`.
                 for (&gray, dst_pixel) in mat.data[..layout.min_bytes].iter().zip(buffer.iter_mut())
                 {
                     *dst_pixel = pack_gray(gray);
                 }
             } else {
+                // Strided path: skip `mat.step - layout.packed_row` padding bytes at each row end.
                 for (row_idx, dst_row) in buffer.chunks_exact_mut(layout.width).enumerate() {
                     let start = row_idx * mat.step;
                     let src_row = &mat.data[start..start + layout.packed_row];
@@ -479,11 +584,13 @@ fn fill_u32_buffer(mat: &Mat, layout: &DisplayLayout, buffer: &mut Vec<u32>) {
         }
         3 => {
             if is_packed {
+                // Fast path: fixed 3-byte `[B, G, R]` chunks across the contiguous frame.
                 let (chunks, _) = mat.data[..layout.min_bytes].as_chunks::<3>();
                 for (&[b, g, r], dst_pixel) in chunks.iter().zip(buffer.iter_mut()) {
                     *dst_pixel = pack_bgr(b, g, r);
                 }
             } else {
+                // Strided path: slice active `width * 3` bytes per row, skipping alignment padding.
                 for (row_idx, dst_row) in buffer.chunks_exact_mut(layout.width).enumerate() {
                     let start = row_idx * mat.step;
                     let (chunks, _) = mat.data[start..start + layout.packed_row].as_chunks::<3>();
@@ -495,11 +602,13 @@ fn fill_u32_buffer(mat: &Mat, layout: &DisplayLayout, buffer: &mut Vec<u32>) {
         }
         4 => {
             if is_packed {
+                // Fast path: fixed 4-byte `[B, G, R, _a]` chunks; alpha is dropped for opaque `0RGB`.
                 let (chunks, _) = mat.data[..layout.min_bytes].as_chunks::<4>();
                 for (&[b, g, r, _a], dst_pixel) in chunks.iter().zip(buffer.iter_mut()) {
                     *dst_pixel = pack_bgr(b, g, r);
                 }
             } else {
+                // Strided path: slice active `width * 4` bytes per row, dropping alpha and padding.
                 for (row_idx, dst_row) in buffer.chunks_exact_mut(layout.width).enumerate() {
                     let start = row_idx * mat.step;
                     let (chunks, _) = mat.data[start..start + layout.packed_row].as_chunks::<4>();
@@ -513,6 +622,8 @@ fn fill_u32_buffer(mat: &Mat, layout: &DisplayLayout, buffer: &mut Vec<u32>) {
     }
 }
 
+/// Headless test helper that validates `mat` and converts it into a fresh `0x00RRGGBB` buffer
+/// without opening a native window.
 #[cfg(test)]
 pub(crate) fn mat_to_u32_buffer(mat: &Mat) -> Result<Vec<u32>> {
     let layout = validate_display_mat(mat)?;

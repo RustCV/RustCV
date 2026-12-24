@@ -1,28 +1,36 @@
-//! Color space conversion operators (`cvt_color`, `cvt_color_into`).
+//! Color space conversion operators ([`cvt_color`], [`cvt_color_into`]).
+//!
+//! All conversions operate on 8-bit ([`ElementType::U8`]) matrices row-by-row, supporting
+//! arbitrary padded source strides (`src.step`) while writing tightly packed output rows.
+//! Grayscale conversion uses fixed-point ITU-R BT.601 luma arithmetic, and HSV output
+//! follows OpenCV's 8-bit integer ranges (`H ∈ [0, 179]`, `S ∈ [0, 255]`, `V ∈ [0, 255]`).
 
 use crate::core::mat::{ElementType, Mat};
 use crate::error::{Result, RustCvError};
 
-/// Supported color space conversions for 8-bit (`ElementType::U8`) images.
+/// Supported color space conversions for 8-bit ([`ElementType::U8`]) images.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColorConversionCode {
-    /// Convert 3-channel BGR to 3-channel RGB (swaps channels 0 and 2).
+    /// Convert 3-channel BGR to 3-channel RGB by swapping channels 0 (Blue) and 2 (Red).
     BgrToRgb,
-    /// Convert 3-channel RGB to 3-channel BGR (swaps channels 0 and 2).
+    /// Convert 3-channel RGB to 3-channel BGR by swapping channels 0 (Red) and 2 (Blue).
     RgbToBgr,
-    /// Convert 3-channel BGR to 1-channel grayscale using BT.601 integer luma.
+    /// Convert 3-channel BGR to 1-channel grayscale using fixed-point BT.601 luma
+    /// `Y = (77*R + 150*G + 29*B + 128) >> 8`.
     BgrToGray,
-    /// Convert 1-channel grayscale to 3-channel BGR by replicating luma across channels.
+    /// Convert 1-channel grayscale to 3-channel BGR by replicating luma `[Y, Y, Y]` across channels.
     GrayToBgr,
-    /// Convert 3-channel BGR to 3-channel HSV using OpenCV ranges (`H: 0..=179`, `S: 0..=255`, `V: 0..=255`).
+    /// Convert 3-channel BGR to 3-channel HSV using OpenCV 8-bit ranges
+    /// (`H ∈ [0, 179]` in half-degrees, `S ∈ [0, 255]`, `V ∈ [0, 255]`).
     BgrToHsv,
-    /// Convert 4-channel BGRA to 3-channel BGR by dropping the alpha channel.
+    /// Convert 4-channel BGRA to 3-channel BGR by dropping the alpha channel (channel 3).
     BgraToBgr,
-    /// Convert 3-channel BGR to 4-channel BGRA with opaque alpha (`255`).
+    /// Convert 3-channel BGR to 4-channel BGRA by appending an opaque alpha channel (`255`).
     BgrToBgra,
 }
 
 impl ColorConversionCode {
+    /// Returns `(expected_src_channels, dst_channels)` for this conversion code.
     const fn channel_spec(self) -> (u8, u8) {
         match self {
             Self::BgrToRgb | Self::RgbToBgr | Self::BgrToHsv => (3, 3),
@@ -35,6 +43,15 @@ impl ColorConversionCode {
 }
 
 /// Convert `src` to another color space, returning a newly allocated tightly packed [`Mat`].
+///
+/// For steady-state video pipelines, prefer [`cvt_color_into`] to reuse a pre-allocated
+/// destination buffer across frames without per-frame heap allocations.
+///
+/// # Errors
+///
+/// Returns an error if `src` is empty ([`RustCvError::InvalidDimensions`]), does not use
+/// [`ElementType::U8`] ([`RustCvError::UnsupportedFormat`]), has a channel count incompatible
+/// with `code` ([`RustCvError::UnsupportedChannels`]), or has a truncated backing buffer.
 pub fn cvt_color(src: &Mat, code: ColorConversionCode) -> Result<Mat> {
     let mut dst = Mat::empty();
     cvt_color_into(src, &mut dst, code)?;
@@ -43,8 +60,26 @@ pub fn cvt_color(src: &Mat, code: ColorConversionCode) -> Result<Mat> {
 
 /// Convert `src` into `dst`, reusing `dst`'s backing allocation when capacity suffices.
 ///
-/// Respects arbitrary `src.step` row padding. Validates that `src` is a non-empty
-/// [`ElementType::U8`] matrix with the channel count required by `code`.
+/// ## Allocation Reuse
+///
+/// Output sizing delegates to [`Mat::ensure_size`], which computes the tightly packed byte
+/// footprint (`rows * cols * dst_channels`) and only calls `Vec::try_reserve_exact` when the
+/// required byte length exceeds `dst.data.capacity()`. Whenever `dst` already has sufficient
+/// capacity (including steady-state same-size frames or transitions to fewer channels such as
+/// BGR to grayscale), `ensure_size` updates `dst`'s logical length and metadata in-place with
+/// zero heap allocations.
+///
+/// ## Layout & Validation
+///
+/// Respects arbitrary `src.step` row padding while writing tightly packed rows into `dst`.
+/// Source validity (including last-row buffer bounds) is verified before mutating `dst`,
+/// leaving `dst` untouched on error.
+///
+/// # Errors
+///
+/// Returns an error if `src` is empty ([`RustCvError::InvalidDimensions`]), does not use
+/// [`ElementType::U8`] ([`RustCvError::UnsupportedFormat`]), has a channel count incompatible
+/// with `code` ([`RustCvError::UnsupportedChannels`]), or if `dst` allocation fails.
 pub fn cvt_color_into(src: &Mat, dst: &mut Mat, code: ColorConversionCode) -> Result<()> {
     if src.is_empty() {
         return Err(RustCvError::InvalidDimensions(
@@ -66,13 +101,18 @@ pub fn cvt_color_into(src: &Mat, dst: &mut Mat, code: ColorConversionCode) -> Re
         });
     }
 
-    // Validate source backing buffer covers the last row before mutating `dst`.
+    // Validate that the source backing buffer covers the final row before mutating `dst`,
+    // preserving strong exception safety if `src` has malformed dimensions or stride.
     let _ = src.try_row_bytes(src.rows - 1)?;
 
+    // Reuse `dst.data`'s existing heap capacity whenever `rows * cols * dst_ch <= capacity()`,
+    // avoiding per-frame allocations in streaming pipelines.
     dst.ensure_size(src.rows, src.cols, dst_ch, ElementType::U8)?;
     dst.color_space = src.color_space;
     dst.color_range = src.color_range;
 
+    // Process one active pixel row at a time so trailing `src.step` padding bytes are skipped
+    // while `dst` rows remain tightly packed.
     for r in 0..src.rows {
         let src_row = src.try_row_bytes(r)?;
         let dst_row = dst.try_row_bytes_mut(r)?;
@@ -101,6 +141,10 @@ pub fn cvt_color_into(src: &Mat, dst: &mut Mat, code: ColorConversionCode) -> Re
     Ok(())
 }
 
+/// Swaps channel 0 and channel 2 across a tightly-sliced 3-channel row (`BGR <-> RGB`).
+///
+/// Viewing the row as fixed 3-byte chunks (`&[[u8; 3]]`) lets the compiler prove every
+/// `[0..3]` access is in-bounds, eliminating per-pixel bounds checks in the inner loop.
 fn swap_rb_row(src_row: &[u8], dst_row: &mut [u8]) {
     let (src_px, _) = src_row.as_chunks::<3>();
     let (dst_px, _) = dst_row.as_chunks_mut::<3>();
@@ -111,6 +155,30 @@ fn swap_rb_row(src_row: &[u8], dst_row: &mut [u8]) {
     }
 }
 
+/// Converts a 3-channel BGR row to 1-channel grayscale using Q8 fixed-point ITU-R BT.601 luma.
+///
+/// ## Fixed-Point Derivation
+///
+/// The ITU-R BT.601 luma equation is:
+///
+/// `Y = 0.299 * R + 0.587 * G + 0.114 * B`
+///
+/// Scaling each coefficient by `2^8 = 256` yields integer weights:
+/// - `0.299 * 256 =  76.544 ->  77`
+/// - `0.587 * 256 = 150.272 -> 150`
+/// - `0.114 * 256 =  29.184 ->  29`
+///
+/// These weights sum to exactly `77 + 150 + 29 = 256`, preserving unity gain for neutral grays
+/// (`R = G = B = v` maps identically to `v`) and bounding the maximum sum to
+/// `256 * 255 + 128 = 65_408`, so `(sum >> 8) <= 255` never overflows `u8`.
+///
+/// ## Rounding Bias (`+ 128`)
+///
+/// Because `>> 8` truncates downward (`floor(x / 256)` for non-negative integers), adding
+/// `128 = 2^8 / 2` (half an output LSB) shifts the threshold to `0.5`, performing
+/// nearest-integer rounding (round half up):
+///
+/// `Y = (77 * R + 150 * G + 29 * B + 128) >> 8`
 fn bgr_to_gray_row(src_row: &[u8], dst_row: &mut [u8]) {
     let (src_px, _) = src_row.as_chunks::<3>();
     for (s, d) in src_px.iter().zip(dst_row.iter_mut()) {
@@ -121,6 +189,7 @@ fn bgr_to_gray_row(src_row: &[u8], dst_row: &mut [u8]) {
     }
 }
 
+/// Expands a 1-channel grayscale row into 3-channel BGR by broadcasting `[Y, Y, Y]`.
 fn gray_to_bgr_row(src_row: &[u8], dst_row: &mut [u8]) {
     let (dst_px, _) = dst_row.as_chunks_mut::<3>();
     for (&g, d) in src_row.iter().zip(dst_px.iter_mut()) {
@@ -128,6 +197,7 @@ fn gray_to_bgr_row(src_row: &[u8], dst_row: &mut [u8]) {
     }
 }
 
+/// Strips the trailing alpha channel from a 4-channel BGRA row into 3-channel BGR.
 fn bgra_to_bgr_row(src_row: &[u8], dst_row: &mut [u8]) {
     let (src_px, _) = src_row.as_chunks::<4>();
     let (dst_px, _) = dst_row.as_chunks_mut::<3>();
@@ -138,6 +208,7 @@ fn bgra_to_bgr_row(src_row: &[u8], dst_row: &mut [u8]) {
     }
 }
 
+/// Appends an opaque alpha byte (`255`) to each pixel of a 3-channel BGR row to produce BGRA.
 fn bgr_to_bgra_row(src_row: &[u8], dst_row: &mut [u8]) {
     let (src_px, _) = src_row.as_chunks::<3>();
     let (dst_px, _) = dst_row.as_chunks_mut::<4>();
@@ -149,6 +220,34 @@ fn bgr_to_bgra_row(src_row: &[u8], dst_row: &mut [u8]) {
     }
 }
 
+/// Converts a 3-channel BGR row into 3-channel HSV following OpenCV's 8-bit integer convention.
+///
+/// ## OpenCV 8-Bit HSV Range Convention
+///
+/// - **Hue (`H ∈ [0, 179]`)**: stores `degrees / 2` so the full `[0°, 360°)` color wheel fits
+///   in a single `u8` byte (`0° -> 0`, `60° -> 30`, `120° -> 60`, `180° -> 90`, `240° -> 120`,
+///   `300° -> 150`, with `360°` wrapping back to `0`).
+/// - **Saturation (`S ∈ [0, 255]`)**: `S = 0` when `cmax == 0`, otherwise
+///   `S = round(255 * delta / cmax)` computed without floating point as
+///   `(delta * 255 + cmax / 2) / cmax` where `delta = cmax - cmin`.
+/// - **Value (`V ∈ [0, 255]`)**: `V = cmax = max(R, G, B)`.
+///
+/// ## Sector Arithmetic and Negative Wrap-Around
+///
+/// In full degrees, the dominant RGB channel selects one of three `120°`-spaced sectors with a
+/// `60°` linear interpolation slope across `diff / delta`:
+/// - `cmax == R`: `0°   + 60° * (G - B) / delta`
+/// - `cmax == G`: `120° + 60° * (B - R) / delta`
+/// - `cmax == B`: `240° + 60° * (R - G) / delta`
+///
+/// Halving to OpenCV's `[0, 180)` half-degree scale maps bases `(0°, 120°, 240°)` to
+/// `(0, 60, 120)` and the `60°` multiplier to `30`: `H_raw = base + round(30 * diff / delta)`.
+/// Because `diff` can be negative (for instance, magenta-red pixels with `cmax == R` and
+/// `B > G` yield negative values just below `0`), rounding adds `+delta/2` for `num >= 0` and
+/// subtracts `delta/2` for `num < 0` before truncating integer division. When `delta == 0`
+/// (achromatic pixels), `checked_div(0)` short-circuits to `H = 0`. Finally,
+/// `(base + q).rem_euclid(180)` performs Euclidean modulo `180`, wrapping negative hues cleanly
+/// into `[150, 179]` and folding exact `180` back to `0` so `H` is strictly within `[0, 179]`.
 fn bgr_to_hsv_row(src_row: &[u8], dst_row: &mut [u8]) {
     let (src_px, _) = src_row.as_chunks::<3>();
     let (dst_px, _) = dst_row.as_chunks_mut::<3>();
@@ -161,11 +260,13 @@ fn bgr_to_hsv_row(src_row: &[u8], dst_row: &mut [u8]) {
         let min_val = r.min(g).min(b);
         let delta = max_val - min_val;
 
+        // S = round(255 * delta / cmax), with S = 0 when cmax == 0 (pure black).
         let max_u32 = u32::from(max_val);
         let s_out = (u32::from(delta) * 255 + max_u32 / 2)
             .checked_div(max_u32)
             .unwrap_or(0) as u8;
 
+        // Half-degree sector base (0, 60, 120) and signed numerator `30 * diff`.
         let delta_i32 = i32::from(delta);
         let half_delta = delta_i32 / 2;
         let (base, diff) = if max_val == r {
@@ -176,11 +277,13 @@ fn bgr_to_hsv_row(src_row: &[u8], dst_row: &mut [u8]) {
             (120i32, i32::from(r) - i32::from(g))
         };
         let num = 30 * diff;
+        // Symmetric half-away-from-zero bias prior to Rust's truncating integer division.
         let rounded = if num >= 0 {
             num + half_delta
         } else {
             num - half_delta
         };
+        // Euclidean remainder wraps negative red-sector hues (e.g. -1 -> 179) and folds 180 -> 0.
         let h_out = rounded
             .checked_div(delta_i32)
             .map_or(0, |q| (base + q).rem_euclid(180)) as u8;

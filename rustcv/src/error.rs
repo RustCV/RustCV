@@ -1,4 +1,8 @@
 //! Structured error types for `rustcv`.
+//!
+//! Public APIs in `rustcv` return [`Result<T>`] backed by [`RustCvError`] rather than
+//! type-erased errors so callers can reliably match on failure categories (e.g., invalid
+//! dimensions, memory limits, codec failures, or camera errors) without inspecting strings.
 
 use thiserror::Error;
 
@@ -24,9 +28,14 @@ pub enum RustCvError {
 
     /// Unsupported channel count for an operation.
     #[error("unsupported channels: expected {expected}, got {actual}")]
-    UnsupportedChannels { expected: String, actual: u8 },
+    UnsupportedChannels {
+        /// Human-readable description of the accepted channel count(s) (e.g., `"1, 3, or 4"`).
+        expected: String,
+        /// Actual channel count supplied by the caller.
+        actual: u8,
+    },
 
-    /// Requested allocation or decoded image exceeds configured safety limits.
+    /// Requested allocation or decoded image exceeds configured safety or address-space limits.
     #[error("memory or dimension limit exceeded: {0}")]
     MemoryLimitExceeded(String),
 

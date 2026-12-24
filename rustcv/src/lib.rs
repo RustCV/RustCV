@@ -1,3 +1,33 @@
+//! # RustCV
+//!
+//! A modern, pure-Rust, zero-copy computer vision framework offering OpenCV-familiar
+//! ergonomics (`VideoCapture`, `Mat`, `imgproc`, `imgcodecs`, `highgui`) backed by
+//! native cross-platform camera capture (`rustcv-camera`) and WebAssembly (`wasm32`) support.
+//!
+//! ## Cargo Feature Flags
+//!
+//! | Feature | Default | Description |
+//! | :--- | :---: | :--- |
+//! | `camera` | Yes | Synchronous zero-copy hardware capture (`videoio`, re-exports from `rustcv-camera`). |
+//! | `highgui` | Yes | Cross-platform desktop preview windows (`minifb`). |
+//! | `imgcodecs` | Yes | Image file and memory codecs (`imread`, `imwrite`, `imdecode`, `imencode`) with EXIF orientation and decode limits. |
+//! | `ttf-font` | No | Optional TrueType font loading (`Font::from_file` / `Font::from_bytes`) via `rusttype`. |
+//! | `turbojpeg` | No | Optional SIMD-accelerated MJPEG decoding via `libjpeg-turbo` (enables `camera`). |
+//!
+//! For minimal headless edge builds, disable defaults and pick only what you need:
+//!
+//! ```toml
+//! rustcv = { version = "0.2", default-features = false, features = ["camera"] }
+//! ```
+//!
+//! For compact WebAssembly (`wasm32-unknown-unknown`) builds (`core` + `imgproc` only):
+//!
+//! ```toml
+//! rustcv = { version = "0.2", default-features = false }
+//! ```
+
+#![warn(missing_docs)]
+
 pub mod core;
 pub mod error;
 #[cfg(all(feature = "highgui", not(target_arch = "wasm32")))]

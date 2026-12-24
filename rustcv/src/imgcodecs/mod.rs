@@ -1,9 +1,39 @@
 //! Hardened image file and memory codecs (`imread`, `imwrite`, `imdecode`, `imencode`).
 //!
 //! Supports PNG, JPEG, and BMP containers via the pure-Rust `image` crate (`0.25`),
-//! enforcing configurable decompression limits ([`ImageDecodeLimits`]), automatic
-//! EXIF orientation normalization (orientations `1`–`8`), and stride-aware encoding
-//! for 1-channel grayscale, 3-channel BGR24, and 4-channel BGRA32 [`Mat`] buffers.
+//! producing and consuming OpenCV-compatible `U8` [`Mat`] buffers (1-channel grayscale,
+//! 3-channel `BGR24`, and 4-channel `BGRA32`).
+//!
+//! ## Decompression-Bomb Defense
+//!
+//! Untrusted image payloads pass through a four-stage safety pipeline before any output
+//! [`Mat`] is returned:
+//! 1. **Decoder-level limits**: [`ImageDecodeLimits`] are installed as `image::Limits` on
+//!    `image::ImageReader` before container header parsing begins.
+//! 2. **Pre-decode header verification**: `decoder.dimensions()` and `decoder.total_bytes()`
+//!    are re-checked explicitly before pixel allocation because individual container
+//!    decoders may enforce `max_alloc` non-strictly.
+//! 3. **Post-EXIF dimension verification**: Oriented dimensions are re-checked after
+//!    EXIF transposition (`5`–`8`), which swaps width and height and can violate asymmetric
+//!    `max_width` / `max_height` limits.
+//! 4. **Post-conversion layout verification**: Overflow-checked output byte size
+//!    (`width * height * target_channels`) is validated against `max_alloc_bytes` to guard
+//!    against channel expansion (e.g., 1-channel grayscale expanded to 3-channel `BGR24`).
+//!
+//! ## EXIF Orientation & Zero-Copy Channel Swizzling
+//!
+//! EXIF orientation metadata (`1`–`8`) is queried from `ImageDecoder::orientation()`
+//! *before* `DynamicImage::from_decoder` consumes the decoder, then applied to normalize
+//! the decoded raster to upright display orientation. RGB/RGBA buffers produced by `image`
+//! are converted to OpenCV BGR/BGRA order **in-place** via `slice::as_chunks_mut` and
+//! moved directly into [`Mat::from_raw_parts`] with zero additional heap allocation.
+//!
+//! ## Stride-Aware Encoding
+//!
+//! Both [`imwrite`] and [`imencode`] pack non-continuous [`Mat`] buffers
+//! (`mat.step > mat.row_byte_width()`) safely through [`Mat::try_row_bytes`], skipping
+//! trailing alignment bytes on every row. When encoding 4-channel `BGRA32` data to JPEG,
+//! the unsupported alpha channel is dropped automatically to match OpenCV semantics.
 
 use std::io::{BufRead, Cursor, Seek};
 use std::path::Path;
@@ -35,13 +65,17 @@ impl ImageFormat {
 }
 
 /// Resource limits enforced during image decoding to prevent decompression bombs and OOM.
+///
+/// Defaults to `16_384 × 16_384` pixels and a `512 MiB` buffer ceiling. Limits are applied
+/// both inside the underlying `image` decoder and via explicit pre-decode, post-EXIF, and
+/// output-`Mat` safety checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImageDecodeLimits {
-    /// Maximum permitted image width in pixels.
+    /// Maximum permitted image width in pixels (checked both before and after EXIF orientation).
     pub max_width: u32,
-    /// Maximum permitted image height in pixels.
+    /// Maximum permitted image height in pixels (checked both before and after EXIF orientation).
     pub max_height: u32,
-    /// Maximum permitted decoder and output buffer allocation in bytes.
+    /// Maximum permitted decoder and output [`Mat`] buffer allocation in bytes.
     pub max_alloc_bytes: u64,
 }
 
@@ -70,7 +104,8 @@ impl ImageDecodeLimits {
     }
 }
 
-/// Channel layout mode used when decoding images via [`imread_with_mode`] or [`imdecode`].
+/// Channel layout mode used when decoding images via [`imread_with_mode`],
+/// [`imread_with_limits`], [`imdecode`], or [`imdecode_with_limits`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ImreadMode {
     /// Decode as 3-channel 8-bit BGR (`BGR24`, OpenCV default).
@@ -78,13 +113,19 @@ pub enum ImreadMode {
     Color,
     /// Decode as 1-channel 8-bit grayscale (`U8`).
     Grayscale,
-    /// Preserve source channel layout as 1-channel grayscale, 3-channel BGR, or 4-channel BGRA.
+    /// Preserve source channel layout as 1-channel grayscale (`L8`/`L16`), 4-channel
+    /// `BGRA32` (for any alpha-bearing `La*`/`Rgba*` source), or 3-channel `BGR24`.
     Unchanged,
 }
 
-/// Read an image file as a 3-channel BGR24 [`Mat`] using [`ImageDecodeLimits::default()`].
+/// Read an image file as a 3-channel `BGR24` [`Mat`] using [`ImageDecodeLimits::default()`].
 ///
 /// Supports PNG, JPEG, and BMP containers and automatically applies EXIF orientation (`1`–`8`).
+///
+/// # Errors
+/// Returns [`RustCvError::Io`] if opening or reading the file fails,
+/// [`RustCvError::MemoryLimitExceeded`] if the image exceeds [`ImageDecodeLimits::default()`],
+/// or [`RustCvError::ImageCodec`] if the payload is unsupported or corrupt.
 pub fn imread<P: AsRef<Path>>(path: P) -> Result<Mat> {
     imread_with_limits(path, ImreadMode::Color, &ImageDecodeLimits::default())
 }
@@ -92,14 +133,25 @@ pub fn imread<P: AsRef<Path>>(path: P) -> Result<Mat> {
 /// Read an image file with a specific [`ImreadMode`] using [`ImageDecodeLimits::default()`].
 ///
 /// Automatically applies EXIF orientation (`1`–`8`).
+///
+/// # Errors
+/// Returns [`RustCvError::Io`] if opening or reading the file fails,
+/// [`RustCvError::MemoryLimitExceeded`] if the image exceeds [`ImageDecodeLimits::default()`],
+/// or [`RustCvError::ImageCodec`] if the payload is unsupported or corrupt.
 pub fn imread_with_mode<P: AsRef<Path>>(path: P, mode: ImreadMode) -> Result<Mat> {
     imread_with_limits(path, mode, &ImageDecodeLimits::default())
 }
 
 /// Read an image file with explicit [`ImreadMode`] and [`ImageDecodeLimits`].
 ///
-/// Automatically applies EXIF orientation (`1`–`8`) and returns
-/// [`RustCvError::MemoryLimitExceeded`] when the image violates any configured limit.
+/// Container format is sniffed from magic bytes via `with_guessed_format()`. Automatically
+/// applies EXIF orientation (`1`–`8`).
+///
+/// # Errors
+/// Returns [`RustCvError::Io`] if opening or reading the file fails,
+/// [`RustCvError::MemoryLimitExceeded`] if the image violates `limits` (before or after EXIF
+/// orientation, or after channel conversion), [`RustCvError::InvalidDimensions`] if output
+/// dimensions overflow `i32`, or [`RustCvError::ImageCodec`] on decode failure.
 pub fn imread_with_limits<P: AsRef<Path>>(
     path: P,
     mode: ImreadMode,
@@ -112,14 +164,23 @@ pub fn imread_with_limits<P: AsRef<Path>>(
 /// Decode an image from an in-memory byte slice using [`ImageDecodeLimits::default()`].
 ///
 /// Automatically detects the container format (PNG, JPEG, BMP) and applies EXIF orientation (`1`–`8`).
+///
+/// # Errors
+/// Returns [`RustCvError::MemoryLimitExceeded`] if the image exceeds
+/// [`ImageDecodeLimits::default()`], or [`RustCvError::ImageCodec`] if the buffer is empty,
+/// truncated, or not a recognized format.
 pub fn imdecode(buf: &[u8], mode: ImreadMode) -> Result<Mat> {
     imdecode_with_limits(buf, mode, &ImageDecodeLimits::default())
 }
 
 /// Decode an image from an in-memory byte slice with explicit [`ImageDecodeLimits`].
 ///
-/// Automatically detects the container format (PNG, JPEG, BMP), applies EXIF orientation (`1`–`8`),
-/// and returns [`RustCvError::MemoryLimitExceeded`] when the image violates any configured limit.
+/// Automatically detects the container format (PNG, JPEG, BMP) and applies EXIF orientation (`1`–`8`).
+///
+/// # Errors
+/// Returns [`RustCvError::MemoryLimitExceeded`] if the image violates `limits` (before or after
+/// EXIF orientation, or after channel conversion), [`RustCvError::InvalidDimensions`] if output
+/// dimensions overflow `i32`, or [`RustCvError::ImageCodec`] if the buffer cannot be decoded.
 pub fn imdecode_with_limits(
     buf: &[u8],
     mode: ImreadMode,
@@ -131,13 +192,25 @@ pub fn imdecode_with_limits(
     decode_reader(reader, mode, limits)
 }
 
-/// Save a `U8` [`Mat`] (1-channel grayscale, 3-channel BGR24, or 4-channel BGRA32) to a file.
+/// Save a `U8` [`Mat`] (1-channel grayscale, 3-channel `BGR24`, or 4-channel `BGRA32`) to a file.
 ///
 /// The container format is inferred from the file extension (`.png`, `.jpg`/`.jpeg`, `.bmp`).
-/// Row stride padding (`mat.step > mat.row_byte_width()`) is respected transparently.
+/// Row stride padding (`mat.step > mat.row_byte_width()`) is packed transparently via
+/// [`Mat::try_row_bytes`]. When writing a 4-channel `BGRA32` matrix to JPEG, the alpha channel
+/// is dropped automatically because baseline JPEG has no alpha plane.
+///
+/// # Errors
+/// Returns [`RustCvError::InvalidDimensions`] if `mat` is empty or has invalid/truncated row
+/// storage, [`RustCvError::UnsupportedFormat`] if `mat.elem_type != ElementType::U8`,
+/// [`RustCvError::UnsupportedChannels`] if `mat.channels` is not `1`, `3`, or `4`, or
+/// [`RustCvError::ImageCodec`] if encoding or file writing fails.
 pub fn imwrite<P: AsRef<Path>>(path: P, mat: &Mat) -> Result<()> {
     let path_ref = path.as_ref();
     let img = mat_to_dynamic_image(mat)?;
+    // Baseline JFIF/JPEG supports only 1-channel grayscale and 3-channel RGB/YCbCr; `image` 0.25
+    // rejects `DynamicImage::ImageRgba8` when saving to JPEG rather than silently ignoring alpha.
+    // Drop the alpha plane via `into_rgb8()` (non-premultiplied) for OpenCV `cv::imwrite` parity,
+    // while PNG and BMP preserve all 4 channels untouched.
     let img = if matches!(
         image::ImageFormat::from_path(path_ref),
         Ok(image::ImageFormat::Jpeg)
@@ -151,12 +224,23 @@ pub fn imwrite<P: AsRef<Path>>(path: P, mat: &Mat) -> Result<()> {
     Ok(())
 }
 
-/// Encode a `U8` [`Mat`] (1-channel grayscale, 3-channel BGR24, or 4-channel BGRA32) into bytes.
+/// Encode a `U8` [`Mat`] (1-channel grayscale, 3-channel `BGR24`, or 4-channel `BGRA32`) into bytes.
 ///
 /// Supports [`ImageFormat::Png`], [`ImageFormat::Jpeg`], and [`ImageFormat::Bmp`].
-/// Row stride padding (`mat.step > mat.row_byte_width()`) is respected transparently.
+/// Row stride padding (`mat.step > mat.row_byte_width()`) is packed transparently via
+/// [`Mat::try_row_bytes`]. When encoding a 4-channel `BGRA32` matrix as [`ImageFormat::Jpeg`],
+/// the alpha channel is dropped automatically because baseline JPEG has no alpha plane.
+///
+/// # Errors
+/// Returns [`RustCvError::InvalidDimensions`] if `mat` is empty or has invalid/truncated row
+/// storage, [`RustCvError::UnsupportedFormat`] if `mat.elem_type != ElementType::U8`,
+/// [`RustCvError::UnsupportedChannels`] if `mat.channels` is not `1`, `3`, or `4`, or
+/// [`RustCvError::ImageCodec`] if the container encoder fails.
 pub fn imencode(format: ImageFormat, mat: &Mat) -> Result<Vec<u8>> {
     let img = mat_to_dynamic_image(mat)?;
+    // Drop alpha on 4-channel `BGRA32` inputs when targeting JPEG: JFIF/JPEG has no alpha channel
+    // and `image` 0.25 errors on `ImageRgba8` JPEG writes. Converting to `ImageRgb8` strips the
+    // alpha byte cleanly without premultiplication, matching OpenCV's `cv::imencode` behavior.
     let img = if format == ImageFormat::Jpeg && matches!(img, image::DynamicImage::ImageRgba8(_)) {
         image::DynamicImage::ImageRgb8(img.into_rgb8())
     } else {
@@ -168,6 +252,9 @@ pub fn imencode(format: ImageFormat, mat: &Mat) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Classify `image` crate errors into structured `RustCvError` variants so callers can
+/// distinguish decompression-bomb / policy rejections (`MemoryLimitExceeded`) from corrupt
+/// or unsupported container payloads (`ImageCodec`).
 fn map_image_error(err: image::ImageError) -> RustCvError {
     match err {
         image::ImageError::Limits(limit_err) => {
@@ -177,11 +264,18 @@ fn map_image_error(err: image::ImageError) -> RustCvError {
     }
 }
 
+/// Core hardened decoding pipeline shared by [`imread_with_limits`] and [`imdecode_with_limits`].
+///
+/// Enforces decompression-bomb defenses before and after pixel decoding, extracts and applies
+/// EXIF orientation (`1`–`8`), and converts the resulting raster into an OpenCV-layout [`Mat`].
 fn decode_reader<R: BufRead + Seek>(
     mut reader: image::ImageReader<R>,
     mode: ImreadMode,
     decode_limits: &ImageDecodeLimits,
 ) -> Result<Mat> {
+    // Stage 1 (decompression-bomb defense): Install `image::Limits` on the reader *before*
+    // constructing the format decoder so container header parsers and internal decoder
+    // allocations abort early when encountering hostile dimensions or compressed bombs.
     let mut img_limits = image::Limits::default();
     img_limits.max_image_width = Some(decode_limits.max_width);
     img_limits.max_image_height = Some(decode_limits.max_height);
@@ -190,8 +284,10 @@ fn decode_reader<R: BufRead + Seek>(
 
     let mut decoder = reader.into_decoder().map_err(map_image_error)?;
 
-    // Defensively verify header dimensions and allocation size before reading pixels,
-    // since individual format decoders may treat `max_alloc` as non-strict.
+    // Stage 2 (pre-decode explicit header check): Verify header dimensions and raw decoded
+    // byte count *before* allocating or decompressing the pixel raster. Individual container
+    // decoders inside `image` may treat `Limits::max_alloc` as non-strict or defer checks
+    // until mid-decode; checking here guarantees a fail-fast `MemoryLimitExceeded`.
     let (raw_w, raw_h) = decoder.dimensions();
     if raw_w > decode_limits.max_width || raw_h > decode_limits.max_height {
         return Err(RustCvError::MemoryLimitExceeded(format!(
@@ -207,7 +303,10 @@ fn decode_reader<R: BufRead + Seek>(
         )));
     }
 
-    // Read EXIF orientation metadata BEFORE consuming the decoder.
+    // Query EXIF orientation metadata *before* calling `DynamicImage::from_decoder(decoder)`:
+    // `from_decoder` consumes `decoder` by value (dropping its parsed container/EXIF metadata)
+    // and returns a pixel-only `DynamicImage` that does not retain EXIF tags. Containers
+    // without EXIF (e.g., BMP or stripped PNG/JPEG) fall back cleanly to `NoTransforms` (1).
     let orientation = decoder
         .orientation()
         .unwrap_or(image::metadata::Orientation::NoTransforms);
@@ -215,6 +314,10 @@ fn decode_reader<R: BufRead + Seek>(
     let mut img = image::DynamicImage::from_decoder(decoder).map_err(map_image_error)?;
     img.apply_orientation(orientation);
 
+    // Stage 3 (post-EXIF secondary dimension check): EXIF orientations 5–8 transpose width and
+    // height (90°/270° rotation with or without flip). Under asymmetric limits (`max_width !=
+    // max_height`), a raw landscape header that passed Stage 2 can exceed `max_height` (or vice
+    // versa) after rotation, so we re-validate the final oriented dimensions here.
     let (final_w, final_h) = (img.width(), img.height());
     if final_w > decode_limits.max_width || final_h > decode_limits.max_height {
         return Err(RustCvError::MemoryLimitExceeded(format!(
@@ -226,6 +329,13 @@ fn decode_reader<R: BufRead + Seek>(
     dynamic_image_to_mat(img, mode, decode_limits.max_alloc_bytes)
 }
 
+/// Stage 4 (post-conversion output layout check): Validate `i32` OpenCV dimensions, stride,
+/// and final `Mat` byte footprint against `max_alloc_bytes`.
+///
+/// Channel expansion during conversion (e.g., decoding 1-channel grayscale as 3-channel
+/// `ImreadMode::Color`, or promoting 2-channel `La8` to 4-channel `BGRA32` under
+/// `ImreadMode::Unchanged`) can multiply memory usage by 2×–3× beyond `decoder.total_bytes()`,
+/// so this final check prevents expanded buffers from breaching `max_alloc_bytes`.
 fn checked_output_layout(
     width: u32,
     height: u32,
@@ -255,6 +365,11 @@ fn checked_output_layout(
     Ok((rows, cols, step))
 }
 
+/// Dispatch a decoded `DynamicImage` to the target `U8` [`Mat`] layout according to [`ImreadMode`].
+///
+/// Under [`ImreadMode::Unchanged`], grayscale sources (`L8`/`L16`) remain 1-channel, any
+/// alpha-bearing source (`La*`/`Rgba*`) is preserved as 4-channel `BGRA32`, and all other
+/// color types default to 3-channel `BGR24`.
 fn dynamic_image_to_mat(
     img: image::DynamicImage,
     mode: ImreadMode,
@@ -277,14 +392,23 @@ fn dynamic_image_to_mat(
     }
 }
 
+/// Convert a `DynamicImage` into a tightly packed 1-channel `U8` grayscale [`Mat`],
+/// transferring ownership of the underlying `Vec<u8>` directly without an extra copy.
 fn dynamic_image_to_gray(img: image::DynamicImage, max_alloc_bytes: u64) -> Result<Mat> {
     let (rows, cols, step) = checked_output_layout(img.width(), img.height(), 1, max_alloc_bytes)?;
     let data = img.into_luma8().into_raw();
     Mat::from_raw_parts(data, rows, cols, step, 1, ElementType::U8)
 }
 
+/// Convert a `DynamicImage` into a tightly packed 3-channel `BGR24` [`Mat`] with zero extra
+/// allocation by swapping `R ↔ B` in-place on the owned RGB buffer.
 fn dynamic_image_to_bgr(img: image::DynamicImage, max_alloc_bytes: u64) -> Result<Mat> {
     let (rows, cols, step) = checked_output_layout(img.width(), img.height(), 3, max_alloc_bytes)?;
+    // Take ownership of the tightly packed RGB `Vec<u8>` (zero-copy when already `ImageRgb8`),
+    // then reinterpret it as fixed-width `[u8; 3]` pixel chunks via `as_chunks_mut::<3>()`.
+    // Swapping indices 0 and 2 (`R ↔ B`, leaving `G` untouched) converts RGB → BGR directly
+    // in place with zero extra heap allocation, and the statically known 3-byte chunk width
+    // eliminates per-pixel bounds checks so LLVM can auto-vectorize the loop.
     let mut data = img.into_rgb8().into_raw();
     let (pixels, _) = data.as_chunks_mut::<3>();
     for px in pixels {
@@ -293,8 +417,14 @@ fn dynamic_image_to_bgr(img: image::DynamicImage, max_alloc_bytes: u64) -> Resul
     Mat::from_raw_parts(data, rows, cols, step, 3, ElementType::U8)
 }
 
+/// Convert a `DynamicImage` into a tightly packed 4-channel `BGRA32` [`Mat`] with zero extra
+/// allocation by swapping `R ↔ B` in-place on the owned RGBA buffer.
 fn dynamic_image_to_bgra(img: image::DynamicImage, max_alloc_bytes: u64) -> Result<Mat> {
     let (rows, cols, step) = checked_output_layout(img.width(), img.height(), 4, max_alloc_bytes)?;
+    // Take ownership of the tightly packed RGBA `Vec<u8>` (zero-copy when already `ImageRgba8`),
+    // chunk it into `&mut [[u8; 4]]` via `as_chunks_mut::<4>()`, and swap indices 0 and 2
+    // (`R ↔ B`) in place while preserving `G` (index 1) and `A` (index 3). This avoids
+    // allocating a second full-frame buffer and eliminates bounds checks in the inner loop.
     let mut data = img.into_rgba8().into_raw();
     let (pixels, _) = data.as_chunks_mut::<4>();
     for px in pixels {
@@ -303,6 +433,14 @@ fn dynamic_image_to_bgra(img: image::DynamicImage, max_alloc_bytes: u64) -> Resu
     Mat::from_raw_parts(data, rows, cols, step, 4, ElementType::U8)
 }
 
+/// Convert a `U8` [`Mat`] (1ch grayscale, 3ch `BGR24`, or 4ch `BGRA32`) into a tightly packed
+/// `image::DynamicImage` suitable for container encoding.
+///
+/// The `image` crate's `*Image::from_raw` constructors strictly require contiguous buffers of
+/// exact length `width * height * channels` with zero inter-row padding. Because a [`Mat`] may
+/// carry alignment stride padding (`mat.step > mat.row_byte_width()`), every branch iterates
+/// scanlines via [`Mat::try_row_bytes`], which simultaneously validates buffer bounds and slices
+/// strictly the active `cols * channels` payload bytes—skipping trailing stride padding.
 fn mat_to_dynamic_image(mat: &Mat) -> Result<image::DynamicImage> {
     if mat.is_empty() {
         return Err(RustCvError::InvalidDimensions(
@@ -329,6 +467,8 @@ fn mat_to_dynamic_image(mat: &Mat) -> Result<image::DynamicImage> {
                 .ok_or_else(|| {
                     RustCvError::InvalidDimensions("image buffer size overflow".to_string())
                 })?;
+            // Pack active scanlines directly into a contiguous `Luma8` buffer, stripping any
+            // trailing stride padding (`step - cols`) on every row via `try_row_bytes`.
             let mut luma = Vec::with_capacity(total);
             for r in 0..mat.rows {
                 luma.extend_from_slice(mat.try_row_bytes(r)?);
@@ -345,6 +485,9 @@ fn mat_to_dynamic_image(mat: &Mat) -> Result<image::DynamicImage> {
                 .ok_or_else(|| {
                     RustCvError::InvalidDimensions("image buffer size overflow".to_string())
                 })?;
+            // Fuse stride stripping (`try_row_bytes` excludes trailing `step - cols * 3` bytes)
+            // with `BGR → RGB` swizzling via `as_chunks::<3>()` in a single pass into one
+            // pre-sized output allocation, avoiding an intermediate de-strided buffer.
             let mut rgb = Vec::with_capacity(total);
             for r in 0..mat.rows {
                 let row = mat.try_row_bytes(r)?;
@@ -367,6 +510,9 @@ fn mat_to_dynamic_image(mat: &Mat) -> Result<image::DynamicImage> {
                 .ok_or_else(|| {
                     RustCvError::InvalidDimensions("image buffer size overflow".to_string())
                 })?;
+            // Fuse stride stripping (`try_row_bytes` excludes trailing `step - cols * 4` bytes)
+            // with `BGRA → RGBA` swizzling via `as_chunks::<4>()` in a single pass into one
+            // pre-sized output allocation.
             let mut rgba = Vec::with_capacity(total);
             for r in 0..mat.rows {
                 let row = mat.try_row_bytes(r)?;
