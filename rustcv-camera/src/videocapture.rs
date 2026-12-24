@@ -92,9 +92,21 @@ impl VideoCapture {
         self.camera.height()
     }
 
+    /// Dynamically change the capture resolution (hot-reloading).
+    /// 动态切换采集分辨率（热重载）。
+    pub fn set_resolution(&mut self, width: u32, height: u32) -> Result<()> {
+        self.camera.set_resolution(width, height)
+    }
+
     /// Access the underlying [`Camera`] for advanced operations.
     /// 访问底层 [`Camera`] 进行高级操作。
     pub fn camera(&self) -> &Camera {
         &self.camera
+    }
+
+    /// Mutably access the underlying [`Camera`] for advanced operations.
+    /// 可变访问底层 [`Camera`] 进行高级操作。
+    pub fn camera_mut(&mut self) -> &mut Camera {
+        &mut self.camera
     }
 }

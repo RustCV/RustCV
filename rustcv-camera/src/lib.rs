@@ -38,7 +38,7 @@
 pub(crate) mod backend;
 mod camera;
 mod config;
-mod decode;
+pub mod decode;
 mod error;
 mod frame;
 mod mat;

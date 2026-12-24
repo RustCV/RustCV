@@ -38,6 +38,9 @@ pub(crate) struct RawFrame<'a> {
 
     pub width: u32,
     pub height: u32,
+    /// Bytes per row (stride). `0` means tightly packed (no row padding).
+    /// 每行字节数（步长）。`0` 表示紧密排列（无行填充）。
+    pub stride: usize,
     pub pixel_format: PixelFormat,
 
     /// Monotonically increasing frame counter.
