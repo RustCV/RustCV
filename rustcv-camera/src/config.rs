@@ -157,30 +157,6 @@ impl CameraConfig {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn fps_preference_builder_semantics() {
-        let default_cfg = CameraConfig::new();
-        assert!(!default_cfg.is_max_fps());
-        assert_eq!(default_cfg.target_fps(), None);
-
-        let exact_cfg = CameraConfig::new().fps(60);
-        assert!(!exact_cfg.is_max_fps());
-        assert_eq!(exact_cfg.target_fps(), Some(60));
-
-        let max_cfg = CameraConfig::new().fps(30).max_fps();
-        assert!(max_cfg.is_max_fps());
-        assert_eq!(max_cfg.target_fps(), None);
-
-        let overridden = CameraConfig::new().max_fps().fps(24);
-        assert!(!overridden.is_max_fps());
-        assert_eq!(overridden.target_fps(), Some(24));
-    }
-}
-
 /// The actual configuration negotiated with the device driver.
 /// 与设备驱动协商后的实际配置。
 ///
@@ -208,4 +184,28 @@ pub struct ResolvedConfig {
     /// Actual number of buffers allocated.
     /// 实际分配的缓冲区数量。
     pub buffer_count: u32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fps_preference_builder_semantics() {
+        let default_cfg = CameraConfig::new();
+        assert!(!default_cfg.is_max_fps());
+        assert_eq!(default_cfg.target_fps(), None);
+
+        let exact_cfg = CameraConfig::new().fps(60);
+        assert!(!exact_cfg.is_max_fps());
+        assert_eq!(exact_cfg.target_fps(), Some(60));
+
+        let max_cfg = CameraConfig::new().fps(30).max_fps();
+        assert!(max_cfg.is_max_fps());
+        assert_eq!(max_cfg.target_fps(), None);
+
+        let overridden = CameraConfig::new().max_fps().fps(24);
+        assert!(!overridden.is_max_fps());
+        assert_eq!(overridden.target_fps(), Some(24));
+    }
 }

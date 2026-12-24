@@ -35,7 +35,7 @@ windows = { version = "0.62", features = [
 ] }
 windows-core = "0.62"
 
-[build-dependencies]
+[target.'cfg(target_os = "macos")'.build-dependencies]
 cc = "1"
 
 [dependencies.turbojpeg]
