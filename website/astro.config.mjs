@@ -77,6 +77,9 @@ export default defineConfig({
       editLink: {
         baseUrl: 'https://github.com/RustCV/RustCV/edit/main/website/',
       },
+      components: {
+        PageFrame: './src/components/PageFrame.astro',
+      },
       head: [
         {
           tag: 'meta',
