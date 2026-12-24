@@ -36,7 +36,7 @@ rusttype = { version = "0.9", optional = true } # 字体渲染
 
 # --- 仅限桌面原生平台的硬件采集与窗口显示 ---
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-rustcv-camera = { version = "0.2.0", path = "../rustcv-camera" }
+rustcv-camera = { version = "0.2.1", path = "../rustcv-camera" }
 once_cell = "1.18"
 minifb = "0.24"
 

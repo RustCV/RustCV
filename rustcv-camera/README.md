@@ -1,19 +1,20 @@
 # `rustcv-camera`
 
-Cross-platform, synchronous, zero-copy camera capture engine powering [RustCV](../README.md).
+Cross-platform, synchronous, zero-copy camera capture engine powering [RustCV](https://github.com/RustCV/RustCV) ([rustcv.org](https://rustcv.org)).
 
 ## Features
 
 - **Zero-Copy Frame Access**: `Camera::next_frame()` returns `Frame<'_>` with a compile-time lifetime tied to the backend buffer (direct kernel `mmap` slice on Linux V4L2).
 - **Zero Async Runtime Overhead**: Pure synchronous blocking capture—no Tokio, no background channel frame copies.
+- **Explicit Frame-Rate Control**: `Camera::open(0)` keeps a safe `640x480 @ 30fps` default (low-light & multi-camera USB friendly), while `CameraConfig::new().max_fps()` selects the highest hardware FPS supported at the negotiated resolution.
 - **Cross-Platform Native Backends** (selected automatically via `target_os`):
-  - **Linux**: Direct V4L2 `ioctl` + `mmap` ring buffers (no `libv4l` C dependency), auto-disables `exposure_dynamic_framerate` to prevent low-light FPS drops.
-  - **macOS**: Thin Objective-C/ARC AVFoundation bridge (`bridge.m`), `32BGRA` output with Accelerate `vImage` hardware scaling.
-  - **Windows**: Pure-synchronous Media Foundation (`IMFSourceReaderCallback` + `Mutex`/`Condvar`) with 2D stride handling.
+  - **Linux**: Direct V4L2 `ioctl` + `mmap` ring buffers (no `libv4l` C dependency), `VIDIOC_ENUM_FRAMEINTERVALS` max-FPS negotiation, auto-disables `exposure_dynamic_framerate` to prevent low-light FPS drops.
+  - **macOS**: Thin Objective-C/ARC AVFoundation bridge (`bridge.m`), native `AVCaptureDeviceFormat` & discrete UVC FPS negotiation (`32BGRA`, zero scaling when native resolution matches, Accelerate `vImage` fallback).
+  - **Windows**: Pure-synchronous Media Foundation (`IMFSourceReaderCallback` + `Mutex`/`Condvar`) with 2D stride handling and `max_fps()` negotiation.
 - **Stride-Aware Decoding**: Built-in `YUYV`, `NV12`, `BGRA32`, `RGB24`, `BGR24`, and `MJPEG` decoders.
   - Optional `turbojpeg` feature reuses a single `turbojpeg::Decompressor` across frames for SIMD-accelerated JPEG decoding.
   - Without `turbojpeg`, falls back to pure-Rust `jpeg-decoder` (and prefers uncompressed formats during negotiation).
-- **Dynamic Resolution Hot-Reload**: `set_resolution(width, height)` cleanly stops, releases, and re-opens the hardware stream.
+- **Dynamic Resolution Hot-Reload**: `set_resolution(width, height)` cleanly stops, releases, and re-opens the hardware stream while preserving your FPS/format policy.
 
 ## Quick Start
 
@@ -23,7 +24,9 @@ Cross-platform, synchronous, zero-copy camera capture engine powering [RustCV](.
 use rustcv_camera::{Camera, CameraConfig};
 
 fn main() -> rustcv_camera::Result<()> {
-    let mut cam = Camera::open_with(0, CameraConfig::new().resolution(1280, 720).fps(30))?;
+    // Open at 1280x720 using the highest supported hardware FPS (or `.fps(30)` for fixed 30fps)
+    let config = CameraConfig::new().resolution(1280, 720).max_fps();
+    let mut cam = Camera::open_with(0, config)?;
 
     for _ in 0..100 {
         let frame = cam.next_frame()?;
@@ -44,10 +47,10 @@ fn main() -> rustcv_camera::Result<()> {
 ### OpenCV-Compatible API (Reusable `Mat`)
 
 ```rust
-use rustcv_camera::{Mat, VideoCapture};
+use rustcv_camera::{CameraConfig, Mat, VideoCapture};
 
 fn main() -> rustcv_camera::Result<()> {
-    let mut cap = VideoCapture::open(0)?;
+    let mut cap = VideoCapture::open_with(0, CameraConfig::new().resolution(640, 480).max_fps())?;
     let mut mat = Mat::new();
 
     while cap.read(&mut mat)? {
@@ -75,6 +78,8 @@ rustcv-camera = "0.2"
 cargo test -p rustcv-camera --lib
 
 # Run live camera demos (requires camera hardware)
-cargo run --example camera_demo -p rustcv-camera
-cargo run --example zero_copy_demo -p rustcv-camera
+cargo run --release --example camera_demo -p rustcv-camera
+cargo run --release --example zero_copy_demo -p rustcv-camera
+cargo run --release --example zero_copy_demo -p rustcv-camera -- 1280 720
+cargo run --release --example resolution_bench -p rustcv-camera
 ```
