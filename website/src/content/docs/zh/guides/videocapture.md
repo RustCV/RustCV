@@ -3,7 +3,7 @@ title: VideoCapture API
 description: 兼容 OpenCV 习惯的同步视频采集、Mat 内存零拷贝复用与分辨率热重载。
 ---
 
-`rustcv::videoio::VideoCapture` 复刻了 OpenCV 的 `cv::VideoCapture` 手感，底层直接运行在 `rustcv-camera` 之上，没有隐藏 Tokio 线程和跨通道拷贝开销。
+`rustcv::videoio::VideoCapture` 复刻了 OpenCV 的 `cv::VideoCapture` 手感，底层直接运行在 `rustcv-camera` 之上，没有隐藏异步线程和跨通道拷贝开销。
 
 ## 打开摄像头
 

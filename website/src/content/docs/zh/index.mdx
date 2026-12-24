@@ -83,7 +83,7 @@ fn main() -> rustcv_camera::Result<()> {
 
 <CardGrid>
   <Card title="零拷贝同步引擎" icon="rocket">
-    基于 <code>rustcv-camera</code>，通过 Rust 借用检查器保证编译期零拷贝安全，首帧后 <code>Mat</code> 内存跨帧复用，彻底告别隐藏 Tokio 线程开销。
+    基于 <code>rustcv-camera</code>，通过 Rust 借用检查器保证编译期零拷贝安全，首帧后 <code>Mat</code> 内存跨帧复用，无隐藏异步运行时开销。
   </Card>
   <Card title="全平台原生驱动" icon="laptop">
     编译期按 <code>target_os</code> 自动链接 Linux V4L2 <code>ioctl</code>+<code>mmap</code>、macOS AVFoundation + <code>vImage</code>、Windows 纯同步 MSMF，零 feature 配置。

@@ -28,7 +28,7 @@
 **RustCV** 旨在解决 Rust 生态中机器视觉库碎片化的问题。它不是简单的 FFI 绑定，而是从零构建的纯 Rust 实现。
 
 - **对标 OpenCV**：提供 `VideoCapture`, `Mat`, `imshow` 等经典 API，极大降低迁移成本。
-- **零开销同步引擎**：底层直接基于 `rustcv-camera` 零拷贝采集引擎，无隐藏 Tokio 运行时或跨线程帧拷贝开销。
+- **零开销同步引擎**：底层直接基于 `rustcv-camera` 零拷贝采集引擎，无隐藏异步运行时或跨线程帧拷贝开销。
 - **开箱即用**：编译期自动按 `target_os` 选中对应原生驱动（`V4L2`、`AVFoundation`、`MediaFoundation`），真正做到“零配置跨平台”。
 
 ## ✨ 核心特性 (Key Features)

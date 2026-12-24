@@ -3,7 +3,7 @@ title: Windows (MSMF)
 description: Pure-synchronous Windows Media Foundation camera backend.
 ---
 
-The Windows backend uses `windows = "0.62"` Media Foundation (`IMFSourceReader` + `IMFSourceReaderCallback`) bridged to blocking `dequeue()` via `std::sync::{Mutex, Condvar}`—with **zero Tokio dependency**.
+The Windows backend uses `windows = "0.62"` Media Foundation (`IMFSourceReader` + `IMFSourceReaderCallback`) bridged to blocking `dequeue()` via `std::sync::{Mutex, Condvar}`—with **zero async runtime dependency**.
 
 ## Highlights
 

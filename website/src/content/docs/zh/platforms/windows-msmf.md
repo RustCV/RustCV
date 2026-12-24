@@ -3,7 +3,7 @@ title: Windows (MSMF)
 description: 纯同步 Windows Media Foundation 摄像头后端。
 ---
 
-Windows 后端基于 `windows = "0.62"` 的 Media Foundation（`IMFSourceReader` + `IMFSourceReaderCallback`），通过标准库 `std::sync::{Mutex, Condvar}` 桥接至阻塞式 `dequeue()`，**完全零 Tokio 依赖**。
+Windows 后端基于 `windows = "0.62"` 的 Media Foundation（`IMFSourceReader` + `IMFSourceReaderCallback`），通过标准库 `std::sync::{Mutex, Condvar}` 桥接至阻塞式 `dequeue()`，**无需任何异步运行时依赖**。
 
 ## 核心亮点
 

@@ -15,7 +15,7 @@ RustCV Workspace
 ## 核心设计决策
 
 1. **纯同步核心（去除隐藏异步运行时）**：
-   操作系统摄像头驱动本身即为阻塞拉取或回调推送模型。去掉内置 Tokio 运行时与跨线程 channel 后，彻底消除了每帧 `Vec<u8>` 拷贝与 worker 线程饿死风险。
+   操作系统摄像头驱动本身即为阻塞拉取或回调推送模型。避免内置异步运行时与跨线程 channel 后，消除了每帧 `Vec<u8>` 拷贝与后台线程调度开销。
 2. **编译期自动选后端**：
    `rustcv-camera` 通过 `#[cfg(target_os)]` 在编译期自动选择 `V4l2Backend`、`AvfBackend` 或 `MsmfBackend`，无需任何手动 feature 开关。
 3. **WebAssembly 兼容**：

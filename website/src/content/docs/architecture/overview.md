@@ -15,7 +15,7 @@ RustCV Workspace
 ## Key Architectural Decisions
 
 1. **Pure Synchronous Core (No Hidden Async Runtime)**:
-   Camera drivers are inherently pull/blocking or callback-driven at the OS level. By eliminating an embedded Tokio runtime and channel hops, `rustcv` avoids per-frame `Vec<u8>` copies and worker thread starvation.
+   Camera drivers are inherently pull/blocking or callback-driven at the OS level. By avoiding an embedded async runtime and channel hops, `rustcv` eliminates per-frame `Vec<u8>` copies and background thread overhead.
 2. **Compile-Time Backend Selection**:
    `rustcv-camera` uses `#[cfg(target_os)]` to compile the exact native backend (`V4l2Backend`, `AvfBackend`, or `MsmfBackend`) with zero manual feature flags.
 3. **WebAssembly Compatibility**:
