@@ -45,4 +45,35 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run Tests
-        run: cargo test --workspace --lib --verbose
+        run: cargo test --workspace --verbose
+
+  check-features-wasm:
+    name: Check Feature Gates & WASM
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (with wasm32 target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check Core (no default features)
+        run: cargo check -p rustcv --no-default-features
+
+      - name: Check Headless Edge (camera only)
+        run: cargo check -p rustcv --no-default-features --features camera
+
+      - name: Check Image Codecs (imgcodecs only)
+        run: cargo check -p rustcv --no-default-features --features imgcodecs
+
+      - name: Check TTF Font (ttf-font only)
+        run: cargo check -p rustcv --no-default-features --features ttf-font
+
+      - name: Check WASM32 Target (no default features)
+        run: cargo check -p rustcv --target wasm32-unknown-unknown --no-default-features

@@ -1,0 +1,90 @@
+name: Bug Report
+description: Report a bug, panic, compilation error, or unexpected behavior in RustCV
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug!
+        - For **security vulnerabilities**, please do **not** open a public issue — see [SECURITY.md](https://github.com/RustCV/RustCV/blob/main/SECURITY.md).
+        - For **camera hardware / OS driver compatibility issues**, please use the **Hardware & Camera Report** form instead.
+
+  - type: input
+    id: rustcv_version
+    attributes:
+      label: RustCV Version
+      description: Crate version(s) from Cargo.toml / Cargo.lock, or git commit SHA.
+      placeholder: "e.g., rustcv 0.3.0 / rustcv-camera 0.2.1 / git main@abc1234"
+    validations:
+      required: true
+
+  - type: input
+    id: rust_version
+    attributes:
+      label: Rust Version
+      description: Output of `rustc --version` and `cargo --version`.
+      placeholder: "e.g., rustc 1.88.0 (6b00bc388 2025-06-23)"
+    validations:
+      required: true
+
+  - type: input
+    id: os_arch
+    attributes:
+      label: OS & Architecture
+      description: Operating system, version, and target architecture.
+      placeholder: "e.g., Ubuntu 24.04 x86_64, macOS 15.2 arm64, Windows 11 x86_64, wasm32-unknown-unknown"
+    validations:
+      required: true
+
+  - type: input
+    id: features
+    attributes:
+      label: Features Enabled
+      description: Cargo feature flags and target used when building or running.
+      placeholder: "e.g., default, --no-default-features, --features camera, --features imgcodecs, --features ttf-font, --features turbojpeg"
+    validations:
+      required: false
+
+  - type: textarea
+    id: reproducer
+    attributes:
+      label: Minimal Reproducer
+      description: Provide a minimal, self-contained Rust snippet or step-by-step commands to reproduce the issue.
+      placeholder: |
+        use rustcv::prelude::*;
+
+        fn main() {
+            // minimal steps to reproduce...
+        }
+      render: rust
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_behavior
+    attributes:
+      label: Expected Behavior
+      description: What did you expect to happen?
+      placeholder: Describe the expected result clearly and concisely.
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual_behavior
+    attributes:
+      label: Actual Behavior
+      description: What actually happened instead (errors, panics, corrupt output, hangs)?
+      placeholder: Describe the observed behavior clearly and concisely.
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / Backtrace / Compiler Output
+      description: Paste any relevant compiler output, stderr logs, or backtraces (`RUST_BACKTRACE=1`).
+      placeholder: Paste logs here...
+      render: shell
+    validations:
+      required: false

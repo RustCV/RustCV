@@ -1,0 +1,98 @@
+name: Hardware & Camera Report
+description: Report camera compatibility for the Hardware Compatibility List (HCL) or a camera/backend issue
+title: "[Hardware]: "
+labels: ["hardware"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form to submit a tested camera for the RustCV **Hardware Compatibility List (HCL)** or to report a hardware/driver capture issue on Linux (V4L2), macOS (AVFoundation), or Windows (Media Foundation).
+
+  - type: dropdown
+    id: report_type
+    attributes:
+      label: Report Type
+      description: Is this camera working for the HCL, partially working, or experiencing a capture issue?
+      options:
+        - "HCL Submission (Working — add to compatibility list)"
+        - "Partial Compatibility (Some resolutions, formats, or FPS fail)"
+        - "Hardware / Driver Issue (Open fails, freezes, crashes, or corrupt frames)"
+    validations:
+      required: true
+
+  - type: input
+    id: camera_model
+    attributes:
+      label: Camera Model & USB VID:PID
+      description: Exact camera make/model and USB Vendor ID / Product ID if available (`lsusb` on Linux, `system_profiler SPCameraDataType` on macOS, Device Manager Hardware IDs on Windows).
+      placeholder: "e.g., Orbbec Gemini 335 (2bc5:0800), Logitech C920 (046d:082d), Apple FaceTime HD Camera"
+    validations:
+      required: true
+
+  - type: input
+    id: os_kernel
+    attributes:
+      label: OS & Kernel Version
+      description: Operating system distribution/version, kernel version (`uname -a` / `winver`), and CPU architecture.
+      placeholder: "e.g., Ubuntu 24.04 (Linux 6.8.0-45-generic x86_64), macOS 15.2 (Darwin 24.2.0 arm64), Windows 11 23H2 x86_64"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: backend
+    attributes:
+      label: Capture Backend
+      description: Which `rustcv-camera` OS backend was used?
+      options:
+        - "V4L2 (Linux)"
+        - "AVFoundation / AVF (macOS)"
+        - "Media Foundation / MSMF (Windows)"
+        - "Other / Custom Backend"
+    validations:
+      required: true
+
+  - type: input
+    id: rustcv_version
+    attributes:
+      label: RustCV / rustcv-camera Version
+      description: Crate version(s) or git commit SHA tested.
+      placeholder: "e.g., rustcv 0.3.0 / rustcv-camera 0.2.1 / git main@abc1234"
+    validations:
+      required: true
+
+  - type: textarea
+    id: requested_config
+    attributes:
+      label: Requested Resolution, FPS & Pixel Format
+      description: Specify the requested resolution, FPS mode (e.g., default 30fps, explicit `.fps(N)`, or `.max_fps()`), pixel format (`YUYV`, `NV12`, `BGRA32`, `MJPEG`, etc.), and whether `turbojpeg` was enabled.
+      placeholder: |
+        - Resolution: 1280x720 (and hot-reload to 640x480)
+        - FPS: max_fps() (expected 60fps, measured 59.8fps)
+        - Format: MJPEG / YUYV / NV12 / BGRA32
+        - Features: default (or --features turbojpeg)
+    validations:
+      required: true
+
+  - type: textarea
+    id: demo_output
+    attributes:
+      label: Output of `zero_copy_demo` / `camera_demo`
+      description: |
+        Paste terminal output from running:
+        `cargo run --release --example zero_copy_demo -p rustcv-camera`
+        and/or
+        `cargo run --release --example camera_demo -p rustcv`
+        (On Linux, `v4l2-ctl --list-formats-ext` output is also very helpful.)
+      placeholder: Paste demo output and any error messages here...
+      render: shell
+    validations:
+      required: true
+
+  - type: textarea
+    id: hcl_notes
+    attributes:
+      label: Notes for Hardware Compatibility List (HCL)
+      description: Any additional observations useful for other users (measured FPS, hot-reload stability, low-light behavior, USB 2.0 vs 3.0 hub/cable notes, permission or udev setup, known caveats).
+      placeholder: "e.g., Stable 60fps at 720p over USB 3.0; 480p <-> 720p hot-reload works without drops; requires udev video group permissions on Linux."
+    validations:
+      required: false
