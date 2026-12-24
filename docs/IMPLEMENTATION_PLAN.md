@@ -4,9 +4,9 @@ This document details the near-term engineering execution for **`v0.3.0`** and *
 
 ---
 
-## Release `v0.3.0` — Core `Mat`, `imgproc`, Typed Errors & Feature Decoupling
+## Release `v0.3.0` — Core `Mat`, Zero-Alloc `imgproc`, Typed Errors & Feature Decoupling
 
-> Focused 100% on pure-Rust core data structures, operators, typed errors, lightweight packaging, and feature-gate decoupling—fast, low-risk, and fully testable without camera hardware.
+> Focused 100% on pure-Rust core data structures, zero-allocation `*_into` operators, typed errors, lightweight packaging, and feature-gate decoupling—fast, low-risk, and fully testable without camera hardware.
 
 ### Sprint 3.1: Feature Gates, Light Packaging, Typed Errors, Multi-Type `Mat` & Hardening
 - [ ] **Workspace, MSRV, Dependencies, Security & CI Gates**
@@ -25,26 +25,27 @@ This document details the near-term engineering execution for **`v0.3.0`** and *
 - [ ] **Multi-Type `Mat`, Colorimetry, Overflow Safety & Zero-Copy ROI (`rustcv/src/core/mat.rs`)**
   - Support `ElementType` (`U8`, `U16`, `F32`) and `channels = 1 | 3 | 4`, plus `ColorSpace` (`Srgb`, `Bt601`, `Bt709`) and `ColorRange` (`Full`, `Limited`) metadata. *(Note: `rustcv_camera::Mat` remains the lightweight BGR24 capture-decode target in `v0.3.0`; colorimetry propagation is wired in `v0.4.0`.)*
   - Guard all allocation & index arithmetic with `checked_mul` and explicit bounds checks (reject negative dimensions cleanly; never panic on out-of-bounds `row_bytes`).
-  - Add `row_bytes_mut`, `at_bgr`, `at_bgr_mut`, `clone_packed`.
+  - Add `row_bytes_mut`, `at_bgr`, `at_bgr_mut`, `clone_packed`, and reusable `ScratchBuf` for zero-allocation operator pipelines.
   - Introduce `MatView<'a>` / `MatViewMut<'a>` with `Mat::roi(rect)` and `Mat::roi_mut(rect)` (zero-copy, bounds-checked, zero-panic).
 - [ ] **Hardening `highgui` & `imgcodecs`**
   - `rustcv/src/highgui/mod.rs`: Handle window close button (`!window.is_open()`), expand `wait_key` beyond 4 hardcoded keys, and guard/document main-thread safety on macOS AppKit.
-  - `rustcv/src/imgcodecs/mod.rs`: Add in-memory `imdecode(&[u8])` / `imencode(format, &Mat)`, 1-channel grayscale support, and `ImageDecodeLimits` (max width/height/memory cap against decompression bombs).
+  - `rustcv/src/imgcodecs/mod.rs`: Add in-memory `imdecode(&[u8])` / `imencode(format, &Mat)`, 1-channel grayscale support, auto-apply **EXIF Orientation** (`1`–`8`), and enforce `ImageDecodeLimits` (max width/height/memory cap against decompression bombs).
 - [ ] **Color, Transform & Drawing (`rustcv/src/imgproc/`)**
-  - `color.rs`: `cvt_color` (`BgrToRgb`, `RgbToBgr`, `BgrToGray`, `GrayToBgr`, `BgrToHsv`).
-  - `transform.rs`: `flip` (`Horizontal`, `Vertical`, `Both`) and `rotate` (`Rotate90Cw`, `Rotate180`, `Rotate90Ccw`).
+  - `color.rs`: `cvt_color` + `cvt_color_into` (`BgrToRgb`, `RgbToBgr`, `BgrToGray`, `GrayToBgr`, `BgrToHsv`).
+  - `transform.rs`: `flip` / `flip_into` (`Horizontal`, `Vertical`, `Both`) and `rotate` / `rotate_into` (`Rotate90Cw`, `Rotate180`, `Rotate90Ccw`).
   - `drawing.rs`: Add `line`, `circle`, `polylines`, and filled shapes (`thickness < 0`), supporting 1-channel and 3-channel `Mat`.
 
-### Sprint 3.2: Resize, Warp/Remap, Filtering, Golden Tests & Website WASM Unification
+### Sprint 3.2: Zero-Alloc Resize, Warp/Remap, Filtering, Golden Tests & Website WASM Unification
 - [ ] **Resizing & Geometric Warping (`rustcv/src/imgproc/resize.rs`, `warp.rs`)**
   - `Interpolation`: `Nearest`, `Bilinear`.
-  - `resize`, `letterbox -> Result<LetterboxInfo>`.
-  - `warp_affine`, `warp_perspective`, and general `remap` (foundation for `v0.9` `undistort` and rectification).
+  - `resize` / `resize_into`, `letterbox` / `letterbox_into -> Result<LetterboxInfo>`.
+  - `warp_affine` / `warp_affine_into`, `warp_perspective` / `warp_perspective_into`, and general `remap` / `remap_into` (foundation for `v0.9` `undistort` and rectification).
 - [ ] **Filtering, Contrast & Edge Operators (`rustcv/src/imgproc/filter.rs`)**
-  - `gaussian_blur` (separable 3×3 / 5×5 with reusable scratch buffer variant).
-  - `box_blur`, `sharpen`, `sobel`, `canny`, `threshold` (`Binary`, `Mean`, `Otsu`), `clahe` (local contrast enhancement), and `apply_color_map` (`Jet`, `Inferno`).
-- [ ] **Golden Reference Tests & Benchmarks**
+  - `gaussian_blur` / `gaussian_blur_into` (separable 3×3 / 5×5 using `&mut ScratchBuf`).
+  - `box_blur`, `sharpen`, `sobel`, `canny`, `threshold` (`Binary`, `Mean`, `Otsu`), `clahe` (local contrast enhancement), and `apply_color_map` (`Jet`, `Inferno`) — each with `*_into` zero-allocation counterparts.
+- [ ] **Golden Reference Tests, 0-Alloc Verification & Benchmarks**
   - Golden Reference integration tests (`rustcv/tests/`) validating pixel error bounds (`max_abs_diff <= 1`) on synthetic patterns, odd dimensions, `0x0`/`1x1` edge cases, and padded strides.
+  - Counting-allocator steady-state test proving **0 heap allocations** across chained `*_into` calls after warmup.
   - Criterion benchmarks (`rustcv/benches/imgproc.rs`) for `cvt_color`, `resize`, `warp_affine`, `gaussian_blur`, and `sobel`.
 - [ ] **Website WASM Unification & `v0.3.0` Release**
   - Refactor `website/wasm/src/lib.rs` to delete hand-rolled operators and call `rustcv::imgproc::*` directly (with `default-features = false`, now also excluding `image`); confirm WASM binary stays `< 60 KB`.
@@ -53,20 +54,21 @@ This document details the near-term engineering execution for **`v0.3.0`** and *
 
 ---
 
-## Release `v0.4.0` — Pluggable Camera HAL, Production Hardening & Hardware Controls
+## Release `v0.4.0` — Pluggable Camera HAL, Diagnostics, Production Hardening & Hardware Controls
 
-> Focused 100% on `rustcv-camera` (and `rustcv::videoio` HAL alignment): zero-cost HAL contract, cross-platform hardware hardening (timeouts, cancellation, disconnect safety, strict decoders, monotonic timestamps), deterministic robotics mounting, real V4L2 CI, and supply-chain gates.
+> Focused 100% on `rustcv-camera` (and `rustcv::videoio` HAL alignment): zero-cost HAL contract, per-frame metadata & dual timestamps, cross-platform hardware hardening (timeouts, cancellation, disconnect safety, MJPEG DHT repair, pre-flight permissions), `rustcv-doctor` CLI, real V4L2 CI, and supply-chain gates.
 
-### Sprint 4.1: Public `CameraBackend` HAL, Safety Hardening & Device Topology
+### Sprint 4.1: Public `CameraBackend` HAL, Frame Metadata, Safety Hardening & Device Topology
 - [ ] **Public HAL Layer (`rustcv-camera/src/hal/`)**
-  - `mod.rs`: Define `CameraBackend` trait, `RawFrame<'a>` (with `ColorSpace`/`ColorRange` and `ClockDomain`), `StreamStats`, `CancelHandle`, and `impl CameraBackend for Box<dyn CameraBackend>`.
-  - `device.rs`: Define `DeviceInfo { index, name, id, bus_info: Option<String>, supported_modes: Vec<CameraMode> }` and `CameraMode`.
+  - `mod.rs`: Define `CameraBackend` trait, `RawFrame<'a>` (with `ColorSpace`/`ColorRange`, `ClockDomain`, dual `sensor_timestamp_us` + `host_arrival_timestamp_us`, and optional `FrameMetadata { exposure_time_us, gain, rolling_shutter_readout_us }`), `StreamStats`, `CancelHandle`, and `impl CameraBackend for Box<dyn CameraBackend>`.
+  - `device.rs`: Define `DeviceInfo { index, name, id, bus_info: Option<String>, supported_modes: Vec<CameraMode> }`, `CameraMode`, and `PermissionStatus { Granted, Denied, NotDetermined, Restricted }`.
   - `frame_slot.rs`: Shared push-to-pull buffer slot supporting `Always-Latest` policy and external cancellation wakeups.
-- [ ] **Generic `Camera<B>`, Timeouts, Rollback, Strict Decoders & Facade Convergence (`camera.rs`, `decode.rs`, `rustcv/src/videoio/`)**
-  - `pub struct Camera<B: CameraBackend = PlatformBackend>` with `open`, `open_by_id`, `from_backend`, `list_devices`, `cancel_handle`, and `stats() -> StreamStats`.
+  - Reserve high-bit-depth `PixelFormat` variants (`Y16`, `P010`) for upcoming thermal/HDR/depth pipelines.
+- [ ] **Generic `Camera<B>`, Timeouts, Permissions, Rollback, Strict Decoders & Facade Convergence (`camera.rs`, `decode.rs`, `rustcv/src/videoio/`)**
+  - `pub struct Camera<B: CameraBackend = PlatformBackend>` with `open`, `open_by_id`, `from_backend`, `list_devices`, `permission_status`, `request_permission`, `cancel_handle`, and `stats() -> StreamStats`.
   - Add `CameraConfig::timeout(Duration)`, `CameraConfig::decode_limits(FrameDecodeLimits)`, and distinct `CameraError::{Timeout, Disconnected, PermissionDenied, ControlNotSupported}`.
   - Roll back `Camera::set_resolution` to the previous working configuration on failure instead of leaving `Camera` broken.
-  - Make all pixel decoders (`yuyv`, `nv12`, `bgra32`, `rgb24`, `bgr24`, `mjpeg`) respect `ColorSpace`/`ColorRange`, propagate colorimetry onto `rustcv_camera::Mat` → `rustcv::Mat`, enforce `FrameDecodeLimits`, and return `Err(CameraError::DecodeError)` on truncated buffers instead of silently leaving stale pixels.
+  - Make all pixel decoders (`yuyv`, `nv12`, `bgra32`, `rgb24`, `bgr24`, `mjpeg`) respect `ColorSpace`/`ColorRange`, propagate colorimetry onto `rustcv_camera::Mat` → `rustcv::Mat`, enforce `FrameDecodeLimits`, auto-inject standard Annex K Huffman (DHT) tables for non-compliant UVC MJPEG streams, and return `Err(CameraError::DecodeError)` on truncated buffers instead of silently leaving stale pixels.
   - Implement `CameraBackend` for `rustcv-simulation::SimulatedCamera`, add `rustcv::videoio::VideoCapture::from_backend(...)`, and converge/deprecate `FrameSource` via a thin adapter.
 - [ ] **Platform Backend Production Hardening (`rustcv-camera/src/backend/`)**
   - Clean up outdated Windows "stub" doc-comment in `backend/mod.rs`.
@@ -75,19 +77,20 @@ This document details the near-term engineering execution for **`v0.3.0`** and *
     - Add `poll()` with timeout + `eventfd` cancellation before `VIDIOC_DQBUF`; validate `index < buffers.len()` and `bytesused <= buf.length`.
     - Support `V4L2_FRMSIZE_TYPE_STEPWISE` and `CONTINUOUS` (Jetson / Raspberry Pi / ISP cameras) in addition to `DISCRETE`.
     - Enumerate `/dev/video*` with `caps.bus_info`, formats, sizes, and frame intervals; document `// SAFETY:` invariants on every `unsafe` block.
-  - **macOS (`macos/`)**:
+  - **macOS (`macos/`)**: *(Native `activeFormat` + discrete UVC FPS negotiation + `max_fps()` + buffer overflow/`NULL` guards already landed post-`v0.2.0`.)*
     - Use `pthread_cond_timedwait` in `avf_camera_dequeue_blocking` to honor timeouts and external cancellation.
-    - Map `AVF_ERR_PERMISSION` to `CameraError::PermissionDenied` (not `DeviceNotFound`).
-    - Guard `out_w * out_h * 4` against `uint32_t` overflow, check `malloc`/`realloc` for `NULL`, verify `CVPixelBufferGetPixelFormatType == kCVPixelFormatType_32BGRA`, and clamp row copy length to `min(row_bytes, dst_row_bytes)`.
+    - Map `AVF_ERR_PERMISSION` to `CameraError::PermissionDenied` (not `DeviceNotFound`) and expose `avf_permission_status()` / `avf_request_permission()`; document `NSCameraUsageDescription` requirement.
+    - Verify `CVPixelBufferGetPixelFormatType == kCVPixelFormatType_32BGRA` in `captureOutput`.
     - Replace deprecated `devicesWithMediaType:` with `AVCaptureDeviceDiscoverySession` sorted deterministically by `uniqueID`; add `avf_list_devices` FFI.
-    - Prefer exact `activeFormat` resolution matching (preserving the existing `lockForConfiguration`-across-`startRunning` FPS fix) over the 4 hardcoded `sessionPreset`s, falling back to `sessionPreset` + `vImage`.
   - **Windows (`windows/`)**:
     - Map `E_ACCESSDENIED` → `CameraError::PermissionDenied`; normalize `OnReadSample` stream-relative `lltimestamp` to a monotonic `ClockDomain` epoch.
     - Fix negative-pitch (`pitch < 0`) bottom-up row copy order in `copy_from_2d_buffer`.
     - Fix `initialize_mf` / `MF_REFCNT` race and per-thread COM lifecycle so `CoUninitialize` is never invoked on a different thread than `CoInitializeEx`.
     - Use `cond.wait_timeout` in `dequeue()` and wake `condvar` with an error state when `OnReadSample` receives `hrstatus.is_err()` (USB disconnect).
     - Implement `CameraBackend` + `list_devices` returning friendly names, symbolic links (`id`), and `IMFMediaType` modes.
-- [ ] **Example (`rustcv/examples/list_cameras.rs`)**: Print all detected cameras, `id`/`bus_info`, and supported modes.
+- [ ] **Examples & Diagnostics (`rustcv/examples/list_cameras.rs`, `rustcv-doctor`)**:
+  - `list_cameras.rs`: Print all detected cameras, `id`/`bus_info`, and supported modes.
+  - `rustcv-doctor`: One-command hardware diagnostic tool printing OS backend, permission status, USB topology, native formats/FPS, and running a 3-second real capture jitter/drop test; publish initial Hardware Compatibility List (HCL) starting with verified hardware (Orbbec Gemini 335, Apple FaceTime, Linux `vivid`).
 
 ### Sprint 4.2: Hardware Controls, Real V4L2 CI & Supply-Chain Gates
 - [ ] **Hardware Controls (`rustcv-camera/src/hal/controls.rs`)**
@@ -98,7 +101,7 @@ This document details the near-term engineering execution for **`v0.3.0`** and *
   - Add Linux `vivid` / `v4l2loopback` virtual-driver V4L2 integration tests to CI.
   - Add `deny.toml` (`cargo-deny`), `cargo-semver-checks`, and `aarch64-unknown-linux-gnu` cross-compile checks to `.github/workflows/ci.yml`.
 - [ ] **Docs & `v0.4.0` Release**
-  - Update `rustcv.org` (EN + ZH docs, `llms.txt`, `llms-full.txt`) with HAL extension guide, device discovery, hardware controls, and production troubleshooting.
+  - Update `rustcv.org` (EN + ZH docs, `llms.txt`, `llms-full.txt`) with HAL extension guide, device discovery, hardware controls, `rustcv-doctor`/HCL, and production troubleshooting.
   - Publish `rustcv-camera 0.4.0` → `rustcv 0.4.0`, tag `v0.4.0`, and create GitHub Release.
 
 ---
