@@ -7,7 +7,7 @@
 
 ### RustCV：用现代 Rust 重新定义的 OpenCV 兼容视觉处理框架
 
-[![Build Status](https://img.shields.io/badge/build-passing-brightgreen)](https://github.com/rustcv/rustcv)
+[![CI](https://github.com/RustCV/RustCV/actions/workflows/ci.yml/badge.svg)](https://github.com/RustCV/RustCV/actions/workflows/ci.yml)
 [![Platform Linux](https://img.shields.io/badge/platform-Linux-blue)](#)
 [![Platform macOS](https://img.shields.io/badge/platform-macOS-lightgrey)](#)
 [![Platform Windows](https://img.shields.io/badge/platform-Windows-blueviolet)](#)
@@ -47,11 +47,11 @@
 
 本项目现已完成三大主流桌面操作系统的核心底层驱动适配：
 
-| 平台        | 后端技术        | 状态                            | 核心能力                                                               |
-| :---------- | :-------------- | :------------------------------ | :--------------------------------------------------------------------- |
-| **Linux**   | **V4L2**        | 🟢 稳定支持 | YUYV/MJPEG 解码，硬件设备遍历，动态分辨率配置。 |
-| **macOS**   | **AVFoundation**| 🟢 稳定支持 | 并发 GCD 队列渲染，BGRA 硬件直通缓存，零拷贝数据流，动态 Preset 配置。|
-| **Windows** | **MSMF**        | 🟢 稳定支持 | Media Foundation 原生集成与硬件访问封装。 |
+| 平台        | 后端技术         | 状态        | 核心能力                                                                                       |
+| :---------- | :--------------- | :---------- | :--------------------------------------------------------------------------------------------- |
+| **Linux**   | **V4L2**         | 🟢 稳定支持 | 直接 `ioctl` + `mmap` 零拷贝采集，YUYV/NV12/MJPEG 解码，自动防低光照降帧，动态分辨率热重载。     |
+| **macOS**   | **AVFoundation** | 🟢 稳定支持 | 薄 Objective-C 桥接，`32BGRA` 输出，Accelerate `vImage` 硬件缩放，动态分辨率热重载。             |
+| **Windows** | **MSMF**         | 🟢 稳定支持 | 纯同步 Media Foundation（`YUYV`/`NV12`/`BGRA32`/`MJPEG`），2D Stride 拷贝与动态分辨率热重载。   |
 
 ## 📦 安装 (Installation)
 
@@ -163,7 +163,36 @@ fn main() -> Result<()> {
 cargo run --example camera_demo -p rustcv
 ```
 
+### 零拷贝原生 Rust API
+
+如果你不需要自动解码为 BGR、希望直接零拷贝访问底层采集缓冲区，可以直接使用 `rustcv::Camera`（由 `rustcv-camera` 重导出）：
+
+```rust
+use rustcv::Camera;
+
+let mut cam = Camera::open(0)?;
+while let Ok(frame) = cam.next_frame() {
+    // 生命周期在编译期绑定到 `cam` — Linux V4L2 mmap 下完全零拷贝
+    println!(
+        "{}x{} {:?} (stride: {}, {} bytes)",
+        frame.width(),
+        frame.height(),
+        frame.pixel_format(),
+        frame.stride(),
+        frame.data().len(),
+    );
+}
+```
+
 ![RustCV Camera](./assets/images/demo.png)
+
+## 🧪 无硬件测试与仿真 (Testing & Simulation)
+
+仓库内置 `rustcv-simulation` 模拟帧源，支持在无物理摄像头的 CI 环境中完整验证 `VideoCapture` → 带 Stride Padding 的像素解码 → `Mat` → `imgproc` → `highgui` / `imgcodecs` 端到端管线：
+
+```bash
+cargo test --workspace --lib
+```
 
 ## 🏗️ 架构 (Architecture)
 

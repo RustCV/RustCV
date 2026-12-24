@@ -7,7 +7,7 @@ English | [简体中文](README_zh.md)
 
 ### RustCV: A Modern, OpenCV-Compatible Vision Framework for the Rust Era
 
-[![Build Status](https://img.shields.io/badge/build-passing-brightgreen)](https://github.com/rustcv/rustcv)
+[![CI](https://github.com/RustCV/RustCV/actions/workflows/ci.yml/badge.svg)](https://github.com/RustCV/RustCV/actions/workflows/ci.yml)
 [![Platform Linux](https://img.shields.io/badge/platform-Linux-blue)](#)
 [![Platform macOS](https://img.shields.io/badge/platform-macOS-lightgrey)](#)
 [![Platform Windows](https://img.shields.io/badge/platform-Windows-blueviolet)](#)
@@ -47,11 +47,11 @@ It provides a unified Facade layer, allowing you to enjoy Rust's memory safety a
 
 The project has successfully completed the core backend driver adaptation for all three major desktop operating systems:
 
-| Platform    | Backend Technology | Status                      | Core Capabilities                                                                                                                           |
-| :---------- | :----------------- | :-------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------- |
-| **Linux**   | **V4L2**           | 🟢 Stable Support            | YUYV/MJPEG decoding, hardware device enumeration, dynamic resolution configuration. |
-| **macOS**   | **AVFoundation**   | 🟢 Stable Support            | Concurrent GCD queue rendering, BGRA hardware passthrough, zero-copy data streaming, and dynamic Preset configuration. |
-| **Windows** | **MSMF**           | 🟢 Stable Support            | Native Media Foundation integration and hardware access wrapper. |
+| Platform    | Backend Technology | Status           | Core Capabilities                                                                                                       |
+| :---------- | :----------------- | :--------------- | :---------------------------------------------------------------------------------------------------------------------- |
+| **Linux**   | **V4L2**           | 🟢 Stable Support | Direct `ioctl` + `mmap` zero-copy capture, YUYV/NV12/MJPEG decoding, low-light FPS lock, dynamic resolution hot-reload. |
+| **macOS**   | **AVFoundation**   | 🟢 Stable Support | Thin Objective-C bridge, `32BGRA` output, Accelerate `vImage` hardware scaling, dynamic resolution hot-reload.          |
+| **Windows** | **MSMF**           | 🟢 Stable Support | Pure synchronous Media Foundation (`YUYV`/`NV12`/`BGRA32`/`MJPEG`), 2D stride copy, dynamic resolution hot-reload.      |
 
 ## 📦 Installation
 
@@ -163,7 +163,36 @@ Run the example:
 cargo run --example camera_demo -p rustcv
 ```
 
+### Zero-Copy Native Rust API
+
+When you need raw, allocation-free access to kernel/hardware buffers without automatic BGR decoding, use `rustcv::Camera` directly (re-exported from `rustcv-camera`):
+
+```rust
+use rustcv::Camera;
+
+let mut cam = Camera::open(0)?;
+while let Ok(frame) = cam.next_frame() {
+    // Compile-time lifetime bound to `cam` — zero copy on Linux V4L2 mmap
+    println!(
+        "{}x{} {:?} (stride: {}, {} bytes)",
+        frame.width(),
+        frame.height(),
+        frame.pixel_format(),
+        frame.stride(),
+        frame.data().len(),
+    );
+}
+```
+
 ![RustCV Camera](./assets/images/demo.png)
+
+## 🧪 Hardware-Free Testing & Simulation
+
+RustCV ships with `rustcv-simulation`, allowing full end-to-end testing (`VideoCapture` → pixel decoding with stride padding → `Mat` → `imgproc` → `highgui` / `imgcodecs`) in CI without any physical camera attached:
+
+```bash
+cargo test --workspace --lib
+```
 
 ## 🏗️ Architecture
 
