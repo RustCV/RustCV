@@ -1,0 +1,136 @@
+---
+title: RustCV
+description: 用现代 Rust 重新定义的零拷贝跨平台计算机视觉框架。
+template: splash
+hero:
+  tagline: 用现代 Rust 重新定义的零拷贝计算机视觉框架 — OpenCV 风格易用 API、三平台原生采集驱动与 WebAssembly 支持。
+  image:
+    file: ../../../assets/logo.png
+    alt: RustCV Logo
+  actions:
+    - text: 快速开始
+      link: /zh/guides/introduction/
+      icon: right-arrow
+      variant: primary
+    - text: GitHub 仓库
+      link: https://github.com/RustCV/RustCV
+      icon: external
+      variant: minimal
+---
+
+import { Card, CardGrid, Tabs, TabItem } from '@astrojs/starlight/components';
+import { Image } from 'astro:assets';
+import demoImg from '../../../assets/demo.png';
+import WasmCameraDemo from '../../../components/WasmCameraDemo.astro';
+
+## 在浏览器中实时体验 RustCV
+
+点击授权摄像头或运行内置模拟帧源——画面中的绿色追踪框、实时 FPS HUD 以及 Sobel 边缘检测全部由**真实 RustCV 编译出的 45 KB WebAssembly 模块**在本地浏览器逐帧计算。
+
+<WasmCameraDemo lang="zh" />
+
+## 双 API 风格，同一套零拷贝引擎
+
+<Tabs>
+  <TabItem label="OpenCV 风格 (VideoCapture)">
+```rust
+use anyhow::Result;
+use rustcv::{highgui, imgproc, prelude::*};
+
+fn main() -> Result<()> {
+    let mut cap = VideoCapture::new(0)?;
+    cap.set_resolution(640, 480)?;
+    let mut frame = Mat::empty();
+
+    while cap.read(&mut frame)? {
+        imgproc::rectangle(
+            &mut frame,
+            imgproc::Rect::new(200, 150, 240, 240),
+            imgproc::Scalar::new(0, 255, 0),
+            2,
+        );
+        highgui::imshow("RustCV", &frame)?;
+        if highgui::wait_key(1)? == 27 { break; }
+    }
+    Ok(())
+}
+```
+  </TabItem>
+  <TabItem label="零拷贝原生 (Camera)">
+```rust
+use rustcv::Camera;
+
+fn main() -> rustcv_camera::Result<()> {
+    let mut cam = Camera::open(0)?;
+    while let Ok(frame) = cam.next_frame() {
+        // 编译期生命周期绑定到 `cam` — Linux V4L2 mmap 下完全零拷贝
+        println!(
+            "{}x{} {:?} stride={} ({} bytes)",
+            frame.width(),
+            frame.height(),
+            frame.pixel_format(),
+            frame.stride(),
+            frame.data().len(),
+        );
+    }
+    Ok(())
+}
+```
+  </TabItem>
+</Tabs>
+
+## 核心优势
+
+<CardGrid>
+  <Card title="零拷贝同步引擎" icon="rocket">
+    基于 <code>rustcv-camera</code>，通过 Rust 借用检查器保证编译期零拷贝安全，首帧后 <code>Mat</code> 内存跨帧复用，彻底告别隐藏 Tokio 线程开销。
+  </Card>
+  <Card title="全平台原生驱动" icon="laptop">
+    编译期按 <code>target_os</code> 自动链接 Linux V4L2 <code>ioctl</code>+<code>mmap</code>、macOS AVFoundation + <code>vImage</code>、Windows 纯同步 MSMF，零 feature 配置。
+  </Card>
+  <Card title="Stride 感知全格式解码" icon="setting">
+    完整处理硬件行对齐填充，支持 <code>YUYV</code>、<code>NV12</code>、<code>BGRA32</code>、<code>RGB24</code>、<code>BGR24</code>、<code>MJPEG</code>（复用 TurboJPEG 或纯 Rust 回退）。
+  </Card>
+  <Card title="无硬件 CI 仿真测试" icon="approve-check">
+    内置 <code>rustcv-simulation</code> 模拟帧源，支持 5 种像素格式与自定义行填充，无摄像头环境下也能跑通端到端测试。
+  </Card>
+</CardGrid>
+
+## 架构与平台支持
+
+```text
+用户应用 ─► rustcv (VideoCapture / Mat / imgproc / imgcodecs / highgui)
+               │
+               ├──► rustcv-camera (跨平台零拷贝同步采集引擎)
+               │       ├── Linux:   直接 V4L2 ioctl + mmap (无需 libv4l C 库)
+               │       ├── macOS:   AVFoundation ObjC 桥接 + vImage 硬件缩放
+               │       └── Windows: 纯同步 Media Foundation (MSMF)
+               │
+               └──► rustcv-simulation (无硬件模拟帧源，用于 CI 自动化测试)
+```
+
+| 平台 | 后端技术 | 状态 | 核心能力 |
+| :--- | :--- | :--- | :--- |
+| **Linux** | **V4L2** | 稳定支持 | 直接 `ioctl` + `mmap` 零拷贝、YUYV/NV12/MJPEG、防低光降帧、动态热重载 |
+| **macOS** | **AVFoundation** | 稳定支持 | 薄 ObjC 桥接、`32BGRA`、Accelerate `vImage` 硬件缩放、动态热重载 |
+| **Windows** | **MSMF** | 稳定支持 | 纯同步 Media Foundation、2D Stride 拷贝、YUYV/NV12/BGRA32/MJPEG、热重载 |
+| **Web** | **WASM (`wasm32`)** | 已支持 | `Mat`、`imgproc`、`imgcodecs` 原生支持 `wasm32-unknown-unknown` 编译 |
+
+## 桌面端实拍效果
+
+<Image src={demoImg} alt="RustCV 桌面端摄像头实时渲染演示" class="demo-showcase-img" />
+
+- **原地绘图**（`imgproc::rectangle`、`imgproc::put_text`），零额外拷贝
+- **动态分辨率热重载**（`cap.set_resolution(1280, 720)`），运行时无缝切换
+- **跨平台窗口显示**（`highgui::imshow` / `wait_key`）
+
+## 社区与链接
+
+<CardGrid>
+  <Card title="GitHub 仓库" icon="github">
+    欢迎 Star、提 Issue 或参与 PR 贡献：[github.com/RustCV/RustCV](https://github.com/RustCV/RustCV)。
+  </Card>
+  <Card title="Discord 社区" icon="discord">
+    加入讨论、交流经验与分享 Demo：[RustCV Discord](https://discord.gg/HkskXFgWAE)。
+  </Card>
+</CardGrid>

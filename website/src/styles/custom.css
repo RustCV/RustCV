@@ -1,0 +1,196 @@
+:root {
+  --sl-color-accent-low: #431407;
+  --sl-color-accent: #f97316;
+  --sl-color-accent-high: #fed7aa;
+  --sl-color-bg: #0b0f17;
+  --sl-color-bg-nav: #0f1522;
+  --sl-color-bg-sidebar: #0d121d;
+  --sl-color-hairline-light: #1e293b;
+  --sl-color-hairline: #1e293b;
+}
+
+:root[data-theme='light'] {
+  --sl-color-accent-low: #ffedd5;
+  --sl-color-accent: #ea580c;
+  --sl-color-accent-high: #7c2d12;
+  --sl-color-bg: #ffffff;
+  --sl-color-bg-nav: #f8fafc;
+  --sl-color-bg-sidebar: #f8fafc;
+  --sl-color-hairline-light: #e2e8f0;
+  --sl-color-hairline: #e2e8f0;
+}
+
+/* Hero enhancements */
+.hero {
+  padding-block: clamp(2rem, 4vw, 4rem);
+}
+
+.hero h1 {
+  background: linear-gradient(135deg, var(--sl-color-white) 0%, #fb923c 100%);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  background-clip: text;
+}
+
+:root[data-theme='light'] .hero h1 {
+  background: linear-gradient(135deg, #0f172a 0%, #ea580c 100%);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  background-clip: text;
+}
+
+/* Interactive WASM Demo Card */
+.wasm-demo-card {
+  border: 1px solid var(--sl-color-hairline);
+  border-radius: 14px;
+  background: var(--sl-color-bg-nav);
+  padding: 1.25rem;
+  margin: 1.5rem 0;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.22);
+}
+
+.wasm-demo-header {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.75rem;
+  margin-bottom: 1rem;
+}
+
+.wasm-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-size: 0.8rem;
+  font-weight: 600;
+  padding: 0.25rem 0.65rem;
+  border-radius: 999px;
+  background: rgba(249, 115, 22, 0.14);
+  color: #fb923c;
+  border: 1px solid rgba(249, 115, 22, 0.35);
+}
+
+:root[data-theme='light'] .wasm-badge {
+  color: #c2410c;
+}
+
+.wasm-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+  margin-bottom: 0.85rem;
+}
+
+.wasm-btn {
+  cursor: pointer;
+  border: 1px solid var(--sl-color-hairline);
+  background: var(--sl-color-bg);
+  color: var(--sl-color-text);
+  padding: 0.45rem 0.9rem;
+  border-radius: 8px;
+  font-size: 0.85rem;
+  font-weight: 600;
+  transition: all 0.15s ease;
+}
+
+.wasm-btn:hover {
+  border-color: var(--sl-color-accent);
+}
+
+.wasm-btn.primary {
+  background: var(--sl-color-accent);
+  color: #ffffff;
+  border-color: var(--sl-color-accent);
+}
+
+.wasm-btn.primary:hover {
+  filter: brightness(1.08);
+}
+
+.wasm-btn.active {
+  background: rgba(249, 115, 22, 0.18);
+  border-color: var(--sl-color-accent);
+  color: var(--sl-color-accent);
+}
+
+.wasm-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.wasm-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.85rem;
+  cursor: pointer;
+  padding: 0.35rem 0.6rem;
+  border-radius: 8px;
+  border: 1px solid var(--sl-color-hairline);
+  background: var(--sl-color-bg);
+}
+
+.wasm-stage {
+  position: relative;
+  width: 100%;
+  max-width: 720px;
+  margin: 0 auto;
+  aspect-ratio: 4 / 3;
+  background: #05070c;
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1px solid var(--sl-color-hairline);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.wasm-stage canvas {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+
+.wasm-placeholder {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  padding: 1.5rem;
+  text-align: center;
+  color: #94a3b8;
+  font-size: 0.92rem;
+}
+
+.wasm-status {
+  margin-top: 0.75rem;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0.5rem;
+  font-size: 0.8rem;
+  color: var(--sl-color-gray-3);
+}
+
+.demo-showcase-img {
+  border-radius: 12px;
+  border: 1px solid var(--sl-color-hairline);
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.28);
+}
+
+.arch-diagram {
+  font-family: var(--sl-font-mono);
+  font-size: 0.85rem;
+  line-height: 1.5;
+  padding: 1.1rem 1.25rem;
+  border-radius: 10px;
+  border: 1px solid var(--sl-color-hairline);
+  background: var(--sl-color-bg-nav);
+  overflow-x: auto;
+}

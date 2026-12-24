@@ -18,20 +18,26 @@ exclude = ["assets/*", ".github/*"]
 readme = "../README.md"
 
 [features]
+default = ["embedded-font"]
+embedded-font = ["dep:rusttype"]
 turbojpeg = ["rustcv-camera/turbojpeg"]
 
 [dependencies]
-# --- 底层零拷贝采集引擎 (原生跨平台，无 Tokio 运行时开销) ---
-rustcv-camera = { version = "0.1", path = "../rustcv-camera" }
 anyhow = "1.0"
+
+# --- 图像编解码 & 绘图 (纯 Rust，兼容 Native 与 wasm32) ---
+image = { version = "0.24", default-features = false, features = [
+    "jpeg",
+    "png",
+    "bmp",
+] }
+rusttype = { version = "0.9", optional = true } # 字体渲染
+
+# --- 仅限桌面原生平台的硬件采集与窗口显示 ---
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rustcv-camera = { version = "0.1", path = "../rustcv-camera" }
 once_cell = "1.18"
-
-# --- 图像编解码 & 绘图 ---
-image = "0.24"   # imread/imwrite
-rusttype = "0.9" # 字体渲染
-
-# --- GUI (HighGUI) ---
 minifb = "0.24"
 
-[dev-dependencies]
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 rustcv-simulation = { version = "0.1", path = "../rustcv-simulation" }

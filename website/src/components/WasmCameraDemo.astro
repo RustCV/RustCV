@@ -1,0 +1,255 @@
+---
+interface Props {
+  lang?: 'en' | 'zh';
+}
+
+const { lang = 'en' } = Astro.props;
+
+const t =
+  lang === 'zh'
+    ? {
+        badge: 'RustCV · WebAssembly (45 KB)',
+        subtitle: '浏览器 getUserMedia() 采集 · RustCV (Mat + imgproc) 本地 WASM 实时处理',
+        enableCam: '开启摄像头',
+        runSim: '运行模拟帧源',
+        stop: '停止',
+        modeColor: '原色',
+        modeGray: '灰度',
+        modeEdge: 'Sobel 边缘',
+        boxLabel: '追踪框 (rectangle)',
+        hudLabel: 'FPS HUD (put_text)',
+        placeholderTitle: '点击「开启摄像头」授权体验，或点击「运行模拟帧源」免摄像头体验',
+        placeholderSub: '100% 本地浏览器运行，视频画面不会上传到任何服务器。',
+        statusIdle: '就绪 · 等待启动',
+        statusLoading: '正在加载 RustCV WASM 模块 (45 KB)...',
+        statusLive: '运行中 · 实时摄像头 → RustCV WASM',
+        statusSim: '运行中 · 模拟帧源 → RustCV WASM',
+        statusErr: '无法访问摄像头（已拒绝权限或无可用设备），你可以点击「运行模拟帧源」体验。',
+        privacy: '🔒 100% 本地计算，零数据上传',
+      }
+    : {
+        badge: 'RustCV · WebAssembly (45 KB)',
+        subtitle: 'Captured via browser getUserMedia() · Processed live by RustCV (Mat + imgproc) in WASM',
+        enableCam: 'Enable Camera',
+        runSim: 'Run Simulation',
+        stop: 'Stop',
+        modeColor: 'Color',
+        modeGray: 'Grayscale',
+        modeEdge: 'Sobel Edges',
+        boxLabel: 'Tracking Box (rectangle)',
+        hudLabel: 'FPS HUD (put_text)',
+        placeholderTitle: 'Click "Enable Camera" to authorize your webcam, or "Run Simulation" without a camera',
+        placeholderSub: '100% local in-browser execution — video frames never leave your device.',
+        statusIdle: 'Ready · Click a button above to start',
+        statusLoading: 'Loading RustCV WASM module (45 KB)...',
+        statusLive: 'Running · Live Camera → RustCV WASM',
+        statusSim: 'Running · Simulated Source → RustCV WASM',
+        statusErr: 'Camera access denied or unavailable. Try "Run Simulation" instead.',
+        privacy: '🔒 100% local in browser · Zero server upload',
+      };
+---
+
+<div
+  class="wasm-demo-card"
+  data-rustcv-demo
+  data-status-idle={t.statusIdle}
+  data-status-loading={t.statusLoading}
+  data-status-live={t.statusLive}
+  data-status-sim={t.statusSim}
+  data-status-err={t.statusErr}
+>
+  <div class="wasm-demo-header">
+    <span class="wasm-badge">⚡ {t.badge}</span>
+    <span style="font-size: 0.82rem; color: var(--sl-color-gray-3);">{t.subtitle}</span>
+  </div>
+
+  <div class="wasm-controls">
+    <button type="button" class="wasm-btn primary" data-action="camera">📷 {t.enableCam}</button>
+    <button type="button" class="wasm-btn" data-action="sim">🧪 {t.runSim}</button>
+    <button type="button" class="wasm-btn" data-action="stop" disabled>⏹ {t.stop}</button>
+
+    <span style="width: 1px; height: 22px; background: var(--sl-color-hairline); margin: 0 0.2rem;"></span>
+
+    <button type="button" class="wasm-btn active" data-mode="0">{t.modeColor}</button>
+    <button type="button" class="wasm-btn" data-mode="1">{t.modeGray}</button>
+    <button type="button" class="wasm-btn" data-mode="2">{t.modeEdge}</button>
+
+    <label class="wasm-toggle">
+      <input type="checkbox" data-toggle="box" checked />
+      <span>{t.boxLabel}</span>
+    </label>
+    <label class="wasm-toggle">
+      <input type="checkbox" data-toggle="hud" checked />
+      <span>{t.hudLabel}</span>
+    </label>
+  </div>
+
+  <div class="wasm-stage">
+    <canvas width="640" height="480"></canvas>
+    <video playsinline muted style="display:none;"></video>
+    <div class="wasm-placeholder" data-placeholder>
+      <strong style="color: #e2e8f0;">{t.placeholderTitle}</strong>
+      <span>{t.placeholderSub}</span>
+    </div>
+  </div>
+
+  <div class="wasm-status">
+    <span data-status>{t.statusIdle}</span>
+    <span>{t.privacy}</span>
+  </div>
+</div>
+
+<script is:inline>
+  (() => {
+    const roots = document.querySelectorAll('[data-rustcv-demo]');
+    roots.forEach((root) => {
+      if (root.dataset.initialized) return;
+      root.dataset.initialized = '1';
+
+      const canvas = root.querySelector('canvas');
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      const video = root.querySelector('video');
+      const placeholder = root.querySelector('[data-placeholder]');
+      const statusEl = root.querySelector('[data-status]');
+      const btnCamera = root.querySelector('[data-action="camera"]');
+      const btnSim = root.querySelector('[data-action="sim"]');
+      const btnStop = root.querySelector('[data-action="stop"]');
+      const modeBtns = root.querySelectorAll('[data-mode]');
+      const boxToggle = root.querySelector('[data-toggle="box"]');
+      const hudToggle = root.querySelector('[data-toggle="hud"]');
+
+      let wasmModule = null;
+      let processor = null;
+      let stream = null;
+      let rafId = 0;
+      let runningMode = null; // 'camera' | 'sim' | null
+      let filterMode = 0;
+      let frameCount = 0;
+      let simFrameIdx = 0;
+      let lastFpsTime = performance.now();
+      let fps = 30.0;
+
+      modeBtns.forEach((btn) => {
+        btn.addEventListener('click', () => {
+          filterMode = Number(btn.dataset.mode || 0);
+          modeBtns.forEach((b) => b.classList.toggle('active', b === btn));
+        });
+      });
+
+      async function ensureWasm() {
+        if (processor) return;
+        statusEl.textContent = root.dataset.statusLoading;
+        const mod = await import('/wasm/rustcv_wasm_demo.js');
+        await mod.default('/wasm/rustcv_wasm_demo_bg.wasm');
+        wasmModule = mod;
+        processor = new wasmModule.RustCvProcessor();
+      }
+
+      function stopAll() {
+        runningMode = null;
+        if (rafId) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+        if (stream) {
+          stream.getTracks().forEach((track) => track.stop());
+          stream = null;
+        }
+        video.srcObject = null;
+        btnStop.disabled = true;
+        placeholder.style.display = 'flex';
+        statusEl.textContent = root.dataset.statusIdle;
+      }
+
+      function tick() {
+        if (!runningMode || !processor) return;
+
+        const now = performance.now();
+        frameCount += 1;
+        if (now - lastFpsTime >= 400) {
+          fps = (frameCount * 1000) / (now - lastFpsTime);
+          frameCount = 0;
+          lastFpsTime = now;
+        }
+
+        const w = canvas.width;
+        const h = canvas.height;
+        const drawBox = boxToggle.checked;
+        const drawHud = hudToggle.checked;
+
+        if (runningMode === 'camera') {
+          if (video.readyState >= 2) {
+            ctx.drawImage(video, 0, 0, w, h);
+            const imgData = ctx.getImageData(0, 0, w, h);
+            processor.process_rgba(imgData.data, w, h, fps, drawBox, drawHud, filterMode);
+            ctx.putImageData(imgData, 0, 0);
+          }
+        } else if (runningMode === 'sim') {
+          const imgData = ctx.createImageData(w, h);
+          simFrameIdx += 1;
+          processor.render_simulated(
+            imgData.data,
+            w,
+            h,
+            simFrameIdx,
+            fps,
+            drawBox,
+            drawHud,
+            filterMode
+          );
+          ctx.putImageData(imgData, 0, 0);
+        }
+
+        rafId = requestAnimationFrame(tick);
+      }
+
+      btnCamera.addEventListener('click', async () => {
+        try {
+          stopAll();
+          await ensureWasm();
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: { width: { ideal: 640 }, height: { ideal: 480 } },
+            audio: false,
+          });
+          video.srcObject = stream;
+          await video.play();
+          canvas.width = video.videoWidth || 640;
+          canvas.height = video.videoHeight || 480;
+          placeholder.style.display = 'none';
+          btnStop.disabled = false;
+          runningMode = 'camera';
+          lastFpsTime = performance.now();
+          frameCount = 0;
+          statusEl.textContent = root.dataset.statusLive;
+          tick();
+        } catch (err) {
+          console.error(err);
+          stopAll();
+          statusEl.textContent = root.dataset.statusErr;
+        }
+      });
+
+      btnSim.addEventListener('click', async () => {
+        try {
+          stopAll();
+          await ensureWasm();
+          canvas.width = 640;
+          canvas.height = 480;
+          placeholder.style.display = 'none';
+          btnStop.disabled = false;
+          runningMode = 'sim';
+          lastFpsTime = performance.now();
+          frameCount = 0;
+          statusEl.textContent = root.dataset.statusSim;
+          tick();
+        } catch (err) {
+          console.error(err);
+          stopAll();
+          statusEl.textContent = String(err);
+        }
+      });
+
+      btnStop.addEventListener('click', stopAll);
+    });
+  })();
+</script>

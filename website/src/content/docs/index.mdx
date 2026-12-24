@@ -1,0 +1,136 @@
+---
+title: RustCV
+description: Modern, zero-copy computer vision framework for the Rust era.
+template: splash
+hero:
+  tagline: Modern, zero-copy computer vision framework for the Rust era — OpenCV-familiar ergonomics with pure Rust native drivers and WebAssembly support.
+  image:
+    file: ../../assets/logo.png
+    alt: RustCV Logo
+  actions:
+    - text: Get Started
+      link: /guides/introduction/
+      icon: right-arrow
+      variant: primary
+    - text: View on GitHub
+      link: https://github.com/RustCV/RustCV
+      icon: external
+      variant: minimal
+---
+
+import { Card, CardGrid, Tabs, TabItem } from '@astrojs/starlight/components';
+import { Image } from 'astro:assets';
+import demoImg from '../../assets/demo.png';
+import WasmCameraDemo from '../../components/WasmCameraDemo.astro';
+
+## Try RustCV Live in Your Browser
+
+Authorize your webcam or launch the built-in synthetic frame source below — every tracking box, HUD overlay, and Sobel edge filter runs locally inside **real RustCV compiled to a 45 KB WebAssembly module**.
+
+<WasmCameraDemo lang="en" />
+
+## Two Ergonomic APIs, One Engine
+
+<Tabs>
+  <TabItem label="OpenCV-Style (VideoCapture)">
+```rust
+use anyhow::Result;
+use rustcv::{highgui, imgproc, prelude::*};
+
+fn main() -> Result<()> {
+    let mut cap = VideoCapture::new(0)?;
+    cap.set_resolution(640, 480)?;
+    let mut frame = Mat::empty();
+
+    while cap.read(&mut frame)? {
+        imgproc::rectangle(
+            &mut frame,
+            imgproc::Rect::new(200, 150, 240, 240),
+            imgproc::Scalar::new(0, 255, 0),
+            2,
+        );
+        highgui::imshow("RustCV", &frame)?;
+        if highgui::wait_key(1)? == 27 { break; }
+    }
+    Ok(())
+}
+```
+  </TabItem>
+  <TabItem label="Zero-Copy Native (Camera)">
+```rust
+use rustcv::Camera;
+
+fn main() -> rustcv_camera::Result<()> {
+    let mut cam = Camera::open(0)?;
+    while let Ok(frame) = cam.next_frame() {
+        // Compile-time lifetime bound to `cam` — zero-copy mmap on Linux V4L2
+        println!(
+            "{}x{} {:?} stride={} ({} bytes)",
+            frame.width(),
+            frame.height(),
+            frame.pixel_format(),
+            frame.stride(),
+            frame.data().len(),
+        );
+    }
+    Ok(())
+}
+```
+  </TabItem>
+</Tabs>
+
+## Why RustCV?
+
+<CardGrid>
+  <Card title="Zero-Copy Synchronous Engine" icon="rocket">
+    Powered by <code>rustcv-camera</code> with compile-time lifetime safety and reusable <code>Mat</code> buffers—zero per-frame heap allocation and no hidden async runtime overhead.
+  </Card>
+  <Card title="Native Cross-Platform Drivers" icon="laptop">
+    Compile-time OS selection automatically builds direct Linux V4L2 <code>ioctl</code>+<code>mmap</code>, macOS AVFoundation + Accelerate <code>vImage</code>, and synchronous Windows Media Foundation.
+  </Card>
+  <Card title="Stride-Aware Full Format Decoding" icon="setting">
+    Handles padded hardware strides across <code>YUYV</code>, <code>NV12</code>, <code>BGRA32</code>, <code>RGB24</code>, <code>BGR24</code>, and <code>MJPEG</code> with reusable TurboJPEG or pure-Rust fallback.
+  </Card>
+  <Card title="Hardware-Free CI Simulation" icon="approve-check">
+    Built-in <code>rustcv-simulation</code> generates strided synthetic frames in 5 formats so your entire computer vision pipeline runs reliably in headless CI.
+  </Card>
+</CardGrid>
+
+## Architecture & Platform Support
+
+```text
+User App ─► rustcv (VideoCapture / Mat / imgproc / imgcodecs / highgui)
+               │
+               ├──► rustcv-camera (Zero-Copy Synchronous Engine)
+               │       ├── Linux:   Direct V4L2 ioctl + mmap (no libv4l C dep)
+               │       ├── macOS:   AVFoundation ObjC bridge + vImage scaling
+               │       └── Windows: Pure synchronous Media Foundation (MSMF)
+               │
+               └──► rustcv-simulation (Hardware-free synthetic FrameSource for CI)
+```
+
+| Platform | Backend | Status | Key Capabilities |
+| :--- | :--- | :--- | :--- |
+| **Linux** | **V4L2** | Stable | Direct `ioctl` + `mmap` zero-copy, YUYV/NV12/MJPEG, low-light FPS lock, dynamic hot-reload |
+| **macOS** | **AVFoundation** | Stable | Thin ObjC bridge, `32BGRA`, Accelerate `vImage` hardware scaling, dynamic hot-reload |
+| **Windows** | **MSMF** | Stable | Pure synchronous Media Foundation, 2D stride copy, YUYV/NV12/BGRA32/MJPEG, hot-reload |
+| **Web** | **WASM (`wasm32`)** | Supported | `Mat`, `imgproc`, and `imgcodecs` compile cleanly to `wasm32-unknown-unknown` |
+
+## Live Desktop Pipeline
+
+<Image src={demoImg} alt="RustCV desktop camera demo with FPS HUD and tracking rectangle" class="demo-showcase-img" />
+
+- **In-place drawing** (`imgproc::rectangle`, `imgproc::put_text`) with zero extra frame copies
+- **Dynamic hot-reloading** (`cap.set_resolution(1280, 720)`) on the fly without dropping handles
+- **Cross-platform windowing** (`highgui::imshow` / `wait_key`)
+
+## Community & Links
+
+<CardGrid>
+  <Card title="GitHub Repository" icon="github">
+    Star the project, report issues, or contribute PRs at [github.com/RustCV/RustCV](https://github.com/RustCV/RustCV).
+  </Card>
+  <Card title="Discord Community" icon="discord">
+    Join discussions, ask questions, and share demos in the [RustCV Discord](https://discord.gg/HkskXFgWAE).
+  </Card>
+</CardGrid>

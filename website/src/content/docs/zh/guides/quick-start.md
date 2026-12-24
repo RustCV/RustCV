@@ -1,0 +1,73 @@
+---
+title: 快速开始
+description: 5 分钟跑通摄像头采集、实时绘图、动态分辨率热重载与窗口显示。
+---
+
+以下完整示例演示了打开默认摄像头（索引 `0`）、设置 `640x480`、绘制绿色追踪框与实时 FPS HUD，以及按 **空格键** 在 `640x480` 与 `1280x720` 之间动态热重载分辨率：
+
+```rust
+use anyhow::Result;
+use rustcv::{highgui, imgproc, prelude::*};
+use std::time::Instant;
+
+fn main() -> Result<()> {
+    let mut cap = VideoCapture::new(0)?;
+    cap.set_resolution(640, 480)?;
+
+    let mut frame = Mat::empty();
+    let mut high_res = false;
+    let mut last_time = Instant::now();
+    let mut frame_count = 0;
+    let mut fps = 0.0;
+
+    while cap.read(&mut frame)? {
+        if frame.is_empty() {
+            continue;
+        }
+
+        imgproc::rectangle(
+            &mut frame,
+            imgproc::Rect::new(200, 150, 240, 240),
+            imgproc::Scalar::new(0, 255, 0),
+            2,
+        );
+
+        frame_count += 1;
+        if frame_count % 10 == 0 {
+            fps = 10.0 / last_time.elapsed().as_secs_f64();
+            last_time = Instant::now();
+            frame_count = 0;
+        }
+
+        let hud = format!("FPS: {:.1}  Res: {}x{}", fps, frame.cols, frame.rows);
+        imgproc::put_text(
+            &mut frame,
+            &hud,
+            imgproc::Point::new(10, 30),
+            1.0,
+            imgproc::Scalar::new(0, 0, 255),
+        );
+
+        highgui::imshow("RustCV Camera", &frame)?;
+
+        let key = highgui::wait_key(1)?;
+        if key == 27 || key == 113 {
+            break; // ESC 或 'q' 退出
+        }
+        if key == 32 {
+            high_res = !high_res;
+            let (w, h) = if high_res { (1280, 720) } else { (640, 480) };
+            cap.set_resolution(w, h)?;
+        }
+    }
+
+    highgui::destroy_all_windows()?;
+    Ok(())
+}
+```
+
+在仓库根目录直接运行示例：
+
+```bash
+cargo run --example camera_demo -p rustcv
+```

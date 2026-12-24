@@ -4,6 +4,7 @@ members = [
     "rustcv-camera",
     "rustcv-simulation",
 ]
+exclude = ["website/wasm"]
 resolver = "2"
 
 default-members = ["rustcv"]
