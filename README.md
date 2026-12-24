@@ -28,19 +28,19 @@ It provides a unified Facade layer, allowing you to enjoy Rust's memory safety a
 **RustCV** is a high-performance, native Rust computer vision library aimed at solving ecosystem fragmentation. It is *not* a simple FFI binding, but a ground-up pure Rust implementation.
 
 - **OpenCV Parity**: Provides familiar APIs such as `VideoCapture`, `Mat`, and `imshow`, significantly reducing migration costs for developers coming from C++.
-- **Hidden Complexity**: The backend is powered by a **Tokio-based asynchronous driver**, while exposing a clean, **synchronous blocking interface**. You get the performance of async I/O without the boilerplate of `async/await`.
-- **Out-of-the-box**: Intelligently identifies the `target_os` statically and links the absolute best native camera drivers dynamically. Zero-configuration cross-platform support.
+- **Zero-Overhead Synchronous Engine**: Powered directly by `rustcv-camera` with compile-time lifetime zero-copy frame access—no hidden async runtime or background channel copies.
+- **Out-of-the-box**: Selects the native OS camera backend at compile time (`V4L2`, `AVFoundation`, `MediaFoundation`) with zero feature configuration required.
 
 ## ✨ Key Features
 
 - **🦀 Rust Native**: Written entirely in Rust. Say goodbye to C++ shared library "dependency hell" and complex CMake configurations.
 - **⚡ Extreme Performance**:
-  - Integrated **Lazy Global Runtime** for automatic management of asynchronous hardware interactions.
-  - Supports **Stride** memory layout, allowing direct mapping of hardware buffers. Built-in zero-bounds-checking copies and SIMD-ready iterators guarantee max FPS even in debug builds.
+  - **Zero-Copy Capture**: `rustcv-camera` borrows directly from hardware/mmap buffers with compile-time lifetime safety and reusable `Mat` allocations (zero per-frame heap allocation after the first frame).
+  - **Stride-Aware Decoders**: Supports `YUYV`, `NV12`, `BGRA32`, `RGB24`, `BGR24`, and `MJPEG` (reusable `turbojpeg::Decompressor` with pure-Rust `jpeg-decoder` fallback).
 - **🎨 Full Native Driver Architecture**:
-  - **Linux**: Native `V4L2` driver integration.
-  - **macOS**: Native `AVFoundation` driver integration (Features efficient `32BGRA` rendering and strictly bounded GCD queues).
-  - **Windows**: Native `MediaFoundation` (MSMF) driver integration.
+  - **Linux**: Direct `V4L2` ioctl + mmap ring buffers.
+  - **macOS**: Native `AVFoundation` Objective-C bridge (`32BGRA` + Accelerate `vImage` scaling).
+  - **Windows**: Native synchronous `MediaFoundation` (MSMF) driver integration.
 - **🛠️ Dynamic Hot-Reloading & Strong Types**: No more "magic numbers." Use ergonomic APIs like `cap.set_resolution(1280, 720)` to hot-swap hardware resolution on the fly without dropping camera handles.
 
 ## 🖥️ Platform Support
@@ -65,7 +65,7 @@ rustcv = "0.1"
 # rustcv = { version= "0.1", features = ["turbojpeg"] }
 ```
 
-> **Note:** The library automatically pulls in the correct underlying dependencies (`rustcv-backend-v4l2`, `rustcv-backend-avf`, etc.) based on the current `target_os` during compilation. No manual feature configuration is requisite!
+> **Note:** `rustcv-camera` automatically compiles the native backend (`V4L2`, `AVFoundation`, or `MediaFoundation`) based on `target_os`. No manual feature configuration is required!
 
 ## 🚀 Quick Start
 
@@ -82,7 +82,6 @@ use std::time::Instant;
 
 fn main() -> Result<()> {
     // 1. Open the default camera (index 0)
-    // The hidden Async Runtime starts automatically in the background
     println!("Opening camera...");
     let mut cap = VideoCapture::new(0)?;
 
@@ -175,30 +174,26 @@ graph TD
     User[User Application] --> RustCV[Crate: rustcv]
 
     subgraph "RustCV Facade"
-        API[Unified API]
-        RT[Implicit Tokio Runtime]
+        API[VideoCapture / imgproc / highgui / imgcodecs]
         Mat[Mat Owned/Strided]
     end
 
     RustCV --> API
-    API <--> RT
+    API --> Engine[Crate: rustcv-camera]
 
-    subgraph "Core Layer"
-        Core[rustcv-core]
-        Traits[Traits: Driver, Stream]
+    subgraph "rustcv-camera (Compile-Time OS Gates)"
+        V4L2[Linux: V4L2 ioctl + mmap]
+        AVF[macOS: AVFoundation + vImage]
+        MSMF[Windows: MediaFoundation]
+        Decode[Stride-Aware Decoders + TurboJPEG/Fallback]
     end
 
-    RT --> Core
+    Engine --> V4L2
+    Engine --> AVF
+    Engine --> MSMF
+    Engine --> Decode
 
-    subgraph "Hardware Backends (Compile-Time OS Gates)"
-        V4L2[rustcv-backend-v4l2]
-        AVF[rustcv-backend-avf]
-        MSMF[rustcv-backend-msmf]
-    end
-
-    Core --> V4L2
-    Core --> AVF
-    Core --> MSMF
+    Sim[Crate: rustcv-simulation] -. "Hardware-free Testing" .-> API
 
     style User fill:#f9f,stroke:#333,stroke-width:2px
     style RustCV fill:#bbf,stroke:#333,stroke-width:2px

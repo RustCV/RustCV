@@ -28,19 +28,19 @@
 **RustCV** 旨在解决 Rust 生态中机器视觉库碎片化的问题。它不是简单的 FFI 绑定，而是从零构建的纯 Rust 实现。
 
 - **对标 OpenCV**：提供 `VideoCapture`, `Mat`, `imshow` 等经典 API，极大降低迁移成本。
-- **隐藏复杂性**：底层基于 `Tokio` 异步驱动，但对外暴露**同步阻塞**接口。你不需要处理 `async/await`，就能享受异步 IO 的性能。
-- **开箱即用**：智能识别当前操作系统，自动作为强制依赖链接最合适的原生底层驱动，真正做到“零配置跨平台”。
+- **零开销同步引擎**：底层直接基于 `rustcv-camera` 零拷贝采集引擎，无隐藏 Tokio 运行时或跨线程帧拷贝开销。
+- **开箱即用**：编译期自动按 `target_os` 选中对应原生驱动（`V4L2`、`AVFoundation`、`MediaFoundation`），真正做到“零配置跨平台”。
 
 ## ✨ 核心特性 (Key Features)
 
 - 🦀 **Rust Native**: 纯 Rust 编写，无 C++ 依赖地狱。
 - ⚡ **极致性能**:
-  - 内部集成 `Lazy Global Runtime`，自动管理异步硬件交互。
-  - 支持 `Stride` 内存布局，直接映射硬件视频缓冲区，并且实现了**高度优化的零开销边界转换（Zero-bounds-checking copy/SIMD ready）**。
+  - **零拷贝采集**：`rustcv-camera` 直接借用硬件/mmap 缓冲区并通过编译期生命周期保障安全，`Mat` 内存跨帧复用（首帧之后热循环零堆分配）。
+  - **Stride 感知解码器**：完整支持 `YUYV`、`NV12`、`BGRA32`、`RGB24`、`BGR24` 以及 `MJPEG`（跨帧复用 `turbojpeg::Decompressor`，未开启时自动回退至纯 Rust `jpeg-decoder`）。
 - 🎨 **全平台原生驱动体系**:
-  - **Linux**: 原生 `V4L2` 驱动集成。
-  - **macOS**: 原生 `AVFoundation` 驱动集成（支持 32BGRA 高效直出与 GCD 调度）。
-  - **Windows**: 原生 `MediaFoundation` (MSMF) 驱动集成。
+  - **Linux**: 直接 `V4L2` ioctl + mmap 环形缓冲区。
+  - **macOS**: 原生 `AVFoundation` Objective-C 桥接（`32BGRA` + Accelerate `vImage` 硬件缩放）。
+  - **Windows**: 原生同步 `MediaFoundation` (MSMF) 驱动集成。
 - 🛠️ **动态热重载与强类型**: 拒绝魔法数字，提供 `cap.set_resolution(1280, 720)` 等强类型 API，支持在不丢失摄像头句柄的情况下热切换硬件分辨率。
 
 ## 🖥️ 平台支持 (Platform Support)
@@ -65,7 +65,7 @@ rustcv = "0.1"
 # rustcv = { version= "0.1", features = ["turbojpeg"] }
 ```
 
-> **注意：** 库会自动根据当前编译所在的 `target_os` 拉取对应的底层依赖（`rustcv-backend-v4l2`, `rustcv-backend-avf`, 等等），无需任何手动 feature 配置即可跨平台编译通过！
+> **注意：** `rustcv-camera` 会在编译期根据 `target_os` 自动编译对应的原生后端（`V4L2` / `AVFoundation` / `MediaFoundation`），无需任何手动 feature 配置即可跨平台编译通过！
 
 ## 🚀 快速开始 (Quick Start)
 
@@ -82,7 +82,6 @@ use std::time::Instant;
 
 fn main() -> Result<()> {
     // 1. 打开默认摄像头 (索引 0)
-    // 隐藏的异步 Runtime 会在后台随之启动
     println!("Opening camera...");
     let mut cap = VideoCapture::new(0)?;
 
@@ -175,30 +174,26 @@ graph TD
     User[User Application] --> RustCV[Crate: rustcv]
 
     subgraph "RustCV Facade"
-        API[Unified API]
-        RT[Implicit Tokio Runtime]
+        API[VideoCapture / imgproc / highgui / imgcodecs]
         Mat[Mat Owned/Strided]
     end
 
     RustCV --> API
-    API <--> RT
+    API --> Engine[Crate: rustcv-camera]
 
-    subgraph "Core Layer"
-        Core[rustcv-core]
-        Traits[Traits: Driver, Stream]
+    subgraph "rustcv-camera (Compile-Time OS Gates)"
+        V4L2[Linux: V4L2 ioctl + mmap]
+        AVF[macOS: AVFoundation + vImage]
+        MSMF[Windows: MediaFoundation]
+        Decode[Stride-Aware Decoders + TurboJPEG/Fallback]
     end
 
-    RT --> Core
+    Engine --> V4L2
+    Engine --> AVF
+    Engine --> MSMF
+    Engine --> Decode
 
-    subgraph "Hardware Backends (Compile-Time OS Gates)"
-        V4L2[rustcv-backend-v4l2]
-        AVF[rustcv-backend-avf]
-        MSMF[rustcv-backend-msmf]
-    end
-
-    Core --> V4L2
-    Core --> AVF
-    Core --> MSMF
+    Sim[Crate: rustcv-simulation] -. "无硬件端到端测试" .-> API
 
     style User fill:#f9f,stroke:#333,stroke-width:2px
     style RustCV fill:#bbf,stroke:#333,stroke-width:2px
