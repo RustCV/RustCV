@@ -1,4 +1,4 @@
-//! Integration test proving steady-state zero heap allocations across `*_into` operators,
+//! Integration test proving steady-state zero heap allocations across ALL `*_into` operators,
 //! drawing primitives, and [`ScratchBuf`] reuse using a custom `#[global_allocator]`.
 
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -6,8 +6,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use rustcv::core::mat::{ElementType, Mat, ScratchBuf};
 use rustcv::imgproc::{
-    circle, cvt_color_into, flip_into, line, polylines, put_text, rectangle, rotate_into,
-    ColorConversionCode, FlipCode, Point, Rect, RotateCode, Scalar,
+    apply_color_map_into, box_blur_into, canny_into, circle, clahe_into, cvt_color_into, flip_into,
+    gaussian_blur_into, get_rotation_matrix_2d, letterbox_into, line, polylines, put_text,
+    rectangle, remap_into, resize_into, rotate_into, sharpen_into, sobel_into, threshold_into,
+    warp_affine_into, warp_perspective_into, BlurKernel, BorderMode, ColorConversionCode, ColorMap,
+    FlipCode, Interpolation, Point, Rect, RotateCode, Scalar, ThresholdType,
 };
 
 struct CountingAllocator;
@@ -54,21 +57,85 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
     for (i, b) in bgr.data.iter_mut().enumerate() {
         *b = (i % 251) as u8;
     }
-    let gray = Mat::try_new(64, 96, 1).unwrap();
+    let mut gray = Mat::try_new(64, 96, 1).unwrap();
+    for (i, g) in gray.data.iter_mut().enumerate() {
+        *g = ((i * 7) % 256) as u8;
+    }
     let bgra = Mat::try_new(64, 96, 4).unwrap();
 
-    // Warm up destination buffers and scratch workspace to peak byte capacity (64 * 96 * 4).
-    let mut dst = Mat::try_new(64, 96, 4).unwrap();
-    let mut scratch = ScratchBuf::with_capacity(64 * 96 * 4);
-    let _ = scratch.as_zeroed_slice(64 * 96 * 4);
+    // Prepare F32 remap lookup tables
+    let mut map_x = Mat::try_new_with_type(64, 96, 1, ElementType::F32).unwrap();
+    let mut map_y = Mat::try_new_with_type(64, 96, 1, ElementType::F32).unwrap();
+    for r in 0..64 {
+        let rx = map_x.row_bytes_mut(r);
+        let ry = map_y.row_bytes_mut(r);
+        for c in 0..96 {
+            rx[c as usize * 4..(c as usize + 1) * 4].copy_from_slice(&(c as f32).to_ne_bytes());
+            ry[c as usize * 4..(c as usize + 1) * 4].copy_from_slice(&(r as f32).to_ne_bytes());
+        }
+    }
 
-    // Warm up one call of each family before measuring steady-state allocations.
+    let affine = get_rotation_matrix_2d(48.0, 32.0, 15.0, 1.0);
+    let homography = [1.0, 0.02, 0.0, -0.01, 1.0, 0.0, 0.0001, 0.0, 1.0];
+
+    // Warm up destination buffers and scratch workspace to peak byte capacity.
+    let mut dst = Mat::try_new(64, 96, 4).unwrap();
+    let mut scratch = ScratchBuf::with_capacity(64 * 96 * 12);
+
+    // Warm up one call of each operator family so internal ScratchBuf capacities settle.
     cvt_color_into(&bgr, &mut dst, ColorConversionCode::BgrToBgra).unwrap();
     flip_into(&bgr, &mut dst, FlipCode::Horizontal).unwrap();
     rotate_into(&bgr, &mut dst, RotateCode::Rotate90Cw).unwrap();
+    resize_into(&bgr, &mut dst, 64, 48, Interpolation::Bilinear).unwrap();
+    letterbox_into(
+        &bgr,
+        &mut dst,
+        64,
+        64,
+        Scalar::all(114),
+        Interpolation::Bilinear,
+    )
+    .unwrap();
+    warp_affine_into(
+        &bgr,
+        &mut dst,
+        &affine,
+        96,
+        64,
+        Interpolation::Bilinear,
+        BorderMode::Replicate,
+    )
+    .unwrap();
+    warp_perspective_into(
+        &bgr,
+        &mut dst,
+        &homography,
+        96,
+        64,
+        Interpolation::Bilinear,
+        BorderMode::Constant(Scalar::all(0)),
+    )
+    .unwrap();
+    remap_into(
+        &bgr,
+        &mut dst,
+        &map_x,
+        &map_y,
+        Interpolation::Bilinear,
+        BorderMode::Replicate,
+    )
+    .unwrap();
+    gaussian_blur_into(&bgr, &mut dst, BlurKernel::Size5, &mut scratch).unwrap();
+    box_blur_into(&bgr, &mut dst, 5, &mut scratch).unwrap();
+    sharpen_into(&bgr, &mut dst).unwrap();
+    sobel_into(&gray, &mut dst).unwrap();
+    canny_into(&gray, &mut dst, 30, 90, &mut scratch).unwrap();
+    threshold_into(&gray, &mut dst, ThresholdType::Otsu).unwrap();
+    clahe_into(&gray, &mut dst, 2.5, (4, 4), &mut scratch).unwrap();
+    apply_color_map_into(&gray, &mut dst, ColorMap::Inferno).unwrap();
 
     let allocs = measure_allocs(|| {
-        // All 7 color conversions into reused destination `Mat`
+        // Sprint 3.1: All 7 color conversions
         cvt_color_into(&bgr, &mut dst, ColorConversionCode::BgrToRgb).unwrap();
         cvt_color_into(&bgr, &mut dst, ColorConversionCode::RgbToBgr).unwrap();
         cvt_color_into(&bgr, &mut dst, ColorConversionCode::BgrToGray).unwrap();
@@ -77,7 +144,7 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
         cvt_color_into(&bgra, &mut dst, ColorConversionCode::BgraToBgr).unwrap();
         cvt_color_into(&bgr, &mut dst, ColorConversionCode::BgrToBgra).unwrap();
 
-        // All flip & rotation variants (including dimension-swapping 90° CW/CCW)
+        // Sprint 3.1: All flip & rotation variants
         flip_into(&bgr, &mut dst, FlipCode::Horizontal).unwrap();
         flip_into(&bgr, &mut dst, FlipCode::Vertical).unwrap();
         flip_into(&bgr, &mut dst, FlipCode::Both).unwrap();
@@ -85,11 +152,61 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
         rotate_into(&bgr, &mut dst, RotateCode::Rotate180).unwrap();
         rotate_into(&bgr, &mut dst, RotateCode::Rotate90Ccw).unwrap();
 
-        // Reusable ScratchBuf slices within warmed capacity
-        let s1 = scratch.as_mut_slice(64 * 96 * 3);
-        s1[0] = 42;
-        let s2 = scratch.as_zeroed_slice(64 * 96 * 4);
-        assert_eq!(s2[0], 0);
+        // Sprint 3.2: Resize, letterbox, affine, perspective, remap
+        resize_into(&bgr, &mut dst, 48, 32, Interpolation::Nearest).unwrap();
+        resize_into(&bgr, &mut dst, 64, 48, Interpolation::Bilinear).unwrap();
+        letterbox_into(
+            &bgr,
+            &mut dst,
+            64,
+            64,
+            Scalar::all(114),
+            Interpolation::Bilinear,
+        )
+        .unwrap();
+        warp_affine_into(
+            &bgr,
+            &mut dst,
+            &affine,
+            96,
+            64,
+            Interpolation::Bilinear,
+            BorderMode::Constant(Scalar::all(0)),
+        )
+        .unwrap();
+        warp_perspective_into(
+            &bgr,
+            &mut dst,
+            &homography,
+            96,
+            64,
+            Interpolation::Nearest,
+            BorderMode::Replicate,
+        )
+        .unwrap();
+        remap_into(
+            &bgr,
+            &mut dst,
+            &map_x,
+            &map_y,
+            Interpolation::Bilinear,
+            BorderMode::Replicate,
+        )
+        .unwrap();
+
+        // Sprint 3.2: Spatial filtering, edge detection, thresholding, CLAHE, colormaps
+        gaussian_blur_into(&bgr, &mut dst, BlurKernel::Size3, &mut scratch).unwrap();
+        gaussian_blur_into(&bgr, &mut dst, BlurKernel::Size5, &mut scratch).unwrap();
+        box_blur_into(&bgr, &mut dst, 5, &mut scratch).unwrap();
+        sharpen_into(&bgr, &mut dst).unwrap();
+        sobel_into(&gray, &mut dst).unwrap();
+        canny_into(&gray, &mut dst, 30, 90, &mut scratch).unwrap();
+        threshold_into(&gray, &mut dst, ThresholdType::Binary(128)).unwrap();
+        threshold_into(&gray, &mut dst, ThresholdType::Mean).unwrap();
+        threshold_into(&gray, &mut dst, ThresholdType::Otsu).unwrap();
+        clahe_into(&gray, &mut dst, 2.5, (4, 4), &mut scratch).unwrap();
+        apply_color_map_into(&gray, &mut dst, ColorMap::Jet).unwrap();
+        apply_color_map_into(&gray, &mut dst, ColorMap::Inferno).unwrap();
 
         // In-place drawing primitives + 5x7 bitmap text rendering
         let poly = [Point::new(4, 4), Point::new(40, 4), Point::new(20, 40)];
