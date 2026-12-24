@@ -8,44 +8,60 @@ const { lang = 'en' } = Astro.props;
 const t =
   lang === 'zh'
     ? {
-        badge: 'RustCV · WebAssembly (45 KB)',
-        subtitle: '浏览器 getUserMedia() 采集 · RustCV (Mat + imgproc) 本地 WASM 实时处理',
+        badge: 'RustCV · WebAssembly (~48 KB)',
+        subtitle: '浏览器 getUserMedia() 采集 · RustCV (Mat + imgproc) 本地 WASM 实时计算',
         enableCam: '开启摄像头',
-        runSim: '运行模拟帧源',
+        runSim: '模拟帧源',
         stop: '停止',
         modeColor: '原色',
         modeGray: '灰度',
         modeEdge: 'Sobel 边缘',
-        boxLabel: '追踪框 (rectangle)',
-        hudLabel: 'FPS HUD (put_text)',
-        placeholderTitle: '点击「开启摄像头」授权体验，或点击「运行模拟帧源」免摄像头体验',
+        modeBlur: '高斯模糊 5×5',
+        modeSharpen: '锐化 3×3',
+        modeThresh: '二值化',
+        modeThermal: '热力图',
+        boxLabel: '追踪框',
+        hudLabel: 'FPS HUD',
+        placeholderTitle: '点击「开启摄像头」授权体验，或点击「模拟帧源」免摄像头体验',
         placeholderSub: '100% 本地浏览器运行，视频画面不会上传到任何服务器。',
         statusIdle: '就绪 · 等待启动',
-        statusLoading: '正在加载 RustCV WASM 模块 (45 KB)...',
-        statusLive: '运行中 · 实时摄像头 → RustCV WASM',
-        statusSim: '运行中 · 模拟帧源 → RustCV WASM',
-        statusErr: '无法访问摄像头（已拒绝权限或无可用设备），你可以点击「运行模拟帧源」体验。',
+        statusLoading: '正在加载 RustCV WASM 模块...',
+        statusLive: '实时摄像头 → RustCV WASM',
+        statusSim: '模拟帧源 → RustCV WASM',
+        statusErr: '无法访问摄像头（已拒绝权限或无可用设备），可点击「模拟帧源」体验。',
         privacy: '🔒 100% 本地计算，零数据上传',
+        metricWasm: 'WASM 单帧耗时',
+        metricFps: '实测帧率',
+        metricThroughput: '像素吞吐量',
+        metricRes: '当前分辨率',
       }
     : {
-        badge: 'RustCV · WebAssembly (45 KB)',
-        subtitle: 'Captured via browser getUserMedia() · Processed live by RustCV (Mat + imgproc) in WASM',
+        badge: 'RustCV · WebAssembly (~48 KB)',
+        subtitle: 'Browser getUserMedia() capture · Live RustCV (Mat + imgproc) WASM processing',
         enableCam: 'Enable Camera',
-        runSim: 'Run Simulation',
+        runSim: 'Simulation',
         stop: 'Stop',
         modeColor: 'Color',
         modeGray: 'Grayscale',
         modeEdge: 'Sobel Edges',
-        boxLabel: 'Tracking Box (rectangle)',
-        hudLabel: 'FPS HUD (put_text)',
-        placeholderTitle: 'Click "Enable Camera" to authorize your webcam, or "Run Simulation" without a camera',
+        modeBlur: 'Gaussian 5×5',
+        modeSharpen: 'Sharpen 3×3',
+        modeThresh: 'Threshold',
+        modeThermal: 'Thermal Jet',
+        boxLabel: 'Box',
+        hudLabel: 'HUD',
+        placeholderTitle: 'Click "Enable Camera" to authorize your webcam, or "Simulation" without a camera',
         placeholderSub: '100% local in-browser execution — video frames never leave your device.',
         statusIdle: 'Ready · Click a button above to start',
-        statusLoading: 'Loading RustCV WASM module (45 KB)...',
-        statusLive: 'Running · Live Camera → RustCV WASM',
-        statusSim: 'Running · Simulated Source → RustCV WASM',
-        statusErr: 'Camera access denied or unavailable. Try "Run Simulation" instead.',
+        statusLoading: 'Loading RustCV WASM module...',
+        statusLive: 'Live Camera → RustCV WASM',
+        statusSim: 'Simulated Source → RustCV WASM',
+        statusErr: 'Camera access denied or unavailable. Try "Simulation" instead.',
         privacy: '🔒 100% local in browser · Zero server upload',
+        metricWasm: 'WASM Frame Time',
+        metricFps: 'Live FPS',
+        metricThroughput: 'Pixel Throughput',
+        metricRes: 'Resolution',
       };
 ---
 
@@ -68,11 +84,10 @@ const t =
     <button type="button" class="wasm-btn" data-action="sim">🧪 {t.runSim}</button>
     <button type="button" class="wasm-btn" data-action="stop" disabled>⏹ {t.stop}</button>
 
-    <span style="width: 1px; height: 22px; background: var(--sl-color-hairline); margin: 0 0.2rem;"></span>
-
-    <button type="button" class="wasm-btn active" data-mode="0">{t.modeColor}</button>
-    <button type="button" class="wasm-btn" data-mode="1">{t.modeGray}</button>
-    <button type="button" class="wasm-btn" data-mode="2">{t.modeEdge}</button>
+    <select class="wasm-select" data-res-select aria-label="Resolution">
+      <option value="640x480" selected>640 × 480</option>
+      <option value="1280x720">1280 × 720 (HD)</option>
+    </select>
 
     <label class="wasm-toggle">
       <input type="checkbox" data-toggle="box" checked />
@@ -84,12 +99,41 @@ const t =
     </label>
   </div>
 
+  <div class="wasm-controls">
+    <button type="button" class="wasm-btn active" data-mode="0">{t.modeColor}</button>
+    <button type="button" class="wasm-btn" data-mode="1">{t.modeGray}</button>
+    <button type="button" class="wasm-btn" data-mode="2">{t.modeEdge}</button>
+    <button type="button" class="wasm-btn" data-mode="3">{t.modeBlur}</button>
+    <button type="button" class="wasm-btn" data-mode="4">{t.modeSharpen}</button>
+    <button type="button" class="wasm-btn" data-mode="5">{t.modeThresh}</button>
+    <button type="button" class="wasm-btn" data-mode="6">{t.modeThermal}</button>
+  </div>
+
   <div class="wasm-stage">
     <canvas width="640" height="480"></canvas>
     <video playsinline muted style="display:none;"></video>
     <div class="wasm-placeholder" data-placeholder>
       <strong style="color: #e2e8f0;">{t.placeholderTitle}</strong>
       <span>{t.placeholderSub}</span>
+    </div>
+  </div>
+
+  <div class="wasm-metrics">
+    <div class="wasm-metric">
+      <span class="wasm-metric-label">{t.metricWasm}</span>
+      <strong class="wasm-metric-val" data-metric-ms>-- ms</strong>
+    </div>
+    <div class="wasm-metric">
+      <span class="wasm-metric-label">{t.metricFps}</span>
+      <strong class="wasm-metric-val" data-metric-fps>-- FPS</strong>
+    </div>
+    <div class="wasm-metric">
+      <span class="wasm-metric-label">{t.metricThroughput}</span>
+      <strong class="wasm-metric-val" data-metric-mp>-- MP/s</strong>
+    </div>
+    <div class="wasm-metric">
+      <span class="wasm-metric-label">{t.metricRes}</span>
+      <strong class="wasm-metric-val" data-metric-res>640×480</strong>
     </div>
   </div>
 
@@ -114,9 +158,14 @@ const t =
       const btnCamera = root.querySelector('[data-action="camera"]');
       const btnSim = root.querySelector('[data-action="sim"]');
       const btnStop = root.querySelector('[data-action="stop"]');
+      const resSelect = root.querySelector('[data-res-select]');
       const modeBtns = root.querySelectorAll('[data-mode]');
       const boxToggle = root.querySelector('[data-toggle="box"]');
       const hudToggle = root.querySelector('[data-toggle="hud"]');
+      const metricMs = root.querySelector('[data-metric-ms]');
+      const metricFps = root.querySelector('[data-metric-fps]');
+      const metricMp = root.querySelector('[data-metric-mp]');
+      const metricRes = root.querySelector('[data-metric-res]');
 
       let wasmModule = null;
       let processor = null;
@@ -126,14 +175,32 @@ const t =
       let filterMode = 0;
       let frameCount = 0;
       let simFrameIdx = 0;
+      let wasmMsAccum = 0;
+      let wasmMsSamples = 0;
       let lastFpsTime = performance.now();
       let fps = 30.0;
+
+      function getTargetRes() {
+        const [w, h] = (resSelect.value || '640x480').split('x').map(Number);
+        return { w: w || 640, h: h || 480 };
+      }
 
       modeBtns.forEach((btn) => {
         btn.addEventListener('click', () => {
           filterMode = Number(btn.dataset.mode || 0);
           modeBtns.forEach((b) => b.classList.toggle('active', b === btn));
         });
+      });
+
+      resSelect.addEventListener('change', () => {
+        if (runningMode === 'camera') {
+          startCamera();
+        } else if (runningMode === 'sim') {
+          startSim();
+        } else {
+          const { w, h } = getTargetRes();
+          metricRes.textContent = `${w}×${h}`;
+        }
       });
 
       async function ensureWasm() {
@@ -159,18 +226,13 @@ const t =
         btnStop.disabled = true;
         placeholder.style.display = 'flex';
         statusEl.textContent = root.dataset.statusIdle;
+        metricMs.textContent = '-- ms';
+        metricFps.textContent = '-- FPS';
+        metricMp.textContent = '-- MP/s';
       }
 
       function tick() {
         if (!runningMode || !processor) return;
-
-        const now = performance.now();
-        frameCount += 1;
-        if (now - lastFpsTime >= 400) {
-          fps = (frameCount * 1000) / (now - lastFpsTime);
-          frameCount = 0;
-          lastFpsTime = now;
-        }
 
         const w = canvas.width;
         const h = canvas.height;
@@ -181,12 +243,16 @@ const t =
           if (video.readyState >= 2) {
             ctx.drawImage(video, 0, 0, w, h);
             const imgData = ctx.getImageData(0, 0, w, h);
+            const t0 = performance.now();
             processor.process_rgba(imgData.data, w, h, fps, drawBox, drawHud, filterMode);
+            wasmMsAccum += performance.now() - t0;
+            wasmMsSamples += 1;
             ctx.putImageData(imgData, 0, 0);
           }
         } else if (runningMode === 'sim') {
           const imgData = ctx.createImageData(w, h);
           simFrameIdx += 1;
+          const t0 = performance.now();
           processor.render_simulated(
             imgData.data,
             w,
@@ -197,29 +263,53 @@ const t =
             drawHud,
             filterMode
           );
+          wasmMsAccum += performance.now() - t0;
+          wasmMsSamples += 1;
           ctx.putImageData(imgData, 0, 0);
+        }
+
+        const now = performance.now();
+        frameCount += 1;
+        if (now - lastFpsTime >= 350) {
+          fps = (frameCount * 1000) / (now - lastFpsTime);
+          const avgMs = wasmMsSamples > 0 ? wasmMsAccum / wasmMsSamples : 0;
+          const mpPerSec = (w * h * fps) / 1_000_000;
+
+          metricMs.textContent = `${avgMs.toFixed(2)} ms`;
+          metricFps.textContent = `${fps.toFixed(1)} FPS`;
+          metricMp.textContent = `${mpPerSec.toFixed(1)} MP/s`;
+          metricRes.textContent = `${w}×${h}`;
+
+          frameCount = 0;
+          wasmMsAccum = 0;
+          wasmMsSamples = 0;
+          lastFpsTime = now;
         }
 
         rafId = requestAnimationFrame(tick);
       }
 
-      btnCamera.addEventListener('click', async () => {
+      async function startCamera() {
         try {
           stopAll();
           await ensureWasm();
+          const { w, h } = getTargetRes();
           stream = await navigator.mediaDevices.getUserMedia({
-            video: { width: { ideal: 640 }, height: { ideal: 480 } },
+            video: { width: { ideal: w }, height: { ideal: h } },
             audio: false,
           });
           video.srcObject = stream;
           await video.play();
-          canvas.width = video.videoWidth || 640;
-          canvas.height = video.videoHeight || 480;
+          canvas.width = video.videoWidth || w;
+          canvas.height = video.videoHeight || h;
+          metricRes.textContent = `${canvas.width}×${canvas.height}`;
           placeholder.style.display = 'none';
           btnStop.disabled = false;
           runningMode = 'camera';
           lastFpsTime = performance.now();
           frameCount = 0;
+          wasmMsAccum = 0;
+          wasmMsSamples = 0;
           statusEl.textContent = root.dataset.statusLive;
           tick();
         } catch (err) {
@@ -227,19 +317,23 @@ const t =
           stopAll();
           statusEl.textContent = root.dataset.statusErr;
         }
-      });
+      }
 
-      btnSim.addEventListener('click', async () => {
+      async function startSim() {
         try {
           stopAll();
           await ensureWasm();
-          canvas.width = 640;
-          canvas.height = 480;
+          const { w, h } = getTargetRes();
+          canvas.width = w;
+          canvas.height = h;
+          metricRes.textContent = `${w}×${h}`;
           placeholder.style.display = 'none';
           btnStop.disabled = false;
           runningMode = 'sim';
           lastFpsTime = performance.now();
           frameCount = 0;
+          wasmMsAccum = 0;
+          wasmMsSamples = 0;
           statusEl.textContent = root.dataset.statusSim;
           tick();
         } catch (err) {
@@ -247,8 +341,10 @@ const t =
           stopAll();
           statusEl.textContent = String(err);
         }
-      });
+      }
 
+      btnCamera.addEventListener('click', startCamera);
+      btnSim.addEventListener('click', startSim);
       btnStop.addEventListener('click', stopAll);
     });
   })();

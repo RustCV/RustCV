@@ -1,5 +1,6 @@
 ---
 import MobileMenuToggle from 'virtual:starlight/components/MobileMenuToggle';
+import Sidebar from 'virtual:starlight/components/Sidebar';
 
 const { hasSidebar } = Astro.locals.starlightRoute;
 ---
@@ -13,7 +14,7 @@ const { hasSidebar } = Astro.locals.starlightRoute;
     <MobileMenuToggle />
     <div id="starlight__sidebar" class="sidebar-pane">
       <div class="sidebar-content sl-flex">
-        <slot name="sidebar" />
+        {hasSidebar ? <slot name="sidebar" /> : <Sidebar />}
       </div>
     </div>
   </nav>

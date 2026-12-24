@@ -79,6 +79,7 @@ export default defineConfig({
       },
       components: {
         PageFrame: './src/components/PageFrame.astro',
+        Footer: './src/components/Footer.astro',
       },
       head: [
         {

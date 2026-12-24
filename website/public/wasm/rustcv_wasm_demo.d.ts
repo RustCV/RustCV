@@ -10,8 +10,12 @@ export class RustCvProcessor {
      *
      * `mode`:
      * - `0`: Passthrough (Color)
-     * - `1`: Grayscale
-     * - `2`: Sobel Edge Detection
+     * - `1`: Grayscale (BT.601)
+     * - `2`: Sobel Edge Detection (3x3)
+     * - `3`: Separable Gaussian Blur (5x5)
+     * - `4`: Sharpen (3x3 kernel)
+     * - `5`: Mean Threshold (Binary)
+     * - `6`: Thermal / Jet Colormap
      */
     process_rgba(rgba: Uint8Array, width: number, height: number, fps: number, draw_box: boolean, draw_hud: boolean, mode: number): void;
     /**

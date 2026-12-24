@@ -1,0 +1,119 @@
+---
+import DefaultFooter from '@astrojs/starlight/components/Footer.astro';
+import { Image } from 'astro:assets';
+import logoImg from '../assets/logo.png';
+
+const { hasSidebar, lang } = Astro.locals.starlightRoute;
+const isZh = lang === 'zh-CN' || lang.startsWith('zh');
+const prefix = isZh ? '/zh' : '';
+
+const copy = isZh
+  ? {
+      tagline: '用现代 Rust 重新定义的零拷贝跨平台计算机视觉框架。',
+      colDocs: '文档指南',
+      docs: [
+        { label: '快速开始', href: `${prefix}/guides/quick-start/` },
+        { label: 'VideoCapture API', href: `${prefix}/guides/videocapture/` },
+        { label: '零拷贝 Camera API', href: `${prefix}/guides/zero-copy-camera/` },
+        { label: '架构总览', href: `${prefix}/architecture/overview/` },
+      ],
+      colPlatforms: '平台与工具',
+      platforms: [
+        { label: 'Linux (V4L2)', href: `${prefix}/platforms/linux-v4l2/` },
+        { label: 'macOS (AVFoundation)', href: `${prefix}/platforms/macos-avf/` },
+        { label: 'Windows (MSMF)', href: `${prefix}/platforms/windows-msmf/` },
+        { label: '仿真与无硬件测试', href: `${prefix}/testing/simulation/` },
+        { label: 'llms.txt (AI 索引)', href: '/llms.txt' },
+      ],
+      colCommunity: '社区与资源',
+      community: [
+        { label: 'GitHub 仓库', href: 'https://github.com/RustCV/RustCV', external: true },
+        { label: 'Discord 社区', href: 'https://discord.gg/HkskXFgWAE', external: true },
+        { label: 'Crates.io (rustcv)', href: 'https://crates.io/crates/rustcv', external: true },
+        { label: '更新日志', href: `${prefix}/reference/changelog/` },
+        { label: '参与贡献', href: `${prefix}/reference/contributing/` },
+      ],
+      copyright: '© 2026 RustCV Contributors · 基于 MIT 协议开源',
+    }
+  : {
+      tagline: 'Modern, zero-copy computer vision framework for the Rust era.',
+      colDocs: 'Documentation',
+      docs: [
+        { label: 'Quick Start', href: `${prefix}/guides/quick-start/` },
+        { label: 'VideoCapture API', href: `${prefix}/guides/videocapture/` },
+        { label: 'Zero-Copy Camera API', href: `${prefix}/guides/zero-copy-camera/` },
+        { label: 'Architecture Overview', href: `${prefix}/architecture/overview/` },
+      ],
+      colPlatforms: 'Platforms & Tools',
+      platforms: [
+        { label: 'Linux (V4L2)', href: `${prefix}/platforms/linux-v4l2/` },
+        { label: 'macOS (AVFoundation)', href: `${prefix}/platforms/macos-avf/` },
+        { label: 'Windows (MSMF)', href: `${prefix}/platforms/windows-msmf/` },
+        { label: 'Simulation & Testing', href: `${prefix}/testing/simulation/` },
+        { label: 'llms.txt (AI Index)', href: '/llms.txt' },
+      ],
+      colCommunity: 'Community',
+      community: [
+        { label: 'GitHub', href: 'https://github.com/RustCV/RustCV', external: true },
+        { label: 'Discord', href: 'https://discord.gg/HkskXFgWAE', external: true },
+        { label: 'Crates.io (rustcv)', href: 'https://crates.io/crates/rustcv', external: true },
+        { label: 'Changelog', href: `${prefix}/reference/changelog/` },
+        { label: 'Contributing', href: `${prefix}/reference/contributing/` },
+      ],
+      copyright: '© 2026 RustCV Contributors · Released under the MIT License.',
+    };
+---
+
+{hasSidebar && <DefaultFooter />}
+
+<footer class="rustcv-footer not-content">
+  <div class="rustcv-footer-grid">
+    <div class="rustcv-footer-brand">
+      <a href={`${prefix}/`} class="rustcv-footer-logo">
+        <Image src={logoImg} alt="RustCV Logo" width={32} height={32} />
+        <span>RustCV</span>
+      </a>
+      <p class="rustcv-footer-tagline">{copy.tagline}</p>
+    </div>
+
+    <div class="rustcv-footer-col">
+      <h4>{copy.colDocs}</h4>
+      <ul>
+        {copy.docs.map((item) => (
+          <li><a href={item.href}>{item.label}</a></li>
+        ))}
+      </ul>
+    </div>
+
+    <div class="rustcv-footer-col">
+      <h4>{copy.colPlatforms}</h4>
+      <ul>
+        {copy.platforms.map((item) => (
+          <li><a href={item.href}>{item.label}</a></li>
+        ))}
+      </ul>
+    </div>
+
+    <div class="rustcv-footer-col">
+      <h4>{copy.colCommunity}</h4>
+      <ul>
+        {copy.community.map((item) => (
+          <li>
+            <a
+              href={item.href}
+              target={item.external ? '_blank' : undefined}
+              rel={item.external ? 'noopener noreferrer' : undefined}
+            >
+              {item.label}
+            </a>
+          </li>
+        ))}
+      </ul>
+    </div>
+  </div>
+
+  <div class="rustcv-footer-bottom">
+    <span>{copy.copyright}</span>
+    <span>rustcv.org</span>
+  </div>
+</footer>
