@@ -1,0 +1,387 @@
+//! Color space conversion operators (`cvt_color`, `cvt_color_into`).
+
+use crate::core::mat::{ElementType, Mat};
+use crate::error::{Result, RustCvError};
+
+/// Supported color space conversions for 8-bit (`ElementType::U8`) images.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorConversionCode {
+    /// Convert 3-channel BGR to 3-channel RGB (swaps channels 0 and 2).
+    BgrToRgb,
+    /// Convert 3-channel RGB to 3-channel BGR (swaps channels 0 and 2).
+    RgbToBgr,
+    /// Convert 3-channel BGR to 1-channel grayscale using BT.601 integer luma.
+    BgrToGray,
+    /// Convert 1-channel grayscale to 3-channel BGR by replicating luma across channels.
+    GrayToBgr,
+    /// Convert 3-channel BGR to 3-channel HSV using OpenCV ranges (`H: 0..=179`, `S: 0..=255`, `V: 0..=255`).
+    BgrToHsv,
+    /// Convert 4-channel BGRA to 3-channel BGR by dropping the alpha channel.
+    BgraToBgr,
+    /// Convert 3-channel BGR to 4-channel BGRA with opaque alpha (`255`).
+    BgrToBgra,
+}
+
+impl ColorConversionCode {
+    const fn channel_spec(self) -> (u8, u8) {
+        match self {
+            Self::BgrToRgb | Self::RgbToBgr | Self::BgrToHsv => (3, 3),
+            Self::BgrToGray => (3, 1),
+            Self::GrayToBgr => (1, 3),
+            Self::BgraToBgr => (4, 3),
+            Self::BgrToBgra => (3, 4),
+        }
+    }
+}
+
+/// Convert `src` to another color space, returning a newly allocated tightly packed [`Mat`].
+pub fn cvt_color(src: &Mat, code: ColorConversionCode) -> Result<Mat> {
+    let mut dst = Mat::empty();
+    cvt_color_into(src, &mut dst, code)?;
+    Ok(dst)
+}
+
+/// Convert `src` into `dst`, reusing `dst`'s backing allocation when capacity suffices.
+///
+/// Respects arbitrary `src.step` row padding. Validates that `src` is a non-empty
+/// [`ElementType::U8`] matrix with the channel count required by `code`.
+pub fn cvt_color_into(src: &Mat, dst: &mut Mat, code: ColorConversionCode) -> Result<()> {
+    if src.is_empty() {
+        return Err(RustCvError::InvalidDimensions(
+            "source Mat is empty".to_string(),
+        ));
+    }
+    if src.elem_type != ElementType::U8 {
+        return Err(RustCvError::UnsupportedFormat(format!(
+            "cvt_color requires ElementType::U8, got {:?}",
+            src.elem_type
+        )));
+    }
+
+    let (expected_src_ch, dst_ch) = code.channel_spec();
+    if src.channels != expected_src_ch {
+        return Err(RustCvError::UnsupportedChannels {
+            expected: expected_src_ch.to_string(),
+            actual: src.channels,
+        });
+    }
+
+    // Validate source backing buffer covers the last row before mutating `dst`.
+    let _ = src.try_row_bytes(src.rows - 1)?;
+
+    dst.ensure_size(src.rows, src.cols, dst_ch, ElementType::U8)?;
+    dst.color_space = src.color_space;
+    dst.color_range = src.color_range;
+
+    for r in 0..src.rows {
+        let src_row = src.try_row_bytes(r)?;
+        let dst_row = dst.try_row_bytes_mut(r)?;
+        match code {
+            ColorConversionCode::BgrToRgb | ColorConversionCode::RgbToBgr => {
+                swap_rb_row(src_row, dst_row);
+            }
+            ColorConversionCode::BgrToGray => {
+                bgr_to_gray_row(src_row, dst_row);
+            }
+            ColorConversionCode::GrayToBgr => {
+                gray_to_bgr_row(src_row, dst_row);
+            }
+            ColorConversionCode::BgrToHsv => {
+                bgr_to_hsv_row(src_row, dst_row);
+            }
+            ColorConversionCode::BgraToBgr => {
+                bgra_to_bgr_row(src_row, dst_row);
+            }
+            ColorConversionCode::BgrToBgra => {
+                bgr_to_bgra_row(src_row, dst_row);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn swap_rb_row(src_row: &[u8], dst_row: &mut [u8]) {
+    let (src_px, _) = src_row.as_chunks::<3>();
+    let (dst_px, _) = dst_row.as_chunks_mut::<3>();
+    for (s, d) in src_px.iter().zip(dst_px.iter_mut()) {
+        d[0] = s[2];
+        d[1] = s[1];
+        d[2] = s[0];
+    }
+}
+
+fn bgr_to_gray_row(src_row: &[u8], dst_row: &mut [u8]) {
+    let (src_px, _) = src_row.as_chunks::<3>();
+    for (s, d) in src_px.iter().zip(dst_row.iter_mut()) {
+        let b = u32::from(s[0]);
+        let g = u32::from(s[1]);
+        let r = u32::from(s[2]);
+        *d = ((29 * b + 150 * g + 77 * r + 128) >> 8) as u8;
+    }
+}
+
+fn gray_to_bgr_row(src_row: &[u8], dst_row: &mut [u8]) {
+    let (dst_px, _) = dst_row.as_chunks_mut::<3>();
+    for (&g, d) in src_row.iter().zip(dst_px.iter_mut()) {
+        *d = [g, g, g];
+    }
+}
+
+fn bgra_to_bgr_row(src_row: &[u8], dst_row: &mut [u8]) {
+    let (src_px, _) = src_row.as_chunks::<4>();
+    let (dst_px, _) = dst_row.as_chunks_mut::<3>();
+    for (s, d) in src_px.iter().zip(dst_px.iter_mut()) {
+        d[0] = s[0];
+        d[1] = s[1];
+        d[2] = s[2];
+    }
+}
+
+fn bgr_to_bgra_row(src_row: &[u8], dst_row: &mut [u8]) {
+    let (src_px, _) = src_row.as_chunks::<3>();
+    let (dst_px, _) = dst_row.as_chunks_mut::<4>();
+    for (s, d) in src_px.iter().zip(dst_px.iter_mut()) {
+        d[0] = s[0];
+        d[1] = s[1];
+        d[2] = s[2];
+        d[3] = 255;
+    }
+}
+
+fn bgr_to_hsv_row(src_row: &[u8], dst_row: &mut [u8]) {
+    let (src_px, _) = src_row.as_chunks::<3>();
+    let (dst_px, _) = dst_row.as_chunks_mut::<3>();
+    for (s, d) in src_px.iter().zip(dst_px.iter_mut()) {
+        let b = s[0];
+        let g = s[1];
+        let r = s[2];
+
+        let max_val = r.max(g).max(b);
+        let min_val = r.min(g).min(b);
+        let delta = max_val - min_val;
+
+        let max_u32 = u32::from(max_val);
+        let s_out = (u32::from(delta) * 255 + max_u32 / 2)
+            .checked_div(max_u32)
+            .unwrap_or(0) as u8;
+
+        let delta_i32 = i32::from(delta);
+        let half_delta = delta_i32 / 2;
+        let (base, diff) = if max_val == r {
+            (0i32, i32::from(g) - i32::from(b))
+        } else if max_val == g {
+            (60i32, i32::from(b) - i32::from(r))
+        } else {
+            (120i32, i32::from(r) - i32::from(g))
+        };
+        let num = 30 * diff;
+        let rounded = if num >= 0 {
+            num + half_delta
+        } else {
+            num - half_delta
+        };
+        let h_out = rounded
+            .checked_div(delta_i32)
+            .map_or(0, |q| (base + q).rem_euclid(180)) as u8;
+
+        d[0] = h_out;
+        d[1] = s_out;
+        d[2] = max_val;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bgr_rgb_roundtrip() {
+        let mut src = Mat::try_new(2, 2, 3).unwrap();
+        src.at_bgr_mut(0, 0).unwrap().copy_from_slice(&[10, 20, 30]);
+        src.at_bgr_mut(0, 1).unwrap().copy_from_slice(&[40, 50, 60]);
+        src.at_bgr_mut(1, 0).unwrap().copy_from_slice(&[70, 80, 90]);
+        src.at_bgr_mut(1, 1)
+            .unwrap()
+            .copy_from_slice(&[100, 110, 120]);
+
+        let rgb = cvt_color(&src, ColorConversionCode::BgrToRgb).unwrap();
+        assert_eq!(rgb.at_bgr(0, 0), Some([30, 20, 10]));
+        assert_eq!(rgb.at_bgr(1, 1), Some([120, 110, 100]));
+
+        let back = cvt_color(&rgb, ColorConversionCode::RgbToBgr).unwrap();
+        assert_eq!(back.data, src.data);
+    }
+
+    #[test]
+    fn bgr_to_gray_and_gray_to_bgr() {
+        let mut bgr = Mat::try_new(1, 5, 3).unwrap();
+        // Black, White, Pure Blue, Pure Green, Pure Red (BGR order)
+        bgr.at_bgr_mut(0, 0).unwrap().copy_from_slice(&[0, 0, 0]);
+        bgr.at_bgr_mut(0, 1)
+            .unwrap()
+            .copy_from_slice(&[255, 255, 255]);
+        bgr.at_bgr_mut(0, 2).unwrap().copy_from_slice(&[255, 0, 0]);
+        bgr.at_bgr_mut(0, 3).unwrap().copy_from_slice(&[0, 255, 0]);
+        bgr.at_bgr_mut(0, 4).unwrap().copy_from_slice(&[0, 0, 255]);
+
+        let gray = cvt_color(&bgr, ColorConversionCode::BgrToGray).unwrap();
+        assert_eq!(gray.channels, 1);
+        assert_eq!(gray.rows, 1);
+        assert_eq!(gray.cols, 5);
+        assert_eq!(gray.row_bytes(0), &[0, 255, 29, 149, 77]);
+
+        let expanded = cvt_color(&gray, ColorConversionCode::GrayToBgr).unwrap();
+        assert_eq!(expanded.channels, 3);
+        assert_eq!(expanded.at_bgr(0, 0), Some([0, 0, 0]));
+        assert_eq!(expanded.at_bgr(0, 1), Some([255, 255, 255]));
+        assert_eq!(expanded.at_bgr(0, 2), Some([29, 29, 29]));
+        assert_eq!(expanded.at_bgr(0, 3), Some([149, 149, 149]));
+        assert_eq!(expanded.at_bgr(0, 4), Some([77, 77, 77]));
+    }
+
+    #[test]
+    fn bgr_bgra_conversions() {
+        let mut bgr = Mat::try_new(2, 2, 3).unwrap();
+        bgr.at_bgr_mut(0, 0).unwrap().copy_from_slice(&[12, 34, 56]);
+        bgr.at_bgr_mut(1, 1).unwrap().copy_from_slice(&[98, 76, 54]);
+
+        let mut bgra = cvt_color(&bgr, ColorConversionCode::BgrToBgra).unwrap();
+        assert_eq!(bgra.channels, 4);
+        assert_eq!(&bgra.row_bytes(0)[0..4], &[12, 34, 56, 255]);
+        assert_eq!(&bgra.row_bytes(1)[4..8], &[98, 76, 54, 255]);
+
+        // Mutate alpha and verify BgraToBgr drops it cleanly.
+        bgra.row_bytes_mut(0)[3] = 42;
+        let stripped = cvt_color(&bgra, ColorConversionCode::BgraToBgr).unwrap();
+        assert_eq!(stripped.channels, 3);
+        assert_eq!(stripped.data, bgr.data);
+    }
+
+    #[test]
+    fn bgr_to_hsv_opencv_convention() {
+        // Test primary, secondary, gray, black, white, partial saturation, and near-wrap red (BGR).
+        let samples: [([u8; 3], [u8; 3]); 11] = [
+            ([0, 0, 0], [0, 0, 0]),           // Black
+            ([255, 255, 255], [0, 0, 255]),   // White
+            ([128, 128, 128], [0, 0, 128]),   // Mid-gray
+            ([0, 0, 255], [0, 255, 255]),     // Pure Red -> H=0
+            ([0, 255, 255], [30, 255, 255]),  // Yellow -> H=30 (60 deg / 2)
+            ([0, 255, 0], [60, 255, 255]),    // Pure Green -> H=60 (120 deg / 2)
+            ([255, 255, 0], [90, 255, 255]),  // Cyan -> H=90 (180 deg / 2)
+            ([255, 0, 0], [120, 255, 255]),   // Pure Blue -> H=120 (240 deg / 2)
+            ([255, 0, 255], [150, 255, 255]), // Magenta -> H=150 (300 deg / 2)
+            ([5, 0, 255], [179, 255, 255]),   // Just below red wraps to H=179 (never 180)
+            ([64, 64, 192], [0, 170, 192]),   // Partial saturation (delta=128, max=192 -> S=170)
+        ];
+
+        let mut bgr = Mat::try_new(1, samples.len() as i32, 3).unwrap();
+        for (i, (px, _)) in samples.iter().enumerate() {
+            bgr.at_bgr_mut(0, i as i32).unwrap().copy_from_slice(px);
+        }
+
+        let hsv = cvt_color(&bgr, ColorConversionCode::BgrToHsv).unwrap();
+        for (i, (_, expected)) in samples.iter().enumerate() {
+            let actual = hsv.at_bgr(0, i as i32).unwrap();
+            assert_eq!(actual, *expected, "mismatch at sample {i}");
+            assert!(actual[0] < 180, "hue out of OpenCV [0, 179] range");
+        }
+    }
+
+    #[test]
+    fn respects_strided_input_padding() {
+        // 3x2 BGR image with 6 bytes of trailing padding per row (packed=6, step=12).
+        let mut raw = vec![0xAAu8; 3 * 12];
+        // Row 0: [10, 20, 30], [40, 50, 60]
+        raw[0..6].copy_from_slice(&[10, 20, 30, 40, 50, 60]);
+        // Row 1: [70, 80, 90], [100, 110, 120]
+        raw[12..18].copy_from_slice(&[70, 80, 90, 100, 110, 120]);
+        // Row 2: [0, 255, 0], [0, 0, 255]
+        raw[24..30].copy_from_slice(&[0, 255, 0, 0, 0, 255]);
+
+        let strided = Mat::from_raw_parts(raw, 3, 2, 12, 3, ElementType::U8).unwrap();
+        assert!(!strided.is_continuous());
+
+        let rgb = cvt_color(&strided, ColorConversionCode::BgrToRgb).unwrap();
+        assert!(rgb.is_continuous());
+        assert_eq!(rgb.step, 6);
+        assert_eq!(rgb.at_bgr(0, 0), Some([30, 20, 10]));
+        assert_eq!(rgb.at_bgr(0, 1), Some([60, 50, 40]));
+        assert_eq!(rgb.at_bgr(1, 0), Some([90, 80, 70]));
+        assert_eq!(rgb.at_bgr(1, 1), Some([120, 110, 100]));
+        assert_eq!(rgb.at_bgr(2, 0), Some([0, 255, 0]));
+        assert_eq!(rgb.at_bgr(2, 1), Some([255, 0, 0]));
+
+        let gray = cvt_color(&strided, ColorConversionCode::BgrToGray).unwrap();
+        assert_eq!(gray.row_bytes(2), &[149, 77]);
+    }
+
+    #[test]
+    fn cvt_color_into_reuses_dst_allocation() {
+        let mut src1 = Mat::try_new(4, 6, 3).unwrap();
+        src1.at_bgr_mut(2, 3)
+            .unwrap()
+            .copy_from_slice(&[10, 20, 30]);
+
+        let mut dst = Mat::empty();
+        cvt_color_into(&src1, &mut dst, ColorConversionCode::BgrToRgb).unwrap();
+        let ptr_after_warmup = dst.data.as_ptr();
+        let cap_after_warmup = dst.data.capacity();
+        assert_eq!(dst.at_bgr(2, 3), Some([30, 20, 10]));
+
+        // Second call with same size reuses exact backing allocation.
+        src1.at_bgr_mut(2, 3)
+            .unwrap()
+            .copy_from_slice(&[50, 60, 70]);
+        cvt_color_into(&src1, &mut dst, ColorConversionCode::BgrToRgb).unwrap();
+        assert_eq!(dst.data.as_ptr(), ptr_after_warmup);
+        assert_eq!(dst.data.capacity(), cap_after_warmup);
+        assert_eq!(dst.at_bgr(2, 3), Some([70, 60, 50]));
+
+        // Converting to smaller output (gray) also reuses existing capacity without reallocation.
+        cvt_color_into(&src1, &mut dst, ColorConversionCode::BgrToGray).unwrap();
+        assert_eq!(dst.data.as_ptr(), ptr_after_warmup);
+        assert_eq!(dst.channels, 1);
+    }
+
+    #[test]
+    fn rejects_empty_wrong_channels_and_non_u8() {
+        let empty = Mat::empty();
+        assert!(matches!(
+            cvt_color(&empty, ColorConversionCode::BgrToGray),
+            Err(RustCvError::InvalidDimensions(_))
+        ));
+
+        let gray = Mat::try_new(4, 4, 1).unwrap();
+        assert!(matches!(
+            cvt_color(&gray, ColorConversionCode::BgrToRgb),
+            Err(RustCvError::UnsupportedChannels { actual: 1, .. })
+        ));
+        assert!(matches!(
+            cvt_color(&gray, ColorConversionCode::BgraToBgr),
+            Err(RustCvError::UnsupportedChannels { actual: 1, .. })
+        ));
+
+        let bgr = Mat::try_new(4, 4, 3).unwrap();
+        assert!(matches!(
+            cvt_color(&bgr, ColorConversionCode::GrayToBgr),
+            Err(RustCvError::UnsupportedChannels { actual: 3, .. })
+        ));
+        assert!(matches!(
+            cvt_color(&bgr, ColorConversionCode::BgraToBgr),
+            Err(RustCvError::UnsupportedChannels { actual: 3, .. })
+        ));
+
+        let u16_mat = Mat::try_new_with_type(4, 4, 3, ElementType::U16).unwrap();
+        assert!(matches!(
+            cvt_color(&u16_mat, ColorConversionCode::BgrToRgb),
+            Err(RustCvError::UnsupportedFormat(_))
+        ));
+
+        let f32_mat = Mat::try_new_with_type(4, 4, 3, ElementType::F32).unwrap();
+        assert!(matches!(
+            cvt_color(&f32_mat, ColorConversionCode::BgrToHsv),
+            Err(RustCvError::UnsupportedFormat(_))
+        ));
+    }
+}

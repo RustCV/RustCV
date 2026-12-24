@@ -2,6 +2,7 @@
 name = "rustcv-camera"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 description = "Cross-platform camera capture library with zero-copy and OpenCV-compatible API"
 authors = ["Leon <leon@leonrust.com>"]
 repository.workspace = true

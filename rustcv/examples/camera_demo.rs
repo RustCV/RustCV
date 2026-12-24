@@ -1,8 +1,7 @@
-use anyhow::Result;
 use rustcv::{
     highgui,    // 窗口显示
     imgproc,    // 绘图工具
-    prelude::*, // 自动引入 VideoCapture, Mat 等
+    prelude::*, // 自动引入 VideoCapture, Mat, Result 等
     CameraConfig,
 };
 use std::time::Instant;

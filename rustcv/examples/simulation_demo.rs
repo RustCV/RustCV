@@ -4,18 +4,17 @@
 //! Run with:
 //!   cargo run --example simulation_demo -p rustcv
 
-use anyhow::Result;
 use rustcv::{imgcodecs, imgproc, prelude::*, videoio::FrameSource, OwnedFrame, PixelFormat};
 use rustcv_simulation::{Pattern, SimulatedCamera};
 
 struct SimSource(SimulatedCamera);
 
 impl FrameSource for SimSource {
-    fn next_frame(&mut self) -> Result<Option<OwnedFrame>> {
+    fn next_frame(&mut self) -> rustcv::Result<Option<OwnedFrame>> {
         Ok(self.0.next_frame())
     }
 
-    fn set_resolution(&mut self, width: u32, height: u32) -> Result<()> {
+    fn set_resolution(&mut self, width: u32, height: u32) -> rustcv::Result<()> {
         self.0.set_resolution(width, height);
         Ok(())
     }

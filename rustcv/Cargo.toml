@@ -2,6 +2,7 @@
 name = "rustcv"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors = ["Leon <leon@leonrust.com>"]
 description = "A high-performance computer vision library for Rust."
 license.workspace = true
@@ -14,31 +15,40 @@ keywords = [
     "CameraDrivers",
     "Robotics",
 ]
-# 排除本地测试用的 assets 或脚本，减小包体积
 exclude = ["assets/*", ".github/*"]
 readme = "../README.md"
 
 [features]
-default = ["embedded-font"]
-embedded-font = ["dep:rusttype"]
-turbojpeg = ["rustcv-camera/turbojpeg"]
+default = ["camera", "highgui", "imgcodecs"]
+camera = ["dep:rustcv-camera"]
+highgui = ["dep:minifb"]
+imgcodecs = ["dep:image"]
+ttf-font = ["dep:rusttype"]
+turbojpeg = ["camera", "rustcv-camera/turbojpeg"]
 
 [dependencies]
-anyhow = "1.0"
+thiserror = "2"
 
-# --- 图像编解码 & 绘图 (纯 Rust，兼容 Native 与 wasm32) ---
-image = { version = "0.24", default-features = false, features = [
+# --- Optional pure-Rust image codecs & TTF rendering (Native + wasm32) ---
+image = { version = "0.25", optional = true, default-features = false, features = [
     "jpeg",
     "png",
     "bmp",
 ] }
-rusttype = { version = "0.9", optional = true } # 字体渲染
+rusttype = { version = "0.9", optional = true }
 
-# --- 仅限桌面原生平台的硬件采集与窗口显示 ---
+# --- Desktop native camera capture & windowing ---
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-rustcv-camera = { version = "0.2.1", path = "../rustcv-camera" }
-once_cell = "1.18"
-minifb = "0.24"
+rustcv-camera = { version = "0.2.1", path = "../rustcv-camera", optional = true }
+minifb = { version = "0.28", optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 rustcv-simulation = { path = "../rustcv-simulation" }
+
+[[example]]
+name = "camera_demo"
+required-features = ["camera", "highgui"]
+
+[[example]]
+name = "simulation_demo"
+required-features = ["camera", "imgcodecs"]

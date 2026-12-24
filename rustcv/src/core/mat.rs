@@ -1,56 +1,708 @@
+//! Multi-type, stride-aware image matrix (`Mat`) and zero-copy ROI views (`MatView` / `MatViewMut`).
+
 use std::fmt;
 
-/// OpenCV-like Matrix structure.
-/// Owns its data (Vec<u8>) and supports strided memory layout.
+use crate::core::types::Rect;
+use crate::error::{Result, RustCvError};
+
+/// Primitive element type stored inside a [`Mat`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ElementType {
+    /// 8-bit unsigned integer (standard RGB/BGR/Grayscale images).
+    #[default]
+    U8,
+    /// 16-bit unsigned integer (e.g., Z16 depth maps, 16-bit grayscale).
+    U16,
+    /// 32-bit IEEE 754 floating-point (e.g., normalized AI tensors, depth in meters).
+    F32,
+}
+
+impl ElementType {
+    /// Size of a single element in bytes.
+    pub const fn byte_size(self) -> usize {
+        match self {
+            Self::U8 => 1,
+            Self::U16 => 2,
+            Self::F32 => 4,
+        }
+    }
+}
+
+/// Color space metadata carried alongside pixel data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColorSpace {
+    #[default]
+    Srgb,
+    Bt601,
+    Bt709,
+}
+
+/// Dynamic range metadata for pixel values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColorRange {
+    #[default]
+    Full,
+    Limited,
+}
+
+/// Reusable scratch buffer for zero-allocation `*_into` image processing operators.
+#[derive(Debug, Default, Clone)]
+pub struct ScratchBuf {
+    buf: Vec<u8>,
+}
+
+impl ScratchBuf {
+    pub fn new() -> Self {
+        Self { buf: Vec::new() }
+    }
+
+    pub fn with_capacity(bytes: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(bytes),
+        }
+    }
+
+    /// Ensure at least `len` bytes exist and return a mutable slice of length `len`.
+    /// Does not reallocate once `capacity() >= len`.
+    pub fn as_mut_slice(&mut self, len: usize) -> &mut [u8] {
+        if self.buf.len() < len {
+            self.buf.resize(len, 0);
+        }
+        &mut self.buf[..len]
+    }
+
+    /// Ensure at least `len` bytes exist, zero them, and return a mutable slice of length `len`.
+    pub fn as_zeroed_slice(&mut self, len: usize) -> &mut [u8] {
+        let slice = self.as_mut_slice(len);
+        slice.fill(0);
+        slice
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.buf.capacity()
+    }
+
+    pub fn clear(&mut self) {
+        self.buf.clear();
+    }
+}
+
+fn validate_mat_params(
+    rows: i32,
+    cols: i32,
+    channels: u8,
+    elem_type: ElementType,
+) -> Result<(usize, usize)> {
+    if rows < 0 || cols < 0 {
+        return Err(RustCvError::InvalidDimensions(format!(
+            "negative dimensions are not allowed: {}x{}",
+            cols, rows
+        )));
+    }
+    if !matches!(channels, 1 | 3 | 4) {
+        return Err(RustCvError::UnsupportedChannels {
+            expected: "1, 3, or 4".to_string(),
+            actual: channels,
+        });
+    }
+    let pixel_bytes = (channels as usize)
+        .checked_mul(elem_type.byte_size())
+        .ok_or_else(|| RustCvError::InvalidDimensions("pixel byte size overflow".to_string()))?;
+    let step = (cols as usize)
+        .checked_mul(pixel_bytes)
+        .ok_or_else(|| RustCvError::InvalidDimensions("row stride overflow".to_string()))?;
+    let total_bytes = (rows as usize)
+        .checked_mul(step)
+        .ok_or_else(|| RustCvError::InvalidDimensions("matrix byte size overflow".to_string()))?;
+    if total_bytes > isize::MAX as usize {
+        return Err(RustCvError::MemoryLimitExceeded(format!(
+            "matrix byte size {} exceeds address space limit",
+            total_bytes
+        )));
+    }
+    Ok((step, total_bytes))
+}
+
+/// OpenCV-compatible owned image matrix with stride, multi-type, and colorimetry support.
 #[derive(Clone)]
 pub struct Mat {
     pub data: Vec<u8>,
     pub rows: i32,
     pub cols: i32,
-    /// 每一行占用的字节数 (Stride)
-    /// 对于 Packed 图像，step = cols * channels
-    /// 对于 Padded 图像，step > cols * channels
+    /// Bytes per row (stride). For tightly packed images, `step == cols * channels * elem_type.byte_size()`.
     pub step: usize,
     pub channels: u8,
+    pub elem_type: ElementType,
+    pub color_space: ColorSpace,
+    pub color_range: ColorRange,
+}
+
+impl Default for Mat {
+    fn default() -> Self {
+        Self::empty()
+    }
 }
 
 impl Mat {
-    pub fn new(rows: i32, cols: i32, channels: u8) -> Self {
-        let step = (cols * channels as i32) as usize;
-        let size = (rows as usize) * step;
-        Self {
-            data: vec![0; size],
+    /// Fallible constructor creating a zero-initialized `U8` matrix with overflow & bounds checks.
+    pub fn try_new(rows: i32, cols: i32, channels: u8) -> Result<Self> {
+        Self::try_new_with_type(rows, cols, channels, ElementType::U8)
+    }
+
+    /// Fallible constructor creating a zero-initialized typed matrix (`U8`, `U16`, or `F32`).
+    pub fn try_new_with_type(
+        rows: i32,
+        cols: i32,
+        channels: u8,
+        elem_type: ElementType,
+    ) -> Result<Self> {
+        let (step, size) = validate_mat_params(rows, cols, channels, elem_type)?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(size).map_err(|_| {
+            RustCvError::MemoryLimitExceeded(format!(
+                "failed to allocate {} bytes for {}x{} Mat",
+                size, cols, rows
+            ))
+        })?;
+        data.resize(size, 0);
+        Ok(Self {
+            data,
             rows,
             cols,
             step,
             channels,
-        }
+            elem_type,
+            color_space: ColorSpace::Srgb,
+            color_range: ColorRange::Full,
+        })
     }
 
-    /// 创建一个空的 Mat (通常用于作为输出 buffer)
+    /// Create a zero-initialized `U8` matrix.
+    ///
+    /// Returns [`Mat::empty()`] instead of panicking if dimensions are negative,
+    /// channels are unsupported, or byte size overflows. Prefer [`Mat::try_new`]
+    /// when you want explicit [`RustCvError`] reporting.
+    pub fn new(rows: i32, cols: i32, channels: u8) -> Self {
+        Self::try_new(rows, cols, channels).unwrap_or_else(|_| Self::empty())
+    }
+
+    /// Create a zero-initialized typed matrix (`U8`, `U16`, or `F32`).
+    ///
+    /// Returns [`Mat::empty()`] on invalid dimensions or overflow.
+    pub fn new_with_type(rows: i32, cols: i32, channels: u8, elem_type: ElementType) -> Self {
+        Self::try_new_with_type(rows, cols, channels, elem_type).unwrap_or_else(|_| Self::empty())
+    }
+
+    /// Construct a `Mat` from an existing byte buffer, validating stride and buffer length.
+    pub fn from_raw_parts(
+        data: Vec<u8>,
+        rows: i32,
+        cols: i32,
+        step: usize,
+        channels: u8,
+        elem_type: ElementType,
+    ) -> Result<Self> {
+        let (packed_row, _) = validate_mat_params(rows, cols, channels, elem_type)?;
+        if rows > 0 && cols > 0 {
+            if step < packed_row {
+                return Err(RustCvError::InvalidDimensions(format!(
+                    "step ({}) is smaller than packed row bytes ({})",
+                    step, packed_row
+                )));
+            }
+            let min_bytes = ((rows as usize) - 1)
+                .checked_mul(step)
+                .and_then(|v| v.checked_add(packed_row))
+                .ok_or_else(|| {
+                    RustCvError::InvalidDimensions("strided buffer size overflow".to_string())
+                })?;
+            if data.len() < min_bytes {
+                return Err(RustCvError::InvalidDimensions(format!(
+                    "buffer too small: got {} bytes, need at least {}",
+                    data.len(),
+                    min_bytes
+                )));
+            }
+        }
+        Ok(Self {
+            data,
+            rows,
+            cols,
+            step,
+            channels,
+            elem_type,
+            color_space: ColorSpace::Srgb,
+            color_range: ColorRange::Full,
+        })
+    }
+
+    /// Create an empty `Mat` (commonly used as a reusable output buffer).
     pub fn empty() -> Self {
         Self {
-            data: vec![],
+            data: Vec::new(),
             rows: 0,
             cols: 0,
             step: 0,
             channels: 0,
+            elem_type: ElementType::U8,
+            color_space: ColorSpace::Srgb,
+            color_range: ColorRange::Full,
         }
     }
 
-    /// 检查是否为空
+    /// Reconfigure and resize this `Mat` in-place to tightly packed dimensions,
+    /// reusing the existing `Vec<u8>` allocation whenever capacity suffices.
+    pub fn ensure_size(
+        &mut self,
+        rows: i32,
+        cols: i32,
+        channels: u8,
+        elem_type: ElementType,
+    ) -> Result<()> {
+        let (step, size) = validate_mat_params(rows, cols, channels, elem_type)?;
+        if size > self.data.capacity() {
+            let additional = size - self.data.len();
+            self.data.try_reserve_exact(additional).map_err(|_| {
+                RustCvError::MemoryLimitExceeded(format!(
+                    "failed to allocate {} bytes for {}x{} Mat",
+                    size, cols, rows
+                ))
+            })?;
+        }
+        if self.data.len() != size {
+            self.data.resize(size, 0);
+        }
+        self.rows = rows;
+        self.cols = cols;
+        self.step = step;
+        self.channels = channels;
+        self.elem_type = elem_type;
+        Ok(())
+    }
+
+    /// Returns `true` if the matrix has no pixels.
     pub fn is_empty(&self) -> bool {
-        self.data.is_empty() || self.rows == 0 || self.cols == 0
+        self.data.is_empty() || self.rows <= 0 || self.cols <= 0 || self.channels == 0
     }
 
-    /// 获取像素数据的切片 (考虑 Stride)
+    /// Bytes per pixel (`channels * elem_type.byte_size()`).
+    pub fn pixel_bytes(&self) -> usize {
+        (self.channels as usize).saturating_mul(self.elem_type.byte_size())
+    }
+
+    /// Active (non-padded) bytes per row (`cols * pixel_bytes()`).
+    pub fn row_byte_width(&self) -> usize {
+        if self.cols <= 0 {
+            return 0;
+        }
+        (self.cols as usize).saturating_mul(self.pixel_bytes())
+    }
+
+    /// Returns `true` if rows are tightly packed without trailing stride padding.
+    pub fn is_continuous(&self) -> bool {
+        self.step == self.row_byte_width()
+    }
+
+    /// Fallible read-only access to the active bytes of `row` (excluding trailing stride padding).
+    pub fn try_row_bytes(&self, row: i32) -> Result<&[u8]> {
+        let (start, end) = self.row_byte_range(row)?;
+        self.data.get(start..end).ok_or_else(|| {
+            RustCvError::InvalidDimensions(format!(
+                "row {} byte range {}..{} exceeds buffer length {}",
+                row,
+                start,
+                end,
+                self.data.len()
+            ))
+        })
+    }
+
+    /// Fallible mutable access to the active bytes of `row` (excluding trailing stride padding).
+    pub fn try_row_bytes_mut(&mut self, row: i32) -> Result<&mut [u8]> {
+        let (start, end) = self.row_byte_range(row)?;
+        let len = self.data.len();
+        self.data.get_mut(start..end).ok_or_else(|| {
+            RustCvError::InvalidDimensions(format!(
+                "row {} byte range {}..{} exceeds buffer length {}",
+                row, start, end, len
+            ))
+        })
+    }
+
+    /// Zero-panic read-only access to the active bytes of `row` (returns `&[]` if out of bounds).
     pub fn row_bytes(&self, row: i32) -> &[u8] {
-        let start = (row as usize) * self.step;
-        let end = start + (self.cols as usize * self.channels as usize);
-        &self.data[start..end] // 注意：这里我们忽略了行尾的 Padding
+        self.try_row_bytes(row).unwrap_or(&[])
     }
 
-    // TODO: 实现 row_bytes_mut, at<T> 等
+    /// Zero-panic mutable access to the active bytes of `row` (returns `&mut []` if out of bounds).
+    pub fn row_bytes_mut(&mut self, row: i32) -> &mut [u8] {
+        self.try_row_bytes_mut(row).unwrap_or(&mut [])
+    }
+
+    /// Bounds-checked BGR pixel read for `U8` 3- or 4-channel images.
+    pub fn at_bgr(&self, row: i32, col: i32) -> Option<[u8; 3]> {
+        if self.elem_type != ElementType::U8 || self.channels < 3 {
+            return None;
+        }
+        if col < 0 || col >= self.cols {
+            return None;
+        }
+        let r = self.try_row_bytes(row).ok()?;
+        let off = (col as usize).checked_mul(self.channels as usize)?;
+        let px = r.get(off..off.checked_add(3)?)?;
+        Some([px[0], px[1], px[2]])
+    }
+
+    /// Bounds-checked mutable BGR pixel slice (`[B, G, R]`) for `U8` 3- or 4-channel images.
+    pub fn at_bgr_mut(&mut self, row: i32, col: i32) -> Option<&mut [u8]> {
+        if self.elem_type != ElementType::U8 || self.channels < 3 {
+            return None;
+        }
+        if col < 0 || col >= self.cols {
+            return None;
+        }
+        let channels = self.channels as usize;
+        let off = (col as usize).checked_mul(channels)?;
+        let end = off.checked_add(3)?;
+        let r = self.try_row_bytes_mut(row).ok()?;
+        r.get_mut(off..end)
+    }
+
+    /// Bounds-checked `u16` pixel read for single-channel `U16` images (native endian).
+    pub fn at_u16(&self, row: i32, col: i32) -> Option<u16> {
+        if self.elem_type != ElementType::U16 || self.channels != 1 {
+            return None;
+        }
+        if col < 0 || col >= self.cols {
+            return None;
+        }
+        let r = self.try_row_bytes(row).ok()?;
+        let off = (col as usize).checked_mul(2)?;
+        let bytes = r.get(off..off.checked_add(2)?)?;
+        Some(u16::from_ne_bytes([bytes[0], bytes[1]]))
+    }
+
+    /// Bounds-checked `f32` pixel read for single-channel `F32` images (native endian).
+    pub fn at_f32(&self, row: i32, col: i32) -> Option<f32> {
+        if self.elem_type != ElementType::F32 || self.channels != 1 {
+            return None;
+        }
+        if col < 0 || col >= self.cols {
+            return None;
+        }
+        let r = self.try_row_bytes(row).ok()?;
+        let off = (col as usize).checked_mul(4)?;
+        let bytes = r.get(off..off.checked_add(4)?)?;
+        Some(f32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    /// Clone into a tightly packed `Mat` (stripping any trailing row padding).
+    pub fn clone_packed(&self) -> Self {
+        if self.is_empty() {
+            return Self::empty();
+        }
+        let Ok(mut out) =
+            Self::try_new_with_type(self.rows, self.cols, self.channels, self.elem_type)
+        else {
+            return Self::empty();
+        };
+        out.color_space = self.color_space;
+        out.color_range = self.color_range;
+
+        let row_w = self.row_byte_width();
+        let out_len = out.data.len();
+        if self.is_continuous() && self.data.len() >= out_len {
+            out.data.copy_from_slice(&self.data[..out_len]);
+        } else {
+            for r in 0..self.rows {
+                let src = self.row_bytes(r);
+                let dst = out.row_bytes_mut(r);
+                let n = src.len().min(dst.len()).min(row_w);
+                dst[..n].copy_from_slice(&src[..n]);
+            }
+        }
+        out
+    }
+
+    /// Borrow a zero-copy, bounds-checked read-only Region of Interest (ROI).
+    pub fn roi(&self, rect: Rect) -> Result<MatView<'_>> {
+        let (base_offset, span) = self.validate_roi(rect)?;
+        let slice = self
+            .data
+            .get(base_offset..base_offset + span)
+            .ok_or_else(|| {
+                RustCvError::InvalidRoi("ROI exceeds backing buffer length".to_string())
+            })?;
+        Ok(MatView {
+            data: slice,
+            rows: rect.height,
+            cols: rect.width,
+            step: self.step,
+            channels: self.channels,
+            elem_type: self.elem_type,
+            color_space: self.color_space,
+            color_range: self.color_range,
+        })
+    }
+
+    /// Borrow a zero-copy, bounds-checked mutable Region of Interest (ROI).
+    pub fn roi_mut(&mut self, rect: Rect) -> Result<MatViewMut<'_>> {
+        let (base_offset, span) = self.validate_roi(rect)?;
+        let step = self.step;
+        let channels = self.channels;
+        let elem_type = self.elem_type;
+        let color_space = self.color_space;
+        let color_range = self.color_range;
+        let slice = self
+            .data
+            .get_mut(base_offset..base_offset + span)
+            .ok_or_else(|| {
+                RustCvError::InvalidRoi("ROI exceeds backing buffer length".to_string())
+            })?;
+        Ok(MatViewMut {
+            data: slice,
+            rows: rect.height,
+            cols: rect.width,
+            step,
+            channels,
+            elem_type,
+            color_space,
+            color_range,
+        })
+    }
+
+    fn row_byte_range(&self, row: i32) -> Result<(usize, usize)> {
+        if row < 0 || row >= self.rows || self.cols < 0 {
+            return Err(RustCvError::InvalidDimensions(format!(
+                "row {} out of bounds for height {}",
+                row, self.rows
+            )));
+        }
+        let start = (row as usize)
+            .checked_mul(self.step)
+            .ok_or_else(|| RustCvError::InvalidDimensions("row offset overflow".to_string()))?;
+        let width_bytes = (self.cols as usize)
+            .checked_mul(self.pixel_bytes())
+            .ok_or_else(|| RustCvError::InvalidDimensions("row width overflow".to_string()))?;
+        let end = start
+            .checked_add(width_bytes)
+            .ok_or_else(|| RustCvError::InvalidDimensions("row end overflow".to_string()))?;
+        Ok((start, end))
+    }
+
+    fn validate_roi(&self, rect: Rect) -> Result<(usize, usize)> {
+        if self.is_empty() {
+            return Err(RustCvError::InvalidRoi(
+                "cannot take ROI of empty Mat".to_string(),
+            ));
+        }
+        if rect.x < 0 || rect.y < 0 || rect.width <= 0 || rect.height <= 0 {
+            return Err(RustCvError::InvalidRoi(format!(
+                "ROI must have non-negative origin and positive size: {:?}",
+                rect
+            )));
+        }
+        let x_end = rect
+            .x
+            .checked_add(rect.width)
+            .ok_or_else(|| RustCvError::InvalidRoi("ROI x+width overflow".to_string()))?;
+        let y_end = rect
+            .y
+            .checked_add(rect.height)
+            .ok_or_else(|| RustCvError::InvalidRoi("ROI y+height overflow".to_string()))?;
+        if x_end > self.cols || y_end > self.rows {
+            return Err(RustCvError::InvalidRoi(format!(
+                "ROI {:?} out of bounds for {}x{} Mat",
+                rect, self.cols, self.rows
+            )));
+        }
+
+        let px_bytes = self.pixel_bytes();
+        let base_offset = (rect.y as usize)
+            .checked_mul(self.step)
+            .and_then(|row_off| {
+                (rect.x as usize)
+                    .checked_mul(px_bytes)?
+                    .checked_add(row_off)
+            })
+            .ok_or_else(|| RustCvError::InvalidRoi("ROI offset overflow".to_string()))?;
+        let roi_row_bytes = (rect.width as usize)
+            .checked_mul(px_bytes)
+            .ok_or_else(|| RustCvError::InvalidRoi("ROI row width overflow".to_string()))?;
+        let span = ((rect.height as usize) - 1)
+            .checked_mul(self.step)
+            .and_then(|v| v.checked_add(roi_row_bytes))
+            .ok_or_else(|| RustCvError::InvalidRoi("ROI byte span overflow".to_string()))?;
+        Ok((base_offset, span))
+    }
+}
+
+/// Zero-copy read-only view over a [`Mat`] or sub-region (ROI).
+#[derive(Clone, Copy)]
+pub struct MatView<'a> {
+    data: &'a [u8],
+    rows: i32,
+    cols: i32,
+    step: usize,
+    channels: u8,
+    elem_type: ElementType,
+    color_space: ColorSpace,
+    color_range: ColorRange,
+}
+
+impl<'a> MatView<'a> {
+    pub fn rows(&self) -> i32 {
+        self.rows
+    }
+    pub fn cols(&self) -> i32 {
+        self.cols
+    }
+    pub fn step(&self) -> usize {
+        self.step
+    }
+    pub fn channels(&self) -> u8 {
+        self.channels
+    }
+    pub fn elem_type(&self) -> ElementType {
+        self.elem_type
+    }
+    pub fn color_space(&self) -> ColorSpace {
+        self.color_space
+    }
+    pub fn color_range(&self) -> ColorRange {
+        self.color_range
+    }
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty() || self.rows <= 0 || self.cols <= 0
+    }
+    pub fn pixel_bytes(&self) -> usize {
+        (self.channels as usize).saturating_mul(self.elem_type.byte_size())
+    }
+
+    /// Zero-panic read-only row slice (returns `&[]` if out of bounds).
+    pub fn row_bytes(&self, row: i32) -> &'a [u8] {
+        if row < 0 || row >= self.rows || self.cols <= 0 {
+            return &[];
+        }
+        let Some(start) = (row as usize).checked_mul(self.step) else {
+            return &[];
+        };
+        let Some(width_bytes) = (self.cols as usize).checked_mul(self.pixel_bytes()) else {
+            return &[];
+        };
+        let Some(end) = start.checked_add(width_bytes) else {
+            return &[];
+        };
+        self.data.get(start..end).unwrap_or(&[])
+    }
+
+    /// Copy this view into a newly allocated tightly packed [`Mat`].
+    pub fn to_mat(&self) -> Mat {
+        let Ok(mut out) =
+            Mat::try_new_with_type(self.rows, self.cols, self.channels, self.elem_type)
+        else {
+            return Mat::empty();
+        };
+        out.color_space = self.color_space;
+        out.color_range = self.color_range;
+        for r in 0..self.rows {
+            let src = self.row_bytes(r);
+            let dst = out.row_bytes_mut(r);
+            let n = src.len().min(dst.len());
+            dst[..n].copy_from_slice(&src[..n]);
+        }
+        out
+    }
+}
+
+/// Zero-copy mutable view over a [`Mat`] sub-region (ROI).
+pub struct MatViewMut<'a> {
+    data: &'a mut [u8],
+    rows: i32,
+    cols: i32,
+    step: usize,
+    channels: u8,
+    elem_type: ElementType,
+    color_space: ColorSpace,
+    color_range: ColorRange,
+}
+
+impl<'a> MatViewMut<'a> {
+    pub fn rows(&self) -> i32 {
+        self.rows
+    }
+    pub fn cols(&self) -> i32 {
+        self.cols
+    }
+    pub fn step(&self) -> usize {
+        self.step
+    }
+    pub fn channels(&self) -> u8 {
+        self.channels
+    }
+    pub fn elem_type(&self) -> ElementType {
+        self.elem_type
+    }
+    pub fn color_space(&self) -> ColorSpace {
+        self.color_space
+    }
+    pub fn color_range(&self) -> ColorRange {
+        self.color_range
+    }
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty() || self.rows <= 0 || self.cols <= 0
+    }
+    pub fn pixel_bytes(&self) -> usize {
+        (self.channels as usize).saturating_mul(self.elem_type.byte_size())
+    }
+
+    /// Zero-panic read-only row slice.
+    pub fn row_bytes(&self, row: i32) -> &[u8] {
+        if row < 0 || row >= self.rows || self.cols <= 0 {
+            return &[];
+        }
+        let Some(start) = (row as usize).checked_mul(self.step) else {
+            return &[];
+        };
+        let Some(width_bytes) = (self.cols as usize).checked_mul(self.pixel_bytes()) else {
+            return &[];
+        };
+        let Some(end) = start.checked_add(width_bytes) else {
+            return &[];
+        };
+        self.data.get(start..end).unwrap_or(&[])
+    }
+
+    /// Zero-panic mutable row slice.
+    pub fn row_bytes_mut(&mut self, row: i32) -> &mut [u8] {
+        if row < 0 || row >= self.rows || self.cols <= 0 {
+            return &mut [];
+        }
+        let Some(start) = (row as usize).checked_mul(self.step) else {
+            return &mut [];
+        };
+        let Some(width_bytes) = (self.cols as usize).checked_mul(self.pixel_bytes()) else {
+            return &mut [];
+        };
+        let Some(end) = start.checked_add(width_bytes) else {
+            return &mut [];
+        };
+        self.data.get_mut(start..end).unwrap_or(&mut [])
+    }
+
+    /// Downgrade to a read-only [`MatView`].
+    pub fn as_view(&self) -> MatView<'_> {
+        MatView {
+            data: self.data,
+            rows: self.rows,
+            cols: self.cols,
+            step: self.step,
+            channels: self.channels,
+            elem_type: self.elem_type,
+            color_space: self.color_space,
+            color_range: self.color_range,
+        }
+    }
 }
 
 impl fmt::Debug for Mat {
@@ -59,7 +711,112 @@ impl fmt::Debug for Mat {
             .field("rows", &self.rows)
             .field("cols", &self.cols)
             .field("channels", &self.channels)
+            .field("elem_type", &self.elem_type)
+            .field("step", &self.step)
+            .field("color_space", &self.color_space)
+            .field("color_range", &self.color_range)
+            .finish()
+    }
+}
+
+impl fmt::Debug for MatView<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MatView")
+            .field("rows", &self.rows)
+            .field("cols", &self.cols)
+            .field("channels", &self.channels)
+            .field("elem_type", &self.elem_type)
             .field("step", &self.step)
             .finish()
+    }
+}
+
+impl fmt::Debug for MatViewMut<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MatViewMut")
+            .field("rows", &self.rows)
+            .field("cols", &self.cols)
+            .field("channels", &self.channels)
+            .field("elem_type", &self.elem_type)
+            .field("step", &self.step)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_negative_dimensions_and_overflow_without_panicking() {
+        assert!(Mat::try_new(-1, 10, 3).is_err());
+        assert!(Mat::try_new(10, -5, 3).is_err());
+        assert!(Mat::try_new(10, 10, 2).is_err());
+        assert!(Mat::try_new(i32::MAX, i32::MAX, 4).is_err());
+
+        // Legacy `new()` returns empty instead of panicking
+        let bad = Mat::new(-4, 10, 3);
+        assert!(bad.is_empty());
+        assert_eq!(bad.row_bytes(0), &[]);
+        assert_eq!(bad.row_bytes(-1), &[]);
+    }
+
+    #[test]
+    fn supports_multi_type_and_pixel_accessors() {
+        let mut m = Mat::try_new(4, 5, 3).unwrap();
+        if let Some(px) = m.at_bgr_mut(2, 3) {
+            px.copy_from_slice(&[10, 20, 30]);
+        }
+        assert_eq!(m.at_bgr(2, 3), Some([10, 20, 30]));
+        assert_eq!(m.at_bgr(4, 0), None);
+        assert_eq!(m.at_bgr(0, -1), None);
+
+        let mut depth = Mat::try_new_with_type(2, 2, 1, ElementType::U16).unwrap();
+        depth.row_bytes_mut(1)[2..4].copy_from_slice(&1500u16.to_ne_bytes());
+        assert_eq!(depth.at_u16(1, 1), Some(1500));
+
+        let mut tensor = Mat::try_new_with_type(2, 2, 1, ElementType::F32).unwrap();
+        tensor.row_bytes_mut(0)[0..4].copy_from_slice(&0.75f32.to_ne_bytes());
+        assert_eq!(tensor.at_f32(0, 0), Some(0.75));
+    }
+
+    #[test]
+    fn zero_copy_roi_and_clone_packed() {
+        // 4x4 BGR24 with 4 bytes of padding per row (step = 16)
+        let mut mat = Mat::from_raw_parts(vec![0u8; 4 * 16], 4, 4, 16, 3, ElementType::U8).unwrap();
+        for y in 0..4 {
+            for x in 0..4 {
+                if let Some(px) = mat.at_bgr_mut(y, x) {
+                    px[0] = x as u8;
+                    px[1] = y as u8;
+                    px[2] = 99;
+                }
+            }
+        }
+
+        // Mutable ROI at (1, 1, 2, 2) modifies parent Mat directly (zero-copy)
+        {
+            let mut roi = mat.roi_mut(Rect::new(1, 1, 2, 2)).unwrap();
+            assert_eq!(roi.rows(), 2);
+            assert_eq!(roi.cols(), 2);
+            assert_eq!(roi.row_bytes(0), &[1, 1, 99, 2, 1, 99]);
+            roi.row_bytes_mut(1)[0..3].copy_from_slice(&[7, 8, 9]);
+        }
+        assert_eq!(mat.at_bgr(2, 1), Some([7, 8, 9]));
+
+        let view = mat.roi(Rect::new(1, 1, 2, 2)).unwrap();
+        let owned = view.to_mat();
+        assert!(owned.is_continuous());
+        assert_eq!(owned.at_bgr(1, 0), Some([7, 8, 9]));
+
+        let packed = mat.clone_packed();
+        assert!(packed.is_continuous());
+        assert_eq!(packed.step, 12);
+        assert_eq!(packed.at_bgr(2, 1), Some([7, 8, 9]));
+
+        // Out-of-bounds ROI rejected cleanly
+        assert!(mat.roi(Rect::new(3, 3, 2, 2)).is_err());
+        assert!(mat.roi(Rect::new(-1, 0, 2, 2)).is_err());
+        assert!(mat.roi(Rect::new(0, 0, 0, 2)).is_err());
     }
 }

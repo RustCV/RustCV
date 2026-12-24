@@ -9,7 +9,7 @@ This document details the near-term engineering execution for **`v0.3.0`** and *
 > Focused 100% on pure-Rust core data structures, zero-allocation `*_into` operators, typed errors, lightweight packaging, and feature-gate decoupling—fast, low-risk, and fully testable without camera hardware.
 
 ### Sprint 3.1: Feature Gates, Light Packaging, Typed Errors, Multi-Type `Mat` & Hardening
-- [ ] **Workspace, MSRV, Dependencies, Security & CI Gates**
+- [x] **Workspace, MSRV, Dependencies, Security & CI Gates**
   - Add `rust-version = "1.88"` to root `Cargo.toml` (matches `slice::as_chunks` stabilized in 1.88 and `is_multiple_of` in 1.87).
   - Add root `SECURITY.md` (vulnerability reporting & disclosure SLA) and GitHub Issue Templates (`.github/ISSUE_TEMPLATE/hardware_report.yml`, `bug_report.yml`).
   - Refactor `rustcv/Cargo.toml` with fine-grained, `wasm32`-safe features:
@@ -19,18 +19,18 @@ This document details the near-term engineering execution for **`v0.3.0`** and *
     - Delete the 8.2 MB `rustcv/src/assets/font.ttf` and remove the `embedded-font` feature (whose path bypassed `exclude = ["assets/*"]`); make the existing lightweight 5×7 bitmap renderer the default and expose optional `ttf-font` (`dep:rusttype`, user supplies `Font::from_file` / `Font::from_bytes`) so the published `rustcv` crate shrinks to `<200 KB`.
     - Gate/document `TickMeter` (`std::time::Instant::now()`) safely on `wasm32-unknown-unknown`.
   - Update `.github/workflows/ci.yml` to verify `wasm32-unknown-unknown` (`--no-default-features`) and headless edge (`--no-default-features --features camera`) builds on every PR.
-- [ ] **Structured Error Type (`rustcv/src/error.rs`)**
+- [x] **Structured Error Type (`rustcv/src/error.rs`)**
   - Introduce `RustCvError` (`thiserror`) covering `CameraError`, `InvalidDimensions`, `InvalidRoi`, `UnsupportedFormat`, `UnsupportedChannels`, `MemoryLimitExceeded`, `ImageCodecError`, `WindowError`, and `Io`.
   - Expose `pub type Result<T> = std::result::Result<T, RustCvError>;` across public `rustcv` APIs (replacing `anyhow::Result` in public signatures).
-- [ ] **Multi-Type `Mat`, Colorimetry, Overflow Safety & Zero-Copy ROI (`rustcv/src/core/mat.rs`)**
+- [x] **Multi-Type `Mat`, Colorimetry, Overflow Safety & Zero-Copy ROI (`rustcv/src/core/mat.rs`)**
   - Support `ElementType` (`U8`, `U16`, `F32`) and `channels = 1 | 3 | 4`, plus `ColorSpace` (`Srgb`, `Bt601`, `Bt709`) and `ColorRange` (`Full`, `Limited`) metadata. *(Note: `rustcv_camera::Mat` remains the lightweight BGR24 capture-decode target in `v0.3.0`; colorimetry propagation is wired in `v0.4.0`.)*
   - Guard all allocation & index arithmetic with `checked_mul` and explicit bounds checks (reject negative dimensions cleanly; never panic on out-of-bounds `row_bytes`).
   - Add `row_bytes_mut`, `at_bgr`, `at_bgr_mut`, `clone_packed`, and reusable `ScratchBuf` for zero-allocation operator pipelines.
   - Introduce `MatView<'a>` / `MatViewMut<'a>` with `Mat::roi(rect)` and `Mat::roi_mut(rect)` (zero-copy, bounds-checked, zero-panic).
-- [ ] **Hardening `highgui` & `imgcodecs`**
+- [x] **Hardening `highgui` & `imgcodecs`**
   - `rustcv/src/highgui/mod.rs`: Handle window close button (`!window.is_open()`), expand `wait_key` beyond 4 hardcoded keys, and guard/document main-thread safety on macOS AppKit.
   - `rustcv/src/imgcodecs/mod.rs`: Add in-memory `imdecode(&[u8])` / `imencode(format, &Mat)`, 1-channel grayscale support, auto-apply **EXIF Orientation** (`1`–`8`), and enforce `ImageDecodeLimits` (max width/height/memory cap against decompression bombs).
-- [ ] **Color, Transform & Drawing (`rustcv/src/imgproc/`)**
+- [x] **Color, Transform & Drawing (`rustcv/src/imgproc/`)**
   - `color.rs`: `cvt_color` + `cvt_color_into` (`BgrToRgb`, `RgbToBgr`, `BgrToGray`, `GrayToBgr`, `BgrToHsv`).
   - `transform.rs`: `flip` / `flip_into` (`Horizontal`, `Vertical`, `Both`) and `rotate` / `rotate_into` (`Rotate90Cw`, `Rotate180`, `Rotate90Ccw`).
   - `drawing.rs`: Add `line`, `circle`, `polylines`, and filled shapes (`thickness < 0`), supporting 1-channel and 3-channel `Mat`.

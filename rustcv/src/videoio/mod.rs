@@ -1,8 +1,8 @@
 //! OpenCV-compatible video capture backed by `rustcv-camera`.
 //! 基于 `rustcv-camera` 的 OpenCV 风格视频采集模块（纯同步零拷贝，无 Tokio 后台线程）。
 
-use crate::core::mat::Mat;
-use anyhow::{anyhow, Result};
+use crate::core::mat::{ColorRange, ColorSpace, ElementType, Mat};
+use crate::error::{Result, RustCvError};
 use rustcv_camera::{Camera, CameraConfig, OwnedFrame};
 
 /// Pluggable frame source trait (used by `rustcv-simulation` and custom capture pipelines).
@@ -13,8 +13,8 @@ pub trait FrameSource {
 
     /// Optionally reconfigure resolution (hot-reloading).
     fn set_resolution(&mut self, _width: u32, _height: u32) -> Result<()> {
-        Err(anyhow!(
-            "set_resolution is not supported by this frame source"
+        Err(RustCvError::UnsupportedFormat(
+            "set_resolution is not supported by this frame source".to_string(),
         ))
     }
 
@@ -40,7 +40,7 @@ impl VideoCapture {
     /// Open a hardware camera by device index (0 = first camera).
     /// 按设备索引打开硬件摄像头（0 = 第一个摄像头）。
     pub fn new(index: u32) -> Result<Self> {
-        let camera = Camera::open(index).map_err(|e| anyhow!("Failed to open camera: {}", e))?;
+        let camera = Camera::open(index)?;
         let width = camera.width() as i32;
         let height = camera.height() as i32;
         Ok(Self {
@@ -54,8 +54,7 @@ impl VideoCapture {
     /// Open a hardware camera with an explicit [`CameraConfig`].
     /// 使用自定义 [`CameraConfig`] 打开硬件摄像头。
     pub fn with_config(index: u32, config: CameraConfig) -> Result<Self> {
-        let camera = Camera::open_with(index, config)
-            .map_err(|e| anyhow!("Failed to open camera: {}", e))?;
+        let camera = Camera::open_with(index, config)?;
         let width = camera.width() as i32;
         let height = camera.height() as i32;
         Ok(Self {
@@ -90,16 +89,11 @@ impl VideoCapture {
         // directly into the caller's allocation, then move the buffer back.
         let mut cam_mat = rustcv_camera::Mat::from_buf(std::mem::take(&mut mat.data));
 
-        let read_res = match &mut self.source {
-            CaptureSource::Hardware(cam) => cam
-                .read_decoded(&mut cam_mat)
-                .map_err(|e| anyhow!("Failed to capture frame: {}", e)),
+        let read_res: Result<bool> = match &mut self.source {
+            CaptureSource::Hardware(cam) => cam.read_decoded(&mut cam_mat).map_err(Into::into),
             CaptureSource::Custom(src) => match src.next_frame()? {
                 Some(owned) => {
-                    owned
-                        .as_frame()
-                        .decode_into(&mut cam_mat)
-                        .map_err(|e| anyhow!("Failed to decode frame: {}", e))?;
+                    owned.as_frame().decode_into(&mut cam_mat)?;
                     Ok(true)
                 }
                 None => Ok(false),
@@ -119,6 +113,9 @@ impl VideoCapture {
             mat.cols = cols;
             mat.channels = channels;
             mat.step = step;
+            mat.elem_type = ElementType::U8;
+            mat.color_space = ColorSpace::Srgb;
+            mat.color_range = ColorRange::Full;
             self.width = cols;
             self.height = rows;
         }
@@ -129,13 +126,14 @@ impl VideoCapture {
     /// 动态切换采集分辨率（热重载）。
     pub fn set_resolution(&mut self, width: u32, height: u32) -> Result<()> {
         if !self.is_opened {
-            return Err(anyhow!("Camera not opened"));
+            return Err(RustCvError::Camera(
+                rustcv_camera::CameraError::StreamNotStarted,
+            ));
         }
 
         match &mut self.source {
             CaptureSource::Hardware(cam) => {
-                cam.set_resolution(width, height)
-                    .map_err(|e| anyhow!("Failed to set resolution: {}", e))?;
+                cam.set_resolution(width, height)?;
                 self.width = cam.width() as i32;
                 self.height = cam.height() as i32;
             }
@@ -164,7 +162,7 @@ impl VideoCapture {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{highgui, imgcodecs, imgproc};
+    use crate::imgproc;
     use rustcv_camera::PixelFormat;
     use rustcv_simulation::{Pattern, SimulatedCamera};
 
@@ -234,18 +232,22 @@ mod tests {
             imgproc::Scalar::new(255, 255, 255),
         );
 
-        // HighGUI buffer packing
-        let u32_buf = highgui::mat_to_u32_buffer(&mat).unwrap();
-        assert_eq!(u32_buf.len(), 64 * 48);
+        #[cfg(feature = "highgui")]
+        {
+            let u32_buf = crate::highgui::mat_to_u32_buffer(&mat).unwrap();
+            assert_eq!(u32_buf.len(), 64 * 48);
+        }
 
-        // Image codecs round-trip (PNG is lossless)
-        let tmp_path = std::env::temp_dir().join("rustcv_e2e_test.png");
-        imgcodecs::imwrite(&tmp_path, &mat).unwrap();
-        let reloaded = imgcodecs::imread(&tmp_path).unwrap();
-        let _ = std::fs::remove_file(&tmp_path);
-        assert_eq!(reloaded.cols, 64);
-        assert_eq!(reloaded.rows, 48);
-        assert_eq!(reloaded.data, mat.data);
+        #[cfg(feature = "imgcodecs")]
+        {
+            let tmp_path = std::env::temp_dir().join("rustcv_e2e_test.png");
+            crate::imgcodecs::imwrite(&tmp_path, &mat).unwrap();
+            let reloaded = crate::imgcodecs::imread(&tmp_path).unwrap();
+            let _ = std::fs::remove_file(&tmp_path);
+            assert_eq!(reloaded.cols, 64);
+            assert_eq!(reloaded.rows, 48);
+            assert_eq!(reloaded.data, mat.data);
+        }
 
         // Hot-reload resolution
         cap.set_resolution(128, 96).unwrap();
@@ -260,20 +262,23 @@ mod tests {
         assert!(!cap.read(&mut mat).unwrap());
     }
 
+    #[cfg(feature = "highgui")]
     #[test]
     fn highgui_mat_to_u32_respects_stride_padding() {
         // 2x2 BGR24 with 2 bytes of row padding (step = 8 instead of 6)
-        let mat = Mat {
-            data: vec![
+        let mat = Mat::from_raw_parts(
+            vec![
                 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0xFF, 0xFF, // row 0 + pad
                 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xEE, 0xEE, // row 1 + pad
             ],
-            rows: 2,
-            cols: 2,
-            step: 8,
-            channels: 3,
-        };
-        let packed = highgui::mat_to_u32_buffer(&mat).unwrap();
+            2,
+            2,
+            8,
+            3,
+            ElementType::U8,
+        )
+        .unwrap();
+        let packed = crate::highgui::mat_to_u32_buffer(&mat).unwrap();
         assert_eq!(packed, vec![0x00332211, 0x00665544, 0x00998877, 0x00CCBBAA]);
     }
 }
