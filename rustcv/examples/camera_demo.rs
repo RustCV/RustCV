@@ -8,7 +8,7 @@ use std::time::Instant;
 
 fn main() -> Result<()> {
     // 1. 打开摄像头 (索引 0)
-    // 底层会自动启动后台线程和 Tokio Runtime
+    // 底层直接通过 rustcv-camera 同步零拷贝采集（无 Tokio 后台线程开销）
     println!("Opening camera...");
     let mut cap = VideoCapture::new(0)?;
 
