@@ -1,78 +1,58 @@
-/// Pixel format decoding and conversion.
-/// 像素格式解码与转换。
-///
-/// Converts raw camera data (MJPEG, YUYV, etc.) to BGR24 for display/processing.
-/// 将摄像头原始数据（MJPEG、YUYV 等）转换为 BGR24 用于显示/处理。
-///
-/// Design decisions:
-/// 设计决策：
-///
-/// - **turbojpeg** (optional feature): SIMD-accelerated JPEG decode, ~2ms for 640x480.
-///   The `Decompressor` is reused across frames to avoid per-frame allocation.
-///   turbojpeg（可选 feature）：SIMD 加速的 JPEG 解码，640x480 约 2ms。
-///   `Decompressor` 跨帧复用以避免每帧分配。
-///
-/// - **YUYV→BGR**: BT.601 integer arithmetic (no floating point).
-///   Future optimization: SIMD intrinsics for 3-4x speedup.
-///   YUYV→BGR：BT.601 整数运算（无浮点）。
-///   未来优化：SIMD intrinsics 可获得 3-4 倍加速。
-///
-/// - **Fallback JPEG**: `image` crate (pure Rust, ~25ms — 10x slower than turbojpeg).
-///   回退 JPEG：`image` crate（纯 Rust，约 25ms —— 比 turbojpeg 慢 10 倍）。
+//! Pixel format decoding and conversion.
+//! 像素格式解码与转换。
+//!
+//! Converts raw camera data (MJPEG, YUYV, NV12, BGRA32, RGB24, BGR24) to packed BGR24
+//! for display and processing, with full row-stride awareness.
+//! 将摄像头原始数据（MJPEG、YUYV、NV12、BGRA32、RGB24、BGR24）转换为紧密排列的 BGR24，
+//! 完整支持行步长（stride/padding）。
+
 use crate::error::{CameraError, Result};
 use crate::frame::Frame;
 use crate::mat::Mat;
 use crate::pixel_format::PixelFormat;
 
-/// Decode a [`Frame`] into a BGR [`Mat`].
-/// 将 [`Frame`] 解码为 BGR [`Mat`]。
+/// Decode a [`Frame`] into a BGR24 [`Mat`].
+/// 将 [`Frame`] 解码为 BGR24 [`Mat`]。
 ///
-/// The `decompressor` parameter is for reusing a turbojpeg Decompressor
-/// across frames (avoiding per-frame allocation). Pass `None` to create
-/// a temporary one.
-///
-/// `decompressor` 参数用于跨帧复用 turbojpeg Decompressor
-/// （避免每帧分配）。传入 `None` 则创建临时的。
+/// The `decompressor` parameter allows reusing a `turbojpeg::Decompressor`
+/// across frames to avoid per-frame initialization overhead.
 pub fn decode_frame(
     frame: &Frame<'_>,
     mat: &mut Mat,
-    #[cfg(feature = "turbojpeg")] _decompressor: Option<&mut turbojpeg::Decompressor>,
+    #[cfg(feature = "turbojpeg")] decompressor: Option<&mut turbojpeg::Decompressor>,
     #[cfg(not(feature = "turbojpeg"))] _decompressor: Option<()>,
 ) -> Result<()> {
     let w = frame.width();
     let h = frame.height();
+    let stride = frame.stride();
 
     match frame.pixel_format() {
         PixelFormat::Mjpeg => {
             mat.ensure_size(h, w, 3);
+            #[cfg(feature = "turbojpeg")]
+            decode_mjpeg(frame.data(), mat, decompressor)?;
+            #[cfg(not(feature = "turbojpeg"))]
             decode_mjpeg(frame.data(), mat)?;
         }
         PixelFormat::Yuyv => {
             mat.ensure_size(h, w, 3);
-            yuyv_to_bgr(frame.data(), mat.data_mut(), w as usize, h as usize);
+            yuyv_to_bgr_strided(frame.data(), mat.data_mut(), w as usize, h as usize, stride);
+        }
+        PixelFormat::Nv12 => {
+            mat.ensure_size(h, w, 3);
+            nv12_to_bgr_strided(frame.data(), mat.data_mut(), w as usize, h as usize, stride);
         }
         PixelFormat::Bgr24 => {
-            // Already BGR — just copy.
-            // 已经是 BGR —— 直接拷贝。
             mat.ensure_size(h, w, 3);
-            let expected = (w * h * 3) as usize;
-            if frame.data().len() >= expected {
-                mat.data_mut()[..expected].copy_from_slice(&frame.data()[..expected]);
-            }
+            copy_bgr24_strided(frame.data(), mat.data_mut(), w as usize, h as usize, stride);
         }
         PixelFormat::Rgb24 => {
-            // RGB → BGR: swap R and B channels.
-            // RGB → BGR：交换 R 和 B 通道。
             mat.ensure_size(h, w, 3);
-            rgb_to_bgr(frame.data(), mat.data_mut());
+            rgb_to_bgr_strided(frame.data(), mat.data_mut(), w as usize, h as usize, stride);
         }
         PixelFormat::Bgra32 => {
-            // BGRA32 → BGR24: drop the alpha channel.
-            // macOS AVFoundation native format (kCVPixelFormatType_32BGRA).
-            // BGRA32 → BGR24：去掉 Alpha 通道。
-            // macOS AVFoundation 原生格式（kCVPixelFormatType_32BGRA）。
             mat.ensure_size(h, w, 3);
-            bgra32_to_bgr(frame.data(), mat.data_mut());
+            bgra32_to_bgr_strided(frame.data(), mat.data_mut(), w as usize, h as usize, stride);
         }
         other => {
             return Err(CameraError::DecodeError(format!(
@@ -87,25 +67,30 @@ pub fn decode_frame(
 
 // ─── MJPEG decode ───────────────────────────────────────────────────────────
 
-/// Decode MJPEG data to BGR.
-/// 将 MJPEG 数据解码为 BGR。
+/// Decode MJPEG data to BGR using TurboJPEG (SIMD-accelerated).
 #[cfg(feature = "turbojpeg")]
-fn decode_mjpeg(src: &[u8], mat: &mut Mat) -> Result<()> {
+fn decode_mjpeg(
+    src: &[u8],
+    mat: &mut Mat,
+    decompressor: Option<&mut turbojpeg::Decompressor>,
+) -> Result<()> {
     use turbojpeg::{Decompressor, Image, PixelFormat as TJPixelFormat};
 
-    // Create a decompressor. In a real hot loop, this should be reused
-    // via the Camera struct. Here we create one as fallback.
-    // 创建解压器。在实际的热循环中，应通过 Camera 结构体复用。
-    // 这里作为回退创建一个。
-    let mut decompressor = Decompressor::new()
-        .map_err(|e| CameraError::DecodeError(format!("turbojpeg init: {}", e)))?;
+    let mut owned_decompressor;
+    let dec = match decompressor {
+        Some(d) => d,
+        None => {
+            owned_decompressor = Decompressor::new()
+                .map_err(|e| CameraError::DecodeError(format!("turbojpeg init: {}", e)))?;
+            &mut owned_decompressor
+        }
+    };
 
-    let header = decompressor
+    let header = dec
         .read_header(src)
         .map_err(|e| CameraError::DecodeError(format!("JPEG header: {}", e)))?;
 
-    // Extract step before mutable borrow of mat.data to satisfy the borrow checker.
-    // 在可变借用 mat.data 之前提取 step，以满足借用检查器。
+    mat.ensure_size(header.height as u32, header.width as u32, 3);
     let pitch = mat.step();
     let image = Image {
         pixels: mat.data_mut(),
@@ -115,113 +100,287 @@ fn decode_mjpeg(src: &[u8], mat: &mut Mat) -> Result<()> {
         format: TJPixelFormat::BGR,
     };
 
-    decompressor
-        .decompress(src, image)
+    dec.decompress(src, image)
         .map_err(|e| CameraError::DecodeError(format!("JPEG decompress: {}", e)))?;
 
     Ok(())
 }
 
-/// Fallback MJPEG decode using the `image` crate (pure Rust, slower).
-/// 使用 `image` crate 的回退 MJPEG 解码（纯 Rust，较慢）。
+/// Pure-Rust fallback MJPEG decoder using `jpeg-decoder`.
 #[cfg(not(feature = "turbojpeg"))]
-fn decode_mjpeg(_src: &[u8], _mat: &mut Mat) -> Result<()> {
-    // Minimal JPEG decode without external dependencies.
-    // For now, return an error suggesting turbojpeg feature.
-    // 无外部依赖的最小 JPEG 解码。
-    // 目前返回错误，建议启用 turbojpeg feature。
-    //
-    // TODO: Add `image` crate as optional dependency for fallback.
-    Err(CameraError::DecodeError(
-        "MJPEG decoding requires the 'turbojpeg' feature. \
-         Enable it with: cargo add rustcv-camera --features turbojpeg"
-            .into(),
-    ))
+fn decode_mjpeg(src: &[u8], mat: &mut Mat) -> Result<()> {
+    let mut decoder = jpeg_decoder::Decoder::new(src);
+    let pixels = decoder
+        .decode()
+        .map_err(|e| CameraError::DecodeError(format!("JPEG decode: {}", e)))?;
+    let info = decoder
+        .info()
+        .ok_or_else(|| CameraError::DecodeError("missing JPEG image info".into()))?;
+
+    let w = info.width as u32;
+    let h = info.height as u32;
+    mat.ensure_size(h, w, 3);
+    let dst = mat.data_mut();
+
+    match info.pixel_format {
+        jpeg_decoder::PixelFormat::RGB24 => {
+            rgb_to_bgr(&pixels, dst);
+        }
+        jpeg_decoder::PixelFormat::L8 => {
+            for (&gray, d) in pixels.iter().zip(dst.as_chunks_mut::<3>().0.iter_mut()) {
+                d[0] = gray;
+                d[1] = gray;
+                d[2] = gray;
+            }
+        }
+        jpeg_decoder::PixelFormat::CMYK32 => {
+            for (cmyk, d) in pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(dst.as_chunks_mut::<3>().0.iter_mut())
+            {
+                let c = cmyk[0] as u32;
+                let m = cmyk[1] as u32;
+                let y = cmyk[2] as u32;
+                let k = cmyk[3] as u32;
+                let r = (c * k) / 255;
+                let g = (m * k) / 255;
+                let b = (y * k) / 255;
+                d[0] = b as u8;
+                d[1] = g as u8;
+                d[2] = r as u8;
+            }
+        }
+        other => {
+            return Err(CameraError::DecodeError(format!(
+                "unsupported JPEG pixel format: {:?}",
+                other
+            )));
+        }
+    }
+
+    Ok(())
 }
 
 // ─── YUYV → BGR ─────────────────────────────────────────────────────────────
 
-/// Convert YUYV (YUV 4:2:2) packed data to BGR24.
-/// 将 YUYV（YUV 4:2:2）打包数据转换为 BGR24。
-///
-/// Uses BT.601 standard with integer arithmetic (no floating point).
-/// 使用 BT.601 标准的整数运算（无浮点）。
-///
-/// Each 4-byte YUYV macro-pixel `[Y0, U, Y1, V]` produces 2 BGR pixels (6 bytes).
-/// 每 4 字节的 YUYV 宏像素 `[Y0, U, Y1, V]` 产生 2 个 BGR 像素（6 字节）。
-///
-/// Integer approximation of the BT.601 conversion:
-/// BT.601 转换的整数近似：
-/// ```text
-/// R = (298*(Y-16) + 409*(V-128) + 128) >> 8
-/// G = (298*(Y-16) - 100*(U-128) - 208*(V-128) + 128) >> 8
-/// B = (298*(Y-16) + 516*(U-128) + 128) >> 8
-/// ```
+/// Convert tightly packed YUYV (YUV 4:2:2) data to BGR24 using BT.601 integer math.
 pub fn yuyv_to_bgr(src: &[u8], dst: &mut [u8], width: usize, height: usize) {
-    let pixel_pairs = width * height / 2;
-    let src_needed = pixel_pairs * 4;
-    let dst_needed = pixel_pairs * 6;
+    yuyv_to_bgr_strided(src, dst, width, height, 0);
+}
 
-    if src.len() < src_needed || dst.len() < dst_needed {
+/// Stride-aware YUYV (YUV 4:2:2) to packed BGR24 conversion.
+pub fn yuyv_to_bgr_strided(src: &[u8], dst: &mut [u8], width: usize, height: usize, stride: usize) {
+    let packed_row_bytes = width * 2;
+    let src_stride = if stride >= packed_row_bytes {
+        stride
+    } else {
+        packed_row_bytes
+    };
+    let dst_row_bytes = width * 3;
+    let pairs_per_row = width / 2;
+
+    if height == 0 || pairs_per_row == 0 {
+        return;
+    }
+    let min_src = (height - 1) * src_stride + pairs_per_row * 4;
+    if src.len() < min_src || dst.len() < height * dst_row_bytes {
         return;
     }
 
-    for i in 0..pixel_pairs {
-        let si = i * 4;
-        let di = i * 6;
+    for y in 0..height {
+        let src_row = &src[y * src_stride..];
+        let dst_row = &mut dst[y * dst_row_bytes..];
 
-        let y0 = src[si] as i32;
-        let u = src[si + 1] as i32 - 128;
-        let y1 = src[si + 2] as i32;
-        let v = src[si + 3] as i32 - 128;
+        for i in 0..pairs_per_row {
+            let si = i * 4;
+            let di = i * 6;
 
-        let c0 = y0 - 16;
-        let c1 = y1 - 16;
+            let y0 = src_row[si] as i32;
+            let u = src_row[si + 1] as i32 - 128;
+            let y1 = src_row[si + 2] as i32;
+            let v = src_row[si + 3] as i32 - 128;
 
-        // Pixel 0: BGR
-        dst[di] = clamp((298 * c0 + 516 * u + 128) >> 8); // B
-        dst[di + 1] = clamp((298 * c0 - 100 * u - 208 * v + 128) >> 8); // G
-        dst[di + 2] = clamp((298 * c0 + 409 * v + 128) >> 8); // R
+            let c0 = y0 - 16;
+            let c1 = y1 - 16;
 
-        // Pixel 1: BGR
-        dst[di + 3] = clamp((298 * c1 + 516 * u + 128) >> 8); // B
-        dst[di + 4] = clamp((298 * c1 - 100 * u - 208 * v + 128) >> 8); // G
-        dst[di + 5] = clamp((298 * c1 + 409 * v + 128) >> 8); // R
+            dst_row[di] = clamp((298 * c0 + 516 * u + 128) >> 8);
+            dst_row[di + 1] = clamp((298 * c0 - 100 * u - 208 * v + 128) >> 8);
+            dst_row[di + 2] = clamp((298 * c0 + 409 * v + 128) >> 8);
+
+            dst_row[di + 3] = clamp((298 * c1 + 516 * u + 128) >> 8);
+            dst_row[di + 4] = clamp((298 * c1 - 100 * u - 208 * v + 128) >> 8);
+            dst_row[di + 5] = clamp((298 * c1 + 409 * v + 128) >> 8);
+        }
+    }
+}
+
+// ─── NV12 → BGR ─────────────────────────────────────────────────────────────
+
+/// Convert tightly packed NV12 (YUV 4:2:0 semi-planar) data to BGR24.
+pub fn nv12_to_bgr(src: &[u8], dst: &mut [u8], width: usize, height: usize) {
+    nv12_to_bgr_strided(src, dst, width, height, 0);
+}
+
+/// Stride-aware NV12 (YUV 4:2:0 semi-planar) to packed BGR24 conversion.
+pub fn nv12_to_bgr_strided(src: &[u8], dst: &mut [u8], width: usize, height: usize, stride: usize) {
+    let src_stride = if stride >= width { stride } else { width };
+    let y_plane_size = src_stride * height;
+    let uv_height = height.div_ceil(2);
+    let uv_row_bytes = width.div_ceil(2) * 2;
+    if height == 0 || width == 0 {
+        return;
+    }
+    let min_src = y_plane_size + (uv_height - 1) * src_stride + uv_row_bytes;
+    if src.len() < min_src || dst.len() < width * height * 3 {
+        return;
+    }
+
+    let uv_plane = &src[y_plane_size..];
+    for y in 0..height {
+        let y_row = &src[y * src_stride..];
+        let uv_row = &uv_plane[(y / 2) * src_stride..];
+        let dst_row = &mut dst[y * width * 3..];
+
+        for (x, &y_byte) in y_row.iter().take(width).enumerate() {
+            let y_val = y_byte as i32;
+            let uv_idx = (x / 2) * 2;
+            let u = uv_row[uv_idx] as i32 - 128;
+            let v = uv_row[uv_idx + 1] as i32 - 128;
+
+            let c = y_val - 16;
+            let di = x * 3;
+            dst_row[di] = clamp((298 * c + 516 * u + 128) >> 8);
+            dst_row[di + 1] = clamp((298 * c - 100 * u - 208 * v + 128) >> 8);
+            dst_row[di + 2] = clamp((298 * c + 409 * v + 128) >> 8);
+        }
     }
 }
 
 // ─── BGRA32 → BGR24 ─────────────────────────────────────────────────────────
 
-/// Drop the alpha channel from BGRA32 to produce BGR24.
-/// 从 BGRA32 去掉 Alpha 通道，生成 BGR24。
-///
-/// Input:  [B, G, R, A, B, G, R, A, ...]  (4 bytes/pixel)
-/// Output: [B, G, R, B, G, R, ...]        (3 bytes/pixel)
+/// Drop the alpha channel from tightly packed BGRA32 to produce BGR24.
 pub fn bgra32_to_bgr(src: &[u8], dst: &mut [u8]) {
-    for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(3)) {
-        d[0] = s[0]; // B
-        d[1] = s[1]; // G
-        d[2] = s[2]; // R
-                     // s[3] = A, discarded
+    for (s, d) in src
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<3>().0.iter_mut())
+    {
+        d[0] = s[0];
+        d[1] = s[1];
+        d[2] = s[2];
     }
 }
 
-// ─── RGB → BGR ──────────────────────────────────────────────────────────────
+/// Stride-aware BGRA32 to packed BGR24 conversion.
+pub fn bgra32_to_bgr_strided(
+    src: &[u8],
+    dst: &mut [u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+) {
+    let packed_row = width * 4;
+    let src_stride = if stride >= packed_row {
+        stride
+    } else {
+        packed_row
+    };
+    let dst_row_bytes = width * 3;
+    if height == 0 || width == 0 {
+        return;
+    }
+    let min_src = (height - 1) * src_stride + packed_row;
+    if src.len() < min_src || dst.len() < height * dst_row_bytes {
+        return;
+    }
 
-/// Swap R and B channels: RGB24 → BGR24.
-/// 交换 R 和 B 通道：RGB24 → BGR24。
-fn rgb_to_bgr(src: &[u8], dst: &mut [u8]) {
-    for (s, d) in src.chunks_exact(3).zip(dst.chunks_exact_mut(3)) {
-        d[0] = s[2]; // B ← R
-        d[1] = s[1]; // G ← G
-        d[2] = s[0]; // R ← B
+    if src_stride == packed_row {
+        bgra32_to_bgr(
+            &src[..height * packed_row],
+            &mut dst[..height * dst_row_bytes],
+        );
+    } else {
+        for y in 0..height {
+            let s_row = &src[y * src_stride..y * src_stride + packed_row];
+            let d_row = &mut dst[y * dst_row_bytes..(y + 1) * dst_row_bytes];
+            bgra32_to_bgr(s_row, d_row);
+        }
+    }
+}
+
+// ─── RGB24 / BGR24 ──────────────────────────────────────────────────────────
+
+/// Swap R and B channels: tightly packed RGB24 → BGR24.
+pub fn rgb_to_bgr(src: &[u8], dst: &mut [u8]) {
+    for (s, d) in src
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<3>().0.iter_mut())
+    {
+        d[0] = s[2];
+        d[1] = s[1];
+        d[2] = s[0];
+    }
+}
+
+fn rgb_to_bgr_strided(src: &[u8], dst: &mut [u8], width: usize, height: usize, stride: usize) {
+    let packed_row = width * 3;
+    let src_stride = if stride >= packed_row {
+        stride
+    } else {
+        packed_row
+    };
+    if height == 0 || width == 0 {
+        return;
+    }
+    let min_src = (height - 1) * src_stride + packed_row;
+    if src.len() < min_src || dst.len() < height * packed_row {
+        return;
+    }
+
+    if src_stride == packed_row {
+        rgb_to_bgr(&src[..height * packed_row], &mut dst[..height * packed_row]);
+    } else {
+        for y in 0..height {
+            let s_row = &src[y * src_stride..y * src_stride + packed_row];
+            let d_row = &mut dst[y * packed_row..(y + 1) * packed_row];
+            rgb_to_bgr(s_row, d_row);
+        }
+    }
+}
+
+fn copy_bgr24_strided(src: &[u8], dst: &mut [u8], width: usize, height: usize, stride: usize) {
+    let packed_row = width * 3;
+    let src_stride = if stride >= packed_row {
+        stride
+    } else {
+        packed_row
+    };
+    if height == 0 || width == 0 {
+        return;
+    }
+    let min_src = (height - 1) * src_stride + packed_row;
+    if src.len() < min_src || dst.len() < height * packed_row {
+        return;
+    }
+
+    if src_stride == packed_row {
+        dst[..height * packed_row].copy_from_slice(&src[..height * packed_row]);
+    } else {
+        for y in 0..height {
+            let s_row = &src[y * src_stride..y * src_stride + packed_row];
+            let d_row = &mut dst[y * packed_row..(y + 1) * packed_row];
+            d_row.copy_from_slice(s_row);
+        }
     }
 }
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
-/// Clamp an i32 to the [0, 255] range and cast to u8.
-/// 将 i32 钳位到 [0, 255] 范围并转换为 u8。
 #[inline(always)]
 fn clamp(val: i32) -> u8 {
     val.clamp(0, 255) as u8
@@ -233,28 +392,19 @@ mod tests {
 
     #[test]
     fn yuyv_to_bgr_basic() {
-        // White pixel in YUYV: Y=235, U=128, V=128 → should produce near-white BGR.
-        // YUYV 中的白色像素：Y=235, U=128, V=128 → 应产生接近白色的 BGR。
-        let yuyv = [235u8, 128, 235, 128]; // 2 white pixels
+        let yuyv = [235u8, 128, 235, 128];
         let mut bgr = [0u8; 6];
         yuyv_to_bgr(&yuyv, &mut bgr, 2, 1);
 
-        // Should be close to (255, 255, 255) for both pixels.
-        // 两个像素都应接近 (255, 255, 255)。
         for i in 0..2 {
-            let b = bgr[i * 3];
-            let g = bgr[i * 3 + 1];
-            let r = bgr[i * 3 + 2];
-            assert!(b > 240, "B={}", b);
-            assert!(g > 240, "G={}", g);
-            assert!(r > 240, "R={}", r);
+            assert!(bgr[i * 3] > 240);
+            assert!(bgr[i * 3 + 1] > 240);
+            assert!(bgr[i * 3 + 2] > 240);
         }
     }
 
     #[test]
     fn yuyv_to_bgr_black() {
-        // Black pixel in YUYV: Y=16, U=128, V=128 → should produce near-black BGR.
-        // YUYV 中的黑色像素：Y=16, U=128, V=128 → 应产生接近黑色的 BGR。
         let yuyv = [16u8, 128, 16, 128];
         let mut bgr = [0u8; 6];
         yuyv_to_bgr(&yuyv, &mut bgr, 2, 1);
@@ -265,10 +415,78 @@ mod tests {
     }
 
     #[test]
+    fn yuyv_to_bgr_with_stride_padding() {
+        // 2x2 image, packed row = 4 bytes, padded stride = 8 bytes (4 bytes junk padding)
+        let src = [
+            235, 128, 235, 128, 0xFF, 0x00, 0xAA, 0x55, // row 0: white + padding
+            16, 128, 16, 128, 0xDE, 0xAD, 0xBE, 0xEF, // row 1: black + padding
+        ];
+        let mut bgr = [0u8; 12];
+        yuyv_to_bgr_strided(&src, &mut bgr, 2, 2, 8);
+
+        // Row 0 should be near-white
+        for &v in &bgr[0..6] {
+            assert!(v > 240, "row0 expected white, got {}", v);
+        }
+        // Row 1 should be near-black
+        for &v in &bgr[6..12] {
+            assert!(v < 10, "row1 expected black, got {}", v);
+        }
+    }
+
+    #[test]
+    fn nv12_to_bgr_white_and_black_with_stride() {
+        // 2x2 image, stride = 4 (2 bytes Y + 2 bytes padding per row)
+        // Y plane: 2 rows * 4 bytes = 8 bytes
+        // UV plane: 1 row * 4 bytes = 4 bytes
+        let src = [
+            235, 235, 0x99, 0x99, // Y row 0 (white) + pad
+            16, 16, 0x88, 0x88, // Y row 1 (black) + pad
+            128, 128, 0x77, 0x77, // UV row 0 (neutral) + pad
+        ];
+        let mut bgr = [0u8; 12];
+        nv12_to_bgr_strided(&src, &mut bgr, 2, 2, 4);
+
+        for &v in &bgr[0..6] {
+            assert!(v > 240, "row0 expected white, got {}", v);
+        }
+        for &v in &bgr[6..12] {
+            assert!(v < 10, "row1 expected black, got {}", v);
+        }
+    }
+
+    #[test]
+    fn bgra32_to_bgr_with_stride() {
+        // 2x2 image, packed row = 8 bytes, stride = 12 bytes
+        let src = [
+            10, 20, 30, 255, 40, 50, 60, 255, 0xFF, 0xFF, 0xFF, 0xFF, // row 0 + pad
+            70, 80, 90, 255, 100, 110, 120, 255, 0xEE, 0xEE, 0xEE, 0xEE, // row 1 + pad
+        ];
+        let mut dst = [0u8; 12];
+        bgra32_to_bgr_strided(&src, &mut dst, 2, 2, 12);
+        assert_eq!(dst, [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]);
+    }
+
+    #[test]
     fn rgb_to_bgr_swap() {
-        let rgb = [255u8, 0, 0, 0, 255, 0]; // red, green
+        let rgb = [255u8, 0, 0, 0, 255, 0];
         let mut bgr = [0u8; 6];
         rgb_to_bgr(&rgb, &mut bgr);
-        assert_eq!(bgr, [0, 0, 255, 0, 255, 0]); // blue (was red), green
+        assert_eq!(bgr, [0, 0, 255, 0, 255, 0]);
+    }
+
+    #[test]
+    fn decode_frame_bgr24_strided_via_frame_api() {
+        // 2x2 BGR24, packed row = 6 bytes, stride = 8 bytes
+        let raw = [
+            1, 2, 3, 4, 5, 6, 0xAA, 0xBB, // row 0 + 2 pad
+            7, 8, 9, 10, 11, 12, 0xCC, 0xDD, // row 1 + 2 pad
+        ];
+        let frame = Frame::from_slice(&raw, 2, 2, 8, PixelFormat::Bgr24, 1, 1000);
+        let mut mat = Mat::new();
+        frame.decode_into(&mut mat).unwrap();
+        assert_eq!(mat.cols(), 2);
+        assert_eq!(mat.rows(), 2);
+        assert_eq!(mat.data(), &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
     }
 }

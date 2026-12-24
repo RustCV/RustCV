@@ -254,6 +254,7 @@ impl AvfBackend {
             data: &self.frame_buf[..out_len as usize],
             width: out_w,
             height: out_h,
+            stride: (out_w * 4) as usize, // bridge.m always delivers packed BGRA32
             pixel_format: PixelFormat::Bgra32,
             sequence: out_seq,
             timestamp_us: out_ts,

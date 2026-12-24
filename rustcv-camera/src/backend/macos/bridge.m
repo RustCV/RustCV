@@ -140,9 +140,19 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         vImageScale_ARGB8888(&src, &dst, NULL, kvImageNoFlags);
     } else {
         // Dimensions already match — direct copy is faster than vImage.
-        // Use row_bytes * hw_h rather than CVPixelBufferGetDataSize to avoid
-        // including any tail padding that GetDataSize may report.
-        memcpy(cam->frame_data, base, (size_t)row_bytes * hw_h);
+        // Guard against CVPixelBuffer row padding (row_bytes > out_w * 4)
+        // to avoid heap buffer overflow and stride corruption.
+        size_t dst_row_bytes = (size_t)out_w * 4;
+        if (row_bytes == dst_row_bytes) {
+            memcpy(cam->frame_data, base, out_cap);
+        } else {
+            const uint8_t *src_ptr = (const uint8_t *)base;
+            for (uint32_t y = 0; y < out_h; y++) {
+                memcpy(cam->frame_data + (size_t)y * dst_row_bytes,
+                       src_ptr + (size_t)y * row_bytes,
+                       dst_row_bytes);
+            }
+        }
     }
 
     cam->frame_data_len = out_cap;

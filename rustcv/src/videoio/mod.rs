@@ -1,428 +1,279 @@
-pub mod backend;
+//! OpenCV-compatible video capture backed by `rustcv-camera`.
+//! 基于 `rustcv-camera` 的 OpenCV 风格视频采集模块（纯同步零拷贝，无 Tokio 后台线程）。
 
 use crate::core::mat::Mat;
-use crate::internal::runtime;
 use anyhow::{anyhow, Result};
-use crossbeam_channel::{bounded, Receiver, Sender};
-use rustcv_core::builder::CameraConfig;
-use rustcv_core::pixel_format::{FourCC, PixelFormat};
-use rustcv_core::traits::{Driver, Stream};
+use rustcv_camera::{Camera, CameraConfig, OwnedFrame};
 
-#[cfg(feature = "turbojpeg")]
-use turbojpeg::{Decompressor, Image, PixelFormat as TJPixelFormat};
+/// Pluggable frame source trait (used by `rustcv-simulation` and custom capture pipelines).
+/// 可插拔帧源 Trait（用于 `rustcv-simulation` 仿真和自定义采集管线）。
+pub trait FrameSource {
+    /// Produce the next frame, or `Ok(None)` at end-of-stream.
+    fn next_frame(&mut self) -> Result<Option<OwnedFrame>>;
 
-/// 指令：主线程 -> 后台
-enum Command {
-    NextFrame,
-    SetResolution(u32, u32), // 【新增】设置分辨率
-    Stop,
+    /// Optionally reconfigure resolution (hot-reloading).
+    fn set_resolution(&mut self, _width: u32, _height: u32) -> Result<()> {
+        Err(anyhow!(
+            "set_resolution is not supported by this frame source"
+        ))
+    }
+
+    fn width(&self) -> u32;
+    fn height(&self) -> u32;
 }
 
-/// 响应：后台 -> 主线程
-enum Response {
-    FrameData {
-        width: u32,
-        height: u32,
-        data: Vec<u8>,
-        fourcc: u32,
-    },
-    PropertySet, // 【新增】属性设置成功确认
-    Error(String),
-    #[allow(dead_code)]
-    EndOfStream,
+enum CaptureSource {
+    Hardware(Camera),
+    Custom(Box<dyn FrameSource>),
 }
 
+/// OpenCV-style synchronous video capture.
+/// OpenCV 风格的同步视频采集器。
 pub struct VideoCapture {
-    cmd_tx: Sender<Command>,
-    res_rx: Receiver<Response>,
+    source: CaptureSource,
     width: i32,
     height: i32,
     is_opened: bool,
 }
 
 impl VideoCapture {
+    /// Open a hardware camera by device index (0 = first camera).
+    /// 按设备索引打开硬件摄像头（0 = 第一个摄像头）。
     pub fn new(index: u32) -> Result<Self> {
-        // 1. 创建驱动 (移动到后台线程前先创建)
-        let driver = backend::create_driver()?;
-
-        // 2. 查找设备 ID
-        let device_id = Self::resolve_device_id(&*driver, index)?;
-
-        // 3. 创建通道
-        let (cmd_tx, cmd_rx) = bounded::<Command>(1);
-        let (res_tx, res_rx) = bounded::<Response>(1);
-
-        // 4. 【升级】启动后台任务
-        // 我们将 driver 和 device_id 移动到后台，让后台全权管理生命周期
-        runtime::get_runtime().spawn(async move {
-            // 初始配置 (默认)
-            let mut current_config = CameraConfig::new();
-            // 当前流 (Option，允许为空以便重启)
-            let mut current_stream: Option<Box<dyn Stream>> = None;
-
-            // 内部辅助：尝试打开流
-            // 这是一个闭包无法捕获 async 引用，所以我们用 macro 或者简单的代码块复用逻辑
-            // 这里为了简单，直接在循环外先尝试打开一次
-            match driver.open(&device_id, current_config.clone()) {
-                Ok((s, _)) => {
-                    // 启动流
-                    let mut s = s;
-                    if let Err(e) = s.start().await {
-                        let _ = res_tx.send(Response::Error(format!("Stream start failed: {}", e)));
-                        return;
-                    }
-                    current_stream = Some(s);
-                }
-                Err(e) => {
-                    // 初始打开失败不要紧，后续 NextFrame 会报错，或者允许 SetResolution 修复
-                    eprintln!("Warning: Initial open failed: {}", e);
-                }
-            }
-
-            // 循环处理指令
-            while let Ok(cmd) = cmd_rx.recv() {
-                match cmd {
-                    Command::NextFrame => {
-                        if let Some(stream) = current_stream.as_mut() {
-                            match stream.next_frame().await {
-                                Ok(frame) => {
-                                    let data_vec = frame.data.to_vec();
-                                    let w = frame.width;
-                                    let h = frame.height;
-                                    // 提取 FourCC
-                                    let fourcc_val: u32 = match frame.format {
-                                        PixelFormat::Known(fcc) => fcc.0,
-                                        PixelFormat::Unknown(val) => val,
-                                    };
-
-                                    let _ = res_tx.send(Response::FrameData {
-                                        width: w,
-                                        height: h,
-                                        data: data_vec,
-                                        fourcc: fourcc_val,
-                                    });
-                                }
-                                Err(e) => {
-                                    let _ = res_tx.send(Response::Error(e.to_string()));
-                                }
-                            }
-                        } else {
-                            let _ = res_tx.send(Response::Error("Camera not opened".into()));
-                        }
-                    }
-
-                    // 【核心逻辑】设置分辨率 = 热重载
-                    Command::SetResolution(w, h) => {
-                        // 1. 停止并销毁旧流
-                        if let Some(mut stream) = current_stream.take() {
-                            let _ = stream.stop().await;
-                            // stream 被 Drop，硬件资源释放
-                        }
-
-                        // 2. 更新配置
-                        current_config = CameraConfig::new().resolution(
-                            w,
-                            h,
-                            rustcv_core::prelude::Priority::Required,
-                        );
-
-                        // 3. 重新打开驱动
-                        match driver.open(&device_id, current_config.clone()) {
-                            Ok((mut s, _)) => {
-                                if let Err(e) = s.start().await {
-                                    let _ = res_tx
-                                        .send(Response::Error(format!("Restart failed: {}", e)));
-                                } else {
-                                    current_stream = Some(s);
-                                    let _ = res_tx.send(Response::PropertySet); // 发送成功信号
-                                }
-                            }
-                            Err(e) => {
-                                let _ = res_tx.send(Response::Error(format!(
-                                    "Failed to set resolution: {}",
-                                    e
-                                )));
-                            }
-                        }
-                    }
-
-                    Command::Stop => break,
-                }
-            }
-
-            // 退出清理
-            if let Some(mut stream) = current_stream {
-                let _ = stream.stop().await;
-            }
-        });
-
+        let camera = Camera::open(index).map_err(|e| anyhow!("Failed to open camera: {}", e))?;
+        let width = camera.width() as i32;
+        let height = camera.height() as i32;
         Ok(Self {
-            cmd_tx,
-            res_rx,
-            width: 0,
-            height: 0,
+            source: CaptureSource::Hardware(camera),
+            width,
+            height,
             is_opened: true,
         })
     }
 
+    /// Open a hardware camera with an explicit [`CameraConfig`].
+    /// 使用自定义 [`CameraConfig`] 打开硬件摄像头。
+    pub fn with_config(index: u32, config: CameraConfig) -> Result<Self> {
+        let camera = Camera::open_with(index, config)
+            .map_err(|e| anyhow!("Failed to open camera: {}", e))?;
+        let width = camera.width() as i32;
+        let height = camera.height() as i32;
+        Ok(Self {
+            source: CaptureSource::Hardware(camera),
+            width,
+            height,
+            is_opened: true,
+        })
+    }
+
+    /// Create a `VideoCapture` backed by a custom [`FrameSource`] (e.g. `rustcv-simulation`).
+    /// 使用自定义 [`FrameSource`]（如仿真帧源）创建 `VideoCapture`。
+    pub fn from_source(source: Box<dyn FrameSource>) -> Self {
+        let width = source.width() as i32;
+        let height = source.height() as i32;
+        Self {
+            source: CaptureSource::Custom(source),
+            width,
+            height,
+            is_opened: true,
+        }
+    }
+
+    /// Read and decode the next frame into `mat` (BGR24), reusing `mat.data` without extra copies.
+    /// 读取并解码下一帧到 `mat`（BGR24），直接复用 `mat.data` 避免额外拷贝与分配。
     pub fn read(&mut self, mat: &mut Mat) -> Result<bool> {
         if !self.is_opened {
             return Ok(false);
         }
-        if self.cmd_tx.send(Command::NextFrame).is_err() {
-            return Err(anyhow!("Background worker is dead"));
-        }
 
-        let response = self
-            .res_rx
-            .recv()
-            .map_err(|_| anyhow!("Failed to receive response"))?;
+        // Move `mat.data` into a temporary `rustcv_camera::Mat` so decoding writes
+        // directly into the caller's allocation, then move the buffer back.
+        let mut cam_mat = rustcv_camera::Mat::from_buf(std::mem::take(&mut mat.data));
 
-        match response {
-            Response::FrameData {
-                width,
-                height,
-                data,
-                fourcc,
-            } => {
-                self.width = width as i32;
-                self.height = height as i32;
-
-                // 确保 Mat 大小匹配
-                let target_len = (width * height * 3) as usize;
-                if mat.data.len() != target_len {
-                    mat.data = vec![0; target_len];
+        let read_res = match &mut self.source {
+            CaptureSource::Hardware(cam) => cam
+                .read_decoded(&mut cam_mat)
+                .map_err(|e| anyhow!("Failed to capture frame: {}", e)),
+            CaptureSource::Custom(src) => match src.next_frame()? {
+                Some(owned) => {
+                    owned
+                        .as_frame()
+                        .decode_into(&mut cam_mat)
+                        .map_err(|e| anyhow!("Failed to decode frame: {}", e))?;
+                    Ok(true)
                 }
-                mat.rows = height as i32;
-                mat.cols = width as i32;
-                mat.channels = 3;
-                mat.step = (width * 3) as usize;
+                None => Ok(false),
+            },
+        };
 
-                let fcc = FourCC(fourcc);
-                if fcc == FourCC::YUYV {
-                    yuyv_to_bgr(&data, &mut mat.data, width as usize, height as usize);
-                } else if fcc == FourCC::BGRA {
-                    bgra_to_bgr(&data, &mut mat.data, width as usize, height as usize);
-                } else if fcc == FourCC::NV12 {
-                    nv12_to_bgr(&data, &mut mat.data, width as usize, height as usize);
-                } else if fcc == FourCC::MJPEG {
-                    // === TurboJPEG v1.4.0 极速解码 ===
-                    #[cfg(feature = "turbojpeg")]
-                    {
-                        // 1. 创建解压器
-                        // v1.4.0 API: Decompressor::new() 返回 Result
-                        let mut decompressor = Decompressor::new()
-                            .map_err(|e| anyhow!("Failed to init TurboJPEG: {}", e))?;
+        // Always restore the backing buffer even if decoding failed.
+        let rows = cam_mat.rows() as i32;
+        let cols = cam_mat.cols() as i32;
+        let channels = cam_mat.channels() as u8;
+        let step = cam_mat.step();
+        mat.data = cam_mat.into_vec();
 
-                        // 2. 读取头部信息 (可选，但为了保险起见，获取精确的图像尺寸)
-                        let header = decompressor
-                            .read_header(&data)
-                            .map_err(|e| anyhow!("Failed to read JPEG header: {}", e))?;
-
-                        // 3. 构建 Image 视图，直接指向 Mat 的数据
-                        // 这是一个 Zero-Copy 操作，Image 只是 Mat.data 的一个借用封装
-                        let image = Image {
-                            pixels: mat.data.as_mut_slice(), // 直接写入 Mat
-                            width: header.width,             // 图像宽度
-                            pitch: mat.step,                 // 关键：对齐步长 (Stride)
-                            height: header.height,           // 图像高度
-                            format: TJPixelFormat::BGR,      // 直接解码为 BGR，OpenCV 默认格式
-                        };
-
-                        // 4. 执行解压 (SIMD 加速)
-                        decompressor
-                            .decompress(&data, image)
-                            .map_err(|e| anyhow!("TurboJPEG decompress failed: {}", e))?;
-                    }
-
-                    #[cfg(not(feature = "turbojpeg"))]
-                    {
-                        // MJPEG decoding
-                        if let Ok(img) =
-                            image::load_from_memory_with_format(&data, image::ImageFormat::Jpeg)
-                        {
-                            let rgb = img.to_rgb8();
-                            for (i, pixel) in rgb.pixels().enumerate() {
-                                // RGB -> BGR
-                                mat.data[i * 3] = pixel[2];
-                                mat.data[i * 3 + 1] = pixel[1];
-                                mat.data[i * 3 + 2] = pixel[0];
-                            }
-                        } else {
-                            return Err(anyhow!("Failed to decode MJPEG"));
-                        }
-                    }
-                } else {
-                    // Assume RGB/BGR or Copy
-                    if data.len() == target_len {
-                        mat.data.copy_from_slice(&data);
-                    }
-                }
-                Ok(true)
-            }
-            Response::Error(msg) => Err(anyhow!("{}", msg)),
-            Response::EndOfStream => Ok(false),
-            _ => Err(anyhow!("Unexpected response in read")),
+        let has_frame = read_res?;
+        if has_frame {
+            mat.rows = rows;
+            mat.cols = cols;
+            mat.channels = channels;
+            mat.step = step;
+            self.width = cols;
+            self.height = rows;
         }
+        Ok(has_frame)
     }
 
-    /// 【新增】设置分辨率
-    /// 这是一个同步阻塞调用，会等待后台完成硬件重启
+    /// Dynamically change the capture resolution (hot-reloading).
+    /// 动态切换采集分辨率（热重载）。
     pub fn set_resolution(&mut self, width: u32, height: u32) -> Result<()> {
         if !self.is_opened {
             return Err(anyhow!("Camera not opened"));
         }
 
-        // 发送指令
-        self.cmd_tx
-            .send(Command::SetResolution(width, height))
-            .map_err(|_| anyhow!("Background worker is dead"))?;
-
-        // 等待确认
-        let response = self
-            .res_rx
-            .recv()
-            .map_err(|_| anyhow!("Failed to receive response"))?;
-
-        match response {
-            Response::PropertySet => Ok(()), // 成功
-            Response::Error(e) => Err(anyhow!("Failed to set resolution: {}", e)),
-            _ => Err(anyhow!("Unexpected response")),
+        match &mut self.source {
+            CaptureSource::Hardware(cam) => {
+                cam.set_resolution(width, height)
+                    .map_err(|e| anyhow!("Failed to set resolution: {}", e))?;
+                self.width = cam.width() as i32;
+                self.height = cam.height() as i32;
+            }
+            CaptureSource::Custom(src) => {
+                src.set_resolution(width, height)?;
+                self.width = src.width() as i32;
+                self.height = src.height() as i32;
+            }
         }
+        Ok(())
     }
 
-    // ... 其他 getter ...
     pub fn is_opened(&self) -> bool {
         self.is_opened
     }
+
     pub fn get_width(&self) -> i32 {
         self.width
     }
+
     pub fn get_height(&self) -> i32 {
         self.height
     }
+}
 
-    // 内部辅助：解决设备 ID 的平台差异
-    #[allow(unused_variables)]
-    fn resolve_device_id(driver: &dyn Driver, index: u32) -> Result<String> {
-        #[cfg(target_os = "linux")]
-        {
-            // Linux 策略：直接映射 ID，模仿 OpenCV
-            // index 0 -> "/dev/video0"
-            // index 1 -> "/dev/video1"
-            Ok(format!("/dev/video{}", index))
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{highgui, imgcodecs, imgproc};
+    use rustcv_camera::PixelFormat;
+    use rustcv_simulation::{Pattern, SimulatedCamera};
+
+    struct SimFrameSource(SimulatedCamera);
+
+    impl FrameSource for SimFrameSource {
+        fn next_frame(&mut self) -> Result<Option<OwnedFrame>> {
+            Ok(self.0.next_frame())
         }
 
-        #[cfg(not(target_os = "linux"))]
-        {
-            // macOS/Windows 策略：列表排序后取索引
-            let mut devices = driver
-                .list_devices()
-                .map_err(|e| anyhow!("Failed to list devices: {}", e))?;
+        fn set_resolution(&mut self, width: u32, height: u32) -> Result<()> {
+            self.0.set_resolution(width, height);
+            Ok(())
+        }
 
-            // 关键：必须排序，确保 new(0) 永远打开同一个设备
-            devices.sort_by(|a, b| a.id.cmp(&b.id));
+        fn width(&self) -> u32 {
+            self.0.width()
+        }
 
-            let info = devices.get(index as usize).ok_or_else(|| {
-                anyhow!(
-                    "Camera index {} out of range. Found {} devices.",
-                    index,
-                    devices.len()
-                )
-            })?;
-
-            Ok(info.id.clone())
+        fn height(&self) -> u32 {
+            self.0.height()
         }
     }
-}
 
-impl Drop for VideoCapture {
-    fn drop(&mut self) {
-        let _ = self.cmd_tx.send(Command::Stop);
-    }
-}
+    #[test]
+    fn videocapture_end_to_end_pipeline_and_hot_reload() {
+        let sim = SimulatedCamera::new(64, 48)
+            .with_pixel_format(PixelFormat::Yuyv)
+            .with_row_padding(16)
+            .with_pattern(Pattern::SolidBgr(10, 200, 30))
+            .with_max_frames(4);
 
-// 辅助：YUYV -> BGR (保留之前的实现)
-fn yuyv_to_bgr(src: &[u8], dest: &mut [u8], width: usize, height: usize) {
-    let frame_len = width * height * 2;
-    if src.len() < frame_len {
-        return;
-    }
-    for i in 0..(width * height / 2) {
-        let src_idx = i * 4;
-        let dst_idx = i * 6;
-        let y0 = src[src_idx] as i32;
-        let u = src[src_idx + 1] as i32 - 128;
-        let y1 = src[src_idx + 2] as i32;
-        let v = src[src_idx + 3] as i32 - 128;
-        let c0 = y0 - 16;
-        let r0 = (298 * c0 + 409 * v + 128) >> 8;
-        let g0 = (298 * c0 - 100 * u - 208 * v + 128) >> 8;
-        let b0 = (298 * c0 + 516 * u + 128) >> 8;
-        let c1 = y1 - 16;
-        let r1 = (298 * c1 + 409 * v + 128) >> 8;
-        let g1 = (298 * c1 - 100 * u - 208 * v + 128) >> 8;
-        let b1 = (298 * c1 + 516 * u + 128) >> 8;
-        dest[dst_idx] = clamp(b0);
-        dest[dst_idx + 1] = clamp(g0);
-        dest[dst_idx + 2] = clamp(r0);
-        dest[dst_idx + 3] = clamp(b1);
-        dest[dst_idx + 4] = clamp(g1);
-        dest[dst_idx + 5] = clamp(r1);
-    }
-}
+        let mut cap = VideoCapture::from_source(Box::new(SimFrameSource(sim)));
+        assert!(cap.is_opened());
+        assert_eq!(cap.get_width(), 64);
+        assert_eq!(cap.get_height(), 48);
 
-#[inline(always)]
-fn clamp(val: i32) -> u8 {
-    if val < 0 {
-        0
-    } else if val > 255 {
-        255
-    } else {
-        val as u8
-    }
-}
+        let mut mat = Mat::empty();
 
-// 辅助：NV12 (semi-planar YUV 4:2:0) -> BGR
-fn nv12_to_bgr(src: &[u8], dest: &mut [u8], width: usize, height: usize) {
-    let y_size = width * height;
-    let uv_size = width * height.div_ceil(2);
-    if src.len() < y_size + uv_size || dest.len() < width * height * 3 {
-        return;
-    }
-    let uv_plane = &src[y_size..];
-    for y in 0..height {
-        let uv_row = (y / 2) * width;
-        for x in 0..width {
-            let y_val = src[y * width + x] as i32;
-            let uv_idx = uv_row + (x / 2) * 2;
-            let u = uv_plane[uv_idx] as i32 - 128;
-            let v = uv_plane[uv_idx + 1] as i32 - 128;
-            let c = y_val - 16;
-            let r = (298 * c + 409 * v + 128) >> 8;
-            let g = (298 * c - 100 * u - 208 * v + 128) >> 8;
-            let b = (298 * c + 516 * u + 128) >> 8;
-            let dst_idx = (y * width + x) * 3;
-            dest[dst_idx] = clamp(b);
-            dest[dst_idx + 1] = clamp(g);
-            dest[dst_idx + 2] = clamp(r);
-        }
-    }
-}
+        // Frame 1: initial decode
+        assert!(cap.read(&mut mat).unwrap());
+        assert_eq!(mat.cols, 64);
+        assert_eq!(mat.rows, 48);
+        assert_eq!(mat.channels, 3);
+        let first_ptr = mat.data.as_ptr();
 
-// 辅助：BGRA -> BGR
-fn bgra_to_bgr(src: &[u8], dest: &mut [u8], width: usize, height: usize) {
-    let src_len = width * height * 4;
-    let dst_len = width * height * 3;
-    if src.len() < src_len || dest.len() < dst_len {
-        return;
+        // Frame 2: buffer reuse (no reallocation)
+        assert!(cap.read(&mut mat).unwrap());
+        assert_eq!(mat.data.as_ptr(), first_ptr);
+
+        // Drawing (imgproc)
+        imgproc::rectangle(
+            &mut mat,
+            imgproc::Rect::new(4, 4, 20, 20),
+            imgproc::Scalar::new(0, 0, 255),
+            2,
+        );
+        // Top-left border pixel of rectangle should be pure red (BGR: 0, 0, 255)
+        let rect_idx = (4 * mat.step) + (4 * 3);
+        assert_eq!(&mat.data[rect_idx..rect_idx + 3], &[0, 0, 255]);
+
+        imgproc::put_text(
+            &mut mat,
+            "OK",
+            imgproc::Point::new(2, 20),
+            0.8,
+            imgproc::Scalar::new(255, 255, 255),
+        );
+
+        // HighGUI buffer packing
+        let u32_buf = highgui::mat_to_u32_buffer(&mat).unwrap();
+        assert_eq!(u32_buf.len(), 64 * 48);
+
+        // Image codecs round-trip (PNG is lossless)
+        let tmp_path = std::env::temp_dir().join("rustcv_e2e_test.png");
+        imgcodecs::imwrite(&tmp_path, &mat).unwrap();
+        let reloaded = imgcodecs::imread(&tmp_path).unwrap();
+        let _ = std::fs::remove_file(&tmp_path);
+        assert_eq!(reloaded.cols, 64);
+        assert_eq!(reloaded.rows, 48);
+        assert_eq!(reloaded.data, mat.data);
+
+        // Hot-reload resolution
+        cap.set_resolution(128, 96).unwrap();
+        assert_eq!(cap.get_width(), 128);
+        assert_eq!(cap.get_height(), 96);
+        assert!(cap.read(&mut mat).unwrap());
+        assert_eq!(mat.cols, 128);
+        assert_eq!(mat.rows, 96);
+
+        // Consume last frame, then expect EOF (false)
+        assert!(cap.read(&mut mat).unwrap());
+        assert!(!cap.read(&mut mat).unwrap());
     }
-    for (s_chunk, d_chunk) in src[..src_len]
-        .chunks_exact(4)
-        .zip(dest[..dst_len].chunks_exact_mut(3))
-    {
-        d_chunk[0] = s_chunk[0]; // B
-        d_chunk[1] = s_chunk[1]; // G
-        d_chunk[2] = s_chunk[2]; // R
+
+    #[test]
+    fn highgui_mat_to_u32_respects_stride_padding() {
+        // 2x2 BGR24 with 2 bytes of row padding (step = 8 instead of 6)
+        let mat = Mat {
+            data: vec![
+                0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0xFF, 0xFF, // row 0 + pad
+                0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xEE, 0xEE, // row 1 + pad
+            ],
+            rows: 2,
+            cols: 2,
+            step: 8,
+            channels: 3,
+        };
+        let packed = highgui::mat_to_u32_buffer(&mat).unwrap();
+        assert_eq!(packed, vec![0x00332211, 0x00665544, 0x00998877, 0x00CCBBAA]);
     }
 }
