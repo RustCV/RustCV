@@ -26,7 +26,7 @@ import WasmCameraDemo from '../../components/WasmCameraDemo.astro';
 
 ## Try RustCV Live in Your Browser
 
-Authorize your webcam or launch the built-in synthetic frame source below — every tracking box, HUD overlay, and 7 real-time vision operators (Grayscale, Sobel, 5×5 Blur, Sharpen, Threshold, Thermal Jet) run locally inside **real RustCV compiled to a 47 KB WebAssembly module**.
+Authorize your webcam or launch the built-in synthetic frame source below — every tracking box, HUD overlay, and 7 real-time vision operators (Grayscale, Sobel, 5×5 Blur, Sharpen, Threshold, Thermal Jet) run locally inside **real `rustcv::imgproc::*_into` + `ScratchBuf` compiled to a ~45 KB WebAssembly module** (46,438 bytes, zero steady-state WASM memory growth).
 
 <WasmCameraDemo lang="en" />
 
@@ -35,7 +35,7 @@ Authorize your webcam or launch the built-in synthetic frame source below — ev
 <Tabs>
   <TabItem label="OpenCV-Style (VideoCapture)">
 ```rust
-use anyhow::Result;
+use rustcv::Result;
 use rustcv::{highgui, imgproc, prelude::*, CameraConfig};
 
 fn main() -> Result<()> {
@@ -87,17 +87,17 @@ fn main() -> rustcv_camera::Result<()> {
 ## Why RustCV?
 
 <CardGrid>
-  <Card title="Zero-Copy Synchronous Engine" icon="rocket">
-    Powered by <code>rustcv-camera</code> with compile-time lifetime safety and reusable <code>Mat</code> buffers—zero per-frame heap allocation and no hidden async runtime overhead.
+  <Card title="Zero-Copy Capture & Zero-Alloc Imgproc" icon="rocket">
+    Powered by <code>rustcv-camera</code> with compile-time lifetime safety, multi-type <code>Mat</code> + zero-copy <code>MatView</code> ROIs, and 15+ pure-Rust <code>imgproc::*_into</code> operators with <code>ScratchBuf</code>—verified zero steady-state heap allocations.
   </Card>
   <Card title="Native Cross-Platform Drivers" icon="laptop">
-    Compile-time OS selection automatically builds direct Linux V4L2 <code>ioctl</code>+<code>mmap</code>, macOS AVFoundation + Accelerate <code>vImage</code>, and synchronous Windows Media Foundation.
+    Compile-time OS selection automatically builds direct Linux V4L2 <code>ioctl</code>+<code>mmap</code>, macOS AVFoundation + Accelerate <code>vImage</code>, and synchronous Windows Media Foundation—with structured <code>RustCvError</code> and fine-grained Cargo feature gates (~141 KB crate).
   </Card>
-  <Card title="Stride-Aware Full Format Decoding" icon="setting">
-    Handles padded hardware strides across <code>YUYV</code>, <code>NV12</code>, <code>BGRA32</code>, <code>RGB24</code>, <code>BGR24</code>, and <code>MJPEG</code> with reusable TurboJPEG or pure-Rust fallback.
+  <Card title="Stride-Aware Codecs & Hardened I/O" icon="setting">
+    Handles padded hardware strides across <code>YUYV</code>, <code>NV12</code>, <code>BGRA32</code>, <code>RGB24</code>, <code>BGR24</code>, and <code>MJPEG</code>, plus hardened <code>imgcodecs</code> (EXIF orientation, decompression-bomb limits) and <code>highgui</code>.
   </Card>
-  <Card title="Hardware-Free CI Simulation" icon="approve-check">
-    Built-in <code>rustcv-simulation</code> generates strided synthetic frames in 5 formats so your entire computer vision pipeline runs reliably in headless CI.
+  <Card title="Hardware-Free CI & Compact WASM" icon="approve-check">
+    Built-in <code>rustcv-simulation</code> and 8 hardware-free examples run cleanly in headless CI, while <code>default-features = false</code> compiles real <code>rustcv::imgproc</code> to a ~45 KB <code>wasm32</code> bundle.
   </Card>
 </CardGrid>
 
@@ -108,7 +108,7 @@ fn main() -> rustcv_camera::Result<()> {
 | **Linux** | **V4L2** | Stable | Direct `ioctl` + `mmap` zero-copy, YUYV/NV12/MJPEG, low-light FPS lock, `max_fps()`, dynamic hot-reload |
 | **macOS** | **AVFoundation** | Stable | Thin ObjC bridge, native `activeFormat` & UVC discrete FPS negotiation, `max_fps()`, `vImage` fallback |
 | **Windows** | **MSMF** | Stable | Pure synchronous Media Foundation, 2D stride copy, YUYV/NV12/BGRA32/MJPEG, `max_fps()`, hot-reload |
-| **Web** | **WASM (`wasm32`)** | Supported | `Mat`, `imgproc`, and `imgcodecs` compile cleanly to `wasm32-unknown-unknown` |
+| **Web** | **WASM (`wasm32`)** | Supported | `Mat`, `ScratchBuf`, `imgproc`, and optional `imgcodecs` compile cleanly to `wasm32-unknown-unknown` (~45 KB live demo) |
 
 ## Live Desktop Pipeline
 
@@ -125,4 +125,4 @@ fn main() -> rustcv_camera::Result<()> {
 
 - **In-place drawing** (`imgproc::rectangle`, `imgproc::put_text`) with zero extra frame copies
 - **Dynamic hot-reloading** (`cap.set_resolution(1280, 720)`) on the fly while preserving your FPS policy
-- **Cross-platform windowing** (`highgui::imshow` / `wait_key`) · Explore our [v0.3–v1.0 Roadmap](/reference/roadmap/)
+- **Cross-platform windowing** (`highgui::imshow` / `wait_key` / `is_window_open`) · Explore our [v0.3–v1.0 Roadmap](/reference/roadmap/) & [v0.3.0 Release Notes](/reference/changelog/)

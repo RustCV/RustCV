@@ -1,7 +1,57 @@
 ---
 title: Changelog
-description: Release notes and architecture milestones for RustCV.
+description: Release notes, architecture milestones, and migration guides for RustCV.
 ---
+
+## 0.3.0 (2026-12-25)
+
+Both `rustcv` (`0.3.0`) and `rustcv-camera` (`0.3.0`) are released together with **MSRV `1.88`** and a packaged `rustcv` crate size of **~141 KB (`< 200 KB`)**.
+
+### Breaking Changes
+- **Structured `rustcv::Result<T>` / `RustCvError` replaces `anyhow::Result`**: All fallible public APIs in `rustcv` (`Mat`, `VideoCapture`, `FrameSource`, `imgproc`, `imgcodecs`, `highgui`) now return `rustcv::Result<T>` backed by `RustCvError` (`thiserror`), enabling callers to match on typed failure categories without string inspection.
+- **Removed 8.2 MB bundled `font.ttf` and `embedded-font` feature**: Lightweight 95-character printable ASCII 5×7 bitmap `put_text` is now the zero-payload default. TrueType rendering moved behind the opt-in `ttf-font` feature with user-supplied fonts (`Font::from_file` / `Font::from_bytes` + `put_text_with_font`).
+- **Fine-grained Cargo feature gates**: `default = ["camera", "highgui", "imgcodecs"]`, with optional `ttf-font` and `turbojpeg`. Use `default-features = false, features = ["camera"]` for headless edge builds or `default-features = false` for compact `wasm32` builds pulling zero `image`/`minifb`/`rusttype`/`rustcv-camera`.
+- **Example rename in `rustcv-camera`**: The low-level hardware preview example in `rustcv-camera` is renamed from `camera_demo` to `raw_camera_demo`.
+
+### Added
+- **Multi-type `Mat` & Zero-Copy `MatView` ROI**: Added `ElementType::{U8, U16, F32}`, `1`/`3`/`4`-channel support, `ColorSpace` (`Srgb`/`Bt601`/`Bt709`), `ColorRange` (`Full`/`Limited`), overflow/OOM-safe `try_new` / `try_new_with_type` / `from_raw_parts` / `ensure_size`, reusable `ScratchBuf`, and zero-copy `mat.roi(rect)` (`MatView`) / `mat.roi_mut(rect)` (`MatViewMut`).
+- **15+ Pure-Rust `imgproc` Operators (Zero-Alloc `*_into` Contract)**: Every operator pairs an allocating helper with a zero-allocation `*_into` variant (verified at 0 steady-state heap allocations by a `CountingAllocator` CI test):
+  - *Color & Transform*: `cvt_color` (7 codes: `BgrToRgb`, `RgbToBgr`, `BgrToGray`, `GrayToBgr`, `BgrToHsv`, `BgraToBgr`, `BgrToBgra`), `flip`, `rotate`
+  - *Geometry & Warping*: `resize` (`Nearest`/`Bilinear`), `letterbox` (`LetterboxInfo` inverse coordinate mapping), `get_rotation_matrix_2d`, `warp_affine`, `warp_perspective`, `remap` (`F32` LUT)
+  - *Filtering & Edges*: `gaussian_blur` (3×3 & 5×5), `box_blur`, `sharpen`, `sobel`, `canny`, `threshold` (`Binary`/`Mean`/`Otsu`), `clahe`, `apply_color_map` (`Jet`/`Inferno`)
+  - *Drawing*: `rectangle`, `line`, `circle`, `polylines`, `put_text` (filled & stroked, 1ch & 3ch)
+- **Hardened `imgcodecs` (`image 0.25`)**: Added `imdecode`/`imencode`, `imread_with_mode`/`imread_with_limits`/`imdecode_with_limits`, `ImreadMode` (`Color`/`Grayscale`/`Unchanged`), strided 1/3/4ch encode, automatic EXIF orientation (`1..=8`), and four-stage `ImageDecodeLimits` decompression-bomb defense.
+- **Hardened `highgui` (`minifb 0.28`)**: Added window close detection (`wait_key` returns `KEY_ESCAPE` when the last window closes), `is_window_open`, framebuffer reuse across resizes, single event pump per frame, and expanded edge-triggered key mapping.
+- **Unified Website WASM Demo (~45 KB)**: `website/wasm/src/lib.rs` now delegates every operator directly to `rustcv::imgproc::*_into` + `ScratchBuf` (zero hand-rolled CV loops, **46,438 bytes (~45 KB)**, zero steady-state WASM memory growth).
+- **Examples, Benchmarks & Supply-Chain Security**: Added 8 hardware-free examples (9 total in `rustcv` including `camera_demo`), Criterion benchmarks (`rustcv/benches/imgproc.rs`), `SECURITY.md`, `deny.toml` supply-chain audit, and an MSRV `1.88` CI gate.
+
+### `v0.2 → v0.3` Migration Guide
+
+1. **Replace `anyhow::Result` with `rustcv::Result`**:
+   ```rust
+   // Before (v0.2)
+   use anyhow::Result;
+
+   // After (v0.3) — or use `rustcv::prelude::*`, which re-exports `Result` & `RustCvError`
+   use rustcv::Result;
+   ```
+   Update custom `FrameSource` implementations (`next_frame`, `set_resolution`) to return `rustcv::Result<...>`.
+
+2. **Switch from `embedded-font` to default 5×7 bitmap or opt-in `ttf-font`**:
+   - If the built-in 95-char printable ASCII 5×7 HUD renderer fits your needs, remove `embedded-font` from `Cargo.toml` and keep calling `imgproc::put_text(...)` with zero font payload.
+   - If you need anti-aliased TrueType glyphs, enable `features = ["ttf-font"]`, load your own font via `imgproc::Font::from_file` or `Font::from_bytes`, and call `imgproc::put_text_with_font(...)`.
+
+3. **Review Cargo features for headless edge or WASM targets**:
+   ```toml
+   # Standard desktop (camera + highgui + imgcodecs)
+   rustcv = "0.3"
+
+   # Headless edge / robotics (capture + Mat + imgproc only)
+   rustcv = { version = "0.3", default-features = false, features = ["camera"] }
+
+   # Compact WebAssembly (Mat + ScratchBuf + imgproc only)
+   rustcv = { version = "0.3", default-features = false }
+   ```
 
 ## 0.2.1 (2026-12-24)
 

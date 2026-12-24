@@ -1,11 +1,11 @@
 ---
 title: 演进路线图与架构愿景
-description: RustCV 从 v0.2.1 迈向 v1.0.0 LTS 的产品级路线图：双插件化 HAL、具身智能机器人与异构边缘算力。
+description: RustCV 从 v0.3.0 迈向 v1.0.0 LTS 的产品级路线图：双插件化 HAL、具身智能机器人与异构边缘算力。
 ---
 
-RustCV 正从高性能跨平台采集与视觉框架（**v0.2.1**，已发布至 [crates.io](https://crates.io/crates/rustcv)）持续演进为面向 **通用计算机视觉** 与 **具身智能机器人 / 异构边缘算力** 的生产级纯 Rust 视觉基础设施。
+RustCV 正从高性能、零分配的纯 Rust 跨平台视觉框架（**v0.3.0**，已发布至 [crates.io](https://crates.io/crates/rustcv)）持续演进为面向 **通用计算机视觉** 与 **具身智能机器人 / 异构边缘算力** 的生产级视觉基础设施。
 
-> **状态说明**：表中 **v0.2.1** 为当前已发布能力；**v0.3.0 – v1.0.0** 及 **v1.x** 为规划中的工程里程碑，完整细节维护在仓库的 [`docs/ROADMAP.md`](https://github.com/RustCV/RustCV/blob/main/docs/ROADMAP.md) 与 [`docs/PRODUCTION_STANDARDS.md`](https://github.com/RustCV/RustCV/blob/main/docs/PRODUCTION_STANDARDS.md)。
+> **状态说明**：表中 **v0.2.1** 与 **v0.3.0** 为当前已发布能力；**v0.4.0 – v1.0.0** 及 **v1.x** 为规划中的工程里程碑，完整细节维护在仓库的 [`docs/ROADMAP.md`](https://github.com/RustCV/RustCV/blob/main/docs/ROADMAP.md) 与 [`docs/PRODUCTION_STANDARDS.md`](https://github.com/RustCV/RustCV/blob/main/docs/PRODUCTION_STANDARDS.md)。
 
 ## 双插件化零成本 HAL 架构
 
@@ -18,13 +18,13 @@ RustCV 正从高性能跨平台采集与视觉框架（**v0.2.1**，已发布至
    - 统一 `MemoryType` 内存描述符（`CpuHost`、`CpuPinned`、`DmaBuf`、`WgpuTexture`、`MetalTexture`、`CudaDevice`、`AscendDevice`、`MusaDevice`），配合 **DLPack** 与 PyTorch、ONNX Runtime、TensorRT、Candle、Burn 零拷贝对接。
    - 通过 **ARM64 NEON + `DMA-BUF` + `wgpu` (Vulkan)** 提供零厂商锁定的开箱基线——天然覆盖 NVIDIA、AMD、Intel、Apple Silicon、**摩尔线程 GPU（Vulkan）** 及国产 ARM64 SoC；并在 `v1.x` 通过独立可选插件（`rustcv-accel-ascend`、`rustcv-accel-rga`、`rustcv-accel-musa`、`rustcv-accel-cuda`）按需接入华为昇腾 DVPP/ACL、瑞芯微 RK3588 RGA/MPP、MUSA 与 CUDA。
 
-## 版本里程碑（`v0.2.1` → `v1.0.0` LTS）
+## 版本里程碑（`v0.3.0` → `v1.0.0` LTS）
 
 | 版本 | 状态 | 核心主题 |
 | :--- | :--- | :--- |
-| **`v0.2.1`** | **已发布** | 统一 `rustcv-camera` 零拷贝引擎、Linux/macOS/Windows 原生采集、`CameraConfig::max_fps()`、macOS 原生 `activeFormat` 与 UVC 离散帧率协商、`wasm32`（~47 KB）、`rustcv-simulation` |
-| **`v0.3.0`** | 规划中 | 多类型 `Mat`（`u8`/`u16`/`f32`）、零拷贝 `MatView` ROI、强类型 `RustCvError`、精细 Feature 裁剪（crate `<200 KB`）、15+ 纯 Rust `imgproc` 算子与全量 `*_into` + `ScratchBuf` 零分配契约、EXIF 方向校正、统一官网 WASM Demo |
-| **`v0.4.0`** | 规划中 | 公开 `CameraBackend` HAL、双时间戳与 `FrameMetadata`、含 USB 拓扑的 `list_devices()` 与 `open_by_id()`、同步 `CameraControls`、`CancelHandle` 与超时控制、权限预检 API、MJPEG 缺 DHT 自动补全、`rustcv-doctor` 诊断工具与 HCL、`vivid` 真驱动 CI、`cargo-deny` 与 `cargo-semver-checks` |
+| **`v0.2.1`** | **已发布** | 统一 `rustcv-camera` 零拷贝引擎、Linux/macOS/Windows 原生采集、`CameraConfig::max_fps()`、macOS 原生 `activeFormat` 与 UVC 离散帧率协商、初步 `wasm32` 支持、`rustcv-simulation` |
+| **`v0.3.0`** | **已发布** | 多类型 `Mat`（`u8`/`u16`/`f32`）、零拷贝 `MatView` ROI、强类型 `RustCvError`、精细 Feature 裁剪（crate ~141 KB、MSRV `1.88`）、15+ 纯 Rust `imgproc` 算子与全量 `*_into` + `ScratchBuf` 零分配契约、加固版 `imgcodecs`（EXIF + 炸弹限制）与 `highgui`、统一 ~45 KB 真实 `rustcv::imgproc` 官网 WASM Demo、Criterion 基准测试、`SECURITY.md` 与 `deny.toml` |
+| **`v0.4.0`** | **下一里程碑** | 公开 `CameraBackend` HAL、双时间戳与 `FrameMetadata`、含 USB 拓扑的 `list_devices()` 与 `open_by_id()`、同步 `CameraControls`、`CancelHandle` 与超时控制、权限预检 API、MJPEG 缺 DHT 自动补全、`rustcv-doctor` 诊断工具与 HCL、`vivid` 真驱动 CI、`cargo-deny` 与 `cargo-semver-checks` |
 | **`v0.5.0`** | 规划中 | ARM64 NEON + x86 AVX2 + WASM SIMD128、可控 `rayon` 并行、`MatPool`、`i16`/`f16` + `HWC`/`CHW`、CPU **DLPack** 零拷贝导出、YOLOv8（`ort`）旗舰示例、OpenCV 迁移指南与公开基准测试 |
 | **`v0.6.0`** | 规划中 | 可选 `video-io`（视频文件读写与编码透传）、离线 MCAP/LeRobot 数据集回放后端、纯 Rust `uvc`（`nusb`）、`android`（Camera2 NDK）、实验性 Linux `libcamera` |
 | **`v0.7.0`** | 规划中 | `extensions/rustcv-gpu`：`AccelBackend` HAL、`MemoryType`、GPU **DLPack**、原生 `DMABUF`/`IOSurface`/`DXGI` 句柄导出、`wgpu` 计算着色器（含摩尔线程 Vulkan）、GPU 加速 `highgui` |

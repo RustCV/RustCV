@@ -4,16 +4,21 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 authors = ["Leon <leon@leonrust.com>"]
-description = "A high-performance computer vision library for Rust."
+description = "A high-performance, pure-Rust computer vision framework with zero-copy capture, zero-allocation imgproc, and WebAssembly support."
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 keywords = [
-    "RustCV",
-    "ComputerVision",
-    "ImageProcessing",
-    "CameraDrivers",
-    "Robotics",
+    "computer-vision",
+    "image-processing",
+    "camera",
+    "robotics",
+    "wasm",
+]
+categories = [
+    "computer-vision",
+    "multimedia::images",
+    "wasm",
 ]
 exclude = ["assets/*", ".github/*"]
 readme = "../README.md"
@@ -39,11 +44,16 @@ rusttype = { version = "0.9", optional = true }
 
 # --- Desktop native camera capture & windowing ---
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-rustcv-camera = { version = "0.2.1", path = "../rustcv-camera", optional = true }
+rustcv-camera = { version = "0.3.0", path = "../rustcv-camera", optional = true }
 minifb = { version = "0.28", optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 rustcv-simulation = { path = "../rustcv-simulation" }
+criterion = { version = "0.8.2", features = ["html_reports"] }
+
+[[bench]]
+name = "imgproc"
+harness = false
 
 [[example]]
 name = "camera_demo"
@@ -52,3 +62,30 @@ required-features = ["camera", "highgui"]
 [[example]]
 name = "simulation_demo"
 required-features = ["camera", "imgcodecs"]
+
+[[example]]
+name = "mat_roi_demo"
+
+[[example]]
+name = "imgcodecs_demo"
+required-features = ["imgcodecs"]
+
+[[example]]
+name = "color_transform_demo"
+required-features = ["imgcodecs"]
+
+[[example]]
+name = "drawing_demo"
+required-features = ["imgcodecs"]
+
+[[example]]
+name = "resize_letterbox_demo"
+required-features = ["imgcodecs"]
+
+[[example]]
+name = "warp_remap_demo"
+required-features = ["imgcodecs"]
+
+[[example]]
+name = "filter_edges_demo"
+required-features = ["imgcodecs"]

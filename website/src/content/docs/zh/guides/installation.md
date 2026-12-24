@@ -1,31 +1,69 @@
 ---
 title: 安装指南
-description: 在 Cargo 项目中引入 rustcv 或 rustcv-camera，以及可选特性与平台要求。
+description: 在 Cargo 项目中引入 rustcv 或 rustcv-camera，配置精细 Feature 裁剪与各平台编译环境。
 ---
+
+**最低支持 Rust 版本（MSRV）：** Rust **1.88**（由 CI 门禁持续验证）。  
+`rustcv` 在 crates.io 的打包体积仅约 141 KB（`< 200 KB`），不包含任何大体积内置字体文件。
 
 ## 引入 `rustcv`
 
-在 `Cargo.toml` 中添加依赖：
+在 `Cargo.toml` 中添加 `rustcv` `0.3`（默认开启 `camera`、`highgui`、`imgcodecs`）：
 
 ```toml
 [dependencies]
-rustcv = "0.2"
+rustcv = "0.3"
 ```
 
-如需启用 SIMD 加速的 TurboJPEG 解码：
+### Cargo 特性开关（Feature Flags）
+
+| 特性 | 默认开启 | 说明 |
+| :--- | :---: | :--- |
+| `camera` | 是 | 跨平台同步零拷贝硬件采集（`videoio`，重导出 `rustcv-camera`）。 |
+| `highgui` | 是 | 基于 `minifb` `0.28` 的跨平台桌面预览窗口。 |
+| `imgcodecs` | 是 | 基于 `image` `0.25` 的加固版图像编解码（`imread`、`imwrite`、`imdecode`、`imencode`），含 EXIF 自动校正与解压缩炸弹限制。 |
+| `ttf-font` | 否 | 可选 TrueType 字体渲染（通过 `rusttype` 提供 `Font::from_file` / `Font::from_bytes` + `put_text_with_font`）。默认 `put_text` 使用零资源体积的 5×7 可打印 ASCII 位图字体。 |
+| `turbojpeg` | 否 | 可选 `libjpeg-turbo` SIMD 加速 MJPEG 解码（自动启用 `camera`）。 |
+
+### 常见裁剪配置
+
+**桌面端开启 SIMD 加速 TurboJPEG 解码：**
 
 ```toml
 [dependencies]
-rustcv = { version = "0.2", features = ["turbojpeg"] }
+rustcv = { version = "0.3", features = ["turbojpeg"] }
+```
+
+**桌面端开启自定义 TrueType 字体渲染（`put_text_with_font`）：**
+
+```toml
+[dependencies]
+rustcv = { version = "0.3", features = ["ttf-font"] }
+```
+
+**无头边缘设备 / 机器人部署（仅采集 + `Mat` + `imgproc`，不引入 GUI 与图像编解码）：**
+
+```toml
+[dependencies]
+rustcv = { version = "0.3", default-features = false, features = ["camera"] }
+```
+
+**极简 WebAssembly（`wasm32-unknown-unknown`）（仅 `core` + `imgproc`）：**
+
+零引入 `image`、`minifb`、`rusttype`、`rustcv-camera`（官网 7 算子实测 WASM 体积仅 **46,438 字节，约 45 KB**）：
+
+```toml
+[dependencies]
+rustcv = { version = "0.3", default-features = false }
 ```
 
 ## 单独使用 `rustcv-camera`
 
-如果只需要底层零拷贝摄像头采集（无需窗口显示或图像编解码）：
+如果只需要底层零拷贝摄像头采集（无需 `Mat`、`imgproc`、窗口显示或图像编解码）：
 
 ```toml
 [dependencies]
-rustcv-camera = "0.2"
+rustcv-camera = "0.3"
 ```
 
 ## 平台环境说明
@@ -33,9 +71,4 @@ rustcv-camera = "0.2"
 - **Linux**：默认零 C 库依赖（`rustcv-camera` 通过 `v4l2-sys-mit` 直接调用内核 V4L2 `ioctl`，无需 `libv4l-dev`）。
 - **macOS**：安装 Xcode Command Line Tools 即可自动编译薄 Objective-C 桥接层并链接系统 `AVFoundation` / `CoreMedia` / `CoreVideo` / `Accelerate` 框架。
 - **Windows**：标准 MSVC 工具链即可，开箱支持 Media Foundation。
-- **WebAssembly（`wasm32-unknown-unknown`）**：建议关闭默认的 `embedded-font` 特性以获得极小体积（~45 KB）：
-
-```toml
-[dependencies]
-rustcv = { version = "0.2", default-features = false }
-```
+- **WebAssembly（`wasm32-unknown-unknown`）**：通过 `rustup target add wasm32-unknown-unknown` 安装目标平台；`Mat`、`ScratchBuf`、`imgproc` 以及可选的 `imgcodecs` / `ttf-font` 均原生支持 WASM 编译。

@@ -7,10 +7,10 @@ description: What RustCV is, why it exists, and how it differs from OpenCV C++ b
 
 ## Design Philosophy
 
-- **OpenCV-Familiar Facade (`rustcv`)**: Drop-in idioms like `VideoCapture`, `Mat`, `imgproc::rectangle`, `imgproc::put_text`, `imgcodecs::imread`/`imwrite`, and `highgui::imshow`.
+- **OpenCV-Familiar Facade (`rustcv`)**: Drop-in idioms like `VideoCapture`, multi-type `Mat` + zero-copy `MatView` ROI, 15+ zero-allocation `imgproc::*_into` operators, hardened `imgcodecs` (`imread`/`imwrite`/`imdecode`/`imencode` with EXIF & bomb limits), `highgui::imshow`, and structured `RustCvError`.
 - **Zero-Copy Capture Engine (`rustcv-camera`)**: Pure synchronous OS-native camera capture with compile-time lifetime safety (`Frame<'a>`), zero per-frame heap allocations after warmup, and stride-aware decoders.
-- **Zero-Configuration Cross-Platform**: Automatically compiles the right native backend based on `target_os` (Linux V4L2, macOS AVFoundation, Windows Media Foundation) plus `wasm32` support for `Mat` and `imgproc`.
-- **Testable Without Hardware (`rustcv-simulation`)**: Built-in synthetic frame generator for deterministic, hardware-free CI pipelines.
+- **Zero-Configuration Cross-Platform & Fine-Grained Features**: Automatically compiles the right native backend based on `target_os` (Linux V4L2, macOS AVFoundation, Windows Media Foundation), keeps the `rustcv` crate ~141 KB, and compiles `Mat` + `ScratchBuf` + `imgproc` cleanly to a ~45 KB `wasm32` module with `default-features = false`.
+- **Testable Without Hardware (`rustcv-simulation`)**: Built-in synthetic frame generator, 8 hardware-free examples, and `CountingAllocator` zero-allocation tests for deterministic CI pipelines.
 
 ## How RustCV Differs from `opencv-rust`
 
@@ -19,4 +19,4 @@ description: What RustCV is, why it exists, and how it differs from OpenCV C++ b
 | System C++ / OpenCV install | Required (version-sensitive) | **Not required** (pure Rust + OS native APIs) |
 | Build complexity | Clang + LLVM + OpenCV headers | Standard `cargo build` |
 | Camera zero-copy safety | Runtime refcounting | **Compile-time borrow checker (`Frame<'a>`)** |
-| WebAssembly (`wasm32`) | Not supported | **Supported** (`Mat`, `imgproc`, `imgcodecs`) |
+| WebAssembly (`wasm32`) | Not supported | **Supported** (`Mat`, `ScratchBuf`, `imgproc`, optional `imgcodecs`; ~45 KB demo) |

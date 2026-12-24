@@ -17,10 +17,10 @@ use rustcv_simulation::{Pattern, SimulatedCamera};
 struct SimSource(SimulatedCamera);
 
 impl FrameSource for SimSource {
-    fn next_frame(&mut self) -> anyhow::Result<Option<OwnedFrame>> {
+    fn next_frame(&mut self) -> rustcv::Result<Option<OwnedFrame>> {
         Ok(self.0.next_frame())
     }
-    fn set_resolution(&mut self, w: u32, h: u32) -> anyhow::Result<()> {
+    fn set_resolution(&mut self, w: u32, h: u32) -> rustcv::Result<()> {
         self.0.set_resolution(w, h);
         Ok(())
     }
@@ -41,8 +41,12 @@ while cap.read(&mut mat)? {
 }
 ```
 
-## 运行全量测试
+## 运行全量测试与性能基准
 
 ```bash
-cargo test --workspace --lib
+# 单元测试、集成测试与 CountingAllocator 零分配门禁测试
+cargo test --workspace
+
+# 运行 Criterion imgproc 性能基准
+cargo bench -p rustcv --bench imgproc
 ```

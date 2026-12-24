@@ -1,20 +1,24 @@
-//! Browser WebAssembly demo powered by real `rustcv` (`Mat` + `imgproc`).
+//! Browser WebAssembly demo powered directly by `rustcv` (`Mat` + `ScratchBuf` + `imgproc`).
 //!
 //! Receives RGBA pixel buffers from a browser `<canvas>` (captured via `getUserMedia`
-//! or synthesized in-WASM), converts to `rustcv::Mat` (BGR24), runs real-time CV
-//! operators (Grayscale, Sobel Edges, 5x5 Gaussian Blur, 3x3 Sharpen, Adaptive
-//! Threshold, Thermal Jet Colormap) + `rustcv::imgproc` overlays in-place with
-//! reusable scratch buffers (zero per-frame heap allocation after warmup).
+//! or synthesized in-WASM), converts to `rustcv::Mat` (BGR24), and dispatches all
+//! real-time CV operators (Grayscale, 3x3 Sobel Edges, 5x5 Separable Gaussian Blur,
+//! 3x3 Sharpen, Mean Binary Threshold, Thermal Jet Colormap) plus drawing overlays
+//! directly to `rustcv::imgproc::*_into` using pre-allocated `Mat` and `ScratchBuf`
+//! buffers (zero per-frame heap allocation after warmup).
 
-use rustcv::core::mat::Mat;
-use rustcv::imgproc::{self, Point, Rect, Scalar};
+use rustcv::core::mat::{ElementType, Mat, ScratchBuf};
+use rustcv::imgproc::{
+    self, BlurKernel, ColorConversionCode, ColorMap, Point, Rect, Scalar, ThresholdType,
+};
 use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen]
 pub struct RustCvProcessor {
     mat: Mat,
-    gray: Vec<u8>,
-    tmp: Vec<u8>,
+    gray: Mat,
+    tmp_mat: Mat,
+    scratch: ScratchBuf,
 }
 
 #[wasm_bindgen]
@@ -23,23 +27,20 @@ impl RustCvProcessor {
     pub fn new() -> Self {
         Self {
             mat: Mat::empty(),
-            gray: Vec::new(),
-            tmp: Vec::new(),
+            gray: Mat::empty(),
+            tmp_mat: Mat::empty(),
+            scratch: ScratchBuf::new(),
         }
     }
 
-    fn ensure_mat(&mut self, width: u32, height: u32) {
-        let w = width as i32;
-        let h = height as i32;
-        let step = (width as usize) * 3;
-        let needed = (height as usize) * step;
-        if self.mat.data.len() != needed {
-            self.mat.data.resize(needed, 0);
+    fn ensure_mat(&mut self, width: u32, height: u32) -> bool {
+        let (Ok(w), Ok(h)) = (i32::try_from(width), i32::try_from(height)) else {
+            return false;
+        };
+        if w <= 0 || h <= 0 {
+            return false;
         }
-        self.mat.cols = w;
-        self.mat.rows = h;
-        self.mat.channels = 3;
-        self.mat.step = step;
+        self.mat.ensure_size(h, w, 3, ElementType::U8).is_ok()
     }
 
     /// Process a live RGBA frame from `<canvas>` through `rustcv::Mat` + `rustcv::imgproc`.
@@ -63,37 +64,28 @@ impl RustCvProcessor {
         draw_hud: bool,
         mode: u8,
     ) {
-        let pixels = (width as usize) * (height as usize);
-        if rgba.len() < pixels * 4 || pixels == 0 {
+        let Some(pixels) = (width as usize).checked_mul(height as usize) else {
+            return;
+        };
+        let Some(rgba_len) = pixels.checked_mul(4) else {
+            return;
+        };
+        if pixels == 0 || rgba.len() < rgba_len || !self.ensure_mat(width, height) {
             return;
         }
-        self.ensure_mat(width, height);
 
-        // 1. RGBA -> Mat (BGR24)
-        for (src, dst) in rgba[..pixels * 4]
-            .chunks_exact(4)
-            .zip(self.mat.data.chunks_exact_mut(3))
-        {
-            dst[0] = src[2]; // B
-            dst[1] = src[1]; // G
-            dst[2] = src[0]; // R
+        // 1. Canvas RGBA -> Mat (BGR24)
+        let (rgba_px, _) = rgba[..rgba_len].as_chunks::<4>();
+        let (bgr_px, _) = self.mat.data.as_chunks_mut::<3>();
+        for (src, dst) in rgba_px.iter().zip(bgr_px.iter_mut()) {
+            *dst = [src[2], src[1], src[0]];
         }
 
-        // 2. Apply selected vision operator + RustCV imgproc overlays
+        // 2. Apply selected `rustcv::imgproc` vision operator + overlays
         self.apply_pipeline(width, height, fps, draw_box, draw_hud, mode, "LIVE");
 
-        // 3. Mat (BGR24) -> RGBA
-        for (src, dst) in self
-            .mat
-            .data
-            .chunks_exact(3)
-            .zip(rgba[..pixels * 4].chunks_exact_mut(4))
-        {
-            dst[0] = src[2]; // R
-            dst[1] = src[1]; // G
-            dst[2] = src[0]; // B
-            dst[3] = 255;
-        }
+        // 3. Mat (BGR24) -> Canvas RGBA
+        write_bgr_to_rgba(&self.mat.data, &mut rgba[..rgba_len]);
     }
 
     /// Generate an animated synthetic frame in WASM (no camera required) and run
@@ -112,69 +104,54 @@ impl RustCvProcessor {
     ) {
         let w = width as usize;
         let h = height as usize;
-        let pixels = w * h;
-        if rgba.len() < pixels * 4 || pixels == 0 {
+        let Some(pixels) = w.checked_mul(h) else {
+            return;
+        };
+        let Some(rgba_len) = pixels.checked_mul(4) else {
+            return;
+        };
+        if pixels == 0 || rgba.len() < rgba_len || !self.ensure_mat(width, height) {
             return;
         }
-        self.ensure_mat(width, height);
 
-        let shift = (frame_idx * 3) as usize;
-        let cx = ((frame_idx * 4) % width.max(1)) as i32;
-        let cy = (height as i32 / 2)
-            + (((frame_idx as f32) * 0.08).sin() * (height as f32 * 0.25)) as i32;
-        let radius = (height as i32 / 10).max(24);
-        let radius_sq = radius * radius;
-
-        for y in 0..h {
-            let row_off = y * w * 3;
-            for x in 0..w {
-                let dx = x as i32 - cx;
-                let dy = y as i32 - cy;
-                let off = row_off + x * 3;
-                if dx * dx + dy * dy <= radius_sq {
-                    // Rust orange target circle in BGR
-                    self.mat.data[off] = 22;
-                    self.mat.data[off + 1] = 115;
-                    self.mat.data[off + 2] = 249;
-                } else {
-                    let stripe = ((x + shift) * 6 / w.max(1)) % 6;
-                    let (b, g, r) = match stripe {
-                        0 => (32, 22, 16),
-                        1 => (64, 42, 28),
-                        2 => (56, 78, 34),
-                        3 => (110, 74, 40),
-                        4 => (72, 48, 96),
-                        _ => (44, 88, 76),
-                    };
-                    self.mat.data[off] = b;
-                    self.mat.data[off + 1] = g;
-                    self.mat.data[off + 2] = r;
-                }
+        // Synthesize scrolling color bars on row 0 and replicate across all rows.
+        let shift = frame_idx.wrapping_mul(3) as usize;
+        let row_bytes = w * 3;
+        {
+            let (first_row_px, _) = self.mat.data[..row_bytes].as_chunks_mut::<3>();
+            for (x, px) in first_row_px.iter_mut().enumerate() {
+                let stripe = ((x.wrapping_add(shift)) * 6 / w) % 6;
+                *px = match stripe {
+                    0 => [32, 22, 16],
+                    1 => [64, 42, 28],
+                    2 => [56, 78, 34],
+                    3 => [110, 74, 40],
+                    4 => [72, 48, 96],
+                    _ => [44, 88, 76],
+                };
             }
         }
+        let (first_row, rest) = self.mat.data.split_at_mut(row_bytes);
+        for row in rest.chunks_exact_mut(row_bytes) {
+            row.copy_from_slice(first_row);
+        }
+
+        // Draw moving Rust-orange target disk via `rustcv::imgproc::circle`.
+        let cx = (frame_idx.wrapping_mul(4) % width) as i32;
+        let cy = (height as i32 / 2)
+            + (fast_sin((frame_idx as f32) * 0.08) * (height as f32 * 0.25)) as i32;
+        let radius = (height as i32 / 10).max(24);
+        imgproc::circle(
+            &mut self.mat,
+            Point::new(cx, cy),
+            radius,
+            Scalar::new(22, 115, 249),
+            -1,
+        );
 
         self.apply_pipeline(width, height, fps, draw_box, draw_hud, mode, "SIM");
 
-        for (src, dst) in self
-            .mat
-            .data
-            .chunks_exact(3)
-            .zip(rgba[..pixels * 4].chunks_exact_mut(4))
-        {
-            dst[0] = src[2];
-            dst[1] = src[1];
-            dst[2] = src[0];
-            dst[3] = 255;
-        }
-    }
-
-    fn fill_gray(&mut self, pixels: usize) {
-        if self.gray.len() != pixels {
-            self.gray.resize(pixels, 0);
-        }
-        for (dst, px) in self.gray.iter_mut().zip(self.mat.data.chunks_exact(3)) {
-            *dst = ((29 * px[0] as u32 + 150 * px[1] as u32 + 77 * px[2] as u32) >> 8) as u8;
-        }
+        write_bgr_to_rgba(&self.mat.data, &mut rgba[..rgba_len]);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -188,138 +165,91 @@ impl RustCvProcessor {
         mode: u8,
         source_tag: &str,
     ) {
-        let w = width as usize;
-        let h = height as usize;
-        let pixels = w * h;
-
         let mode_tag = match mode {
             1 => {
                 // Grayscale (BT.601 luma)
-                for px in self.mat.data.chunks_exact_mut(3) {
-                    let y =
-                        ((29 * px[0] as u32 + 150 * px[1] as u32 + 77 * px[2] as u32) >> 8) as u8;
-                    px[0] = y;
-                    px[1] = y;
-                    px[2] = y;
+                if imgproc::cvt_color_into(
+                    &self.mat,
+                    &mut self.gray,
+                    ColorConversionCode::BgrToGray,
+                )
+                .is_ok()
+                {
+                    let _ = imgproc::cvt_color_into(
+                        &self.gray,
+                        &mut self.mat,
+                        ColorConversionCode::GrayToBgr,
+                    );
                 }
                 "GRAY"
             }
             2 => {
-                // Sobel 3x3 edge detection
-                self.fill_gray(pixels);
-                self.mat.data.fill(0);
-                if w >= 3 && h >= 3 {
-                    for y in 1..(h - 1) {
-                        for x in 1..(w - 1) {
-                            let tl = self.gray[(y - 1) * w + (x - 1)] as i32;
-                            let tc = self.gray[(y - 1) * w + x] as i32;
-                            let tr = self.gray[(y - 1) * w + (x + 1)] as i32;
-                            let ml = self.gray[y * w + (x - 1)] as i32;
-                            let mr = self.gray[y * w + (x + 1)] as i32;
-                            let bl = self.gray[(y + 1) * w + (x - 1)] as i32;
-                            let bc = self.gray[(y + 1) * w + x] as i32;
-                            let br = self.gray[(y + 1) * w + (x + 1)] as i32;
-
-                            let gx = -tl + tr - 2 * ml + 2 * mr - bl + br;
-                            let gy = -tl - 2 * tc - tr + bl + 2 * bc + br;
-                            let mag = (gx.abs() + gy.abs()).min(255) as u8;
-
-                            let off = (y * w + x) * 3;
-                            self.mat.data[off] = mag;
-                            self.mat.data[off + 1] = mag;
-                            self.mat.data[off + 2] = mag / 3;
-                        }
+                // 3x3 Sobel edge gradient magnitude with high-contrast cyan tint
+                if imgproc::cvt_color_into(
+                    &self.mat,
+                    &mut self.gray,
+                    ColorConversionCode::BgrToGray,
+                )
+                .is_ok()
+                    && imgproc::sobel_into(&self.gray, &mut self.tmp_mat).is_ok()
+                {
+                    let (dst_px, _) = self.mat.data.as_chunks_mut::<3>();
+                    for (&mag, px) in self.tmp_mat.data.iter().zip(dst_px.iter_mut()) {
+                        *px = [mag, mag, mag / 3];
                     }
                 }
                 "SOBEL"
             }
             3 => {
-                // Separable 5x5 Gaussian Blur: [1, 4, 6, 4, 1] / 16
-                if w >= 5 && h >= 5 {
-                    let len = self.mat.data.len();
-                    if self.tmp.len() != len {
-                        self.tmp.resize(len, 0);
-                    }
-                    // Horizontal pass: mat -> tmp
-                    for y in 0..h {
-                        let row = y * w * 3;
-                        self.tmp[row..row + 6].copy_from_slice(&self.mat.data[row..row + 6]);
-                        self.tmp[row + (w - 2) * 3..row + w * 3]
-                            .copy_from_slice(&self.mat.data[row + (w - 2) * 3..row + w * 3]);
-                        for x in 2..(w - 2) {
-                            let i = row + x * 3;
-                            for c in 0..3 {
-                                let sum = self.mat.data[i - 6 + c] as u32
-                                    + 4 * self.mat.data[i - 3 + c] as u32
-                                    + 6 * self.mat.data[i + c] as u32
-                                    + 4 * self.mat.data[i + 3 + c] as u32
-                                    + self.mat.data[i + 6 + c] as u32;
-                                self.tmp[i + c] = (sum >> 4) as u8;
-                            }
-                        }
-                    }
-                    // Vertical pass: tmp -> mat
-                    let stride = w * 3;
-                    for y in 2..(h - 2) {
-                        let row = y * stride;
-                        for x in 0..stride {
-                            let i = row + x;
-                            let sum = self.tmp[i - 2 * stride] as u32
-                                + 4 * self.tmp[i - stride] as u32
-                                + 6 * self.tmp[i] as u32
-                                + 4 * self.tmp[i + stride] as u32
-                                + self.tmp[i + 2 * stride] as u32;
-                            self.mat.data[i] = (sum >> 4) as u8;
-                        }
-                    }
+                // Separable 5x5 Gaussian blur
+                if imgproc::gaussian_blur_into(
+                    &self.mat,
+                    &mut self.tmp_mat,
+                    BlurKernel::Size5,
+                    &mut self.scratch,
+                )
+                .is_ok()
+                {
+                    std::mem::swap(&mut self.mat, &mut self.tmp_mat);
                 }
                 "BLUR5X5"
             }
             4 => {
-                // 3x3 Sharpen kernel: [0, -1, 0; -1, 5, -1; 0, -1, 0]
-                if w >= 3 && h >= 3 {
-                    let len = self.mat.data.len();
-                    if self.tmp.len() != len {
-                        self.tmp.resize(len, 0);
-                    }
-                    self.tmp.copy_from_slice(&self.mat.data);
-                    let stride = w * 3;
-                    for y in 1..(h - 1) {
-                        let row = y * stride;
-                        for x in 3..(stride - 3) {
-                            let i = row + x;
-                            let val = 5 * self.tmp[i] as i32
-                                - self.tmp[i - 3] as i32
-                                - self.tmp[i + 3] as i32
-                                - self.tmp[i - stride] as i32
-                                - self.tmp[i + stride] as i32;
-                            self.mat.data[i] = val.clamp(0, 255) as u8;
-                        }
-                    }
+                // 3x3 Laplacian sharpen
+                if imgproc::sharpen_into(&self.mat, &mut self.tmp_mat).is_ok() {
+                    std::mem::swap(&mut self.mat, &mut self.tmp_mat);
                 }
                 "SHARPEN"
             }
             5 => {
                 // Global mean binary threshold
-                self.fill_gray(pixels);
-                let sum: u64 = self.gray.iter().map(|&v| v as u64).sum();
-                let thresh = (sum / (pixels.max(1) as u64)) as u8;
-                for (&g, px) in self.gray.iter().zip(self.mat.data.chunks_exact_mut(3)) {
-                    let v = if g >= thresh { 255 } else { 0 };
-                    px[0] = v;
-                    px[1] = v;
-                    px[2] = v;
+                if imgproc::cvt_color_into(
+                    &self.mat,
+                    &mut self.gray,
+                    ColorConversionCode::BgrToGray,
+                )
+                .is_ok()
+                    && imgproc::threshold_into(&self.gray, &mut self.tmp_mat, ThresholdType::Mean)
+                        .is_ok()
+                {
+                    let _ = imgproc::cvt_color_into(
+                        &self.tmp_mat,
+                        &mut self.mat,
+                        ColorConversionCode::GrayToBgr,
+                    );
                 }
                 "THRESH"
             }
             6 => {
-                // Thermal / Jet Colormap (OpenCV COLORMAP_JET style)
-                self.fill_gray(pixels);
-                for (&g, px) in self.gray.iter().zip(self.mat.data.chunks_exact_mut(3)) {
-                    let (b, gr, r) = jet_colormap_bgr(g);
-                    px[0] = b;
-                    px[1] = gr;
-                    px[2] = r;
+                // Thermal / Jet false-color colormap
+                if imgproc::cvt_color_into(
+                    &self.mat,
+                    &mut self.gray,
+                    ColorConversionCode::BgrToGray,
+                )
+                .is_ok()
+                {
+                    let _ = imgproc::apply_color_map_into(&self.gray, &mut self.mat, ColorMap::Jet);
                 }
                 "THERMAL"
             }
@@ -340,13 +270,28 @@ impl RustCvProcessor {
         }
 
         if draw_hud {
-            let hud = format!(
-                "RUSTCV [{}|{}] FPS:{:.1} {}X{}",
-                source_tag, mode_tag, fps, width, height
-            );
+            let mut hud = HudBuf::new();
+            hud.push_str("RUSTCV [");
+            hud.push_str(source_tag);
+            hud.push_byte(b'|');
+            hud.push_str(mode_tag);
+            hud.push_str("] FPS:");
+            let fps_tenths = if fps.is_finite() && fps > 0.0 {
+                (fps.min(9999.9) * 10.0 + 0.5) as u32
+            } else {
+                0
+            };
+            hud.push_u32(fps_tenths / 10);
+            hud.push_byte(b'.');
+            hud.push_byte(b'0' + (fps_tenths % 10) as u8);
+            hud.push_byte(b' ');
+            hud.push_u32(width);
+            hud.push_byte(b'X');
+            hud.push_u32(height);
+
             imgproc::put_text(
                 &mut self.mat,
-                &hud,
+                hud.as_str(),
                 Point::new(14, 28),
                 0.9,
                 Scalar::new(22, 115, 249), // Rust orange (BGR)
@@ -355,14 +300,75 @@ impl RustCvProcessor {
     }
 }
 
-/// Fast piecewise-linear Jet colormap returning `(B, G, R)`.
+/// Fixed-capacity stack ASCII formatter for the HUD string (zero per-frame heap allocation
+/// and avoids pulling `core::fmt::float` into the WASM binary).
+struct HudBuf {
+    buf: [u8; 64],
+    len: usize,
+}
+
+impl HudBuf {
+    fn new() -> Self {
+        Self {
+            buf: [0; 64],
+            len: 0,
+        }
+    }
+
+    fn push_byte(&mut self, b: u8) {
+        if self.len < self.buf.len() {
+            self.buf[self.len] = b;
+            self.len += 1;
+        }
+    }
+
+    fn push_str(&mut self, s: &str) {
+        let bytes = s.as_bytes();
+        let avail = self.buf.len() - self.len;
+        let n = bytes.len().min(avail);
+        self.buf[self.len..self.len + n].copy_from_slice(&bytes[..n]);
+        self.len += n;
+    }
+
+    fn push_u32(&mut self, mut v: u32) {
+        let mut digits = [0u8; 10];
+        let mut count = 0usize;
+        loop {
+            digits[count] = b'0' + (v % 10) as u8;
+            count += 1;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        while count > 0 {
+            count -= 1;
+            self.push_byte(digits[count]);
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+/// Lightweight parabolic sine approximation (max error ~0.001) using only native WASM
+/// float ops, avoiding pulling `libm::sinf` + `rem_pio2_large` (~5.8 KB) into the bundle.
 #[inline]
-fn jet_colormap_bgr(v: u8) -> (u8, u8, u8) {
-    let x = v as i32;
-    let r = (1.5 * 255.0 - ((x - 192).abs() as f32) * 4.0).clamp(0.0, 255.0) as u8;
-    let g = (1.5 * 255.0 - ((x - 128).abs() as f32) * 4.0).clamp(0.0, 255.0) as u8;
-    let b = (1.5 * 255.0 - ((x - 64).abs() as f32) * 4.0).clamp(0.0, 255.0) as u8;
-    (b, g, r)
+fn fast_sin(angle: f32) -> f32 {
+    let turns = angle * (0.5 / core::f32::consts::PI);
+    let t = (turns - (turns + 0.5).floor()) * 2.0;
+    let y = 4.0 * t * (1.0 - t.abs());
+    0.225 * (y * y.abs() - y) + y
+}
+
+#[inline]
+fn write_bgr_to_rgba(bgr: &[u8], rgba: &mut [u8]) {
+    let (src_px, _) = bgr.as_chunks::<3>();
+    let (dst_px, _) = rgba.as_chunks_mut::<4>();
+    for (src, dst) in src_px.iter().zip(dst_px.iter_mut()) {
+        *dst = [src[2], src[1], src[0], 255];
+    }
 }
 
 impl Default for RustCvProcessor {

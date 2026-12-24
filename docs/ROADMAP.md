@@ -1,11 +1,11 @@
 # RustCV Roadmap & Architecture Plan
 
-**Baseline:** `v0.2.0` (Released 2026-12-24 on [crates.io](https://crates.io/crates/rustcv))
+**Baseline:** `v0.3.0` (2026-12-25, lockstep workspace `rustcv 0.3.0` + `rustcv-camera 0.3.0`, MSRV `1.88`)
 
-- **3-Crate Core Workspace:** `rustcv 0.2.0` (OpenCV-compatible facade + `wasm32`), `rustcv-camera 0.2.0` (synchronous zero-copy capture engine), and `rustcv-simulation` (hardware-free CI test generator, `publish = false`).
+- **3-Crate Core Workspace:** `rustcv 0.3.0` (OpenCV-compatible facade, multi-type `Mat`/`MatView` ROI, typed `RustCvError`, fine-grained feature gates, 15+ zero-alloc `*_into` `imgproc` operators, `< 200 KB` crate, `wasm32`), `rustcv-camera 0.3.0` (synchronous zero-copy capture engine), and `rustcv-simulation` (hardware-free CI test generator, `publish = false`).
 - **Cross-Platform Capture:** Direct Linux V4L2 (`ioctl` + `mmap`), macOS AVFoundation (`bridge.m` native `activeFormat` + discrete UVC FPS negotiation + Accelerate `vImage`), and pure-synchronous Windows Media Foundation—with explicit `CameraConfig::max_fps()` support and verified parity against OpenCV 5.1.0 (e.g., Orbbec Gemini 335 at 60 FPS with 0% drops).
-- **WebAssembly & Website:** `wasm32-unknown-unknown` support (~47 KB WASM bundle) powering the live 7-operator browser demo at [rustcv.org](https://rustcv.org).
-- **Production Standards:** See [PRODUCTION_STANDARDS.md](./PRODUCTION_STANDARDS.md) for the full 38-point commercial-grade engineering checklist and Pre-1.0 vs. Post-1.0 boundaries.
+- **WebAssembly & Website:** `wasm32-unknown-unknown` support (~45 KB WASM bundle) directly invoking `rustcv::imgproc::*_into` + `ScratchBuf` for all 7 real-time browser operators at [rustcv.org](https://rustcv.org).
+- **Production Standards & Benchmarks:** See [PRODUCTION_STANDARDS.md](./PRODUCTION_STANDARDS.md) for the 38-point commercial-grade engineering checklist and [BENCHMARKS.md](./BENCHMARKS.md) for reproducible Criterion `v0.3.0` scalar baselines.
 
 ---
 
@@ -83,13 +83,13 @@ RustCV/
 
 ---
 
-## 3. Version Milestones (`v0.2.0` → `v0.10.0` → `v1.0.0` → `v1.x`)
+## 3. Version Milestones (`v0.2.0` → `v0.3.0` → `v0.10.0` → `v1.0.0` → `v1.x`)
 
 **Core Rule:** Releases `v0.3.0`–`v0.10.0` lock the **skeleton and joints** (data model, zero-alloc `*_into` contract, error contract, `CameraBackend` HAL, `Frame` metadata/clocks, `AccelBackend` HAL, `MemoryType`/DLPack, core operators, and production safety gates). Purely additive ecosystem plugins (vendor domestic NPU/GPU plugins, `no_std`, declarative fusion graph, HDR/thermal, industrial protocols, hardware codecs, advanced SLAM/ISP, C ABI) grow cleanly in `v1.x` without ever breaking `v1.0.0`.
 
 ```mermaid
 flowchart LR
-    M2["v0.2.0 (Released)\nUnified Engine\nWASM + rustcv.org"] --> M3["v0.3.0\nMat, imgproc (*_into)\nLight Font & Gates"]
+    M2["v0.2.1 (Released)\nUnified Engine\nmax_fps + rustcv.org"] --> M3["v0.3.0 (Current)\nMat, imgproc (*_into)\nLight Font & Gates"]
     M3 --> M4["v0.4.0\nPluggable HAL\nHardening & doctor"]
     M4 --> M5["v0.5.0\nNEON/AVX2 + Rayon\nDLPack & YOLO/VLA"]
     M5 --> M6["v0.6.0\nVideo/Dataset I/O\nUVC, Android, libcam"]
@@ -103,7 +103,7 @@ flowchart LR
 
 | Milestone | Single Core Theme | Key Deliverables (Pre-1.0 Contract & Foundation) |
 | :--- | :--- | :--- |
-| **`v0.3.0`** | **Core `Mat`, `imgproc` & Decoupled Features** | Explicit MSRV (`1.88`), fine-grained `rustcv` feature gates (`camera`, `highgui`, `imgcodecs`, optional `ttf-font`), remove legacy `embedded-font` & 8.2 MB `font.ttf` (`<200 KB` crate + `Font::from_file`), drop `once_cell` & align `image`/`minifb`, `RustCvError`, `ColorSpace`/`ColorRange` metadata, multi-type (`u8`/`u16`/`f32`)/multi-channel `Mat` + overflow safety + `MatView` ROI, `imdecode`/`imencode` + `ImageDecodeLimits` + EXIF Orientation auto-handling, `highgui` close/key hardening, 15+ `imgproc` ops with **zero-alloc `*_into` + `ScratchBuf`** (`cvt_color`, `resize`, `letterbox`, `warp_affine`, `warp_perspective`, `remap`, `gaussian_blur`, `sobel`, `canny`, `threshold`, `CLAHE`, `colormap`, drawing), counting-allocator 0-alloc test, Golden Reference tests, unified website WASM demo, `wasm32` + headless CI jobs, `SECURITY.md`, Issue Templates |
+| **`v0.3.0`** *(Shipped)* | **Core `Mat`, `imgproc` & Decoupled Features** | Explicit MSRV (`1.88`, verified in CI), fine-grained `rustcv` feature gates (`camera`, `highgui`, `imgcodecs`, optional `ttf-font`), removed 8.2 MB `font.ttf` (`~141 KB` crate + `Font::from_file`), dropped `once_cell` & aligned `image 0.25`/`minifb 0.28`, `RustCvError`, `ColorSpace`/`ColorRange` metadata, multi-type (`u8`/`u16`/`f32`)/multi-channel `Mat` + overflow safety + `MatView` ROI, `imdecode`/`imencode` + `ImageDecodeLimits` + EXIF Orientation (`1`–`8`), `highgui` close/key hardening, 15+ `imgproc` ops with **zero-alloc `*_into` + `ScratchBuf`** (`cvt_color`, `flip`, `rotate`, `resize`, `letterbox`, `warp_affine`, `warp_perspective`, `remap`, `gaussian_blur`, `box_blur`, `sharpen`, `sobel`, `canny`, `threshold`, `CLAHE`, `colormap`, drawing), counting-allocator 0-alloc CI gate, Golden Reference tests, Criterion benchmarks ([BENCHMARKS.md](./BENCHMARKS.md)), 9 examples (8 hardware-free smoke-tested in CI), unified ~45 KB website WASM demo, `SECURITY.md`, `deny.toml` (`cargo-deny`), Rustdoc `-D warnings`, Issue Templates |
 | **`v0.4.0`** | **Pluggable Camera HAL, Diagnostics & Hardening** | Public `CameraBackend` HAL + `FrameSlot`, converge `VideoCapture::from_backend` with `CameraBackend`, dual timestamps (`sensor_timestamp_us` + `host_arrival_timestamp_us`) + `ClockDomain` + optional `FrameMetadata` (exposure/gain/readout), reserve `PixelFormat::{Y16, P010}`, `Camera::list_devices()` with USB topology/serial (`bus_info`), `open_by_id()`, `Always-Latest` mode, `StreamStats` + optional `tracing`, synchronous `CameraControls`, `CancelHandle` & per-backend timeouts, pre-flight `Camera::permission_status()` / `request_permission()` + cross-platform `PermissionDenied`, `FrameDecodeLimits`, automatic MJPEG missing-DHT Huffman repair, V4L2 `EINTR`/`O_CLOEXEC`/`bytesused`/`STEPWISE`, macOS `AVCaptureDeviceDiscoverySession` + timedwait/format checks, Windows negative-pitch & COM lifecycle fix + disconnect wake, `set_resolution` rollback, strict colorimetry-aware decoders, `rustcv-doctor` diagnostic CLI + initial HCL, `vivid` real V4L2 CI, `cargo-deny`, `cargo-semver-checks`, `aarch64` CI |
 | **`v0.5.0`** | **SIMD, Parallelism & AI/DLPack Bridge** | ARM64 NEON (RK3588/Ascend/Jetson/Apple) + x86 AVX2 SIMD + WASM SIMD128, documented cross-arch rounding/error bounds, optional `rayon` row-striped parallelism with thread control, `i16`/`f16` `Mat` + `HWC`/`CHW` layout metadata, `MatPool`/aligned allocators, `pyr_down`/`pyr_up` & `calc_hist`/`equalize_hist`, `ndarray` + CPU **DLPack** zero-copy tensor export, fused VLA/YOLO preprocessing, flagship YOLOv8 (`ort`) demo, OpenCV → RustCV migration cheat sheet, reproducible Benchmark suite (RustCV vs OpenCV/nokhwa) |
 | **`v0.6.0`** | **Video/Dataset Replay & Non-V4L2 Backends** | Optional `video-io` (`VideoCapture::from_file` / `VideoWriter` + encoded passthrough), offline MCAP/LeRobot dataset replay `CameraBackend`, built-in pure-Rust `uvc` (`nusb`), `android` (Camera2 NDK), and experimental Linux `libcamera` HAL backend |

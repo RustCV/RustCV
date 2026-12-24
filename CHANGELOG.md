@@ -2,6 +2,70 @@
 
 All notable changes to RustCV are documented in this file.
 
+## [0.3.0] - 2026-12-25
+
+### Breaking Changes
+- **Structured error API (`anyhow::Result` → `rustcv::Result<T>`)**: Public fallible functions across `rustcv` now return `rustcv::Result<T>` backed by the strongly typed `RustCvError` (`thiserror`) enum (`Camera`, `InvalidDimensions`, `InvalidRoi`, `UnsupportedFormat`, `UnsupportedChannels`, `MemoryLimitExceeded`, `ImageCodec`, `Window`, `Io`) instead of `anyhow::Result`.
+- **Removed 8.2 MB bundled `font.ttf` & `embedded-font` feature**: Deleted `rustcv/src/assets/font.ttf` and removed the `embedded-font` feature, shrinking the packaged `rustcv` `.crate` tarball from **8.3 MB → ~141 KB** (`< 200 KB` CI gate). The built-in 95-character printable ASCII 5×7 bitmap font is now the zero-payload default for `imgproc::put_text`. For arbitrary TrueType/Unicode/CJK rendering, enable the optional `ttf-font` feature and load your own font via `Font::from_file` or `Font::from_bytes` with `put_text_with_font`.
+- **Fine-grained Cargo feature gates**: Replaced `default = ["embedded-font"]` with `default = ["camera", "highgui", "imgcodecs"]` plus optional `ttf-font` and `turbojpeg`. With `default-features = false`, `rustcv` pulls **zero** `image`, `minifb`, `rusttype`, or `rustcv-camera` dependencies.
+- **Explicit MSRV (`1.88`)**: Locked `rust-version = "1.88"` across the workspace (verified in CI against Rust `1.88.0`).
+- **Renamed low-level `rustcv-camera` example**: Renamed `rustcv-camera/examples/camera_demo.rs` to `raw_camera_demo.rs` to eliminate the Cargo output filename collision warning with `rustcv/examples/camera_demo.rs`.
+
+### Added
+- **Multi-Type `Mat`, Colorimetry & Zero-Copy ROI (`rustcv::core::mat`)**:
+  - Added `ElementType::{U8, U16, F32}`, `ColorSpace::{Srgb, Bt601, Bt709}`, and `ColorRange::{Full, Limited}` metadata.
+  - Added fallible `Mat::try_new`, `Mat::try_new_with_type`, `Mat::from_raw_parts`, `Mat::ensure_size`, `row_bytes_mut`, `at_bgr`, `at_bgr_mut`, `at_u16`, `at_f32`, `clone_packed`, and reusable `ScratchBuf` for zero-allocation pipelines.
+  - Guarded all allocation & stride math against integer overflow and `isize::MAX` slice-length limits via `checked_mul` and `Vec::try_reserve_exact`.
+  - Added bounds-checked zero-copy ROI views (`MatView`, `MatViewMut`) via `Mat::roi(rect)` and `Mat::roi_mut(rect)`.
+- **Pure-Rust `imgproc` Suite (15+ Operators with Zero-Alloc `*_into` Counterparts)**:
+  - **Color & Transforms**: `cvt_color`/`cvt_color_into` (`BgrToRgb`, `RgbToBgr`, `BgrToGray`, `GrayToBgr`, `BgrToHsv`, `BgraToBgr`, `BgrToBgra`), `flip`/`flip_into` (`Horizontal`, `Vertical`, `Both`), `rotate`/`rotate_into` (`Rotate90Cw`, `Rotate180`, `Rotate90Ccw`).
+  - **Resize & Geometry**: `resize`/`resize_into` (`Interpolation::{Nearest, Bilinear}`), `letterbox`/`letterbox_into` returning `LetterboxInfo` (with `map_point_to_src` and `map_rect_to_src` for YOLO/VLA bounding-box projection), `get_rotation_matrix_2d`, `BorderMode::{Constant, Replicate}`, `warp_affine`/`warp_affine_into`, `warp_perspective`/`warp_perspective_into`, and general `F32` lookup-table `remap`/`remap_into`.
+  - **Filtering, Edges, Thresholding, CLAHE & Colormaps**: `gaussian_blur`/`gaussian_blur_into` (`BlurKernel::{Size3, Size5}`), `box_blur`/`box_blur_into`, `sharpen`/`sharpen_into`, `sobel`/`sobel_into`, full 4-stage `canny`/`canny_into`, `threshold`/`threshold_into` (`ThresholdType::{Binary, Mean, Otsu}` returning the applied threshold), `clahe`/`clahe_into`, and `apply_color_map`/`apply_color_map_into` (`ColorMap::{Jet, Inferno}`) — implemented in 100% safe Rust.
+  - **2D Drawing**: Expanded `drawing` with `line`, `circle`, `polylines`, filled primitives (`thickness < 0`), full 95-char ASCII 5×7 `put_text`, optional `ttf-font` (`Font` + `put_text_with_font`), and 1-channel/3-channel strided safety.
+- **Hardened `imgcodecs` & `highgui`**:
+  - Upgraded `image` `0.24` → `0.25`; added in-memory `imdecode`/`imencode`, `ImreadMode`, 1/3/4-channel strided encoding, automatic **EXIF Orientation (`1`–`8`)** handling, and `ImageDecodeLimits` decompression-bomb defense.
+  - Hardened `highgui` (`minifb 0.28`, `std::sync::LazyLock` replacing `once_cell`): window close detection, `is_window_open`, `destroy_window`, expanded key mapping, 1/3/4ch stride support, and `set_target_fps(0)`.
+- **Verification, Benchmarks, Examples & Governance**:
+  - Added Golden Reference tests (`rustcv/tests/golden_imgproc.rs`, `max_abs_diff <= 1`) and a custom `#[global_allocator]` test (`rustcv/tests/zero_alloc.rs`) proving **0 steady-state heap allocations** across every `*_into` operator and drawing primitive.
+  - Added Criterion benchmarks (`rustcv/benches/imgproc.rs`) and published scalar baseline numbers in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
+  - Added 7 hardware-free per-feature examples (`mat_roi_demo`, `imgcodecs_demo`, `color_transform_demo`, `drawing_demo`, `resize_letterbox_demo`, `warp_remap_demo`, `filter_edges_demo`) smoke-tested in CI.
+  - Unified `website/wasm/src/lib.rs` to call `rustcv::imgproc::*_into` directly (deleting all hand-rolled WASM CV loops) while shrinking the website `.wasm` bundle to **46,438 bytes (~45.4 KiB)**.
+  - Added `SECURITY.md`, `deny.toml` (`cargo-deny` CI audit), GitHub Issue Templates, `#![warn(missing_docs)]` + Rustdoc `-D warnings` CI gate, MSRV `1.88.0` CI gate, and automated crate (`< 200 KB`) / WASM (`< 60 KB`) size gates.
+
+### Migration Guide (`v0.2` → `v0.3`)
+1. **Replace `anyhow::Result` with `rustcv::Result`**:
+   ```rust
+   // Before (v0.2)
+   // use anyhow::Result;
+   // fn main() -> Result<()> { ... }
+
+   // After (v0.3)
+   use rustcv::Result;
+   fn main() -> Result<()> { ... }
+   ```
+   (`RustCvError` implements `std::error::Error + Send + Sync + 'static`, so `?` still integrates seamlessly if your application uses `anyhow::Result` internally.)
+2. **TrueType fonts (`embedded-font` → `ttf-font`)**:
+   - If you only need ASCII HUD telemetry (`put_text`), no changes are required—the 5×7 bitmap renderer is now built in by default with zero font payload.
+   - If you require custom TrueType / Unicode / CJK glyphs:
+     ```toml
+     rustcv = { version = "0.3", features = ["ttf-font"] }
+     ```
+     ```rust
+     use rustcv::imgproc::{put_text_with_font, Font, Point, Scalar};
+     let font = Font::from_file("path/to/font.ttf")?;
+     put_text_with_font(&mut mat, "你好 RustCV", Point::new(16, 40), 28.0, Scalar::all(255), &font);
+     ```
+3. **Minimal Edge / WASM Feature Configuration**:
+   ```toml
+   # Headless Linux/macOS/Windows edge camera without GUI or image codecs:
+   rustcv = { version = "0.3", default-features = false, features = ["camera"] }
+
+   # Pure-Rust core + imgproc (including wasm32-unknown-unknown):
+   rustcv = { version = "0.3", default-features = false }
+   ```
+
+---
+
 ## [0.2.1] - 2026-12-24
 
 ### Added
