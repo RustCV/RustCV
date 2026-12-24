@@ -28,14 +28,16 @@ typedef struct AvfCameraOpaque AvfCameraOpaque;
 /// @param index        Device index (0 = first camera).
 /// @param width        Requested frame width in pixels.
 /// @param height       Requested frame height in pixels.
-/// @param fps          Requested frames per second.
+/// @param fps          Requested frames per second (0 = highest supported at resolution).
 /// @param actual_width  Actual negotiated width (output).
 /// @param actual_height Actual negotiated height (output).
+/// @param actual_fps    Actual negotiated frame rate (output).
 /// @param out_cam      Receives the opaque camera handle on success.
 /// @return AVF_OK on success, or a negative AVF_ERR_* code.
 int avf_camera_open(uint32_t index,
                     uint32_t width, uint32_t height, uint32_t fps,
                     uint32_t *actual_width, uint32_t *actual_height,
+                    uint32_t *actual_fps,
                     AvfCameraOpaque **out_cam);
 
 /// Start the capture session (begin delivering frames).

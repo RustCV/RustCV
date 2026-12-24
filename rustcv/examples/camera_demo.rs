@@ -8,9 +8,9 @@ use rustcv::{
 use std::time::Instant;
 
 fn main() -> Result<()> {
-    // 1. 直接按 640x480 @ 30fps 打开摄像头 (索引 0)，避免打开后再重启一次
-    println!("Opening camera (640x480 @ 30fps)...");
-    let config = CameraConfig::new().resolution(640, 480).fps(30);
+    // 1. 直接按 640x480 最高硬件帧率打开摄像头 (索引 0)，避免打开后再重启一次
+    println!("Opening camera (640x480 @ max FPS)...");
+    let config = CameraConfig::new().resolution(640, 480).max_fps();
     let mut cap = VideoCapture::with_config(0, config)?;
 
     if !cap.is_opened() {

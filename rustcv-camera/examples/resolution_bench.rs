@@ -89,7 +89,7 @@ fn run_resolution_test(
 ) -> std::result::Result<(f64, String), Box<dyn std::error::Error>> {
     let config = CameraConfig::new()
         .resolution(test.width, test.height)
-        .fps(30);
+        .max_fps();
 
     let mut cap = VideoCapture::open_with(0, config)?;
     let actual_w = cap.width() as usize;
@@ -105,6 +105,7 @@ fn run_resolution_test(
     // 创建与实际分辨率匹配的窗口。
     let title = format!("rustcv-camera {} ({}x{})", test.label, actual_w, actual_h);
     let mut window = Window::new(&title, actual_w, actual_h, WindowOptions::default())?;
+    window.set_target_fps(0);
 
     let mut frame = Mat::new();
     let mut display_buf: Vec<u32> = vec![0; actual_w * actual_h];

@@ -54,7 +54,6 @@ const VIDIOC_STREAMOFF: u32 = iow::<u32>(b'V', 19);
 const VIDIOC_S_PARM: u32 = iowr::<v4l2_streamparm>(b'V', 22);
 const VIDIOC_S_CTRL: u32 = iowr::<v4l2_control>(b'V', 28);
 const VIDIOC_ENUM_FRAMESIZES: u32 = iowr::<v4l2_frmsizeenum>(b'V', 74);
-#[allow(dead_code)]
 const VIDIOC_ENUM_FRAMEINTERVALS: u32 = iowr::<v4l2_frmivalenum>(b'V', 75);
 
 /// V4L2 enum constants (not always exported by v4l2-sys-mit).
@@ -142,7 +141,6 @@ pub fn enum_frame_sizes(fd: RawFd, pixel_format: u32, index: u32) -> io::Result<
 
 /// Enumerate supported frame intervals for a given format and size (VIDIOC_ENUM_FRAMEINTERVALS).
 /// 枚举指定格式和尺寸下支持的帧间隔（VIDIOC_ENUM_FRAMEINTERVALS）。
-#[allow(dead_code)]
 pub fn enum_frame_intervals(
     fd: RawFd,
     pixel_format: u32,

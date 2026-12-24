@@ -133,14 +133,18 @@ impl V4l2Backend {
             )));
         }
 
-        // 3. Negotiate format (resolution + pixel format).
-        // 3. 协商格式（分辨率 + 像素格式）。
-        let resolved = self.negotiate_format(config)?;
+        // 3. Negotiate format (resolution + pixel format + target/max fps).
+        // 3. 协商格式（分辨率 + 像素格式 + 目标/最高帧率）。
+        let mut resolved = self.negotiate_format(config)?;
 
-        // 4. Set frame rate.
-        // 4. 设置帧率。
-        let target_fps = config.fps.unwrap_or(30);
-        let _ = v4l2_sys::set_fps(fd, target_fps);
+        // 4. Set frame rate and read back the driver's applied frame interval.
+        // 4. 设置帧率并回读驱动实际应用的帧间隔。
+        if let Ok(applied_parm) = v4l2_sys::set_fps(fd, resolved.fps) {
+            let tpf = unsafe { applied_parm.parm.capture.timeperframe };
+            if tpf.numerator > 0 && tpf.denominator > 0 {
+                resolved.fps = (tpf.denominator / tpf.numerator).max(1);
+            }
+        }
 
         // 5. Disable exposure_dynamic_framerate.
         // 5. 禁用 exposure_dynamic_framerate。
@@ -274,25 +278,55 @@ impl V4l2Backend {
 // ─── Private implementation ─────────────────────────────────────────────────
 
 impl V4l2Backend {
+    /// Query the highest supported FPS for `(fourcc, width, height)` via
+    /// `VIDIOC_ENUM_FRAMEINTERVALS`.
+    fn max_fps_for_mode(fd: RawFd, fourcc: u32, width: u32, height: u32) -> Option<u32> {
+        let mut max_fps: Option<u32> = None;
+        let mut idx = 0u32;
+        while let Ok(ival) = v4l2_sys::enum_frame_intervals(fd, fourcc, width, height, idx) {
+            let fps = match ival.type_ {
+                // V4L2_FRMIVAL_TYPE_DISCRETE = 1
+                1 => {
+                    let d = unsafe { ival.__bindgen_anon_1.discrete };
+                    if d.numerator > 0 {
+                        Some(d.denominator / d.numerator)
+                    } else {
+                        None
+                    }
+                }
+                // V4L2_FRMIVAL_TYPE_CONTINUOUS = 2, V4L2_FRMIVAL_TYPE_STEPWISE = 3
+                2 | 3 => {
+                    let min = unsafe { ival.__bindgen_anon_1.stepwise.min };
+                    if min.numerator > 0 {
+                        Some(min.denominator / min.numerator)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(f) = fps {
+                max_fps = Some(max_fps.map_or(f, |cur| cur.max(f)));
+            }
+            idx += 1;
+        }
+        max_fps
+    }
+
     /// Negotiate the best format based on user config and device capabilities.
     /// 根据用户配置和设备能力协商最佳格式。
     ///
     /// Strategy:
     /// 1. If user specified pixel_format → use it (error if unsupported).
     /// 2. If user specified resolution → find formats supporting it.
-    /// 3. Auto-select: prefer MJPEG for fps<60, YUYV for fps>=60.
-    /// 4. If nothing specified → use device default.
-    ///
-    /// 策略：
-    /// 1. 用户指定了 pixel_format → 直接使用（不支持则报错）。
-    /// 2. 用户指定了分辨率 → 查找支持该分辨率的格式。
-    /// 3. 自动选择：fps<60 优先 MJPEG，fps>=60 优先 YUYV。
-    /// 4. 都未指定 → 使用设备默认值。
+    /// 3. If `max_fps()` is requested → maximize FPS within the closest resolution.
+    /// 4. Auto-select format: prefer YUYV/NV12 at >=60fps or without turbojpeg; MJPEG otherwise.
     fn negotiate_format(&mut self, config: &CameraConfig) -> Result<ResolvedConfig> {
         let fd = self.fd;
 
-        // Collect all supported formats and their resolutions.
-        // 收集所有支持的格式及其分辨率。
+        // Collect all supported formats, resolutions, and (when max_fps is requested) max FPS.
+        // 收集所有支持的格式、分辨率及（启用 max_fps 时的）最高帧率。
+        let max_fps_mode = config.is_max_fps();
         let mut supported = Vec::new();
         let mut fmt_idx = 0;
         while let Ok(desc) = v4l2_sys::enum_formats(fd, fmt_idx) {
@@ -304,7 +338,17 @@ impl V4l2Backend {
                 // V4L2_FRMSIZE_TYPE_DISCRETE = 1
                 if size.type_ == 1 {
                     let discrete = unsafe { &size.__bindgen_anon_1.discrete };
-                    supported.push((pf, discrete.width, discrete.height));
+                    let mode_max_fps = if max_fps_mode {
+                        Self::max_fps_for_mode(
+                            fd,
+                            desc.pixelformat,
+                            discrete.width,
+                            discrete.height,
+                        )
+                    } else {
+                        None
+                    };
+                    supported.push((pf, discrete.width, discrete.height, mode_max_fps));
                 }
                 size_idx += 1;
             }
@@ -319,46 +363,55 @@ impl V4l2Backend {
         // 选择最佳匹配。
         let target_w = config.width.unwrap_or(640);
         let target_h = config.height.unwrap_or(480);
-        let target_fps = config.fps.unwrap_or(30);
+        let requested_fps = config.target_fps().unwrap_or(30);
 
         let selected = if let Some(pf) = config.pixel_format {
-            // User specified format — find matching resolution.
-            // 用户指定了格式 —— 查找匹配的分辨率。
+            // User specified format — find matching resolution (preferring higher FPS in max_fps mode).
+            // 用户指定了格式 —— 查找匹配的分辨率（max_fps 模式下优先更高帧率）。
             supported
                 .iter()
-                .filter(|(f, _, _)| *f == pf)
-                .min_by_key(|(_, w, h)| {
+                .filter(|(f, _, _, _)| *f == pf)
+                .min_by_key(|(_, w, h, mf)| {
                     let dw = (*w as i64 - target_w as i64).abs();
                     let dh = (*h as i64 - target_h as i64).abs();
-                    dw + dh
+                    let fps_pen = if max_fps_mode {
+                        10_000 - mf.unwrap_or(0).min(10_000) as i64
+                    } else {
+                        0
+                    };
+                    (dw + dh) * 100_000 + fps_pen
                 })
                 .copied()
                 .ok_or(CameraError::FormatNotSupported)?
         } else {
             // Auto-select: score each candidate.
             // 自动选择：对每个候选项评分。
-            //
-            // Scoring:
-            // - Resolution match: lower distance = higher score
-            // - Format preference: MJPEG for low fps, YUYV for high fps
-            // 评分规则：
-            // - 分辨率匹配：距离越小得分越高
-            // - 格式偏好：低帧率优先 MJPEG，高帧率优先 YUYV
             *supported
                 .iter()
-                .min_by_key(|(f, w, h)| {
+                .min_by_key(|(f, w, h, mf)| {
                     let dw = (*w as i64 - target_w as i64).abs();
                     let dh = (*h as i64 - target_h as i64).abs();
                     let resolution_score = dw + dh;
 
+                    let effective_fps = if max_fps_mode {
+                        mf.unwrap_or(requested_fps)
+                    } else {
+                        requested_fps
+                    };
+                    let fps_penalty = if max_fps_mode {
+                        (10_000 - effective_fps.min(10_000) as i64) * 100
+                    } else {
+                        0
+                    };
+
                     // Format preference penalty.
                     // Without turbojpeg, prefer uncompressed formats (YUYV/NV12)
                     // since pure-Rust JPEG decode has higher CPU cost.
-                    let prefer_uncompressed = target_fps >= 60 || !cfg!(feature = "turbojpeg");
+                    let prefer_uncompressed = effective_fps >= 60 || !cfg!(feature = "turbojpeg");
                     let format_penalty: i64 = if prefer_uncompressed {
                         match f {
                             PixelFormat::Yuyv | PixelFormat::Nv12 => 0,
-                            PixelFormat::Mjpeg => 100,
+                            PixelFormat::Mjpeg => 50,
                             _ => 200,
                         }
                     } else {
@@ -369,12 +422,16 @@ impl V4l2Backend {
                         }
                     };
 
-                    resolution_score + format_penalty
+                    if max_fps_mode {
+                        resolution_score * 10_000_000 + fps_penalty + format_penalty
+                    } else {
+                        resolution_score + format_penalty
+                    }
                 })
                 .ok_or(CameraError::FormatNotSupported)?
         };
 
-        let (pf, w, h) = selected;
+        let (pf, w, h, mode_max_fps) = selected;
 
         // Apply the selected format via VIDIOC_S_FMT.
         // 通过 VIDIOC_S_FMT 应用选定的格式。
@@ -384,6 +441,21 @@ impl V4l2Backend {
         self.height = actual_pix.height;
         self.bytes_per_line = actual_pix.bytesperline as usize;
         self.pixel_format = PixelFormat::from_fourcc(actual_pix.pixelformat);
+
+        let target_fps = if max_fps_mode {
+            mode_max_fps
+                .or_else(|| {
+                    Self::max_fps_for_mode(
+                        fd,
+                        self.pixel_format.to_fourcc(),
+                        self.width,
+                        self.height,
+                    )
+                })
+                .unwrap_or(30)
+        } else {
+            requested_fps
+        };
 
         Ok(ResolvedConfig {
             width: self.width,

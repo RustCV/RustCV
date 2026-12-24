@@ -555,8 +555,8 @@ struct NegotiatedFormat {
 fn negotiate_format(source: &IMFMediaSource, config: &CameraConfig) -> Result<NegotiatedFormat> {
     let target_w = config.width.unwrap_or(640) as i64;
     let target_h = config.height.unwrap_or(480) as i64;
-    let target_fps = config.fps.unwrap_or(30);
-    let prefer_uncompressed = target_fps >= 60 || !cfg!(feature = "turbojpeg");
+    let max_fps_mode = config.is_max_fps();
+    let target_fps = config.target_fps().unwrap_or(30);
 
     unsafe {
         let pd = source.CreatePresentationDescriptor().map_err(win_err)?;
@@ -604,12 +604,13 @@ fn negotiate_format(source: &IMFMediaSource, config: &CameraConfig) -> Result<Ne
                 .unwrap_or(30);
 
             let res_dist = (w as i64 - target_w).abs() + (h as i64 - target_h).abs();
-            let fps_dist = (fps as i64 - target_fps as i64).abs();
+            let prefer_uncompressed =
+                max_fps_mode || target_fps >= 60 || !cfg!(feature = "turbojpeg");
             let fmt_penalty: i64 = if prefer_uncompressed {
                 match fmt {
                     PixelFormat::Yuyv | PixelFormat::Nv12 => 0,
                     PixelFormat::Bgr24 | PixelFormat::Bgra32 => 20,
-                    PixelFormat::Mjpeg => 100,
+                    PixelFormat::Mjpeg => 50,
                     _ => 200,
                 }
             } else {
@@ -619,7 +620,13 @@ fn negotiate_format(source: &IMFMediaSource, config: &CameraConfig) -> Result<Ne
                     _ => 200,
                 }
             };
-            let cost = res_dist + fps_dist + fmt_penalty;
+            let cost = if max_fps_mode {
+                let fps_penalty = (10_000 - fps.min(10_000) as i64) * 100;
+                res_dist * 10_000_000 + fps_penalty + fmt_penalty
+            } else {
+                let fps_dist = (fps as i64 - target_fps as i64).abs();
+                res_dist + fps_dist + fmt_penalty
+            };
 
             if best.as_ref().is_none_or(|(best_cost, _)| cost < *best_cost) {
                 best = Some((

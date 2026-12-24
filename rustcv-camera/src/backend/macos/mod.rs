@@ -57,6 +57,7 @@ mod sys {
             fps: c_uint,
             actual_width: *mut c_uint,
             actual_height: *mut c_uint,
+            actual_fps: *mut c_uint,
             out_cam: *mut *mut AvfCameraOpaque,
         ) -> c_int;
 
@@ -124,10 +125,15 @@ impl AvfBackend {
         let index: c_uint = device.parse().unwrap_or(0);
         let width = config.width.unwrap_or(640) as c_uint;
         let height = config.height.unwrap_or(480) as c_uint;
-        let fps = config.fps.unwrap_or(30) as c_uint;
+        let fps: c_uint = if config.is_max_fps() {
+            0
+        } else {
+            config.target_fps().unwrap_or(30).max(1) as c_uint
+        };
 
         let mut actual_w: c_uint = width;
         let mut actual_h: c_uint = height;
+        let mut actual_fps: c_uint = if fps == 0 { 30 } else { fps };
         let mut cam_ptr: *mut sys::AvfCameraOpaque = std::ptr::null_mut();
 
         let ret = unsafe {
@@ -138,6 +144,7 @@ impl AvfBackend {
                 fps,
                 &mut actual_w,
                 &mut actual_h,
+                &mut actual_fps,
                 &mut cam_ptr,
             )
         };
@@ -176,7 +183,7 @@ impl AvfBackend {
         Ok(ResolvedConfig {
             width: actual_w,
             height: actual_h,
-            fps: config.fps.unwrap_or(30),
+            fps: actual_fps,
             pixel_format: PixelFormat::Bgra32,
             buffer_count: 1, // AVFoundation manages its own internal ring
         })

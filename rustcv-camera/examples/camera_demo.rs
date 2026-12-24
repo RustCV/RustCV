@@ -8,19 +8,26 @@
 use std::time::Instant;
 
 use minifb::{Key, Window, WindowOptions};
-use rustcv_camera::{Mat, VideoCapture};
+use rustcv_camera::{CameraConfig, Mat, VideoCapture};
 
 fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     println!("=== rustcv-camera: Camera Preview ===");
 
-    let mut cap = VideoCapture::open(0)?;
+    let config = CameraConfig::new().resolution(640, 480).max_fps();
+    let mut cap = VideoCapture::open_with(0, config)?;
     let width = cap.width() as usize;
     let height = cap.height() as usize;
-    println!("Camera opened: {}x{}", width, height);
+    println!(
+        "Camera opened: {}x{} ({}fps)",
+        width,
+        height,
+        cap.camera().config().fps
+    );
 
     // Create display window.
     // 创建显示窗口。
     let mut window = Window::new("rustcv-camera", width, height, WindowOptions::default())?;
+    window.set_target_fps(0);
 
     // Pre-allocate buffers — reused every frame, zero allocation in the hot loop.
     // 预分配缓冲区 —— 每帧复用，热循环中零分配。

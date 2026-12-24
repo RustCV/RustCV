@@ -9,16 +9,31 @@
 ///
 /// Run with:
 ///   cargo run --release --example zero_copy_demo -p rustcv-camera
+///   cargo run --release --example zero_copy_demo -p rustcv-camera -- 1280 720
+///   cargo run --release --example zero_copy_demo -p rustcv-camera -- 1280 720 30
 use std::time::Instant;
 
-use rustcv_camera::Camera;
+use rustcv_camera::{Camera, CameraConfig};
 
 fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     println!("=== rustcv-camera: Zero-Copy Demo ===");
 
-    // Open camera 0 with default settings.
-    // 使用默认设置打开 0 号摄像头。
-    let mut cam = Camera::open(0)?;
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let config = if args.len() >= 3 {
+        let width: u32 = args[0].parse()?;
+        let height: u32 = args[1].parse()?;
+        let fps: u32 = args[2].parse()?;
+        CameraConfig::new().resolution(width, height).fps(fps)
+    } else if args.len() == 2 {
+        let width: u32 = args[0].parse()?;
+        let height: u32 = args[1].parse()?;
+        CameraConfig::new().resolution(width, height).max_fps()
+    } else {
+        // Open camera 0 at 640x480 using the highest supported hardware FPS.
+        // 以 640x480 最高硬件帧率打开 0 号摄像头。
+        CameraConfig::new().resolution(640, 480).max_fps()
+    };
+    let mut cam = Camera::open_with(0, config)?;
     let config = cam.config();
     println!(
         "Camera opened: {}x{} {:?} ({}fps, {} buffers)",
