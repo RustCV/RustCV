@@ -52,6 +52,8 @@ struct AvfCameraOpaque {
     // AVFoundation objects, retained with CFBridgingRetain.
     CFTypeRef session;       // AVCaptureSession *
     CFTypeRef delegate_obj;  // AvfDelegate *
+    CFTypeRef device;        // AVCaptureDevice * (retained to hold config lock across startRunning)
+    int config_lock_held;    // 1 if [device lockForConfiguration] is held until startRunning
 
     // Frame buffer — written by the delegate, read by dequeue_blocking.
     // Always contains a frame at (target_w × target_h) BGRA32 after scaling.
@@ -264,17 +266,26 @@ int avf_camera_open(uint32_t index,
     }
     session.sessionPreset = chosenPreset;
 
-    // Set the frame rate on the device.
+    // Lock device and set requested FPS; keep the configuration lock held
+    // until after [session startRunning] so AVFoundation does not reset the
+    // frame duration back to a lower auto-exposure rate (e.g. 25fps).
+    int config_lock_held = 0;
     if ([device lockForConfiguration:&error]) {
         CMTime duration = CMTimeMake(1, (int32_t)fps);
+        int fps_applied = 0;
         for (AVFrameRateRange *range in device.activeFormat.videoSupportedFrameRateRanges) {
             if ((double)fps >= range.minFrameRate && (double)fps <= range.maxFrameRate) {
                 device.activeVideoMinFrameDuration = duration;
                 device.activeVideoMaxFrameDuration = duration;
+                fps_applied = 1;
                 break;
             }
         }
-        [device unlockForConfiguration];
+        if (fps_applied) {
+            config_lock_held = 1;
+        } else {
+            [device unlockForConfiguration];
+        }
     }
 
     // 6. Create the video output with BGRA32 pixel format.
@@ -289,6 +300,7 @@ int avf_camera_open(uint32_t index,
     videoOutput.alwaysDiscardsLateVideoFrames = YES;
 
     if (![session canAddOutput:videoOutput]) {
+        if (config_lock_held) [device unlockForConfiguration];
         return AVF_ERR_SESSION;
     }
     [session addOutput:videoOutput];
@@ -296,7 +308,10 @@ int avf_camera_open(uint32_t index,
     // 7. Allocate the internal camera struct.
     struct AvfCameraOpaque *cam =
         (struct AvfCameraOpaque *)calloc(1, sizeof(struct AvfCameraOpaque));
-    if (!cam) return AVF_ERR_SESSION;
+    if (!cam) {
+        if (config_lock_held) [device unlockForConfiguration];
+        return AVF_ERR_SESSION;
+    }
 
     pthread_mutex_init(&cam->mutex, NULL);
     pthread_cond_init(&cam->cond, NULL);
@@ -324,8 +339,10 @@ int avf_camera_open(uint32_t index,
 
     // Retain ObjC objects so ARC doesn't release them when the local variables
     // go out of scope; we take manual ownership via CFBridgingRetain.
-    cam->session      = CFBridgingRetain(session);
-    cam->delegate_obj = CFBridgingRetain(delegate);
+    cam->session          = CFBridgingRetain(session);
+    cam->delegate_obj     = CFBridgingRetain(delegate);
+    cam->device           = CFBridgingRetain(device);
+    cam->config_lock_held = config_lock_held;
 
     // Report the output dimensions: the bridge guarantees delivery at
     // (width × height) after any necessary vImage scaling.
@@ -339,6 +356,11 @@ void avf_camera_start(struct AvfCameraOpaque *cam)
 {
     AVCaptureSession *session = (__bridge AVCaptureSession *)cam->session;
     [session startRunning];
+    if (cam->config_lock_held && cam->device) {
+        AVCaptureDevice *device = (__bridge AVCaptureDevice *)cam->device;
+        [device unlockForConfiguration];
+        cam->config_lock_held = 0;
+    }
 }
 
 void avf_camera_stop(struct AvfCameraOpaque *cam)
@@ -391,9 +413,16 @@ void avf_camera_free(struct AvfCameraOpaque *cam)
 {
     if (!cam) return;
 
+    if (cam->config_lock_held && cam->device) {
+        AVCaptureDevice *device = (__bridge AVCaptureDevice *)cam->device;
+        [device unlockForConfiguration];
+        cam->config_lock_held = 0;
+    }
+
     // Release the retained ObjC objects.
     if (cam->session)      CFRelease(cam->session);
     if (cam->delegate_obj) CFRelease(cam->delegate_obj);
+    if (cam->device)       CFRelease(cam->device);
 
     free(cam->frame_data);
     pthread_mutex_destroy(&cam->mutex);

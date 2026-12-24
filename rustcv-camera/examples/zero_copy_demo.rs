@@ -60,11 +60,12 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
 
         if count.is_multiple_of(10) {
             println!(
-                "Frame {:3}: {:?} {}x{} | {} bytes | seq={} | ts={}us",
+                "Frame {:3}: {:?} {}x{} | stride={} | {} bytes | seq={} | ts={}us",
                 count,
                 frame.pixel_format(),
                 frame.width(),
                 frame.height(),
+                frame.stride(),
                 data.len(),
                 frame.sequence(),
                 frame.timestamp_us(),

@@ -3,32 +3,24 @@ use rustcv::{
     highgui,    // 窗口显示
     imgproc,    // 绘图工具
     prelude::*, // 自动引入 VideoCapture, Mat 等
+    CameraConfig,
 };
 use std::time::Instant;
 
 fn main() -> Result<()> {
-    // 1. 打开摄像头 (索引 0)
-    // 底层直接通过 rustcv-camera 同步零拷贝采集（无 Tokio 后台线程开销）
-    println!("Opening camera...");
-    let mut cap = VideoCapture::new(0)?;
-
-    // 这一行会触发：停止流 -> 重置参数 -> 重新打开 -> 启动流
-    println!("Setting resolution to 640x480...");
-    if let Err(e) = cap.set_resolution(640, 480) {
-        eprintln!("Warning: Failed to set resolution: {}. Using default.", e);
-    } else {
-        println!("Resolution set successfully!");
-    }
+    // 1. 直接按 640x480 @ 30fps 打开摄像头 (索引 0)，避免打开后再重启一次
+    println!("Opening camera (640x480 @ 30fps)...");
+    let config = CameraConfig::new().resolution(640, 480).fps(30);
+    let mut cap = VideoCapture::with_config(0, config)?;
 
     if !cap.is_opened() {
         eprintln!("Error: Could not open camera");
         return Ok(());
     }
+    println!("Camera opened: {}x{}", cap.get_width(), cap.get_height());
 
-    // 2. 预分配 Mat (为了 Buffer Swapping 优化)
-    // 实际上首次 read 会自动处理大小，这里创建一个空的即可
+    // 2. 预分配空 Mat（首帧后自动复用内部缓冲，热循环零分配）
     let mut frame = Mat::empty();
-
     let mut high_res_mode = false;
 
     // FPS 计算器
@@ -36,7 +28,7 @@ fn main() -> Result<()> {
     let mut frame_count = 0;
     let mut fps = 0.0;
 
-    println!("Start capturing... Press ESC or Q to exit.");
+    println!("Start capturing... Press SPACE to toggle 480p/720p, ESC or Q to exit.");
 
     // 3. 主循环 (经典的 OpenCV 风格)
     while cap.read(&mut frame)? {
@@ -44,9 +36,7 @@ fn main() -> Result<()> {
             continue;
         }
 
-        // --- 图像处理 (In-place 修改) ---
-
-        // 模拟人脸检测框 (画一个静态的绿框)
+        // --- 图像处理 (In-place 原地修改) ---
         let rect = imgproc::Rect::new(200, 150, 240, 240);
         imgproc::rectangle(
             &mut frame,
@@ -86,27 +76,25 @@ fn main() -> Result<()> {
             break;
         }
 
-        // 热重载演示(按下空格键，改变分辨率)
+        // 热重载演示 (按下空格键，在 640x480 与 1280x720 之间动态切换)
         if key == 32 {
             high_res_mode = !high_res_mode;
-
             let (w, h) = if high_res_mode {
                 (1280, 720)
             } else {
                 (640, 480)
             };
 
-            println!("🔄 Hot Reloading to {}x{}...", w, h);
-
+            println!("Hot reloading resolution to {}x{}...", w, h);
             if let Err(e) = cap.set_resolution(w, h) {
-                println!("❌ Failed to reload: {}", e);
+                println!("Failed to reload: {}", e);
             } else {
-                println!("✅ Reload success!");
+                println!("Reloaded to {}x{}!", cap.get_width(), cap.get_height());
             }
         }
     }
 
-    // 4. 清理 (Drop 会自动处理，但显式调用更规范)
+    // 4. 清理窗口
     highgui::destroy_all_windows()?;
 
     Ok(())

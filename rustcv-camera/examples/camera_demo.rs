@@ -2,6 +2,8 @@
 /// 带实时 FPS 叠加显示的摄像头预览 —— 使用 minifb 窗口。
 ///
 /// Run with:
+///   cargo run --release --example camera_demo -p rustcv-camera
+/// Optional SIMD JPEG acceleration:
 ///   cargo run --release --example camera_demo -p rustcv-camera --features turbojpeg
 use std::time::Instant;
 

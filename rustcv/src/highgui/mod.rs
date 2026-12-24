@@ -9,73 +9,71 @@ use std::time::Duration;
 // --- 关键修正：线程安全包装器 ---
 // minifb::Window 在 Linux 上包含 X11 裸指针，默认不是 Send 的。
 // 我们需要包装一下，并承诺它是 Send 的，以便存入全局 Mutex。
-struct SendWindow(Window);
+// 同时复用 Vec<u32> 渲染缓冲，避免每帧分配 ~1.2MB 内存。
+struct SendWindow {
+    window: Window,
+    buffer: Vec<u32>,
+}
 
 // ⚠️ UNSAFE: 强制标记为 Send。
 // 前提：我们在主线程中使用 imshow，且 Mutex 保证了同一时间只有一个线程访问。
 unsafe impl Send for SendWindow {}
 
 // --- 全局窗口管理器 ---
-// 使用 SendWindow 替代 Window
 static WINDOW_MANAGER: Lazy<Mutex<HashMap<String, SendWindow>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
 /// 在指定窗口中显示图像
 pub fn imshow(winname: &str, mat: &Mat) -> Result<()> {
-    // 1. 格式转换
-    let buffer = mat_to_u32_buffer(mat)?;
     let width = mat.cols as usize;
     let height = mat.rows as usize;
 
-    // 2. 获取全局锁
+    // 1. 获取全局锁
     let mut manager = WINDOW_MANAGER
         .lock()
         .map_err(|_| anyhow!("Failed to lock window manager"))?;
 
-    // 3. 检查是否需要重建窗口
-    let need_recreate = if let Some(wrapper) = manager.get(winname) {
-        // 获取当前窗口的尺寸
-        let (win_w, win_h) = wrapper.0.get_size();
-        // 如果尺寸不匹配（说明分辨率变了），标记为需要重建
-        // 注意：这里容忍一点点误差，或者严格匹配
+    // 2. 检查是否需要重建窗口
+    let need_recreate = if let Some(entry) = manager.get(winname) {
+        let (win_w, win_h) = entry.window.get_size();
         win_w != width || win_h != height
     } else {
-        true // 窗口不存在，肯定要创建
+        true
     };
 
     if need_recreate {
-        // 如果存在旧窗口，先移除（Drop 会自动关闭窗口）
         if manager.contains_key(winname) {
             manager.remove(winname);
         }
 
-        // 创建新窗口
         let mut window = Window::new(
             winname,
             width,
             height,
             WindowOptions {
-                resize: true, // 允许用户手动缩放
+                resize: true,
                 ..WindowOptions::default()
             },
         )
         .map_err(|e| anyhow!("Failed to create window: {}", e))?;
 
-        // 初始更新
+        // 禁用 minifb 内置 60Hz 节流，避免与摄像头帧同步产生双重等待掉帧
+        window.limit_update_rate(None);
+
+        let mut buffer = vec![0u32; width * height];
+        fill_u32_buffer(mat, &mut buffer);
+
         window
             .update_with_buffer(&buffer, width, height)
             .map_err(|e| anyhow!("Initial update failed: {}", e))?;
 
-        // 存入管理器
-        manager.insert(winname.to_string(), SendWindow(window));
-    } else {
-        // 窗口已存在且尺寸匹配，直接更新
-        if let Some(wrapper) = manager.get_mut(winname) {
-            wrapper
-                .0
-                .update_with_buffer(&buffer, width, height)
-                .map_err(|e| anyhow!("Window update failed: {}", e))?;
-        }
+        manager.insert(winname.to_string(), SendWindow { window, buffer });
+    } else if let Some(entry) = manager.get_mut(winname) {
+        fill_u32_buffer(mat, &mut entry.buffer);
+        entry
+            .window
+            .update_with_buffer(&entry.buffer, width, height)
+            .map_err(|e| anyhow!("Window update failed: {}", e))?;
     }
 
     Ok(())
@@ -87,14 +85,15 @@ pub fn wait_key(delay: i32) -> Result<i32> {
         .lock()
         .map_err(|_| anyhow!("Failed to lock window manager"))?;
 
-    if delay > 0 {
+    // OpenCV 习惯传 wait_key(1) 仅用于轮询事件；在 macOS 上 sleep(1ms) 实际会因
+    // 定时器合并阻塞 2-5ms 导致掉帧，因此 delay <= 1 时直接非阻塞轮询按键。
+    if delay > 1 {
         std::thread::sleep(Duration::from_millis(delay as u64));
     }
 
-    for wrapper in manager.values_mut() {
-        let window = &mut wrapper.0; // 访问内部 Window
+    for entry in manager.values_mut() {
+        let window = &mut entry.window;
 
-        // 映射常用键
         if window.is_key_down(Key::Escape) {
             return Ok(27);
         }
@@ -121,16 +120,17 @@ pub fn destroy_all_windows() -> Result<()> {
     Ok(())
 }
 
-// --- 内部辅助函数 (支持 Stride/Padding) ---
-pub(crate) fn mat_to_u32_buffer(mat: &Mat) -> Result<Vec<u32>> {
+// --- 内部辅助函数 (支持 Stride/Padding 与缓冲复用) ---
+fn fill_u32_buffer(mat: &Mat, buffer: &mut Vec<u32>) {
     let width = mat.cols.max(0) as usize;
     let height = mat.rows.max(0) as usize;
     let pixel_count = width * height;
-    let mut buffer = vec![0u32; pixel_count];
+    if buffer.len() != pixel_count {
+        buffer.resize(pixel_count, 0);
+    }
 
     let packed_row = width * 3;
     if mat.step == packed_row {
-        // Fast path: tightly packed BGR24
         for (src_chunk, dst_pixel) in mat.data[..pixel_count * 3]
             .as_chunks::<3>()
             .0
@@ -143,7 +143,6 @@ pub(crate) fn mat_to_u32_buffer(mat: &Mat) -> Result<Vec<u32>> {
             *dst_pixel = (r << 16) | (g << 8) | b;
         }
     } else {
-        // Strided path: respect `mat.step` and skip row-end padding
         for r in 0..height {
             let row = mat.row_bytes(r as i32);
             let dst_row = &mut buffer[r * width..(r + 1) * width];
@@ -155,6 +154,11 @@ pub(crate) fn mat_to_u32_buffer(mat: &Mat) -> Result<Vec<u32>> {
             }
         }
     }
+}
 
+#[cfg(test)]
+pub(crate) fn mat_to_u32_buffer(mat: &Mat) -> Result<Vec<u32>> {
+    let mut buffer = Vec::new();
+    fill_u32_buffer(mat, &mut buffer);
     Ok(buffer)
 }

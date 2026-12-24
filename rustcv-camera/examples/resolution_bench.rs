@@ -8,6 +8,8 @@
 /// 最后打印对比汇总表。
 ///
 /// Run with:
+///   cargo run --release --example resolution_bench -p rustcv-camera
+/// Optional SIMD JPEG acceleration:
 ///   cargo run --release --example resolution_bench -p rustcv-camera --features turbojpeg
 use std::time::Instant;
 
