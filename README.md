@@ -59,10 +59,10 @@ Add RustCV to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-rustcv = "0.1"
+rustcv = "0.2"
 
 # Optional: Enable high-speed hardware-level JPEG decoding
-# rustcv = { version= "0.1", features = ["turbojpeg"] }
+# rustcv = { version = "0.2", features = ["turbojpeg"] }
 ```
 
 > **Note:** `rustcv-camera` automatically compiles the native backend (`V4L2`, `AVFoundation`, or `MediaFoundation`) based on `target_os`. No manual feature configuration is required!

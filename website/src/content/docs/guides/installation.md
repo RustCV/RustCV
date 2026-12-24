@@ -9,14 +9,14 @@ Add `rustcv` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-rustcv = "0.1"
+rustcv = "0.2"
 ```
 
 Or with optional SIMD-accelerated TurboJPEG decoding:
 
 ```toml
 [dependencies]
-rustcv = { version = "0.1", features = ["turbojpeg"] }
+rustcv = { version = "0.2", features = ["turbojpeg"] }
 ```
 
 ## Using `rustcv-camera` Directly
@@ -25,7 +25,7 @@ If you only need low-level, zero-copy camera capture without GUI or image codecs
 
 ```toml
 [dependencies]
-rustcv-camera = "0.1"
+rustcv-camera = "0.2"
 ```
 
 ## Platform Requirements
@@ -37,5 +37,5 @@ rustcv-camera = "0.1"
 
 ```toml
 [dependencies]
-rustcv = { version = "0.1", default-features = false }
+rustcv = { version = "0.2", default-features = false }
 ```

@@ -3,7 +3,7 @@ title: Changelog
 description: Release notes and architecture milestones for RustCV.
 ---
 
-## Unreleased (Target: 0.2.0)
+## 0.2.0 (2026-12-24)
 
 ### Architecture & Breaking Changes
 - **Unified capture engine (`rustcv` → `rustcv-camera`)**: Replaced the legacy Tokio-based `rustcv-core` + `rustcv-backend-*` pipeline with `rustcv-camera` (#8).

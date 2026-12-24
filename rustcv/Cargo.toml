@@ -1,11 +1,12 @@
 [package]
 name = "rustcv"
-version = "0.1.3"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
 authors = ["Leon <leon@leonrust.com>"]
 description = "A high-performance computer vision library for Rust."
-license = "MIT"
-repository = "https://github.com/RustCV/RustCV"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 keywords = [
     "RustCV",
     "ComputerVision",
@@ -35,9 +36,9 @@ rusttype = { version = "0.9", optional = true } # 字体渲染
 
 # --- 仅限桌面原生平台的硬件采集与窗口显示 ---
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-rustcv-camera = { version = "0.1", path = "../rustcv-camera" }
+rustcv-camera = { version = "0.2.0", path = "../rustcv-camera" }
 once_cell = "1.18"
 minifb = "0.24"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-rustcv-simulation = { version = "0.1", path = "../rustcv-simulation" }
+rustcv-simulation = { version = "0.2.0", path = "../rustcv-simulation" }

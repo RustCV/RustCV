@@ -9,14 +9,14 @@ description: 在 Cargo 项目中引入 rustcv 或 rustcv-camera，以及可选�
 
 ```toml
 [dependencies]
-rustcv = "0.1"
+rustcv = "0.2"
 ```
 
 如需启用 SIMD 加速的 TurboJPEG 解码：
 
 ```toml
 [dependencies]
-rustcv = { version = "0.1", features = ["turbojpeg"] }
+rustcv = { version = "0.2", features = ["turbojpeg"] }
 ```
 
 ## 单独使用 `rustcv-camera`
@@ -25,7 +25,7 @@ rustcv = { version = "0.1", features = ["turbojpeg"] }
 
 ```toml
 [dependencies]
-rustcv-camera = "0.1"
+rustcv-camera = "0.2"
 ```
 
 ## 平台环境说明
@@ -37,5 +37,5 @@ rustcv-camera = "0.1"
 
 ```toml
 [dependencies]
-rustcv = { version = "0.1", default-features = false }
+rustcv = { version = "0.2", default-features = false }
 ```

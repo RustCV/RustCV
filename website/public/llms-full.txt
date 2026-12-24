@@ -18,19 +18,19 @@ RustCV is a pure-Rust, zero-copy computer vision framework designed as the spiri
 
 ```toml
 [dependencies]
-rustcv = "0.1"
+rustcv = "0.2"
 
 # Optional SIMD-accelerated JPEG decoding:
-# rustcv = { version = "0.1", features = ["turbojpeg"] }
+# rustcv = { version = "0.2", features = ["turbojpeg"] }
 
 # Compact WebAssembly build (disables embedded 8MB TTF font, uses 5x7 bitmap font):
-# rustcv = { version = "0.1", default-features = false }
+# rustcv = { version = "0.2", default-features = false }
 ```
 
 Standalone zero-copy capture crate:
 ```toml
 [dependencies]
-rustcv-camera = "0.1"
+rustcv-camera = "0.2"
 ```
 
 ## 3. Core APIs

@@ -59,10 +59,10 @@
 
 ```toml
 [dependencies]
-rustcv = "0.1"
+rustcv = "0.2"
 
 # 可选：如果希望启用高速硬件级别的 JPEG 解码
-# rustcv = { version= "0.1", features = ["turbojpeg"] }
+# rustcv = { version = "0.2", features = ["turbojpeg"] }
 ```
 
 > **注意：** `rustcv-camera` 会在编译期根据 `target_os` 自动编译对应的原生后端（`V4L2` / `AVFoundation` / `MediaFoundation`），无需任何手动 feature 配置即可跨平台编译通过！
