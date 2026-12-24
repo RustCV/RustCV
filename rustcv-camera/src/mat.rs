@@ -52,6 +52,24 @@ impl Mat {
         }
     }
 
+    /// Wrap an existing buffer for zero-copy reuse across wrapper types.
+    /// 包装已有缓冲区，以便在封装层之间零拷贝复用内存。
+    pub fn from_buf(data: Vec<u8>) -> Self {
+        Self {
+            data,
+            rows: 0,
+            cols: 0,
+            channels: 3,
+            step: 0,
+        }
+    }
+
+    /// Consume this Mat and return its backing pixel buffer without copying.
+    /// 消费此 Mat 并零拷贝返回底层像素缓冲区。
+    pub fn into_vec(self) -> Vec<u8> {
+        self.data
+    }
+
     /// Ensure the internal buffer is large enough for the given dimensions.
     /// 确保内部缓冲区对于给定尺寸足够大。
     ///
