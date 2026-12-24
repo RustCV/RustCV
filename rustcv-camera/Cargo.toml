@@ -52,7 +52,7 @@ name = "capture"
 harness = false
 
 [[example]]
-name = "camera_demo"
+name = "raw_camera_demo"
 
 [[example]]
 name = "zero_copy_demo"

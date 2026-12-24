@@ -65,10 +65,10 @@ fn main() -> rustcv_camera::Result<()> {
 ```toml
 [dependencies]
 # Default: pure-Rust JPEG fallback, zero C library dependencies on Linux
-rustcv-camera = "0.2"
+rustcv-camera = "0.3"
 
 # Optional: SIMD-accelerated TurboJPEG MJPEG decoding
-# rustcv-camera = { version = "0.2", features = ["turbojpeg"] }
+# rustcv-camera = { version = "0.3", features = ["turbojpeg"] }
 ```
 
 ## Examples & Tests
@@ -78,7 +78,7 @@ rustcv-camera = "0.2"
 cargo test -p rustcv-camera --lib
 
 # Run live camera demos (requires camera hardware)
-cargo run --release --example camera_demo -p rustcv-camera
+cargo run --release --example raw_camera_demo -p rustcv-camera
 cargo run --release --example zero_copy_demo -p rustcv-camera
 cargo run --release --example zero_copy_demo -p rustcv-camera -- 1280 720
 cargo run --release --example resolution_bench -p rustcv-camera

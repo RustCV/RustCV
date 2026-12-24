@@ -10,9 +10,9 @@
 /// 逐行排列（默认情况下行间无填充）。
 ///
 /// The internal `Vec<u8>` is reused across frames to avoid per-frame allocation.
-/// Call [`VideoCapture::read()`] repeatedly with the same `Mat` for best performance.
+/// Call [`crate::VideoCapture::read()`] repeatedly with the same `Mat` for best performance.
 /// 内部的 `Vec<u8>` 跨帧复用以避免每帧分配。
-/// 使用同一个 `Mat` 重复调用 [`VideoCapture::read()`] 可获得最佳性能。
+/// 使用同一个 `Mat` 重复调用 [`crate::VideoCapture::read()`] 可获得最佳性能。
 ///
 /// A decoded BGR image.
 /// 已解码的 BGR 图像。

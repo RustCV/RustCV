@@ -218,12 +218,12 @@ impl<'a> Frame<'a> {
     /// 将此帧解码为 BGR [`Mat`]。
     ///
     /// This is a convenience method that allocates a new Mat.
-    /// For zero-allocation decoding, use [`Camera::read_decoded()`]
-    /// or [`VideoCapture::read()`] which reuse an existing Mat.
+    /// For zero-allocation decoding, use [`crate::Camera::read_decoded()`]
+    /// or [`crate::VideoCapture::read()`] which reuse an existing Mat.
     ///
     /// 这是一个便捷方法，会分配新的 Mat。
     /// 如需零分配解码，请使用可复用现有 Mat 的
-    /// [`Camera::read_decoded()`] 或 [`VideoCapture::read()`]。
+    /// [`crate::Camera::read_decoded()`] 或 [`crate::VideoCapture::read()`]。
     pub fn decode_bgr(&self) -> Result<Mat> {
         let mut mat = Mat::new();
         crate::decode::decode_frame(self, &mut mat, None)?;

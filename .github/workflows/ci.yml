@@ -44,11 +44,32 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Run Tests
+      - name: Run Unit, Integration & Zero-Alloc Tests
         run: cargo test --workspace --verbose
 
+      - name: Check Rustdoc (Zero Warnings)
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: |
+          cargo doc --workspace --no-deps
+          cargo doc -p rustcv --no-deps --features camera,highgui,imgcodecs,ttf-font
+
+      - name: Run Doc-Tests
+        run: cargo test --doc --workspace
+
+      - name: Smoke-Test Hardware-Free Examples
+        run: |
+          cargo run -p rustcv --example mat_roi_demo
+          cargo run -p rustcv --example imgcodecs_demo
+          cargo run -p rustcv --example color_transform_demo
+          cargo run -p rustcv --example drawing_demo
+          cargo run -p rustcv --example resize_letterbox_demo
+          cargo run -p rustcv --example warp_remap_demo
+          cargo run -p rustcv --example filter_edges_demo
+          cargo run -p rustcv --example simulation_demo
+
   check-features-wasm:
-    name: Check Feature Gates & WASM
+    name: Feature Gates, WASM & Artifact Size Gates
     runs-on: ubuntu-latest
 
     steps:
@@ -63,8 +84,11 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
 
-      - name: Check Core (no default features)
-        run: cargo check -p rustcv --no-default-features
+      - name: Check & Test Core (no default features)
+        run: |
+          cargo check -p rustcv --no-default-features
+          cargo test -p rustcv --no-default-features
+          cargo run -p rustcv --no-default-features --example mat_roi_demo
 
       - name: Check Headless Edge (camera only)
         run: cargo check -p rustcv --no-default-features --features camera
@@ -75,5 +99,70 @@ jobs:
       - name: Check TTF Font (ttf-font only)
         run: cargo check -p rustcv --no-default-features --features ttf-font
 
-      - name: Check WASM32 Target (no default features)
-        run: cargo check -p rustcv --target wasm32-unknown-unknown --no-default-features
+      - name: Check WASM32 Targets
+        run: |
+          cargo check -p rustcv --target wasm32-unknown-unknown --no-default-features
+          cargo check --manifest-path website/wasm/Cargo.toml --target wasm32-unknown-unknown
+
+      - name: Enforce Crate (<200 KB) & WASM (<60 KB) Size Gates
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import io, os, subprocess, tarfile
+
+          files = subprocess.check_output(
+              ["cargo", "package", "--list", "--allow-dirty", "-p", "rustcv"],
+              text=True,
+          ).splitlines()
+          buf = io.BytesIO()
+          raw = 0
+          with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+              for f in files:
+                  p = os.path.join("rustcv", f)
+                  if os.path.isfile(p):
+                      raw += os.path.getsize(p)
+                      tf.add(p, arcname=f)
+                  elif f == "README.md" and os.path.isfile("README.md"):
+                      raw += os.path.getsize("README.md")
+                      tf.add("README.md", arcname=f)
+          gz = len(buf.getvalue())
+          print(f"Packaged rustcv payload: {raw} B raw, {gz} B gzipped ({gz / 1024:.1f} KiB)")
+          assert gz < 204800, f"ERROR: rustcv crate exceeds 200 KB limit ({gz} bytes)"
+
+          wasm_path = "website/public/wasm/rustcv_wasm_demo_bg.wasm"
+          wasm_bytes = os.path.getsize(wasm_path)
+          print(f"Website WASM bundle size: {wasm_bytes} bytes ({wasm_bytes / 1024:.2f} KiB)")
+          assert wasm_bytes < 61440, f"ERROR: website WASM exceeds 60 KB limit ({wasm_bytes} bytes)"
+          PY
+
+  msrv:
+    name: MSRV Check (Rust 1.88.0)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.88.0 (MSRV)
+        uses: dtolnay/rust-toolchain@1.88.0
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check Workspace under MSRV 1.88.0
+        run: |
+          cargo check --workspace --lib
+          cargo check -p rustcv --no-default-features --lib
+
+  supply-chain:
+    name: Supply-Chain & License Audit (cargo-deny)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Run cargo-deny
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories licenses bans sources
