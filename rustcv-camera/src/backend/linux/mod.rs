@@ -141,8 +141,10 @@ impl V4l2Backend {
         // 4. 设置帧率并回读驱动实际应用的帧间隔。
         if let Ok(applied_parm) = v4l2_sys::set_fps(fd, resolved.fps) {
             let tpf = unsafe { applied_parm.parm.capture.timeperframe };
-            if tpf.numerator > 0 && tpf.denominator > 0 {
-                resolved.fps = (tpf.denominator / tpf.numerator).max(1);
+            if let Some(fps) = tpf.denominator.checked_div(tpf.numerator) {
+                if fps > 0 {
+                    resolved.fps = fps;
+                }
             }
         }
 
@@ -288,20 +290,12 @@ impl V4l2Backend {
                 // V4L2_FRMIVAL_TYPE_DISCRETE = 1
                 1 => {
                     let d = unsafe { ival.__bindgen_anon_1.discrete };
-                    if d.numerator > 0 {
-                        Some(d.denominator / d.numerator)
-                    } else {
-                        None
-                    }
+                    d.denominator.checked_div(d.numerator)
                 }
                 // V4L2_FRMIVAL_TYPE_CONTINUOUS = 2, V4L2_FRMIVAL_TYPE_STEPWISE = 3
                 2 | 3 => {
                     let min = unsafe { ival.__bindgen_anon_1.stepwise.min };
-                    if min.numerator > 0 {
-                        Some(min.denominator / min.numerator)
-                    } else {
-                        None
-                    }
+                    min.denominator.checked_div(min.numerator)
                 }
                 _ => None,
             };
