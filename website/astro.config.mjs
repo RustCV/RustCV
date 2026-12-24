@@ -25,6 +25,7 @@ const structuredData = {
       logo: 'https://rustcv.org/apple-touch-icon.png',
       sameAs: [
         'https://github.com/RustCV/RustCV',
+        'https://crates.io/crates/rustcv',
         'https://discord.gg/HkskXFgWAE',
       ],
     },
@@ -42,7 +43,7 @@ const structuredData = {
       applicationCategory: 'DeveloperApplication',
       url: 'https://rustcv.org/',
       keywords:
-        'RustCV, Rust computer vision, OpenCV Rust, zero-copy camera capture, V4L2, AVFoundation, Media Foundation, WebAssembly computer vision',
+        'RustCV, Rust computer vision, OpenCV Rust, zero-copy camera capture, V4L2, AVFoundation, Media Foundation, WebAssembly computer vision, embodied AI, robotics vision',
     },
   ],
 };
@@ -87,7 +88,7 @@ export default defineConfig({
           attrs: {
             name: 'keywords',
             content:
-              'RustCV, Rust computer vision, OpenCV Rust, rustcv-camera, zero-copy camera, V4L2, AVFoundation, Media Foundation, WebAssembly CV, wasm32',
+              'RustCV, Rust computer vision, OpenCV Rust, rustcv-camera, zero-copy camera, V4L2, AVFoundation, Media Foundation, WebAssembly CV, wasm32, embodied AI, robotics vision',
           },
         },
         {
@@ -231,6 +232,7 @@ export default defineConfig({
           translations: { 'zh-CN': '测试与参考' },
           items: [
             { slug: 'testing/simulation' },
+            { slug: 'reference/roadmap' },
             { slug: 'reference/changelog' },
             { slug: 'reference/contributing' },
           ],

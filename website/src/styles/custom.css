@@ -231,10 +231,37 @@
   color: var(--sl-color-gray-3);
 }
 
+.demo-showcase-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1.25rem;
+  margin: 1.25rem 0;
+}
+
+.demo-showcase-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.demo-showcase-caption {
+  font-size: 0.84rem;
+  color: var(--sl-color-gray-3);
+  text-align: center;
+}
+
 .demo-showcase-img {
+  width: 100%;
+  height: auto;
   border-radius: 12px;
   border: 1px solid var(--sl-color-hairline);
   box-shadow: 0 12px 30px rgba(0, 0, 0, 0.28);
+}
+
+@media (max-width: 50rem) {
+  .demo-showcase-grid {
+    grid-template-columns: 1fr;
+  }
 }
 
 .arch-diagram {

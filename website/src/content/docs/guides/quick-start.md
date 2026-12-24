@@ -3,16 +3,16 @@ title: Quick Start
 description: Capture live camera frames, draw overlays, hot-reload resolution, and display in a window.
 ---
 
-This complete example opens camera index `0`, configures `640x480`, draws a tracking box and FPS HUD, and lets you press **Space** to hot-reload between `640x480` and `1280x720`.
+This complete example opens camera index `0` at `640x480` using the highest supported hardware FPS (`max_fps()`), draws a tracking box and FPS HUD, and lets you press **Space** to hot-reload between `640x480` and `1280x720`.
 
 ```rust
 use anyhow::Result;
-use rustcv::{highgui, imgproc, prelude::*};
+use rustcv::{highgui, imgproc, prelude::*, CameraConfig};
 use std::time::Instant;
 
 fn main() -> Result<()> {
-    let mut cap = VideoCapture::new(0)?;
-    cap.set_resolution(640, 480)?;
+    let config = CameraConfig::new().resolution(640, 480).max_fps();
+    let mut cap = VideoCapture::with_config(0, config)?;
 
     let mut frame = Mat::empty();
     let mut high_res = false;
@@ -69,5 +69,5 @@ fn main() -> Result<()> {
 Run the bundled example from the repository:
 
 ```bash
-cargo run --example camera_demo -p rustcv
+cargo run --release --example camera_demo -p rustcv
 ```

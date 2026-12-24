@@ -1,0 +1,41 @@
+---
+title: Roadmap & Architecture Vision
+description: RustCV's product roadmap from v0.2.1 to v1.0.0 LTS — dual pluggable HALs, Embodied AI robotics, and heterogeneous edge compute.
+---
+
+RustCV is evolving from a fast cross-platform camera and vision facade (**v0.2.1**, released on [crates.io](https://crates.io/crates/rustcv)) into a production-grade pure-Rust computer vision framework for both **general CV** and **embodied AI robotics / heterogeneous edge compute**.
+
+> **Status clarity:** Features listed under **v0.2.1** are shipped today. Milestones **v0.3.0 – v1.0.0** and **v1.x** are planned engineering deliverables tracked in [`docs/ROADMAP.md`](https://github.com/RustCV/RustCV/blob/main/docs/ROADMAP.md) and [`docs/PRODUCTION_STANDARDS.md`](https://github.com/RustCV/RustCV/blob/main/docs/PRODUCTION_STANDARDS.md).
+
+## Dual Pluggable HAL Architecture
+
+To avoid lock-in to any single OS kernel (V4L2), GUI toolkit, or proprietary hardware SDK (CUDA, CANN, MUSA, RGA), RustCV standardizes two orthogonal zero-cost abstraction boundaries:
+
+1. **Pluggable Camera HAL (`CameraBackend`, planned `v0.4.0`)**:
+   - Zero-cost static dispatch (`Camera<B = PlatformBackend>`) plus dynamic erasure (`Box<dyn CameraBackend>`) for heterogeneous multi-camera pipelines.
+   - Built-in OS backends (`linux`, `macos`, `windows`, plus planned `uvc`, `android`, and `libcamera`) alongside external crates for proprietary vendor SDKs (RealSense, Orbbec, ZED, GigE/GenICam) and custom RTOS BSPs.
+2. **Pluggable Compute & Media Accelerator HAL (`AccelBackend`, planned `v0.7.0`)**:
+   - Unified `MemoryType` (`CpuHost`, `CpuPinned`, `DmaBuf`, `WgpuTexture`, `MetalTexture`, `CudaDevice`, `AscendDevice`, `MusaDevice`) paired with **DLPack** zero-copy tensor handoff to PyTorch, ONNX Runtime, TensorRT, Candle, and Burn.
+   - Zero-vendor-lock baseline via **ARM64 NEON + `DMA-BUF` + `wgpu` (Vulkan)**—covering NVIDIA, AMD, Intel, Apple Silicon, **Moore Threads (Vulkan)**, and ARM64 SoCs out of the box—plus optional independent MIT-clean accelerator plugins (`rustcv-accel-ascend`, `rustcv-accel-rga`, `rustcv-accel-musa`, `rustcv-accel-cuda`) in `v1.x`.
+
+## Release Milestones (`v0.2.1` → `v1.0.0` LTS)
+
+| Version | Status | Core Focus |
+| :--- | :--- | :--- |
+| **`v0.2.1`** | **Released** | Unified `rustcv-camera` zero-copy engine, Linux/macOS/Windows native capture, `CameraConfig::max_fps()`, macOS native `activeFormat` + discrete UVC FPS, `wasm32` (~47 KB), `rustcv-simulation` |
+| **`v0.3.0`** | Planned | Multi-type `Mat` (`u8`/`u16`/`f32`), zero-copy `MatView` ROI, structured `RustCvError`, fine-grained feature gates (`<200 KB` crate), 15+ pure-Rust `imgproc` ops with zero-alloc `*_into` + `ScratchBuf`, EXIF orientation, unified website WASM demo |
+| **`v0.4.0`** | Planned | Public `CameraBackend` HAL, dual timestamps & `FrameMetadata`, `list_devices()` with USB topology, `open_by_id()`, synchronous `CameraControls`, `CancelHandle` & timeouts, pre-flight permissions, MJPEG DHT repair, `rustcv-doctor` CLI + HCL, real Linux `vivid` CI, `cargo-deny` & `cargo-semver-checks` |
+| **`v0.5.0`** | Planned | ARM64 NEON + x86 AVX2 + WASM SIMD128, controllable `rayon` parallelism, `MatPool`, `i16`/`f16` + `HWC`/`CHW`, CPU **DLPack** zero-copy export, YOLOv8 (`ort`) demo, OpenCV migration guide & benchmarks |
+| **`v0.6.0`** | Planned | Optional `video-io` (file I/O + encoded passthrough), offline MCAP/LeRobot dataset replay backend, pure-Rust `uvc` (`nusb`), `android` (Camera2 NDK), experimental Linux `libcamera` |
+| **`v0.7.0`** | Planned | `extensions/rustcv-gpu`: `AccelBackend` HAL, `MemoryType`, GPU **DLPack**, native `DMABUF`/`IOSurface`/`DXGI` handles, `wgpu` compute shaders (incl. Moore Threads Vulkan), GPU `highgui` |
+| **`v0.8.0`** | Planned | `extensions/rustcv-robotics`: `MultiCamSync`, 1-to-N zero-copy Fan-Out, OS hot-plug + health state machine, `Z16` depth & RGB-D → 3D point cloud, unified 3D coordinate frames |
+| **`v0.9.0`** | Planned | Pinhole + Fisheye & ChArUco calibration, `undistort`, RANSAC `find_homography`, AprilTag/ArUco + 6DoF `solve_pnp`, morphology/contours, **Zenoh** / **Dora-rs** / **ROS 2** / **Rerun** / **Foxglove** bridges |
+| **`v0.10.0`** | Planned | 72h+ continuous soak & 10,000-cycle hot-reload (ASAN/LSAN/TSAN), `cargo-fuzz` + Miri audits, CycloneDX/SPDX SBOM + air-gapped build verification, `extensions/rustcv-py` (PyO3) preview, API freeze |
+| **`v1.0.0`** | Planned | **Production LTS** — SemVer stability, zero-alloc & reliability gates verified across desktop, edge, and real robotics deployments |
+| **`v1.x`** | Additive Ecosystem | Optional vendor accelerator plugins (`Ascend` DVPP/ACL, `RK3588` RGA/MPP, `Moore Threads` MUSA, `NVIDIA` CUDA/NVENC), declarative fusion `Pipeline` graph, `no_std` core tier, Bayer RAW + ISP, stereo SGM & hand-eye calibration, stable C ABI (`rustcv-ffi`) |
+
+## Deep-Dive Planning Documents
+
+- Full Roadmap & Architecture Plan: [`docs/ROADMAP.md`](https://github.com/RustCV/RustCV/blob/main/docs/ROADMAP.md)
+- 38-Point Production & Commercial-Grade Standards: [`docs/PRODUCTION_STANDARDS.md`](https://github.com/RustCV/RustCV/blob/main/docs/PRODUCTION_STANDARDS.md)
+- Near-Term Sprint Implementation Plan (`v0.3.0` & `v0.4.0`): [`docs/IMPLEMENTATION_PLAN.md`](https://github.com/RustCV/RustCV/blob/main/docs/IMPLEMENTATION_PLAN.md)

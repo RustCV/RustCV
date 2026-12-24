@@ -10,8 +10,12 @@ description: 兼容 OpenCV 习惯的同步视频采集、Mat 内存零拷贝复�
 ```rust
 use rustcv::{CameraConfig, PixelFormat, VideoCapture};
 
-// 默认 640x480 @ 30fps
+// 默认稳健 640x480 @ 30fps（兼顾弱光曝光与多摄 USB 带宽）
 let mut cap = VideoCapture::new(0)?;
+
+// 在 1280x720 下启用硬件支持的最高帧率（如 60fps）
+let max_cfg = CameraConfig::new().resolution(1280, 720).max_fps();
+let mut cap_fast = VideoCapture::with_config(0, max_cfg)?;
 
 // 自定义硬件参数
 let cfg = CameraConfig::new()

@@ -21,11 +21,12 @@ hero:
 import { Card, CardGrid, Tabs, TabItem } from '@astrojs/starlight/components';
 import { Image } from 'astro:assets';
 import demoImg from '../../assets/demo.png';
+import demoHdImg from '../../assets/1280x720.png';
 import WasmCameraDemo from '../../components/WasmCameraDemo.astro';
 
 ## Try RustCV Live in Your Browser
 
-Authorize your webcam or launch the built-in synthetic frame source below — every tracking box, HUD overlay, and Sobel edge filter runs locally inside **real RustCV compiled to a 45 KB WebAssembly module**.
+Authorize your webcam or launch the built-in synthetic frame source below — every tracking box, HUD overlay, and 7 real-time vision operators (Grayscale, Sobel, 5×5 Blur, Sharpen, Threshold, Thermal Jet) run locally inside **real RustCV compiled to a 47 KB WebAssembly module**.
 
 <WasmCameraDemo lang="en" />
 
@@ -35,11 +36,13 @@ Authorize your webcam or launch the built-in synthetic frame source below — ev
   <TabItem label="OpenCV-Style (VideoCapture)">
 ```rust
 use anyhow::Result;
-use rustcv::{highgui, imgproc, prelude::*};
+use rustcv::{highgui, imgproc, prelude::*, CameraConfig};
 
 fn main() -> Result<()> {
-    let mut cap = VideoCapture::new(0)?;
-    cap.set_resolution(640, 480)?;
+    // Open at 640x480 with highest supported hardware FPS
+    // (or `VideoCapture::new(0)` for the safe 30fps default)
+    let cfg = CameraConfig::new().resolution(640, 480).max_fps();
+    let mut cap = VideoCapture::with_config(0, cfg)?;
     let mut frame = Mat::empty();
 
     while cap.read(&mut frame)? {
@@ -50,7 +53,8 @@ fn main() -> Result<()> {
             2,
         );
         highgui::imshow("RustCV", &frame)?;
-        if highgui::wait_key(1)? == 27 { break; }
+        let key = highgui::wait_key(1)?;
+        if key == 27 || key == 113 { break; }
     }
     Ok(())
 }
@@ -58,10 +62,11 @@ fn main() -> Result<()> {
   </TabItem>
   <TabItem label="Zero-Copy Native (Camera)">
 ```rust
-use rustcv::Camera;
+use rustcv::{Camera, CameraConfig};
 
 fn main() -> rustcv_camera::Result<()> {
-    let mut cam = Camera::open(0)?;
+    let cfg = CameraConfig::new().resolution(1280, 720).max_fps();
+    let mut cam = Camera::open_with(0, cfg)?;
     while let Ok(frame) = cam.next_frame() {
         // Compile-time lifetime bound to `cam` — zero-copy mmap on Linux V4L2
         println!(
@@ -111,15 +116,24 @@ User App ─► rustcv (VideoCapture / Mat / imgproc / imgcodecs / highgui)
 
 | Platform | Backend | Status | Key Capabilities |
 | :--- | :--- | :--- | :--- |
-| **Linux** | **V4L2** | Stable | Direct `ioctl` + `mmap` zero-copy, YUYV/NV12/MJPEG, low-light FPS lock, dynamic hot-reload |
-| **macOS** | **AVFoundation** | Stable | Thin ObjC bridge, `32BGRA`, Accelerate `vImage` hardware scaling, dynamic hot-reload |
-| **Windows** | **MSMF** | Stable | Pure synchronous Media Foundation, 2D stride copy, YUYV/NV12/BGRA32/MJPEG, hot-reload |
+| **Linux** | **V4L2** | Stable | Direct `ioctl` + `mmap` zero-copy, YUYV/NV12/MJPEG, low-light FPS lock, `max_fps()`, dynamic hot-reload |
+| **macOS** | **AVFoundation** | Stable | Thin ObjC bridge, native `activeFormat` & UVC discrete FPS negotiation, `max_fps()`, `vImage` fallback |
+| **Windows** | **MSMF** | Stable | Pure synchronous Media Foundation, 2D stride copy, YUYV/NV12/BGRA32/MJPEG, `max_fps()`, hot-reload |
 | **Web** | **WASM (`wasm32`)** | Supported | `Mat`, `imgproc`, and `imgcodecs` compile cleanly to `wasm32-unknown-unknown` |
 
 ## Live Desktop Pipeline
 
-<Image src={demoImg} alt="RustCV desktop camera demo with FPS HUD and tracking rectangle" class="demo-showcase-img" />
+<div class="demo-showcase-grid not-content">
+  <div class="demo-showcase-card">
+    <Image src={demoImg} alt="RustCV desktop camera demo at 640x480 with FPS HUD and tracking rectangle" class="demo-showcase-img" />
+    <span class="demo-showcase-caption">640×480 Live Pipeline (In-Place HUD &amp; Tracking Box)</span>
+  </div>
+  <div class="demo-showcase-card">
+    <Image src={demoHdImg} alt="RustCV desktop camera demo hot-reloaded to 1280x720 at max FPS" class="demo-showcase-img" />
+    <span class="demo-showcase-caption">1280×720 Hot-Reloaded (<code>max_fps()</code>)</span>
+  </div>
+</div>
 
 - **In-place drawing** (`imgproc::rectangle`, `imgproc::put_text`) with zero extra frame copies
-- **Dynamic hot-reloading** (`cap.set_resolution(1280, 720)`) on the fly without dropping handles
-- **Cross-platform windowing** (`highgui::imshow` / `wait_key`)
+- **Dynamic hot-reloading** (`cap.set_resolution(1280, 720)`) on the fly while preserving your FPS policy
+- **Cross-platform windowing** (`highgui::imshow` / `wait_key`) · Explore our [v0.3–v1.0 Roadmap](/reference/roadmap/)

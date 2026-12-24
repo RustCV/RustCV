@@ -21,11 +21,12 @@ hero:
 import { Card, CardGrid, Tabs, TabItem } from '@astrojs/starlight/components';
 import { Image } from 'astro:assets';
 import demoImg from '../../../assets/demo.png';
+import demoHdImg from '../../../assets/1280x720.png';
 import WasmCameraDemo from '../../../components/WasmCameraDemo.astro';
 
 ## 在浏览器中实时体验 RustCV
 
-点击授权摄像头或运行内置模拟帧源——画面中的绿色追踪框、实时 FPS HUD 以及 Sobel 边缘检测全部由**真实 RustCV 编译出的 45 KB WebAssembly 模块**在本地浏览器逐帧计算。
+点击授权摄像头或运行内置模拟帧源——画面中的绿色追踪框、实时 FPS HUD 以及 7 种实时视觉算子（灰度、Sobel 边缘、5×5 高斯模糊、锐化、自适应阈值、热力伪彩）全部由**真实 RustCV 编译出的 47 KB WebAssembly 模块**在本地浏览器逐帧计算。
 
 <WasmCameraDemo lang="zh" />
 
@@ -35,11 +36,13 @@ import WasmCameraDemo from '../../../components/WasmCameraDemo.astro';
   <TabItem label="OpenCV 风格 (VideoCapture)">
 ```rust
 use anyhow::Result;
-use rustcv::{highgui, imgproc, prelude::*};
+use rustcv::{highgui, imgproc, prelude::*, CameraConfig};
 
 fn main() -> Result<()> {
-    let mut cap = VideoCapture::new(0)?;
-    cap.set_resolution(640, 480)?;
+    // 以 640x480 最高硬件帧率打开摄像头
+    // （如需稳健 30fps 默认档，可直接使用 `VideoCapture::new(0)`）
+    let cfg = CameraConfig::new().resolution(640, 480).max_fps();
+    let mut cap = VideoCapture::with_config(0, cfg)?;
     let mut frame = Mat::empty();
 
     while cap.read(&mut frame)? {
@@ -50,7 +53,8 @@ fn main() -> Result<()> {
             2,
         );
         highgui::imshow("RustCV", &frame)?;
-        if highgui::wait_key(1)? == 27 { break; }
+        let key = highgui::wait_key(1)?;
+        if key == 27 || key == 113 { break; }
     }
     Ok(())
 }
@@ -58,10 +62,11 @@ fn main() -> Result<()> {
   </TabItem>
   <TabItem label="零拷贝原生 (Camera)">
 ```rust
-use rustcv::Camera;
+use rustcv::{Camera, CameraConfig};
 
 fn main() -> rustcv_camera::Result<()> {
-    let mut cam = Camera::open(0)?;
+    let cfg = CameraConfig::new().resolution(1280, 720).max_fps();
+    let mut cam = Camera::open_with(0, cfg)?;
     while let Ok(frame) = cam.next_frame() {
         // 编译期生命周期绑定到 `cam` — Linux V4L2 mmap 下完全零拷贝
         println!(
@@ -111,15 +116,24 @@ fn main() -> rustcv_camera::Result<()> {
 
 | 平台 | 后端技术 | 状态 | 核心能力 |
 | :--- | :--- | :--- | :--- |
-| **Linux** | **V4L2** | 稳定支持 | 直接 `ioctl` + `mmap` 零拷贝、YUYV/NV12/MJPEG、防低光降帧、动态热重载 |
-| **macOS** | **AVFoundation** | 稳定支持 | 薄 ObjC 桥接、`32BGRA`、Accelerate `vImage` 硬件缩放、动态热重载 |
-| **Windows** | **MSMF** | 稳定支持 | 纯同步 Media Foundation、2D Stride 拷贝、YUYV/NV12/BGRA32/MJPEG、热重载 |
+| **Linux** | **V4L2** | 稳定支持 | 直接 `ioctl` + `mmap` 零拷贝、YUYV/NV12/MJPEG、防低光降帧、`max_fps()`、动态热重载 |
+| **macOS** | **AVFoundation** | 稳定支持 | 薄 ObjC 桥接、原生 `activeFormat` 与 UVC 离散帧率协商、`max_fps()`、`vImage` 回退缩放 |
+| **Windows** | **MSMF** | 稳定支持 | 纯同步 Media Foundation、2D Stride 拷贝、YUYV/NV12/BGRA32/MJPEG、`max_fps()`、热重载 |
 | **Web** | **WASM (`wasm32`)** | 已支持 | `Mat`、`imgproc`、`imgcodecs` 原生支持 `wasm32-unknown-unknown` 编译 |
 
 ## 桌面端实拍效果
 
-<Image src={demoImg} alt="RustCV 桌面端摄像头实时渲染演示" class="demo-showcase-img" />
+<div class="demo-showcase-grid not-content">
+  <div class="demo-showcase-card">
+    <Image src={demoImg} alt="RustCV 桌面端 640x480 摄像头实时渲染演示" class="demo-showcase-img" />
+    <span class="demo-showcase-caption">640×480 实时管线（原地 HUD 与追踪框）</span>
+  </div>
+  <div class="demo-showcase-card">
+    <Image src={demoHdImg} alt="RustCV 桌面端热重载 1280x720 高帧率演示" class="demo-showcase-img" />
+    <span class="demo-showcase-caption">1280×720 动态热重载（<code>max_fps()</code>）</span>
+  </div>
+</div>
 
 - **原地绘图**（`imgproc::rectangle`、`imgproc::put_text`），零额外拷贝
-- **动态分辨率热重载**（`cap.set_resolution(1280, 720)`），运行时无缝切换
-- **跨平台窗口显示**（`highgui::imshow` / `wait_key`）
+- **动态分辨率热重载**（`cap.set_resolution(1280, 720)`），运行时无缝切换并保留帧率策略
+- **跨平台窗口显示**（`highgui::imshow` / `wait_key`） · 查看 [v0.3–v1.0 演进路线图](/zh/reference/roadmap/)

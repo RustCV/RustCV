@@ -2,17 +2,18 @@
 
 > Canonical URL: https://rustcv.org
 > Repository: https://github.com/RustCV/RustCV
+> Crates.io: https://crates.io/crates/rustcv (v0.2.1)
 > License: MIT
 > Language: Rust (Edition 2021)
 
 ## 1. Overview
 
-RustCV is a pure-Rust, zero-copy computer vision framework designed as the spiritual successor to OpenCV in the Rust ecosystem. Unlike C++ FFI bindings such as `opencv-rust`, RustCV requires no system OpenCV installation, no CMake/Clang C++ header setup, and no hidden async Tokio runtime.
+RustCV is a pure-Rust, zero-copy computer vision framework designed as the spiritual successor to OpenCV in the Rust ecosystem—focused on general high-performance computer vision, WebAssembly, embodied AI robotics, and heterogeneous edge compute. Unlike C++ FFI bindings such as `opencv-rust`, RustCV requires no system OpenCV installation, no CMake/Clang C++ header setup, and no hidden async Tokio runtime.
 
 ### Workspace Structure (3 Crates)
-1. `rustcv` — OpenCV-compatible facade (`VideoCapture`, `Mat`, `imgproc`, `imgcodecs`, `highgui`). Supports Linux, macOS, Windows, and `wasm32-unknown-unknown` (`Mat`, `imgproc`, `imgcodecs`).
-2. `rustcv-camera` — Standalone synchronous, zero-copy cross-platform camera capture engine.
-3. `rustcv-simulation` — Pure-Rust synthetic camera frame generator (`BGR24`, `RGB24`, `BGRA32`, `YUYV`, `NV12` with configurable `row_padding`) for hardware-free CI testing.
+1. `rustcv` (`0.2.1`) — OpenCV-compatible facade (`VideoCapture`, `Mat`, `imgproc`, `imgcodecs`, `highgui`). Supports Linux, macOS, Windows, and `wasm32-unknown-unknown` (`Mat`, `imgproc`, `imgcodecs`).
+2. `rustcv-camera` (`0.2.1`) — Standalone synchronous, zero-copy cross-platform camera capture engine.
+3. `rustcv-simulation` — Pure-Rust synthetic camera frame generator (`BGR24`, `RGB24`, `BGRA32`, `YUYV`, `NV12` with configurable `row_padding`) for hardware-free CI testing (`publish = false`).
 
 ## 2. Installation
 
@@ -37,15 +38,15 @@ rustcv-camera = "0.2"
 
 ### 3.1 OpenCV-Style Synchronous API (`rustcv::VideoCapture`)
 
-`VideoCapture::read(&mut mat)` reuses `mat.data` directly inside `rustcv-camera` with zero per-frame heap allocation after the first frame. `set_resolution(w, h)` stops, releases, and re-opens the hardware stream cleanly.
+`VideoCapture::new(0)` opens with a safe `640x480 @ 30fps` default (low-light & multi-camera USB friendly). Use `CameraConfig::new().resolution(w, h).max_fps()` to explicitly select the highest hardware FPS supported at that resolution. `VideoCapture::read(&mut mat)` reuses `mat.data` directly inside `rustcv-camera` with zero per-frame heap allocation after the first frame, and `set_resolution(w, h)` preserves your FPS/format policy on hot-reload.
 
 ```rust
 use anyhow::Result;
-use rustcv::{highgui, imgproc, prelude::*};
+use rustcv::{highgui, imgproc, prelude::*, CameraConfig};
 
 fn main() -> Result<()> {
-    let mut cap = VideoCapture::new(0)?;
-    cap.set_resolution(640, 480)?;
+    let config = CameraConfig::new().resolution(640, 480).max_fps();
+    let mut cap = VideoCapture::with_config(0, config)?;
     let mut frame = Mat::empty();
 
     while cap.read(&mut frame)? {
@@ -63,7 +64,8 @@ fn main() -> Result<()> {
             imgproc::Scalar::new(0, 0, 255),
         );
         highgui::imshow("RustCV", &frame)?;
-        if highgui::wait_key(1)? == 27 { break; }
+        let key = highgui::wait_key(1)?;
+        if key == 27 || key == 113 { break; }
     }
     highgui::destroy_all_windows()?;
     Ok(())
@@ -75,9 +77,9 @@ fn main() -> Result<()> {
 `Camera::next_frame(&mut self) -> Result<Frame<'_>>` ties the frame slice lifetime to `&mut self` at compile time, preventing kernel `mmap` buffer overwrite while a frame is borrowed.
 
 ```rust
-use rustcv::Camera;
+use rustcv::{Camera, CameraConfig};
 
-let mut cam = Camera::open(0)?;
+let mut cam = Camera::open_with(0, CameraConfig::new().resolution(1280, 720).max_fps())?;
 while let Ok(frame) = cam.next_frame() {
     println!(
         "{}x{} {:?} stride={} ({} bytes)",
@@ -104,18 +106,26 @@ All decoders in `rustcv_camera::decode` convert into tightly packed BGR24 and re
 
 ## 5. Platform Backends (Compile-Time Selection)
 
-- **Linux (`V4l2Backend`)**: Direct kernel V4L2 `ioctl` + `mmap` via `v4l2-sys-mit` and `libc` (no `libv4l` C library dependency). Single-syscall blocking `VIDIOC_DQBUF`, slices only `bytesused`, propagates `bytesperline` stride, and disables `V4L2_CID_EXPOSURE_AUTO_PRIORITY` to prevent low-light FPS drops.
-- **macOS (`AvfBackend`)**: Thin Objective-C ARC bridge (`bridge.m`) compiled via `cc`. Uses `kCVPixelFormatType_32BGRA`, SIMD-accelerated `vImageScale_ARGB8888` from `Accelerate.framework` when native hardware resolution differs, and row-by-row copy when `CVPixelBufferGetBytesPerRow > width * 4`.
-- **Windows (`MsmfBackend`)**: Pure-synchronous Media Foundation (`windows = "0.62"`) using `IMFSourceReaderCallback` + `std::sync::{Mutex, Condvar}`. Deterministic sorted device indexing, ref-counted COM/MF lifecycle, and `IMF2DBuffer2` 2D stride handling (positive and negative pitch, packed and NV12 planar).
-- **WebAssembly (`wasm32-unknown-unknown`)**: `rustcv` compiles `Mat`, `imgproc`, and `imgcodecs` cleanly to WASM. With `default-features = false`, the compiled WASM demo bundle is ~45 KB.
+- **Linux (`V4l2Backend`)**: Direct kernel V4L2 `ioctl` + `mmap` via `v4l2-sys-mit` and `libc` (no `libv4l` C library dependency). Single-syscall blocking `VIDIOC_DQBUF`, slices only `bytesused`, propagates `bytesperline` stride, uses `VIDIOC_ENUM_FRAMEINTERVALS` for `max_fps()`, and disables `V4L2_CID_EXPOSURE_AUTO_PRIORITY` to prevent low-light FPS drops.
+- **macOS (`AvfBackend`)**: Thin Objective-C ARC bridge (`bridge.m`) compiled via macOS-only `cc`. Directly selects native `AVCaptureDeviceFormat` from `device.formats` (preferring `420v` NV12) and matches discrete UVC frame-rate intervals (e.g. `30.000030` / `60.000240`) via `minFrameDuration` while holding the device lock across `startRunning`. Outputs `kCVPixelFormatType_32BGRA` with zero scaling when native dimensions match, falling back to SIMD `vImageScale_ARGB8888` only when scaling is needed.
+- **Windows (`MsmfBackend`)**: Pure-synchronous Media Foundation (`windows = "0.62"`) using `IMFSourceReaderCallback` + `std::sync::{Mutex, Condvar}`. Deterministic sorted device indexing, ref-counted COM/MF lifecycle, `max_fps()` negotiation, and `IMF2DBuffer2` 2D stride handling (positive and negative pitch, packed and NV12 planar).
+- **WebAssembly (`wasm32-unknown-unknown`)**: `rustcv` compiles `Mat`, `imgproc`, and `imgcodecs` cleanly to WASM. With `default-features = false`, the compiled 7-operator WASM demo bundle on `https://rustcv.org` is ~47 KB.
 
 ## 6. Hardware-Free Testing (`rustcv-simulation`)
 
-`SimulatedCamera` generates synthetic `SolidBgr`, `ColorBars`, or `Checkerboard` frames in `BGR24`, `RGB24`, `BGRA32`, `YUYV`, or `NV12` with optional `row_padding`. Pair it with `rustcv::videoio::FrameSource` and `VideoCapture::from_source` to run full end-to-end tests in headless CI via `cargo test --workspace --lib`.
+`SimulatedCamera` generates synthetic `SolidBgr`, `ColorBars`, or `Checkerboard` frames in `BGR24`, `RGB24`, `BGRA32`, `YUYV`, or `NV12` with optional `row_padding`. Pair it with `rustcv::videoio::FrameSource` and `VideoCapture::from_source` to run full end-to-end tests in headless CI via `cargo test --workspace --lib` or `cargo run --example simulation_demo -p rustcv`.
 
-## 7. Frequently Asked Questions (FAQ)
+## 7. Roadmap & Architecture Vision (`v0.3.0` → `v1.0.0` LTS)
+
+- **Dual Pluggable HALs**: `CameraBackend` (`v0.4.0`, zero-cost static + dynamic erasure) and `AccelBackend` (`v0.7.0`, unified `MemoryType` + DLPack + `wgpu` Vulkan baseline covering NVIDIA, Apple Silicon, AMD, Intel, and Moore Threads Vulkan; optional independent plugins for Huawei Ascend DVPP/ACL, Rockchip RK3588 RGA/MPP, MUSA, and CUDA in `v1.x`).
+- **Near-Term**: `v0.3.0` (multi-type `Mat`, `RustCvError`, `<200 KB` crate, 15+ zero-alloc `*_into` `imgproc` ops) and `v0.4.0` (public `CameraBackend` HAL, `list_devices()`, `CameraControls`, `CancelHandle`, `rustcv-doctor` CLI, `vivid` V4L2 CI).
+- **Embodied AI & Robotics (`v0.5.0`–`v0.10.0`)**: NEON/AVX2/WASM SIMD128, CPU/GPU DLPack, `MultiCamSync`, `Z16` RGB-D point clouds, Fisheye/ChArUco calibration, AprilTag/`solve_pnp`, Zenoh/Dora-rs/ROS 2/Rerun/Foxglove bridges, 72h+ soak & fuzz/Miri/SBOM audits, PyO3 preview.
+- Full planning documents: `https://rustcv.org/reference/roadmap/` and `docs/{ROADMAP,PRODUCTION_STANDARDS,IMPLEMENTATION_PLAN}.md` in GitHub.
+
+## 8. Frequently Asked Questions (FAQ)
 
 - **Does RustCV require OpenCV or C++ installed?** No. It is written in Rust and links only standard OS camera APIs.
-- **Does RustCV use Tokio?** No. Since the convergence onto `rustcv-camera`, RustCV is 100% synchronous with zero Tokio dependency.
+- **Does RustCV use Tokio?** No. RustCV is 100% synchronous with zero Tokio dependency.
+- **Why does `Camera::open(0)` default to 30fps instead of max FPS?** To preserve low-light exposure quality and prevent USB bandwidth exhaustion on multi-camera setups. Call `CameraConfig::new().max_fps()` whenever you want the highest hardware FPS at your target resolution.
 - **Can RustCV run in the browser?** Yes. `Mat`, `imgproc`, and `imgcodecs` compile to `wasm32-unknown-unknown`. Browser camera capture uses `getUserMedia()`, while frame processing runs locally in RustCV WebAssembly.
 - **Where are the legacy `rustcv-core` and `rustcv-backend-*` crates?** They are archived at Git tag `archive/legacy-async-backends`.

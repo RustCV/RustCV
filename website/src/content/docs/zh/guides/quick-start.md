@@ -3,16 +3,16 @@ title: 快速开始
 description: 5 分钟跑通摄像头采集、实时绘图、动态分辨率热重载与窗口显示。
 ---
 
-以下完整示例演示了打开默认摄像头（索引 `0`）、设置 `640x480`、绘制绿色追踪框与实时 FPS HUD，以及按 **空格键** 在 `640x480` 与 `1280x720` 之间动态热重载分辨率：
+以下完整示例演示了以 `640x480` 最高硬件帧率（`max_fps()`）打开默认摄像头（索引 `0`）、绘制绿色追踪框与实时 FPS HUD，以及按 **空格键** 在 `640x480` 与 `1280x720` 之间动态热重载分辨率：
 
 ```rust
 use anyhow::Result;
-use rustcv::{highgui, imgproc, prelude::*};
+use rustcv::{highgui, imgproc, prelude::*, CameraConfig};
 use std::time::Instant;
 
 fn main() -> Result<()> {
-    let mut cap = VideoCapture::new(0)?;
-    cap.set_resolution(640, 480)?;
+    let config = CameraConfig::new().resolution(640, 480).max_fps();
+    let mut cap = VideoCapture::with_config(0, config)?;
 
     let mut frame = Mat::empty();
     let mut high_res = false;
@@ -69,5 +69,5 @@ fn main() -> Result<()> {
 在仓库根目录直接运行示例：
 
 ```bash
-cargo run --example camera_demo -p rustcv
+cargo run --release --example camera_demo -p rustcv
 ```

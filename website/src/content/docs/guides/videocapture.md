@@ -10,8 +10,12 @@ description: OpenCV-compatible synchronous capture with zero-copy Mat buffer reu
 ```rust
 use rustcv::{CameraConfig, PixelFormat, VideoCapture};
 
-// Default 640x480 @ 30fps
+// Default safe 640x480 @ 30fps (low-light & multi-camera USB friendly)
 let mut cap = VideoCapture::new(0)?;
+
+// Highest hardware FPS supported at 1280x720 (e.g. 60fps on UVC cameras)
+let max_cfg = CameraConfig::new().resolution(1280, 720).max_fps();
+let mut cap_fast = VideoCapture::with_config(0, max_cfg)?;
 
 // Explicit hardware configuration
 let cfg = CameraConfig::new()

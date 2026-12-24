@@ -10,9 +10,10 @@ When you need raw pixel bytes (`YUYV`, `NV12`, `MJPEG`, `BGRA32`) without paying
 `Camera::next_frame(&mut self)` returns `Result<Frame<'_>>`. Because `Frame<'_>` borrows `&mut self`, Rust's borrow checker prevents calling `next_frame()` again while a previous frame is still alive—guaranteeing kernel `mmap` buffers are never overwritten while in use:
 
 ```rust
-use rustcv::Camera;
+use rustcv::{Camera, CameraConfig};
 
-let mut cam = Camera::open(0)?;
+// Safe default (640x480 @ 30fps), or opt in to `.max_fps()`:
+let mut cam = Camera::open_with(0, CameraConfig::new().resolution(640, 480).max_fps())?;
 
 {
     let frame = cam.next_frame()?;

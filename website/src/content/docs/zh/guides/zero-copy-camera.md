@@ -10,9 +10,10 @@ description: 通过 rustcv::Camera 直接以编译期生命周期安全的方式
 `Camera::next_frame(&mut self)` 返回 `Result<Frame<'_>>`。由于 `Frame<'_>` 可变借用了 `cam`，Rust 借用检查器会在编译期禁止在旧帧未释放前再次拉取新帧，从根本上避免内核 `mmap` 缓冲区被覆盖：
 
 ```rust
-use rustcv::Camera;
+use rustcv::{Camera, CameraConfig};
 
-let mut cam = Camera::open(0)?;
+// 默认稳健 640x480 @ 30fps，或显式开启 `.max_fps()`：
+let mut cam = Camera::open_with(0, CameraConfig::new().resolution(640, 480).max_fps())?;
 
 {
     let frame = cam.next_frame()?;
