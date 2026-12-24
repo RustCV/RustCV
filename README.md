@@ -1,9 +1,9 @@
 <div align="center">
- <img src="./assets/images/logo.png" alt="RustCV Logo" width="200" height="auto" />
+ <img src="https://raw.githubusercontent.com/RustCV/RustCV/main/assets/images/logo.png" alt="RustCV Logo" width="200" height="auto" />
 
 # 📷 RustCV
 
-English | [简体中文](README_zh.md)
+English | [简体中文](https://github.com/RustCV/RustCV/blob/main/README_zh.md)
 
 ### RustCV: A Modern, OpenCV-Compatible Vision Framework for the Rust Era
 
@@ -11,7 +11,7 @@ English | [简体中文](README_zh.md)
 [![Platform Linux](https://img.shields.io/badge/platform-Linux-blue)](#)
 [![Platform macOS](https://img.shields.io/badge/platform-macOS-lightgrey)](#)
 [![Platform Windows](https://img.shields.io/badge/platform-Windows-blueviolet)](#)
-[![License](https://img.shields.io/badge/license-MIT-yellow)](LICENSE)
+[![License](https://img.shields.io/badge/license-MIT-yellow)](https://github.com/RustCV/RustCV/blob/main/LICENSE)
 [![Rust](https://img.shields.io/badge/rust-edition%202021-orange)](https://www.rust-lang.org/)
 
 🔗 [Join the Discord](https://discord.gg/HkskXFgWAE)
@@ -184,7 +184,7 @@ while let Ok(frame) = cam.next_frame() {
 }
 ```
 
-![RustCV Camera](./assets/images/demo.png)
+![RustCV Camera](https://raw.githubusercontent.com/RustCV/RustCV/main/assets/images/demo.png)
 
 ## 🧪 Hardware-Free Testing & Simulation
 
@@ -240,7 +240,7 @@ We welcome all forms of contribution! Whether it's reporting an Issue, completin
 
 ## 📄 License
 
-Distributed under the MIT License. See `LICENSE` for more information.
+Distributed under the MIT License. See [`LICENSE`](https://github.com/RustCV/RustCV/blob/main/LICENSE) for more information.
 
 ---
 

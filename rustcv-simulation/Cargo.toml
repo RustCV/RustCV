@@ -2,6 +2,7 @@
 name = "rustcv-simulation"
 version.workspace = true
 edition.workspace = true
+publish = false
 authors = ["Leon <echo_ai@foxmail.com>"]
 description = "Synthetic camera frame generator for hardware-free RustCV testing and CI"
 license.workspace = true
