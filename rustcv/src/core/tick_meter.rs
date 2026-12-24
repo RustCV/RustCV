@@ -65,3 +65,40 @@ impl TickMeter {
         self.counter
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tick_meter_accumulates_intervals_and_resets_cleanly() {
+        let mut tm = TickMeter::default();
+        assert_eq!(tm.get_counter(), 0);
+        assert_eq!(tm.get_fps(), 0.0);
+
+        // Calling stop before start is a safe no-op
+        tm.stop();
+        assert_eq!(tm.get_counter(), 0);
+
+        tm.start();
+        // Calling start twice while running is idempotent
+        tm.start();
+        std::thread::sleep(Duration::from_millis(5));
+        tm.stop();
+
+        assert_eq!(tm.get_counter(), 1);
+        assert!(tm.get_fps() > 0.0);
+
+        // Second interval increments counter
+        tm.start();
+        std::thread::sleep(Duration::from_millis(5));
+        tm.stop();
+        assert_eq!(tm.get_counter(), 2);
+        assert!(tm.get_fps() > 0.0);
+
+        // Reset clears everything
+        tm.reset();
+        assert_eq!(tm.get_counter(), 0);
+        assert_eq!(tm.get_fps(), 0.0);
+    }
+}

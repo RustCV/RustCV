@@ -881,4 +881,406 @@ mod tests {
             Err(RustCvError::UnsupportedChannels { actual: 2, .. })
         ));
     }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum QuadrantColor {
+        Red,
+        Green,
+        Blue,
+        Yellow,
+    }
+
+    struct OrientationCase {
+        orientation: u8,
+        expected_rows: i32,
+        expected_cols: i32,
+        tl: QuadrantColor,
+        tr: QuadrantColor,
+        bl: QuadrantColor,
+        br: QuadrantColor,
+    }
+
+    /// Inject a minimal valid APP1 EXIF segment carrying TIFF Orientation (`1..=8`)
+    /// immediately after the JPEG SOI marker (`0xFF 0xD8`).
+    fn inject_exif_orientation(jpeg: &[u8], orientation: u8) -> Vec<u8> {
+        assert!(
+            (1..=8).contains(&orientation),
+            "EXIF orientation must be in 1..=8, got {orientation}"
+        );
+        assert!(
+            jpeg.starts_with(&[0xFF, 0xD8]),
+            "expected JPEG starting with SOI marker 0xFF 0xD8"
+        );
+
+        let app1_exif: [u8; 36] = [
+            0xFF,
+            0xE1, // APP1 marker
+            0x00,
+            0x22, // Length = 34 bytes (includes these 2 bytes)
+            b'E',
+            b'x',
+            b'i',
+            b'f',
+            0x00,
+            0x00, // EXIF header
+            b'I',
+            b'I',
+            0x2A,
+            0x00,
+            0x08,
+            0x00,
+            0x00,
+            0x00, // Little-endian TIFF header
+            0x01,
+            0x00, // 1 IFD0 entry
+            0x12,
+            0x01, // Tag 0x0112 (Orientation)
+            0x03,
+            0x00, // Type SHORT (u16)
+            0x01,
+            0x00,
+            0x00,
+            0x00, // Count = 1
+            orientation,
+            0x00,
+            0x00,
+            0x00, // Value = orientation (1..=8)
+            0x00,
+            0x00,
+            0x00,
+            0x00, // Next IFD offset = 0
+        ];
+
+        let mut out = Vec::with_capacity(jpeg.len() + app1_exif.len());
+        out.extend_from_slice(&jpeg[..2]);
+        out.extend_from_slice(&app1_exif);
+        out.extend_from_slice(&jpeg[2..]);
+        out
+    }
+
+    /// Build a 16x8 (`cols=16`, `rows=8`) landscape BGR24 image with four distinct
+    /// asymmetric quadrants: TL=Red, TR=Green, BL=Blue, BR=Yellow.
+    fn make_four_quadrant_16x8_bgr() -> Mat {
+        let mut src = Mat::try_new(8, 16, 3).unwrap();
+        for y in 0..8 {
+            for x in 0..16 {
+                let bgr: [u8; 3] = match (y < 4, x < 8) {
+                    (true, true) => [0, 0, 255],     // TL: Red
+                    (true, false) => [0, 255, 0],    // TR: Green
+                    (false, true) => [255, 0, 0],    // BL: Blue
+                    (false, false) => [0, 255, 255], // BR: Yellow
+                };
+                src.at_bgr_mut(y, x).unwrap().copy_from_slice(&bgr);
+            }
+        }
+        src
+    }
+
+    fn assert_quadrant_color(
+        mat: &Mat,
+        row: i32,
+        col: i32,
+        expected: QuadrantColor,
+        orientation: u8,
+        corner_label: &str,
+    ) {
+        let [b, g, r] = mat.at_bgr(row, col).unwrap();
+        let matches_color = match expected {
+            QuadrantColor::Red => r > 160 && g < 95 && b < 95,
+            QuadrantColor::Green => r < 95 && g > 160 && b < 95,
+            QuadrantColor::Blue => r < 95 && g < 95 && b > 160,
+            QuadrantColor::Yellow => r > 160 && g > 160 && b < 95,
+        };
+        assert!(
+            matches_color,
+            "EXIF orientation {orientation} {corner_label} at ({row}, {col}): \
+             expected {expected:?}, got BGR=[{b}, {g}, {r}]"
+        );
+    }
+
+    #[test]
+    fn exif_all_eight_orientations_preserve_corners_and_dimensions() {
+        let src = make_four_quadrant_16x8_bgr();
+        let base_jpeg = imencode(ImageFormat::Jpeg, &src).unwrap();
+
+        let cases = [
+            // 1: Normal (identity) -> 16x8
+            OrientationCase {
+                orientation: 1,
+                expected_rows: 8,
+                expected_cols: 16,
+                tl: QuadrantColor::Red,
+                tr: QuadrantColor::Green,
+                bl: QuadrantColor::Blue,
+                br: QuadrantColor::Yellow,
+            },
+            // 2: FlipHorizontal -> 16x8
+            OrientationCase {
+                orientation: 2,
+                expected_rows: 8,
+                expected_cols: 16,
+                tl: QuadrantColor::Green,
+                tr: QuadrantColor::Red,
+                bl: QuadrantColor::Yellow,
+                br: QuadrantColor::Blue,
+            },
+            // 3: Rotate180 -> 16x8
+            OrientationCase {
+                orientation: 3,
+                expected_rows: 8,
+                expected_cols: 16,
+                tl: QuadrantColor::Yellow,
+                tr: QuadrantColor::Blue,
+                bl: QuadrantColor::Green,
+                br: QuadrantColor::Red,
+            },
+            // 4: FlipVertical -> 16x8
+            OrientationCase {
+                orientation: 4,
+                expected_rows: 8,
+                expected_cols: 16,
+                tl: QuadrantColor::Blue,
+                tr: QuadrantColor::Yellow,
+                bl: QuadrantColor::Red,
+                br: QuadrantColor::Green,
+            },
+            // 5: Transpose (Rotate90CW then FlipHorizontal; swaps x and y) -> 8x16
+            OrientationCase {
+                orientation: 5,
+                expected_rows: 16,
+                expected_cols: 8,
+                tl: QuadrantColor::Red,
+                tr: QuadrantColor::Blue,
+                bl: QuadrantColor::Green,
+                br: QuadrantColor::Yellow,
+            },
+            // 6: Rotate90CW -> 8x16
+            OrientationCase {
+                orientation: 6,
+                expected_rows: 16,
+                expected_cols: 8,
+                tl: QuadrantColor::Blue,
+                tr: QuadrantColor::Red,
+                bl: QuadrantColor::Yellow,
+                br: QuadrantColor::Green,
+            },
+            // 7: Transverse (Rotate270CW then FlipHorizontal) -> 8x16
+            OrientationCase {
+                orientation: 7,
+                expected_rows: 16,
+                expected_cols: 8,
+                tl: QuadrantColor::Yellow,
+                tr: QuadrantColor::Green,
+                bl: QuadrantColor::Blue,
+                br: QuadrantColor::Red,
+            },
+            // 8: Rotate270CW (90CCW) -> 8x16
+            OrientationCase {
+                orientation: 8,
+                expected_rows: 16,
+                expected_cols: 8,
+                tl: QuadrantColor::Green,
+                tr: QuadrantColor::Yellow,
+                bl: QuadrantColor::Red,
+                br: QuadrantColor::Blue,
+            },
+        ];
+
+        for case in cases {
+            let jpeg = inject_exif_orientation(&base_jpeg, case.orientation);
+            let decoded = imdecode(&jpeg, ImreadMode::Color).unwrap();
+            assert_eq!(
+                (decoded.rows, decoded.cols, decoded.channels),
+                (case.expected_rows, case.expected_cols, 3),
+                "dimension mismatch for EXIF orientation {}",
+                case.orientation
+            );
+
+            let last_row = decoded.rows - 1;
+            let last_col = decoded.cols - 1;
+
+            // Verify outer corners (maximally distant from inter-quadrant edges)
+            assert_quadrant_color(&decoded, 0, 0, case.tl, case.orientation, "TL outer");
+            assert_quadrant_color(&decoded, 0, last_col, case.tr, case.orientation, "TR outer");
+            assert_quadrant_color(&decoded, last_row, 0, case.bl, case.orientation, "BL outer");
+            assert_quadrant_color(
+                &decoded,
+                last_row,
+                last_col,
+                case.br,
+                case.orientation,
+                "BR outer",
+            );
+
+            // Verify inset quadrant samples (1 px inside each corner)
+            assert_quadrant_color(&decoded, 1, 1, case.tl, case.orientation, "TL inset");
+            assert_quadrant_color(
+                &decoded,
+                1,
+                last_col - 1,
+                case.tr,
+                case.orientation,
+                "TR inset",
+            );
+            assert_quadrant_color(
+                &decoded,
+                last_row - 1,
+                1,
+                case.bl,
+                case.orientation,
+                "BL inset",
+            );
+            assert_quadrant_color(
+                &decoded,
+                last_row - 1,
+                last_col - 1,
+                case.br,
+                case.orientation,
+                "BR inset",
+            );
+        }
+    }
+
+    #[test]
+    fn exif_transposing_orientation_enforces_asymmetric_decode_limits() {
+        let src = make_four_quadrant_16x8_bgr();
+        let base_jpeg = imencode(ImageFormat::Jpeg, &src).unwrap();
+
+        let landscape_limit = ImageDecodeLimits::default().with_max_dimensions(16, 8);
+        let portrait_limit = ImageDecodeLimits::default().with_max_dimensions(8, 16);
+        let square_limit = ImageDecodeLimits::default().with_max_dimensions(16, 16);
+
+        // Control: non-transposing orientation 1 fits inside the 16x8 landscape limit.
+        let jpeg_normal = inject_exif_orientation(&base_jpeg, 1);
+        let normal = imdecode_with_limits(&jpeg_normal, ImreadMode::Color, &landscape_limit)
+            .expect("EXIF orientation 1 (16x8) should succeed within 16x8 limits");
+        assert_eq!((normal.cols, normal.rows), (16, 8));
+
+        // EXIF orientation 6 (Rotate90CW) rotates raw 16x8 into oriented 8x16.
+        let jpeg_rot90 = inject_exif_orientation(&base_jpeg, 6);
+
+        // Post-orientation height (16) exceeds max_height (8), even though raw 16x8 fits.
+        let err_post_exif = imdecode_with_limits(&jpeg_rot90, ImreadMode::Color, &landscape_limit);
+        assert!(
+            matches!(err_post_exif, Err(RustCvError::MemoryLimitExceeded(_))),
+            "expected post-EXIF MemoryLimitExceeded for 16x8 limit, got {err_post_exif:?}"
+        );
+
+        // Pre-orientation raw width (16) exceeds max_width (8), so pre-decode check also rejects.
+        let err_pre_decode = imdecode_with_limits(&jpeg_rot90, ImreadMode::Color, &portrait_limit);
+        assert!(
+            matches!(err_pre_decode, Err(RustCvError::MemoryLimitExceeded(_))),
+            "expected pre-decode MemoryLimitExceeded for 8x16 limit, got {err_pre_decode:?}"
+        );
+
+        // Symmetric 16x16 limit accommodates both raw (16x8) and oriented (8x16) sizes.
+        let rotated = imdecode_with_limits(&jpeg_rot90, ImreadMode::Color, &square_limit)
+            .expect("EXIF orientation 6 should succeed within 16x16 limits");
+        assert_eq!(rotated.cols, 8);
+        assert_eq!(rotated.rows, 16);
+        assert_eq!(rotated.channels, 3);
+        assert_quadrant_color(&rotated, 0, 0, QuadrantColor::Blue, 6, "TL");
+        assert_quadrant_color(&rotated, 0, 7, QuadrantColor::Red, 6, "TR");
+        assert_quadrant_color(&rotated, 15, 0, QuadrantColor::Yellow, 6, "BL");
+        assert_quadrant_color(&rotated, 15, 7, QuadrantColor::Green, 6, "BR");
+
+        // All remaining transposing EXIF orientations (5, 7, 8) must also fail 16x8 limits.
+        for orientation in [5u8, 7, 8] {
+            let jpeg = inject_exif_orientation(&base_jpeg, orientation);
+            let err = imdecode_with_limits(&jpeg, ImreadMode::Color, &landscape_limit);
+            assert!(
+                matches!(err, Err(RustCvError::MemoryLimitExceeded(_))),
+                "expected post-EXIF MemoryLimitExceeded for orientation {orientation}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn edge_case_dimensions_1x1_and_thin_strips_lossless_roundtrip() {
+        for (rows, cols) in [(1i32, 1i32), (1, 7), (7, 1)] {
+            for pad_bytes in [0usize, 5] {
+                // 1-channel Grayscale with non-zero pixel values even on 1x1.
+                let gray_step = (cols as usize) + pad_bytes;
+                let mut gray_data = vec![0xA5u8; (rows as usize) * gray_step];
+                for y in 0..rows {
+                    let row_start = (y as usize) * gray_step;
+                    for x in 0..cols {
+                        gray_data[row_start + (x as usize)] = ((x * 37 + y * 53 + 91) & 0xFF) as u8;
+                    }
+                }
+                let gray =
+                    Mat::from_raw_parts(gray_data, rows, cols, gray_step, 1, ElementType::U8)
+                        .unwrap();
+
+                // 3-channel BGR24 with distinct non-zero B/G/R channels even on 1x1.
+                let bgr_step = (cols as usize) * 3 + pad_bytes;
+                let mut bgr_data = vec![0xA5u8; (rows as usize) * bgr_step];
+                for y in 0..rows {
+                    let row_start = (y as usize) * bgr_step;
+                    for x in 0..cols {
+                        let off = row_start + (x as usize) * 3;
+                        bgr_data[off] = ((x * 29 + y * 17 + 31) & 0xFF) as u8;
+                        bgr_data[off + 1] = ((x * 13 + y * 43 + 117) & 0xFF) as u8;
+                        bgr_data[off + 2] = ((x * 53 + y * 7 + 211) & 0xFF) as u8;
+                    }
+                }
+                let bgr = Mat::from_raw_parts(bgr_data, rows, cols, bgr_step, 3, ElementType::U8)
+                    .unwrap();
+
+                // 4-channel BGRA32 with distinct non-zero channels on 1x1 and full alpha spread.
+                let bgra_step = (cols as usize) * 4 + pad_bytes;
+                let mut bgra_data = vec![0xA5u8; (rows as usize) * bgra_step];
+                for y in 0..rows {
+                    let row_start = (y as usize) * bgra_step;
+                    for x in 0..cols {
+                        let off = row_start + (x as usize) * 4;
+                        bgra_data[off] = ((x * 37 + y * 11 + 41) & 0xFF) as u8;
+                        bgra_data[off + 1] = ((x * 17 + y * 29 + 127) & 0xFF) as u8;
+                        bgra_data[off + 2] = ((x * 7 + y * 59 + 223) & 0xFF) as u8;
+                        bgra_data[off + 3] = match (x + y) % 4 {
+                            0 => 192,
+                            1 => 64,
+                            2 => 255,
+                            _ => 0,
+                        };
+                    }
+                }
+                let bgra =
+                    Mat::from_raw_parts(bgra_data, rows, cols, bgra_step, 4, ElementType::U8)
+                        .unwrap();
+
+                for fmt in [ImageFormat::Png, ImageFormat::Bmp] {
+                    // 1-channel Grayscale round-trip
+                    let encoded_gray = imencode(fmt, &gray).unwrap();
+                    let decoded_gray = imdecode(&encoded_gray, ImreadMode::Grayscale).unwrap();
+                    assert!(
+                        decoded_gray.is_continuous(),
+                        "{fmt:?} gray {rows}x{cols} (pad={pad_bytes}) should decode continuous"
+                    );
+                    assert_mats_equal(&gray, &decoded_gray);
+                    if fmt == ImageFormat::Png {
+                        let decoded_gray_unchanged =
+                            imdecode(&encoded_gray, ImreadMode::Unchanged).unwrap();
+                        assert_mats_equal(&gray, &decoded_gray_unchanged);
+                    }
+
+                    // 3-channel BGR24 round-trip
+                    let encoded_bgr = imencode(fmt, &bgr).unwrap();
+                    let decoded_bgr_color = imdecode(&encoded_bgr, ImreadMode::Color).unwrap();
+                    let decoded_bgr_unchanged =
+                        imdecode(&encoded_bgr, ImreadMode::Unchanged).unwrap();
+                    assert!(decoded_bgr_color.is_continuous());
+                    assert!(decoded_bgr_unchanged.is_continuous());
+                    assert_mats_equal(&bgr, &decoded_bgr_color);
+                    assert_mats_equal(&bgr, &decoded_bgr_unchanged);
+
+                    // 4-channel BGRA32 round-trip
+                    let encoded_bgra = imencode(fmt, &bgra).unwrap();
+                    let decoded_bgra = imdecode(&encoded_bgra, ImreadMode::Unchanged).unwrap();
+                    assert!(decoded_bgra.is_continuous());
+                    assert_mats_equal(&bgra, &decoded_bgra);
+                }
+            }
+        }
+    }
 }

@@ -1252,4 +1252,352 @@ mod tests {
         assert!(Font::from_bytes(vec![0, 1, 2, 3]).is_err());
         assert!(Font::from_file("/nonexistent/path/to/font.ttf").is_err());
     }
+
+    #[test]
+    fn drawing_on_strided_mats_preserves_trailing_padding_bytes() {
+        const SENTINEL: u8 = 0xA5;
+
+        fn make_strided_canvas(rows: i32, cols: i32, step: usize, channels: u8) -> Mat {
+            let raw = vec![SENTINEL; (rows as usize) * step];
+            let mut mat =
+                Mat::from_raw_parts(raw, rows, cols, step, channels, ElementType::U8).unwrap();
+            assert!(!mat.is_continuous());
+            for r in 0..rows {
+                mat.row_bytes_mut(r).fill(0);
+            }
+            mat
+        }
+
+        fn assert_padding_intact(mat: &Mat) {
+            let row_w = mat.row_byte_width();
+            assert!(mat.step > row_w);
+            for r in 0..mat.rows {
+                let start = (r as usize) * mat.step + row_w;
+                let end = (r as usize + 1) * mat.step;
+                let pad = &mat.data[start..end];
+                assert!(
+                    pad.iter().all(|&b| b == SENTINEL),
+                    "trailing padding corrupted on row {r} ({}ch): {pad:?}",
+                    mat.channels
+                );
+            }
+        }
+
+        fn assert_px(mat: &Mat, r: i32, c: i32, expected: Scalar) {
+            match mat.channels {
+                1 => assert_eq!(gray_px(mat, r, c), expected.v0, "1ch pixel ({r}, {c})"),
+                3 => assert_eq!(
+                    mat.at_bgr(r, c),
+                    Some([expected.v0, expected.v1, expected.v2]),
+                    "3ch pixel ({r}, {c})"
+                ),
+                other => panic!("unexpected channels: {other}"),
+            }
+        }
+
+        let zero = Scalar::all(0);
+        let c_rect_fill = Scalar::new(10, 20, 30);
+        let c_rect_stroke = Scalar::new(40, 50, 60);
+        let c_line_diag = Scalar::new(70, 80, 90);
+        let c_line_thick = Scalar::new(100, 110, 120);
+        let c_circ_fill = Scalar::new(130, 140, 150);
+        let c_circ_stroke = Scalar::new(160, 170, 180);
+        let c_poly = Scalar::new(190, 200, 210);
+        let c_text = Scalar::new(220, 230, 240);
+
+        for (channels, step) in [(1u8, 32usize), (3u8, 80usize)] {
+            let mut mat = make_strided_canvas(24, 24, step, channels);
+            assert_padding_intact(&mat);
+
+            // Filled rectangle: x in [1, 6), y in [1, 5).
+            rectangle(&mut mat, Rect::new(1, 1, 5, 4), c_rect_fill, -1);
+            assert_px(&mat, 2, 3, c_rect_fill);
+            assert_px(&mat, 0, 0, zero);
+            assert_padding_intact(&mat);
+
+            // Stroked rectangle flush with the rightmost column (x = 23).
+            rectangle(&mut mat, Rect::new(18, 1, 6, 5), c_rect_stroke, 1);
+            assert_px(&mat, 1, 23, c_rect_stroke);
+            assert_px(&mat, 5, 18, c_rect_stroke);
+            assert_px(&mat, 3, 20, zero);
+            assert_padding_intact(&mat);
+
+            // Diagonal 1px line and thick line extending to the right boundary.
+            line(
+                &mut mat,
+                Point::new(1, 8),
+                Point::new(6, 13),
+                c_line_diag,
+                1,
+            );
+            assert_px(&mat, 8, 1, c_line_diag);
+            assert_px(&mat, 10, 3, c_line_diag);
+            assert_px(&mat, 13, 6, c_line_diag);
+
+            line(
+                &mut mat,
+                Point::new(16, 9),
+                Point::new(23, 9),
+                c_line_thick,
+                3,
+            );
+            assert_px(&mat, 8, 23, c_line_thick);
+            assert_px(&mat, 9, 23, c_line_thick);
+            assert_px(&mat, 10, 23, c_line_thick);
+            assert_padding_intact(&mat);
+
+            // Filled circle and stroked circle touching the right and bottom borders.
+            circle(&mut mat, Point::new(4, 19), 3, c_circ_fill, -1);
+            assert_px(&mat, 19, 4, c_circ_fill);
+            assert_px(&mat, 19, 1, c_circ_fill);
+            assert_px(&mat, 16, 4, c_circ_fill);
+
+            circle(&mut mat, Point::new(19, 19), 4, c_circ_stroke, 1);
+            assert_px(&mat, 19, 19, zero);
+            assert_px(&mat, 19, 23, c_circ_stroke);
+            assert_px(&mat, 23, 19, c_circ_stroke);
+            assert_px(&mat, 15, 19, c_circ_stroke);
+            assert_padding_intact(&mat);
+
+            // Closed polyline triangle: top, right, and closing diagonal through (12, 4).
+            let tri = [Point::new(9, 1), Point::new(15, 1), Point::new(15, 7)];
+            polylines(&mut mat, &tri, true, c_poly, 1);
+            assert_px(&mat, 1, 12, c_poly);
+            assert_px(&mat, 4, 15, c_poly);
+            assert_px(&mat, 4, 12, c_poly);
+            assert_padding_intact(&mat);
+
+            // Bitmap text: 'A' at baseline (9, 18), scale = 1 -> rows 11..18, cols 9..14.
+            put_text(&mut mat, "A", Point::new(9, 18), 0.5, c_text);
+            assert_px(&mat, 11, 11, c_text);
+            assert_px(&mat, 14, 9, c_text);
+            assert_px(&mat, 14, 13, c_text);
+            assert_px(&mat, 17, 11, zero);
+            assert_padding_intact(&mat);
+
+            // Clip text across the right boundary to confirm padding stays untouched.
+            put_text(&mut mat, "Z", Point::new(22, 18), 0.5, c_text);
+            assert_px(&mat, 11, 22, c_text);
+            assert_px(&mat, 11, 23, c_text);
+            assert_padding_intact(&mat);
+        }
+    }
+
+    #[test]
+    fn line_steep_reverse_and_1x1_canvas() {
+        let color = Scalar::all(200);
+        let segments = [
+            (Point::new(2, 1), Point::new(5, 11)), // steep positive (|dy| > |dx|)
+            (Point::new(1, 9), Point::new(11, 4)), // shallow negative slope
+            (Point::new(8, 1), Point::new(5, 11)), // steep negative slope (|dy| > |dx|)
+            (Point::new(11, 10), Point::new(2, 3)), // right-to-left and bottom-to-top
+            (Point::new(10, 6), Point::new(2, 6)), // pure right-to-left
+            (Point::new(6, 11), Point::new(6, 1)), // pure bottom-to-top
+        ];
+
+        for (a, b) in segments {
+            let mut fwd = Mat::try_new(14, 14, 1).unwrap();
+            let mut rev = Mat::try_new(14, 14, 1).unwrap();
+            line(&mut fwd, a, b, color, 1);
+            line(&mut rev, b, a, color, 1);
+
+            // Both endpoints must be lit in both traversal directions.
+            assert_eq!(
+                gray_px(&fwd, a.y, a.x),
+                200,
+                "fwd start missing for {a:?}->{b:?}"
+            );
+            assert_eq!(
+                gray_px(&fwd, b.y, b.x),
+                200,
+                "fwd end missing for {a:?}->{b:?}"
+            );
+            assert_eq!(
+                gray_px(&rev, a.y, a.x),
+                200,
+                "rev end missing for {b:?}->{a:?}"
+            );
+            assert_eq!(
+                gray_px(&rev, b.y, b.x),
+                200,
+                "rev start missing for {b:?}->{a:?}"
+            );
+
+            // 1px Bresenham draws exactly max(|dx|, |dy|) + 1 pixels inside the segment's AABB.
+            let expected_count = ((b.x - a.x).abs().max((b.y - a.y).abs()) + 1) as usize;
+            let fwd_count = fwd.data.iter().filter(|&&v| v == 200).count();
+            let rev_count = rev.data.iter().filter(|&&v| v == 200).count();
+            assert_eq!(fwd_count, expected_count, "fwd count for {a:?}->{b:?}");
+            assert_eq!(rev_count, expected_count, "rev count for {b:?}->{a:?}");
+
+            let x_min = a.x.min(b.x);
+            let x_max = a.x.max(b.x);
+            let y_min = a.y.min(b.y);
+            let y_max = a.y.max(b.y);
+            for y in 0..14 {
+                for x in 0..14 {
+                    if !(x_min..=x_max).contains(&x) || !(y_min..=y_max).contains(&y) {
+                        assert_eq!(gray_px(&fwd, y, x), 0);
+                        assert_eq!(gray_px(&rev, y, x), 0);
+                    }
+                }
+            }
+
+            // Axis-aligned segments produce identical rasters in both directions.
+            if a.x == b.x || a.y == b.y {
+                assert_eq!(fwd.data, rev.data);
+            }
+        }
+
+        // Drawing on a 1x1 canvas: point segment, crossing diagonal, thick scan fallback, and miss.
+        let mut tiny_gray = Mat::try_new(1, 1, 1).unwrap();
+        line(
+            &mut tiny_gray,
+            Point::new(0, 0),
+            Point::new(0, 0),
+            Scalar::all(99),
+            1,
+        );
+        assert_eq!(gray_px(&tiny_gray, 0, 0), 99);
+
+        let mut tiny_bgr = Mat::try_new(1, 1, 3).unwrap();
+        line(
+            &mut tiny_bgr,
+            Point::new(-5, -5),
+            Point::new(5, 5),
+            Scalar::new(11, 22, 33),
+            1,
+        );
+        assert_eq!(tiny_bgr.at_bgr(0, 0), Some([11, 22, 33]));
+
+        let mut tiny_thick = Mat::try_new(1, 1, 1).unwrap();
+        line(
+            &mut tiny_thick,
+            Point::new(0, 0),
+            Point::new(0, 0),
+            Scalar::all(77),
+            5,
+        );
+        assert_eq!(gray_px(&tiny_thick, 0, 0), 77);
+
+        let mut tiny_miss = Mat::try_new(1, 1, 1).unwrap();
+        line(
+            &mut tiny_miss,
+            Point::new(3, 3),
+            Point::new(8, 8),
+            Scalar::all(255),
+            1,
+        );
+        assert_eq!(gray_px(&tiny_miss, 0, 0), 0);
+    }
+
+    #[test]
+    fn circle_small_radii_and_symmetry() {
+        let color = Scalar::all(200);
+        let center = Point::new(5, 5);
+
+        // radius = 0: both stroked (thickness = 1) and filled (thickness = -1) set only center.
+        for thickness in [1, -1] {
+            let mut m = Mat::try_new(11, 11, 1).unwrap();
+            circle(&mut m, center, 0, color, thickness);
+            for y in 0..11 {
+                for x in 0..11 {
+                    let expected = if x == center.x && y == center.y {
+                        200
+                    } else {
+                        0
+                    };
+                    assert_eq!(
+                        gray_px(&m, y, x),
+                        expected,
+                        "radius=0 thickness={thickness} mismatch at ({y}, {x})"
+                    );
+                }
+            }
+        }
+
+        // radius = 1: stroked lights 4 cardinal neighbors; filled lights center + 4 cardinal neighbors.
+        let mut r1_stroked = Mat::try_new(11, 11, 1).unwrap();
+        circle(&mut r1_stroked, center, 1, color, 1);
+        for y in 0..11 {
+            for x in 0..11 {
+                let d2 = (x - center.x) * (x - center.x) + (y - center.y) * (y - center.y);
+                let expected = if d2 == 1 { 200 } else { 0 };
+                assert_eq!(gray_px(&r1_stroked, y, x), expected);
+            }
+        }
+
+        let mut r1_filled = Mat::try_new(11, 11, 1).unwrap();
+        circle(&mut r1_filled, center, 1, color, -1);
+        for y in 0..11 {
+            for x in 0..11 {
+                let d2 = (x - center.x) * (x - center.x) + (y - center.y) * (y - center.y);
+                let expected = if d2 <= 1 { 200 } else { 0 };
+                assert_eq!(gray_px(&r1_filled, y, x), expected);
+            }
+        }
+
+        // radius = 2: stroked midpoint ring (12 pixels, hollow 3x3 interior);
+        // filled disk lights exact integer lattice points with dx^2 + dy^2 <= 4 (13 pixels).
+        let mut r2_stroked = Mat::try_new(11, 11, 1).unwrap();
+        circle(&mut r2_stroked, center, 2, color, 1);
+        assert_eq!(r2_stroked.data.iter().filter(|&&v| v == 200).count(), 12);
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                assert_eq!(gray_px(&r2_stroked, center.y + dy, center.x + dx), 0);
+            }
+        }
+        for (dx, dy) in [
+            (2, 0),
+            (-2, 0),
+            (0, 2),
+            (0, -2),
+            (2, 1),
+            (-2, -1),
+            (1, -2),
+            (-1, 2),
+        ] {
+            assert_eq!(gray_px(&r2_stroked, center.y + dy, center.x + dx), 200);
+        }
+
+        let mut r2_filled = Mat::try_new(11, 11, 1).unwrap();
+        circle(&mut r2_filled, center, 2, color, -1);
+        assert_eq!(r2_filled.data.iter().filter(|&&v| v == 200).count(), 13);
+        for y in 0..11 {
+            for x in 0..11 {
+                let d2 = (x - center.x) * (x - center.x) + (y - center.y) * (y - center.y);
+                let expected = if d2 <= 4 { 200 } else { 0 };
+                assert_eq!(gray_px(&r2_filled, y, x), expected);
+            }
+        }
+
+        // radius = 7: verify 4-way horizontal/vertical mirror symmetry around center
+        // for stroked (thickness = 1 and thickness = 3) and filled (thickness = -1) circles.
+        let c7 = Point::new(10, 10);
+        for thickness in [1, 3, -1] {
+            let mut m = Mat::try_new(21, 21, 1).unwrap();
+            circle(&mut m, c7, 7, color, thickness);
+
+            let expected_center = if thickness < 0 { 200 } else { 0 };
+            assert_eq!(gray_px(&m, c7.y, c7.x), expected_center);
+            assert_eq!(gray_px(&m, c7.y, c7.x + 7), 200);
+            assert_eq!(gray_px(&m, c7.y, c7.x - 7), 200);
+            assert_eq!(gray_px(&m, c7.y + 7, c7.x), 200);
+            assert_eq!(gray_px(&m, c7.y - 7, c7.x), 200);
+
+            for dy in 0..=10 {
+                for dx in 0..=10 {
+                    let q1 = gray_px(&m, c7.y + dy, c7.x + dx);
+                    let q2 = gray_px(&m, c7.y + dy, c7.x - dx);
+                    let q3 = gray_px(&m, c7.y - dy, c7.x + dx);
+                    let q4 = gray_px(&m, c7.y - dy, c7.x - dx);
+                    assert_eq!(
+                        (q1, q1, q1),
+                        (q2, q3, q4),
+                        "4-way symmetry failed for radius=7 thickness={thickness} at offset ({dx}, {dy})"
+                    );
+                }
+            }
+        }
+    }
 }

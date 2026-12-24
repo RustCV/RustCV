@@ -487,4 +487,211 @@ mod tests {
             Err(RustCvError::UnsupportedFormat(_))
         ));
     }
+
+    /// Computes OpenCV 8-bit HSV reference `(H in 0..180, S in 0..=255, V in 0..=255)` in `f64`.
+    fn hsv_f64_reference(b: u8, g: u8, r: u8) -> (i32, u8, u8) {
+        let cmax = r.max(g).max(b);
+        let cmin = r.min(g).min(b);
+        let delta = cmax - cmin;
+        if delta == 0 {
+            return (0, 0, cmax);
+        }
+
+        let delta_f = f64::from(delta);
+        let s_ref = (255.0 * delta_f / f64::from(cmax)).round() as u8;
+
+        let h_deg = if cmax == r {
+            60.0 * (f64::from(g) - f64::from(b)) / delta_f
+        } else if cmax == g {
+            120.0 + 60.0 * (f64::from(b) - f64::from(r)) / delta_f
+        } else {
+            240.0 + 60.0 * (f64::from(r) - f64::from(g)) / delta_f
+        };
+        let h_deg_wrapped = if h_deg < 0.0 { h_deg + 360.0 } else { h_deg };
+        let h_ref = ((h_deg_wrapped / 2.0).round() as i32).rem_euclid(180);
+
+        (h_ref, s_ref, cmax)
+    }
+
+    #[test]
+    fn dense_rgb_cube_bt601_and_hsv_match_f64_reference() {
+        // Sweep a 16x16x16 RGB grid ([0, 17, 34, ..., 255]) packed into a 64x64 BGR24 Mat.
+        let mut bgr = Mat::try_new(64, 64, 3).unwrap();
+        let mut colors = Vec::with_capacity(4096);
+        for ri in 0u8..16 {
+            let r = ri * 17;
+            for gi in 0u8..16 {
+                let g = gi * 17;
+                for bi in 0u8..16 {
+                    let b = bi * 17;
+                    let idx = colors.len();
+                    let row = (idx / 64) as i32;
+                    let col = (idx % 64) as i32;
+                    bgr.at_bgr_mut(row, col)
+                        .unwrap()
+                        .copy_from_slice(&[b, g, r]);
+                    colors.push((b, g, r));
+                }
+            }
+        }
+        assert_eq!(colors.len(), 4096);
+
+        let gray = cvt_color(&bgr, ColorConversionCode::BgrToGray).unwrap();
+        assert_eq!((gray.rows, gray.cols, gray.channels), (64, 64, 1));
+        assert!(gray.is_continuous());
+
+        let hsv = cvt_color(&bgr, ColorConversionCode::BgrToHsv).unwrap();
+        assert_eq!((hsv.rows, hsv.cols, hsv.channels), (64, 64, 3));
+        assert!(hsv.is_continuous());
+
+        for (idx, &(b, g, r)) in colors.iter().enumerate() {
+            let row = (idx / 64) as i32;
+            let col = (idx % 64) as i32;
+
+            // Verify BT.601 luma matches the f64 reference within <= 1 LSB.
+            let y_actual = gray.row_bytes(row)[col as usize];
+            let y_ref =
+                (0.299 * f64::from(r) + 0.587 * f64::from(g) + 0.114 * f64::from(b)).round() as u8;
+            assert!(
+                y_actual.abs_diff(y_ref) <= 1,
+                "BT.601 mismatch for RGB({r}, {g}, {b}): actual={y_actual}, ref={y_ref}"
+            );
+
+            // Verify OpenCV 8-bit HSV invariants and accuracy against the f64 reference.
+            let [h, s, v] = hsv.at_bgr(row, col).unwrap();
+            let cmax = r.max(g).max(b);
+            let cmin = r.min(g).min(b);
+            let delta = cmax - cmin;
+
+            assert!(
+                h <= 179,
+                "H out of [0, 179] for RGB({r}, {g}, {b}): got {h}"
+            );
+            assert_eq!(
+                v, cmax,
+                "V mismatch for RGB({r}, {g}, {b}): actual={v}, expected={cmax}"
+            );
+
+            if delta == 0 {
+                assert_eq!(
+                    (h, s),
+                    (0, 0),
+                    "achromatic RGB({r}, {g}, {b}) must have H=0, S=0; got H={h}, S={s}"
+                );
+            } else {
+                let (h_ref, s_ref, _) = hsv_f64_reference(b, g, r);
+                assert!(
+                    s.abs_diff(s_ref) <= 1,
+                    "S mismatch for RGB({r}, {g}, {b}): actual={s}, ref={s_ref}"
+                );
+                let raw_diff = (i32::from(h) - h_ref).abs();
+                let circ_diff = raw_diff.min(180 - raw_diff);
+                assert!(
+                    circ_diff <= 1,
+                    "H circular mismatch for RGB({r}, {g}, {b}): actual={h}, ref={h_ref}, dist={circ_diff}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn edge_case_dimensions_1x1_and_thin_strips() {
+        let all_codes = [
+            ColorConversionCode::BgrToRgb,
+            ColorConversionCode::RgbToBgr,
+            ColorConversionCode::BgrToGray,
+            ColorConversionCode::GrayToBgr,
+            ColorConversionCode::BgrToHsv,
+            ColorConversionCode::BgraToBgr,
+            ColorConversionCode::BgrToBgra,
+        ];
+
+        for (rows, cols) in [(1, 1), (1, 7), (7, 1)] {
+            let mut bgr_src = Mat::try_new(rows, cols, 3).unwrap();
+            let mut gray_src = Mat::try_new(rows, cols, 1).unwrap();
+            let mut bgra_src = Mat::try_new(rows, cols, 4).unwrap();
+
+            for r in 0..rows {
+                for c in 0..cols {
+                    let idx = (r * cols + c) as u8;
+                    let b = idx.wrapping_mul(37).wrapping_add(11);
+                    let g = idx.wrapping_mul(73).wrapping_add(53);
+                    let r_ch = idx.wrapping_mul(109).wrapping_add(197);
+                    let y = idx.wrapping_mul(41).wrapping_add(17);
+                    let a = idx.wrapping_mul(29).wrapping_add(123);
+
+                    bgr_src
+                        .at_bgr_mut(r, c)
+                        .unwrap()
+                        .copy_from_slice(&[b, g, r_ch]);
+                    gray_src.row_bytes_mut(r)[c as usize] = y;
+                    let off = (c as usize) * 4;
+                    bgra_src.row_bytes_mut(r)[off..off + 4].copy_from_slice(&[b, g, r_ch, a]);
+                }
+            }
+
+            for code in all_codes {
+                let (src, expected_dst_ch) = match code {
+                    ColorConversionCode::BgrToRgb
+                    | ColorConversionCode::RgbToBgr
+                    | ColorConversionCode::BgrToHsv => (&bgr_src, 3u8),
+                    ColorConversionCode::BgrToGray => (&bgr_src, 1u8),
+                    ColorConversionCode::GrayToBgr => (&gray_src, 3u8),
+                    ColorConversionCode::BgraToBgr => (&bgra_src, 3u8),
+                    ColorConversionCode::BgrToBgra => (&bgr_src, 4u8),
+                };
+
+                let dst = cvt_color(src, code).unwrap();
+                assert_eq!(
+                    (dst.rows, dst.cols, dst.channels, dst.elem_type),
+                    (rows, cols, expected_dst_ch, ElementType::U8),
+                    "metadata mismatch for {code:?} on {rows}x{cols}"
+                );
+                assert!(dst.is_continuous());
+                assert_eq!(
+                    dst.data.len(),
+                    (rows * cols) as usize * usize::from(expected_dst_ch)
+                );
+
+                for r in 0..rows {
+                    for c in 0..cols {
+                        let [b, g, r_ch] = bgr_src.at_bgr(r, c).unwrap();
+                        let y = gray_src.row_bytes(r)[c as usize];
+                        match code {
+                            ColorConversionCode::BgrToRgb | ColorConversionCode::RgbToBgr => {
+                                assert_eq!(dst.at_bgr(r, c), Some([r_ch, g, b]));
+                            }
+                            ColorConversionCode::BgrToGray => {
+                                let expected = ((29 * u32::from(b)
+                                    + 150 * u32::from(g)
+                                    + 77 * u32::from(r_ch)
+                                    + 128)
+                                    >> 8) as u8;
+                                assert_eq!(dst.row_bytes(r)[c as usize], expected);
+                            }
+                            ColorConversionCode::GrayToBgr => {
+                                assert_eq!(dst.at_bgr(r, c), Some([y, y, y]));
+                            }
+                            ColorConversionCode::BgrToHsv => {
+                                let [h, s, v] = dst.at_bgr(r, c).unwrap();
+                                let (h_ref, s_ref, v_ref) = hsv_f64_reference(b, g, r_ch);
+                                assert!(h <= 179);
+                                assert_eq!(v, v_ref);
+                                assert!(s.abs_diff(s_ref) <= 1);
+                                let raw_diff = (i32::from(h) - h_ref).abs();
+                                assert!(raw_diff.min(180 - raw_diff) <= 1);
+                            }
+                            ColorConversionCode::BgraToBgr => {
+                                assert_eq!(dst.at_bgr(r, c), Some([b, g, r_ch]));
+                            }
+                            ColorConversionCode::BgrToBgra => {
+                                let off = (c as usize) * 4;
+                                assert_eq!(&dst.row_bytes(r)[off..off + 4], &[b, g, r_ch, 255]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

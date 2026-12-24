@@ -900,5 +900,73 @@ mod tests {
         assert!(mat.roi(Rect::new(3, 3, 2, 2)).is_err());
         assert!(mat.roi(Rect::new(-1, 0, 2, 2)).is_err());
         assert!(mat.roi(Rect::new(0, 0, 0, 2)).is_err());
+
+        // `MatView` & `MatViewMut` getters, `as_view()`, and OOB row_bytes never panic
+        assert_eq!(view.row_bytes(-1), &[]);
+        assert_eq!(view.row_bytes(view.rows()), &[]);
+        assert_eq!(view.elem_type(), ElementType::U8);
+        assert_eq!(view.color_space(), ColorSpace::Srgb);
+        assert_eq!(view.color_range(), ColorRange::Full);
+        assert!(!view.is_empty());
+
+        let mut roi_mut = mat.roi_mut(Rect::new(0, 0, 2, 2)).unwrap();
+        assert_eq!(roi_mut.row_bytes(-1), &[]);
+        assert_eq!(roi_mut.row_bytes(roi_mut.rows()), &[]);
+        assert_eq!(roi_mut.row_bytes_mut(-1), &mut []);
+        assert_eq!(roi_mut.row_bytes_mut(roi_mut.rows()), &mut []);
+        assert_eq!(roi_mut.as_view().row_bytes(0), roi_mut.row_bytes(0));
+    }
+
+    #[test]
+    fn scratch_buf_reuses_capacity_and_zeroes_on_demand() {
+        let mut scratch = ScratchBuf::new();
+        assert_eq!(scratch.capacity(), 0);
+
+        let s = scratch.as_mut_slice(128);
+        assert_eq!(s.len(), 128);
+        s.fill(0xAB);
+        let ptr = s.as_ptr();
+        let cap = scratch.capacity();
+        assert!(cap >= 128);
+
+        // Smaller slice reuses allocation without reallocating
+        let smaller = scratch.as_zeroed_slice(64);
+        assert_eq!(smaller.as_ptr(), ptr);
+        assert!(smaller.iter().all(|&b| b == 0));
+
+        // `clear()` preserves capacity
+        scratch.clear();
+        assert_eq!(scratch.capacity(), cap);
+
+        let pre = ScratchBuf::with_capacity(256);
+        assert!(pre.capacity() >= 256);
+    }
+
+    #[test]
+    fn from_raw_parts_and_ensure_size_validate_invariants() {
+        // `step < packed_row` rejected
+        assert!(matches!(
+            Mat::from_raw_parts(vec![0u8; 32], 2, 4, 8, 3, ElementType::U8),
+            Err(RustCvError::InvalidDimensions(_))
+        ));
+        // Buffer shorter than `(rows - 1) * step + packed_row` rejected
+        assert!(matches!(
+            Mat::from_raw_parts(vec![0u8; 20], 2, 4, 16, 3, ElementType::U8),
+            Err(RustCvError::InvalidDimensions(_))
+        ));
+        // Exact minimal strided buffer (`(2 - 1) * 16 + 12 = 28` bytes, no trailing pad on last row) succeeds
+        let exact_last_row =
+            Mat::from_raw_parts(vec![0u8; 28], 2, 4, 16, 3, ElementType::U8).unwrap();
+        assert_eq!(exact_last_row.row_bytes(1).len(), 12);
+
+        // `ensure_size` reuses allocation and preserves previous state on validation error
+        let mut m = Mat::try_new(4, 4, 3).unwrap();
+        let ptr = m.data.as_ptr();
+        m.ensure_size(2, 4, 3, ElementType::U8).unwrap();
+        assert_eq!(m.data.as_ptr(), ptr);
+        assert_eq!((m.rows, m.cols, m.step), (2, 4, 12));
+
+        assert!(m.ensure_size(-1, 4, 3, ElementType::U8).is_err());
+        assert_eq!((m.rows, m.cols), (2, 4));
     }
 }

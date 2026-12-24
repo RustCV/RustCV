@@ -552,4 +552,126 @@ mod tests {
             Err(RustCvError::InvalidDimensions(_))
         ));
     }
+
+    #[test]
+    fn edge_case_dimensions_1x1_and_thin_strips() {
+        for channels in [1u8, 3u8] {
+            let ch = usize::from(channels);
+            for (rows, cols) in [(1, 1), (1, 7), (7, 1)] {
+                let mut src = Mat::try_new(rows, cols, channels).unwrap();
+                for r in 0..rows {
+                    let row = src.row_bytes_mut(r);
+                    for c in 0..cols {
+                        let base = ((r * cols + c) * 7 + 1) as u8;
+                        let off = (c as usize) * ch;
+                        for (k, byte) in row[off..off + ch].iter_mut().enumerate() {
+                            *byte = base.wrapping_add((k as u8) * 31);
+                        }
+                    }
+                }
+
+                for code in [FlipCode::Horizontal, FlipCode::Vertical, FlipCode::Both] {
+                    let dst = flip(&src, code).unwrap();
+                    assert_eq!((dst.rows, dst.cols), (rows, cols));
+                    assert_eq!(dst.channels, channels);
+                    assert!(dst.is_continuous());
+
+                    for dr in 0..dst.rows {
+                        for dc in 0..dst.cols {
+                            let (sr, sc) = match code {
+                                FlipCode::Horizontal => (dr, cols - 1 - dc),
+                                FlipCode::Vertical => (rows - 1 - dr, dc),
+                                FlipCode::Both => (rows - 1 - dr, cols - 1 - dc),
+                            };
+                            let s_off = (sc as usize) * ch;
+                            let d_off = (dc as usize) * ch;
+                            assert_eq!(
+                                &dst.row_bytes(dr)[d_off..d_off + ch],
+                                &src.row_bytes(sr)[s_off..s_off + ch],
+                                "flip {code:?} mismatch at ({dr}, {dc}) for {rows}x{cols} {channels}ch"
+                            );
+                        }
+                    }
+                }
+
+                for code in [
+                    RotateCode::Rotate90Cw,
+                    RotateCode::Rotate180,
+                    RotateCode::Rotate90Ccw,
+                ] {
+                    let dst = rotate(&src, code).unwrap();
+                    let expected_dims = match code {
+                        RotateCode::Rotate90Cw | RotateCode::Rotate90Ccw => (cols, rows),
+                        RotateCode::Rotate180 => (rows, cols),
+                    };
+                    assert_eq!((dst.rows, dst.cols), expected_dims);
+                    assert_eq!(dst.channels, channels);
+                    assert!(dst.is_continuous());
+
+                    for dr in 0..dst.rows {
+                        for dc in 0..dst.cols {
+                            let (sr, sc) = match code {
+                                RotateCode::Rotate90Cw => (rows - 1 - dc, dr),
+                                RotateCode::Rotate180 => (rows - 1 - dr, cols - 1 - dc),
+                                RotateCode::Rotate90Ccw => (dc, cols - 1 - dr),
+                            };
+                            let s_off = (sc as usize) * ch;
+                            let d_off = (dc as usize) * ch;
+                            assert_eq!(
+                                &dst.row_bytes(dr)[d_off..d_off + ch],
+                                &src.row_bytes(sr)[s_off..s_off + ch],
+                                "rotate {code:?} mismatch at ({dr}, {dc}) for {rows}x{cols} {channels}ch"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rotate_180_matches_flip_both_on_strided_input() {
+        // Non-square 5x7 3-channel image: packed row = 21 bytes, padded step = 32 bytes.
+        let rows = 5;
+        let cols = 7;
+        let step = 32usize;
+        let raw = vec![0xA5u8; (rows as usize) * step];
+        let mut strided = Mat::from_raw_parts(raw, rows, cols, step, 3, ElementType::U8).unwrap();
+        assert!(!strided.is_continuous());
+
+        for r in 0..rows {
+            for c in 0..cols {
+                let idx = (r * cols + c) as u8;
+                let px = [
+                    idx.wrapping_mul(3).wrapping_add(1),
+                    idx.wrapping_mul(5).wrapping_add(19),
+                    idx.wrapping_mul(7).wrapping_add(43),
+                ];
+                strided.at_bgr_mut(r, c).unwrap().copy_from_slice(&px);
+            }
+        }
+
+        let rot180 = rotate(&strided, RotateCode::Rotate180).unwrap();
+        let flip_both = flip(&strided, FlipCode::Both).unwrap();
+
+        assert_eq!((rot180.rows, rot180.cols, rot180.channels), (rows, cols, 3));
+        assert_eq!(
+            (flip_both.rows, flip_both.cols, flip_both.channels),
+            (rows, cols, 3)
+        );
+        assert!(rot180.is_continuous());
+        assert!(flip_both.is_continuous());
+        assert_eq!(rot180.step, (cols as usize) * 3);
+        assert_eq!(flip_both.step, (cols as usize) * 3);
+        assert_eq!(rot180.data, flip_both.data);
+
+        for r in 0..rows {
+            for c in 0..cols {
+                assert_eq!(
+                    rot180.at_bgr(r, c),
+                    strided.at_bgr(rows - 1 - r, cols - 1 - c)
+                );
+            }
+        }
+    }
 }
