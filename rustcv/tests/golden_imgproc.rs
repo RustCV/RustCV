@@ -9,9 +9,10 @@ use rustcv::core::mat::{ElementType, Mat, ScratchBuf};
 use rustcv::core::types::{Rect, Scalar};
 use rustcv::error::RustCvError;
 use rustcv::imgproc::{
-    apply_color_map, box_blur, canny, clahe, gaussian_blur, get_rotation_matrix_2d, letterbox,
-    remap, resize, sharpen, sobel, threshold, warp_affine, warp_perspective, BlurKernel,
-    BorderMode, ColorMap, Interpolation, ThresholdType,
+    apply_color_map, apply_color_map_into, box_blur, box_blur_into, canny, canny_into, clahe,
+    clahe_into, gaussian_blur, gaussian_blur_into, get_rotation_matrix_2d, letterbox, remap,
+    resize, sharpen, sobel, threshold, warp_affine, warp_perspective, BlurKernel, BorderMode,
+    ColorMap, Interpolation, ThresholdType,
 };
 
 const PAD_SENTINEL: u8 = 0xA5;
@@ -334,12 +335,16 @@ fn golden_remap_horizontal_flip_and_nan_safety() {
 #[test]
 fn golden_gaussian_blur_3x3_and_5x5_match_2d_reference() {
     let src = make_strided_u8(15, 17, 3, 6);
+    let mut dst_into = Mat::empty();
+    let mut scratch = ScratchBuf::new();
 
     for (kernel, weights) in [
         (BlurKernel::Size3, vec![1.0, 2.0, 1.0]),
         (BlurKernel::Size5, vec![1.0, 4.0, 6.0, 4.0, 1.0]),
     ] {
         let actual = gaussian_blur(&src, kernel).unwrap();
+        gaussian_blur_into(&src, &mut dst_into, kernel, &mut scratch).unwrap();
+        assert_eq!(max_abs_diff(&actual, &dst_into), 0);
         let rad = (weights.len() / 2) as i32;
         let wsum: f64 = weights.iter().sum();
         let norm = wsum * wsum;
@@ -384,6 +389,10 @@ fn golden_gaussian_blur_3x3_and_5x5_match_2d_reference() {
 fn golden_box_blur_matches_reference_and_rejects_even_ksize() {
     let src = make_strided_u8(13, 15, 3, 5);
     let actual = box_blur(&src, 5).unwrap();
+    let mut dst_into = Mat::empty();
+    let mut scratch = ScratchBuf::new();
+    box_blur_into(&src, &mut dst_into, 5, &mut scratch).unwrap();
+    assert_eq!(max_abs_diff(&actual, &dst_into), 0);
 
     let mut expected = Mat::try_new(src.rows, src.cols, 3).unwrap();
     for r in 0..src.rows {
@@ -453,6 +462,10 @@ fn golden_sobel_and_canny_detect_sharp_step_edge() {
     assert_eq!(grad.row_bytes(16)[16], 255);
 
     let edges = canny(&step, 40, 120).unwrap();
+    let mut edges_into = Mat::empty();
+    let mut scratch = ScratchBuf::new();
+    canny_into(&step, &mut edges_into, 40, 120, &mut scratch).unwrap();
+    assert_eq!(max_abs_diff(&edges, &edges_into), 0);
     // Output must be strictly binary {0, 255}
     assert!(edges.data.iter().all(|&v| v == 0 || v == 255));
     // Strong clean edge line near x=15..=16, zero far away
@@ -468,6 +481,30 @@ fn golden_sobel_and_canny_detect_sharp_step_edge() {
         canny(&step, 150, 50),
         Err(RustCvError::InvalidDimensions(_))
     ));
+}
+
+/// Independent `f64` between-class variance `σ_B^2(split_t)` for background `<= split_t`
+/// and foreground `> split_t`.
+fn ref_otsu_between_var(hist: &[u64; 256], split_t: usize) -> f64 {
+    let mut w_b = 0.0_f64;
+    let mut s_b = 0.0_f64;
+    let mut w_f = 0.0_f64;
+    let mut s_f = 0.0_f64;
+    for (i, &c) in hist.iter().enumerate() {
+        let cf = c as f64;
+        if i <= split_t {
+            w_b += cf;
+            s_b += (i as f64) * cf;
+        } else {
+            w_f += cf;
+            s_f += (i as f64) * cf;
+        }
+    }
+    if w_b == 0.0 || w_f == 0.0 {
+        return 0.0;
+    }
+    let diff = (s_b / w_b) - (s_f / w_f);
+    w_b * w_f * diff * diff
 }
 
 #[test]
@@ -498,11 +535,42 @@ fn golden_threshold_binary_mean_and_otsu_bimodal() {
     );
     assert_eq!(otsu_img.row_bytes(8)[4], 0);
     assert_eq!(otsu_img.row_bytes(8)[24], 255);
+
+    // Asymmetric multimodal & symmetric multimodal distributions verified against exact f64
+    // between-class variance reference.
+    let distributions: [&[(u8, usize)]; 2] = [
+        &[(25, 180), (95, 70), (140, 40), (225, 110)],
+        &[(0, 64), (96, 64), (100, 128), (104, 64), (200, 64)],
+    ];
+    for dist in distributions {
+        let total: usize = dist.iter().map(|&(_, n)| n).sum();
+        let mut img = Mat::try_new(1, total as i32, 1).unwrap();
+        let mut hist = [0u64; 256];
+        let mut off = 0usize;
+        for &(val, count) in dist {
+            img.row_bytes_mut(0)[off..off + count].fill(val);
+            hist[usize::from(val)] += count as u64;
+            off += count;
+        }
+
+        let max_var = (0..255)
+            .map(|t| ref_otsu_between_var(&hist, t))
+            .fold(0.0_f64, f64::max);
+
+        let (_, thresh) = threshold(&img, ThresholdType::Otsu).unwrap();
+        assert!(thresh >= 1, "multimodal Otsu threshold must be >= 1");
+        let chosen_var = ref_otsu_between_var(&hist, usize::from(thresh - 1));
+        assert!(
+            chosen_var >= max_var * (1.0 - 1e-12),
+            "Otsu threshold {thresh} achieved suboptimal between-class variance {chosen_var} vs max {max_var}"
+        );
+    }
 }
 
 #[test]
 fn golden_clahe_expands_low_contrast_dynamic_range() {
-    // Low-contrast ramp compressed into [100, 130]
+    // 1. Low-contrast ramp compressed into [100, 130] expands notably under standard Zuiderveld
+    //    CLAHE at clip_limit = 4.0 while remaining bounded.
     let mut low_contrast = Mat::try_new(64, 64, 1).unwrap();
     for r in 0..64 {
         let row = low_contrast.row_bytes_mut(r);
@@ -511,13 +579,49 @@ fn golden_clahe_expands_low_contrast_dynamic_range() {
         }
     }
 
-    let enhanced = clahe(&low_contrast, 3.0, (4, 4)).unwrap();
+    let enhanced = clahe(&low_contrast, 4.0, (4, 4)).unwrap();
+    let mut enhanced_into = Mat::empty();
+    let mut scratch = ScratchBuf::new();
+    clahe_into(&low_contrast, &mut enhanced_into, 4.0, (4, 4), &mut scratch).unwrap();
+    assert_eq!(max_abs_diff(&enhanced, &enhanced_into), 0);
+
     let min_v = *enhanced.data.iter().min().unwrap();
     let max_v = *enhanced.data.iter().max().unwrap();
+    let span = max_v - min_v;
     assert!(
-        max_v - min_v > 120,
-        "CLAHE should substantially expand dynamic range (got {min_v}..={max_v})"
+        span > 45 && span < 140,
+        "Standard CLAHE at clip_limit=4.0 should expand [100,130] notably while staying bounded (got {min_v}..={max_v}, span={span})"
     );
+
+    // 2. Flat noisy scene [127, 129] at clip_limit = 1.0 stays tightly bounded (no noise explosion).
+    let mut flat_noisy = Mat::try_new(64, 64, 1).unwrap();
+    for r in 0..64usize {
+        let row = flat_noisy.row_bytes_mut(r as i32);
+        for (c, px) in row.iter_mut().enumerate() {
+            *px = 127 + ((r * 11 + c * 5) % 3) as u8;
+        }
+    }
+    let noisy_out = clahe(&flat_noisy, 1.0, (4, 4)).unwrap();
+    let noisy_span = *noisy_out.data.iter().max().unwrap() - *noisy_out.data.iter().min().unwrap();
+    assert!(
+        noisy_span < 25,
+        "CLAHE at clip_limit=1.0 must bound noise on [127,129], got span={noisy_span}"
+    );
+
+    // 3. Adding single 0 and 255 outliers does NOT collapse interior contrast (zero outlier flicker).
+    //    Pixels inside 24..40 x 24..40 lie strictly between inner tile centers (23.5..40.5) with
+    //    zero bilinear weight from corner tiles (0, 0) and (3, 3), so they stay bit-exact.
+    let mut with_outliers = low_contrast.clone();
+    with_outliers.row_bytes_mut(0)[0] = 0;
+    with_outliers.row_bytes_mut(63)[63] = 255;
+    let outlier_out = clahe(&with_outliers, 4.0, (4, 4)).unwrap();
+    for r in 24..40 {
+        assert_eq!(
+            &enhanced.row_bytes(r)[24..40],
+            &outlier_out.row_bytes(r)[24..40],
+            "distant corner outliers must not shift interior row {r}"
+        );
+    }
 
     // Invalid tile grid or negative clip limit returns Err
     assert!(matches!(
@@ -538,28 +642,59 @@ fn golden_apply_color_map_jet_and_inferno_endpoints() {
     }
 
     let jet = apply_color_map(&ramp, ColorMap::Jet).unwrap();
+    let mut jet_into = Mat::empty();
+    apply_color_map_into(&ramp, &mut jet_into, ColorMap::Jet).unwrap();
+    assert_eq!(max_abs_diff(&jet, &jet_into), 0);
     assert_eq!((jet.rows, jet.cols, jet.channels), (1, 256, 3));
-    // Jet(0) is deep blue (B > R, G == 0); Jet(128) is green-dominant; Jet(255) is deep red (R > B)
-    let j0 = jet.at_bgr(0, 0).unwrap();
-    let j128 = jet.at_bgr(0, 128).unwrap();
-    let j255 = jet.at_bgr(0, 255).unwrap();
-    assert!(j0[0] >= 120 && j0[1] == 0 && j0[2] == 0, "Jet(0)={j0:?}");
-    assert!(j128[1] >= 240, "Jet(128)={j128:?}");
-    assert!(
-        j255[2] >= 120 && j255[1] == 0 && j255[0] == 0,
-        "Jet(255)={j255:?}"
-    );
 
+    // Verify every Jet entry against the exact piecewise-linear trapezoidal definition in f64.
+    let ref_jet = |v: usize, center: f64| -> u8 {
+        let t = (v as f64) / 255.0;
+        let val = (1.5 - (4.0 * t - center).abs()).clamp(0.0, 1.0) * 255.0;
+        val.round() as u8
+    };
+    for v in 0..256usize {
+        let px = jet.at_bgr(0, v as i32).unwrap();
+        let expected = [ref_jet(v, 1.0), ref_jet(v, 2.0), ref_jet(v, 3.0)];
+        for ch in 0..3 {
+            assert!(
+                px[ch].abs_diff(expected[ch]) <= 1,
+                "Jet({v}) ch={ch}: got {px:?}, expected {expected:?}"
+            );
+        }
+    }
+
+    // Verify all 9 official Matplotlib Inferno control stops (BGR order) and luminance rise.
     let inferno = apply_color_map(&ramp, ColorMap::Inferno).unwrap();
-    let i0 = inferno.at_bgr(0, 0).unwrap();
-    let i255 = inferno.at_bgr(0, 255).unwrap();
-    // Inferno(0) is near-black; Inferno(255) is bright warm yellow-white
-    assert!(i0[0] < 15 && i0[1] < 15 && i0[2] < 15, "Inferno(0)={i0:?}");
-    assert!(
-        i255[2] >= 240 && i255[1] >= 240 && i255[0] >= 140,
-        "Inferno(255)={i255:?}"
-    );
+    let mut inferno_into = Mat::empty();
+    apply_color_map_into(&ramp, &mut inferno_into, ColorMap::Inferno).unwrap();
+    assert_eq!(max_abs_diff(&inferno, &inferno_into), 0);
 
-    // ScratchBuf smoke check (ensures import stays used for filter scratch APIs)
-    let mut _scratch = ScratchBuf::new();
+    let inferno_stops: [(i32, [u8; 3]); 9] = [
+        (0, [4, 0, 0]),
+        (32, [72, 12, 31]),
+        (64, [109, 15, 85]),
+        (96, [106, 34, 136]),
+        (128, [85, 54, 186]),
+        (160, [51, 89, 227]),
+        (192, [10, 140, 249]),
+        (224, [50, 201, 249]),
+        (255, [164, 255, 252]),
+    ];
+    let mut prev_luma = -1.0_f64;
+    for &(idx, expected_bgr) in &inferno_stops {
+        let actual_bgr = inferno.at_bgr(0, idx).unwrap();
+        assert_eq!(
+            actual_bgr, expected_bgr,
+            "Inferno control stop at {idx} mismatched"
+        );
+        let luma = 0.114 * f64::from(actual_bgr[0])
+            + 0.587 * f64::from(actual_bgr[1])
+            + 0.299 * f64::from(actual_bgr[2]);
+        assert!(
+            luma > prev_luma,
+            "Inferno control stop luminance must rise monotonically at {idx}"
+        );
+        prev_luma = luma;
+    }
 }

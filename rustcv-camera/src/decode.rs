@@ -1,18 +1,18 @@
 //! Pixel format decoding and conversion.
-//! 像素格式解码与转换。
 //!
 //! Converts raw camera data (MJPEG, YUYV, NV12, BGRA32, RGB24, BGR24) to packed BGR24
-//! for display and processing, with full row-stride awareness.
-//! 将摄像头原始数据（MJPEG、YUYV、NV12、BGRA32、RGB24、BGR24）转换为紧密排列的 BGR24，
-//! 完整支持行步长（stride/padding）。
+//! for display and processing, with full row-stride awareness and checked buffer validation.
 
 use crate::error::{CameraError, Result};
 use crate::frame::Frame;
 use crate::mat::Mat;
 use crate::pixel_format::PixelFormat;
 
-/// Decode a [`Frame`] into a BGR24 [`Mat`].
-/// 将 [`Frame`] 解码为 BGR24 [`Mat`]。
+/// Decode a [`Frame`] into a packed BGR24 [`Mat`].
+///
+/// Validates source dimensions, stride, and buffer bounds before resizing `mat` so
+/// truncated, corrupt, or overflow-inducing frames return [`CameraError::DecodeError`]
+/// cleanly without corrupting the destination buffer.
 ///
 /// The `decompressor` parameter allows reusing a `turbojpeg::Decompressor`
 /// across frames to avoid per-frame initialization overhead.
@@ -28,31 +28,49 @@ pub fn decode_frame(
 
     match frame.pixel_format() {
         PixelFormat::Mjpeg => {
-            mat.ensure_size(h, w, 3);
+            if frame.data().is_empty() {
+                return Err(CameraError::DecodeError("empty MJPEG frame".to_string()));
+            }
             #[cfg(feature = "turbojpeg")]
             decode_mjpeg(frame.data(), mat, decompressor)?;
             #[cfg(not(feature = "turbojpeg"))]
             decode_mjpeg(frame.data(), mat)?;
         }
         PixelFormat::Yuyv => {
-            mat.ensure_size(h, w, 3);
-            yuyv_to_bgr_strided(frame.data(), mat.data_mut(), w as usize, h as usize, stride);
+            let (width, height) = validate_nonzero_dims(w, h)?;
+            if width < 2 || !width.is_multiple_of(2) {
+                return Err(CameraError::DecodeError(format!(
+                    "YUYV requires even width >= 2, got {}x{}",
+                    w, h
+                )));
+            }
+            validate_strided_source(frame.data().len(), width, height, 2, stride, "YUYV")?;
+            mat.try_resize(h, w, 3)?;
+            yuyv_to_bgr_strided(frame.data(), mat.data_mut(), width, height, stride);
         }
         PixelFormat::Nv12 => {
-            mat.ensure_size(h, w, 3);
-            nv12_to_bgr_strided(frame.data(), mat.data_mut(), w as usize, h as usize, stride);
+            let (width, height) = validate_nonzero_dims(w, h)?;
+            validate_nv12_source(frame.data().len(), width, height, stride)?;
+            mat.try_resize(h, w, 3)?;
+            nv12_to_bgr_strided(frame.data(), mat.data_mut(), width, height, stride);
         }
         PixelFormat::Bgr24 => {
-            mat.ensure_size(h, w, 3);
-            copy_bgr24_strided(frame.data(), mat.data_mut(), w as usize, h as usize, stride);
+            let (width, height) = validate_nonzero_dims(w, h)?;
+            validate_strided_source(frame.data().len(), width, height, 3, stride, "BGR24")?;
+            mat.try_resize(h, w, 3)?;
+            copy_bgr24_strided(frame.data(), mat.data_mut(), width, height, stride);
         }
         PixelFormat::Rgb24 => {
-            mat.ensure_size(h, w, 3);
-            rgb_to_bgr_strided(frame.data(), mat.data_mut(), w as usize, h as usize, stride);
+            let (width, height) = validate_nonzero_dims(w, h)?;
+            validate_strided_source(frame.data().len(), width, height, 3, stride, "RGB24")?;
+            mat.try_resize(h, w, 3)?;
+            rgb_to_bgr_strided(frame.data(), mat.data_mut(), width, height, stride);
         }
         PixelFormat::Bgra32 => {
-            mat.ensure_size(h, w, 3);
-            bgra32_to_bgr_strided(frame.data(), mat.data_mut(), w as usize, h as usize, stride);
+            let (width, height) = validate_nonzero_dims(w, h)?;
+            validate_strided_source(frame.data().len(), width, height, 4, stride, "BGRA32")?;
+            mat.try_resize(h, w, 3)?;
+            bgra32_to_bgr_strided(frame.data(), mat.data_mut(), width, height, stride);
         }
         other => {
             return Err(CameraError::DecodeError(format!(
@@ -62,6 +80,97 @@ pub fn decode_frame(
         }
     }
 
+    Ok(())
+}
+
+fn validate_nonzero_dims(w: u32, h: u32) -> Result<(usize, usize)> {
+    if w == 0 || h == 0 {
+        return Err(CameraError::DecodeError(format!(
+            "invalid zero frame dimensions: {}x{}",
+            w, h
+        )));
+    }
+    Ok((w as usize, h as usize))
+}
+
+fn validate_strided_source(
+    src_len: usize,
+    width: usize,
+    height: usize,
+    bytes_per_pixel: usize,
+    stride: usize,
+    format_name: &str,
+) -> Result<()> {
+    let packed_row = width.checked_mul(bytes_per_pixel).ok_or_else(|| {
+        CameraError::DecodeError(format!(
+            "{format_name} row byte width overflow for {}x{}",
+            width, height
+        ))
+    })?;
+    let src_stride = if stride == 0 {
+        packed_row
+    } else if stride < packed_row {
+        return Err(CameraError::DecodeError(format!(
+            "{format_name} stride ({stride}) is smaller than packed row width ({packed_row})"
+        )));
+    } else {
+        stride
+    };
+    let min_src = (height - 1)
+        .checked_mul(src_stride)
+        .and_then(|v| v.checked_add(packed_row))
+        .ok_or_else(|| {
+            CameraError::DecodeError(format!(
+                "{format_name} source buffer size overflow for {}x{}",
+                width, height
+            ))
+        })?;
+    if src_len < min_src {
+        return Err(CameraError::DecodeError(format!(
+            "{format_name} frame buffer too small: got {src_len} bytes, need at least {min_src}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_nv12_source(src_len: usize, width: usize, height: usize, stride: usize) -> Result<()> {
+    let src_stride = if stride == 0 {
+        width
+    } else if stride < width {
+        return Err(CameraError::DecodeError(format!(
+            "NV12 stride ({stride}) is smaller than image width ({width})"
+        )));
+    } else {
+        stride
+    };
+    let y_plane_size = src_stride.checked_mul(height).ok_or_else(|| {
+        CameraError::DecodeError(format!(
+            "NV12 Y-plane size overflow for {}x{}",
+            width, height
+        ))
+    })?;
+    let uv_height = height.div_ceil(2);
+    let uv_row_bytes = width.div_ceil(2).checked_mul(2).ok_or_else(|| {
+        CameraError::DecodeError(format!(
+            "NV12 UV row width overflow for {}x{}",
+            width, height
+        ))
+    })?;
+    let min_src = (uv_height - 1)
+        .checked_mul(src_stride)
+        .and_then(|v| v.checked_add(uv_row_bytes))
+        .and_then(|v| v.checked_add(y_plane_size))
+        .ok_or_else(|| {
+            CameraError::DecodeError(format!(
+                "NV12 source buffer size overflow for {}x{}",
+                width, height
+            ))
+        })?;
+    if src_len < min_src {
+        return Err(CameraError::DecodeError(format!(
+            "NV12 frame buffer too small: got {src_len} bytes, need at least {min_src}"
+        )));
+    }
     Ok(())
 }
 
@@ -90,7 +199,20 @@ fn decode_mjpeg(
         .read_header(src)
         .map_err(|e| CameraError::DecodeError(format!("JPEG header: {}", e)))?;
 
-    mat.ensure_size(header.height as u32, header.width as u32, 3);
+    if header.width == 0 || header.height == 0 {
+        return Err(CameraError::DecodeError(format!(
+            "invalid zero JPEG dimensions: {}x{}",
+            header.width, header.height
+        )));
+    }
+    let w = u32::try_from(header.width).map_err(|_| {
+        CameraError::DecodeError(format!("JPEG width exceeds u32::MAX: {}", header.width))
+    })?;
+    let h = u32::try_from(header.height).map_err(|_| {
+        CameraError::DecodeError(format!("JPEG height exceeds u32::MAX: {}", header.height))
+    })?;
+
+    mat.try_resize(h, w, 3)?;
     let pitch = mat.step();
     let image = Image {
         pixels: mat.data_mut(),
@@ -117,24 +239,59 @@ fn decode_mjpeg(src: &[u8], mat: &mut Mat) -> Result<()> {
         .info()
         .ok_or_else(|| CameraError::DecodeError("missing JPEG image info".into()))?;
 
-    let w = info.width as u32;
-    let h = info.height as u32;
-    mat.ensure_size(h, w, 3);
+    let w = u32::from(info.width);
+    let h = u32::from(info.height);
+    if w == 0 || h == 0 {
+        return Err(CameraError::DecodeError(format!(
+            "invalid zero JPEG dimensions: {}x{}",
+            w, h
+        )));
+    }
+
+    let src_bpp: usize = match info.pixel_format {
+        jpeg_decoder::PixelFormat::RGB24 => 3,
+        jpeg_decoder::PixelFormat::L8 => 1,
+        jpeg_decoder::PixelFormat::CMYK32 => 4,
+        other => {
+            return Err(CameraError::DecodeError(format!(
+                "unsupported JPEG pixel format: {:?}",
+                other
+            )));
+        }
+    };
+    let expected_src = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|px| px.checked_mul(src_bpp))
+        .ok_or_else(|| {
+            CameraError::DecodeError(format!("JPEG buffer size overflow for {}x{}", w, h))
+        })?;
+    if pixels.len() < expected_src {
+        return Err(CameraError::DecodeError(format!(
+            "decoded JPEG buffer too small: got {} bytes, expected {}",
+            pixels.len(),
+            expected_src
+        )));
+    }
+
+    mat.try_resize(h, w, 3)?;
     let dst = mat.data_mut();
 
     match info.pixel_format {
         jpeg_decoder::PixelFormat::RGB24 => {
-            rgb_to_bgr(&pixels, dst);
+            rgb_to_bgr(&pixels[..expected_src], dst);
         }
         jpeg_decoder::PixelFormat::L8 => {
-            for (&gray, d) in pixels.iter().zip(dst.as_chunks_mut::<3>().0.iter_mut()) {
+            for (&gray, d) in pixels[..expected_src]
+                .iter()
+                .zip(dst.as_chunks_mut::<3>().0.iter_mut())
+            {
                 d[0] = gray;
                 d[1] = gray;
                 d[2] = gray;
             }
         }
         jpeg_decoder::PixelFormat::CMYK32 => {
-            for (cmyk, d) in pixels
+            for (cmyk, d) in pixels[..expected_src]
                 .as_chunks::<4>()
                 .0
                 .iter()
@@ -152,12 +309,7 @@ fn decode_mjpeg(src: &[u8], mat: &mut Mat) -> Result<()> {
                 d[2] = r as u8;
             }
         }
-        other => {
-            return Err(CameraError::DecodeError(format!(
-                "unsupported JPEG pixel format: {:?}",
-                other
-            )));
-        }
+        _ => unreachable!("JPEG pixel format already validated above"),
     }
 
     Ok(())
@@ -172,20 +324,28 @@ pub fn yuyv_to_bgr(src: &[u8], dst: &mut [u8], width: usize, height: usize) {
 
 /// Stride-aware YUYV (YUV 4:2:2) to packed BGR24 conversion.
 pub fn yuyv_to_bgr_strided(src: &[u8], dst: &mut [u8], width: usize, height: usize, stride: usize) {
-    let packed_row_bytes = width * 2;
-    let src_stride = if stride >= packed_row_bytes {
-        stride
-    } else {
-        packed_row_bytes
+    let Some(packed_row_bytes) = width.checked_mul(2) else {
+        return;
     };
-    let dst_row_bytes = width * 3;
+    let src_stride = stride.max(packed_row_bytes);
+    let Some(dst_row_bytes) = width.checked_mul(3) else {
+        return;
+    };
     let pairs_per_row = width / 2;
 
     if height == 0 || pairs_per_row == 0 {
         return;
     }
-    let min_src = (height - 1) * src_stride + pairs_per_row * 4;
-    if src.len() < min_src || dst.len() < height * dst_row_bytes {
+    let Some(min_src) = (height - 1)
+        .checked_mul(src_stride)
+        .and_then(|v| v.checked_add(pairs_per_row * 4))
+    else {
+        return;
+    };
+    let Some(min_dst) = height.checked_mul(dst_row_bytes) else {
+        return;
+    };
+    if src.len() < min_src || dst.len() < min_dst {
         return;
     }
 
@@ -225,15 +385,31 @@ pub fn nv12_to_bgr(src: &[u8], dst: &mut [u8], width: usize, height: usize) {
 
 /// Stride-aware NV12 (YUV 4:2:0 semi-planar) to packed BGR24 conversion.
 pub fn nv12_to_bgr_strided(src: &[u8], dst: &mut [u8], width: usize, height: usize, stride: usize) {
-    let src_stride = if stride >= width { stride } else { width };
-    let y_plane_size = src_stride * height;
-    let uv_height = height.div_ceil(2);
-    let uv_row_bytes = width.div_ceil(2) * 2;
     if height == 0 || width == 0 {
         return;
     }
-    let min_src = y_plane_size + (uv_height - 1) * src_stride + uv_row_bytes;
-    if src.len() < min_src || dst.len() < width * height * 3 {
+    let src_stride = stride.max(width);
+    let Some(y_plane_size) = src_stride.checked_mul(height) else {
+        return;
+    };
+    let uv_height = height.div_ceil(2);
+    let Some(uv_row_bytes) = width.div_ceil(2).checked_mul(2) else {
+        return;
+    };
+    let Some(min_src) = (uv_height - 1)
+        .checked_mul(src_stride)
+        .and_then(|v| v.checked_add(uv_row_bytes))
+        .and_then(|v| v.checked_add(y_plane_size))
+    else {
+        return;
+    };
+    let Some(dst_row_bytes) = width.checked_mul(3) else {
+        return;
+    };
+    let Some(min_dst) = height.checked_mul(dst_row_bytes) else {
+        return;
+    };
+    if src.len() < min_src || dst.len() < min_dst {
         return;
     }
 
@@ -241,7 +417,7 @@ pub fn nv12_to_bgr_strided(src: &[u8], dst: &mut [u8], width: usize, height: usi
     for y in 0..height {
         let y_row = &src[y * src_stride..];
         let uv_row = &uv_plane[(y / 2) * src_stride..];
-        let dst_row = &mut dst[y * width * 3..];
+        let dst_row = &mut dst[y * dst_row_bytes..];
 
         for (x, &y_byte) in y_row.iter().take(width).enumerate() {
             let y_val = y_byte as i32;
@@ -282,26 +458,31 @@ pub fn bgra32_to_bgr_strided(
     height: usize,
     stride: usize,
 ) {
-    let packed_row = width * 4;
-    let src_stride = if stride >= packed_row {
-        stride
-    } else {
-        packed_row
-    };
-    let dst_row_bytes = width * 3;
     if height == 0 || width == 0 {
         return;
     }
-    let min_src = (height - 1) * src_stride + packed_row;
-    if src.len() < min_src || dst.len() < height * dst_row_bytes {
+    let Some(packed_row) = width.checked_mul(4) else {
+        return;
+    };
+    let src_stride = stride.max(packed_row);
+    let Some(dst_row_bytes) = width.checked_mul(3) else {
+        return;
+    };
+    let Some(min_src) = (height - 1)
+        .checked_mul(src_stride)
+        .and_then(|v| v.checked_add(packed_row))
+    else {
+        return;
+    };
+    let Some(min_dst) = height.checked_mul(dst_row_bytes) else {
+        return;
+    };
+    if src.len() < min_src || dst.len() < min_dst {
         return;
     }
 
     if src_stride == packed_row {
-        bgra32_to_bgr(
-            &src[..height * packed_row],
-            &mut dst[..height * dst_row_bytes],
-        );
+        bgra32_to_bgr(&src[..height * packed_row], &mut dst[..min_dst]);
     } else {
         for y in 0..height {
             let s_row = &src[y * src_stride..y * src_stride + packed_row];
@@ -328,22 +509,28 @@ pub fn rgb_to_bgr(src: &[u8], dst: &mut [u8]) {
 }
 
 fn rgb_to_bgr_strided(src: &[u8], dst: &mut [u8], width: usize, height: usize, stride: usize) {
-    let packed_row = width * 3;
-    let src_stride = if stride >= packed_row {
-        stride
-    } else {
-        packed_row
-    };
     if height == 0 || width == 0 {
         return;
     }
-    let min_src = (height - 1) * src_stride + packed_row;
-    if src.len() < min_src || dst.len() < height * packed_row {
+    let Some(packed_row) = width.checked_mul(3) else {
+        return;
+    };
+    let src_stride = stride.max(packed_row);
+    let Some(min_src) = (height - 1)
+        .checked_mul(src_stride)
+        .and_then(|v| v.checked_add(packed_row))
+    else {
+        return;
+    };
+    let Some(min_dst) = height.checked_mul(packed_row) else {
+        return;
+    };
+    if src.len() < min_src || dst.len() < min_dst {
         return;
     }
 
     if src_stride == packed_row {
-        rgb_to_bgr(&src[..height * packed_row], &mut dst[..height * packed_row]);
+        rgb_to_bgr(&src[..min_dst], &mut dst[..min_dst]);
     } else {
         for y in 0..height {
             let s_row = &src[y * src_stride..y * src_stride + packed_row];
@@ -354,22 +541,28 @@ fn rgb_to_bgr_strided(src: &[u8], dst: &mut [u8], width: usize, height: usize, s
 }
 
 fn copy_bgr24_strided(src: &[u8], dst: &mut [u8], width: usize, height: usize, stride: usize) {
-    let packed_row = width * 3;
-    let src_stride = if stride >= packed_row {
-        stride
-    } else {
-        packed_row
-    };
     if height == 0 || width == 0 {
         return;
     }
-    let min_src = (height - 1) * src_stride + packed_row;
-    if src.len() < min_src || dst.len() < height * packed_row {
+    let Some(packed_row) = width.checked_mul(3) else {
+        return;
+    };
+    let src_stride = stride.max(packed_row);
+    let Some(min_src) = (height - 1)
+        .checked_mul(src_stride)
+        .and_then(|v| v.checked_add(packed_row))
+    else {
+        return;
+    };
+    let Some(min_dst) = height.checked_mul(packed_row) else {
+        return;
+    };
+    if src.len() < min_src || dst.len() < min_dst {
         return;
     }
 
     if src_stride == packed_row {
-        dst[..height * packed_row].copy_from_slice(&src[..height * packed_row]);
+        dst[..min_dst].copy_from_slice(&src[..min_dst]);
     } else {
         for y in 0..height {
             let s_row = &src[y * src_stride..y * src_stride + packed_row];
@@ -488,5 +681,50 @@ mod tests {
         assert_eq!(mat.cols(), 2);
         assert_eq!(mat.rows(), 2);
         assert_eq!(mat.data(), &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    }
+
+    #[test]
+    fn decode_frame_rejects_truncated_corrupt_and_extreme_frames_without_corrupting_mat() {
+        // Seed `mat` with a valid 2x2 BGR24 frame first.
+        let valid_raw = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        let valid_frame = Frame::from_slice(&valid_raw, 2, 2, 0, PixelFormat::Bgr24, 0, 0);
+        let mut mat = Mat::new();
+        valid_frame.decode_into(&mut mat).unwrap();
+        let expected_data = mat.data().to_vec();
+
+        // Truncated buffers across all uncompressed formats must error before resizing `mat`.
+        let truncated_cases = [
+            Frame::from_slice(&[0u8; 4], 4, 2, 0, PixelFormat::Yuyv, 1, 0),
+            Frame::from_slice(&[0u8; 4], 4, 4, 0, PixelFormat::Nv12, 2, 0),
+            Frame::from_slice(&[0u8; 5], 2, 2, 0, PixelFormat::Bgr24, 3, 0),
+            Frame::from_slice(&[0u8; 5], 2, 2, 0, PixelFormat::Rgb24, 4, 0),
+            Frame::from_slice(&[0u8; 8], 2, 2, 0, PixelFormat::Bgra32, 5, 0),
+            // Invalid stride smaller than packed row width
+            Frame::from_slice(&[0u8; 64], 4, 2, 4, PixelFormat::Bgr24, 6, 0),
+            // Zero dimensions
+            Frame::from_slice(&[0u8; 16], 0, 4, 0, PixelFormat::Bgr24, 7, 0),
+            // Corrupt and empty MJPEG payloads
+            Frame::from_slice(&[], 4, 4, 0, PixelFormat::Mjpeg, 8, 0),
+            Frame::from_slice(&[0xFF, 0x00, 0x12, 0x34], 4, 4, 0, PixelFormat::Mjpeg, 9, 0),
+            // Extreme overflowing dimensions
+            Frame::from_slice(&[0u8; 16], u32::MAX, u32::MAX, 0, PixelFormat::Bgr24, 10, 0),
+        ];
+
+        for frame in &truncated_cases {
+            let err = frame.decode_into(&mut mat);
+            assert!(
+                matches!(err, Err(CameraError::DecodeError(_))),
+                "expected DecodeError for {:?} {}x{}, got {:?}",
+                frame.pixel_format(),
+                frame.width(),
+                frame.height(),
+                err
+            );
+            assert_eq!(mat.cols(), 2);
+            assert_eq!(mat.rows(), 2);
+            assert_eq!(mat.channels(), 3);
+            assert_eq!(mat.step(), 6);
+            assert_eq!(mat.data(), expected_data.as_slice());
+        }
     }
 }

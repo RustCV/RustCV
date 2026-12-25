@@ -22,14 +22,24 @@ pub enum BlurKernel {
 }
 
 /// Thresholding strategy for [`threshold`] and [`threshold_into`].
+///
+/// Every strategy applies the inclusive rule `px >= thresh ? 255 : 0`. Consequently, a uniform
+/// constant image—including an all-black image of all `0`s where [`ThresholdType::Mean`] and
+/// [`ThresholdType::Otsu`] compute `thresh = 0` (or [`ThresholdType::Binary`]`(0)`)—maps every
+/// pixel to `255` rather than `0`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThresholdType {
     /// Fixed binary threshold: pixels `>= thresh` become `255`, otherwise `0`.
+    /// Note that `Binary(0)` maps every pixel (including `0`) to `255`.
     Binary(u8),
-    /// Global mean adaptive threshold: computes the image mean luma `μ` and thresholds at `>= μ`.
+    /// Global mean adaptive threshold: computes the integer floor mean luma `μ` and thresholds
+    /// at `>= μ`. On any constant image (including all-black `0`), `μ` equals that constant so
+    /// all pixels map to `255`.
     Mean,
     /// Automatic Otsu thresholding: selects the threshold maximizing between-class variance
-    /// (`σ_B^2(t)`) over the 256-bin intensity histogram.
+    /// (`σ_B^2(t)`) over the 256-bin intensity histogram and applies `>= thresh`. On any constant
+    /// image (including all-black `0`), returns that constant intensity and maps all pixels to
+    /// `255`.
     Otsu,
 }
 
@@ -157,11 +167,11 @@ pub fn gaussian_blur_into(
         .ok_or_else(|| RustCvError::InvalidDimensions("gaussian_blur: row overflow".to_string()))?;
     let total_bytes = checked_scratch_bytes(rows.checked_mul(row_bytes), "gaussian_blur")?;
 
+    let tmp = scratch.try_as_mut_slice(total_bytes)?;
+
     dst.ensure_size(src.rows, src.cols, src.channels, ElementType::U8)?;
     dst.color_space = src.color_space;
     dst.color_range = src.color_range;
-
-    let tmp = scratch.as_mut_slice(total_bytes);
 
     // Pass 1: Horizontal separable convolution from strided `src` into tightly packed `tmp`.
     match (kernel, ch) {
@@ -428,11 +438,14 @@ pub fn box_blur_into(src: &Mat, dst: &mut Mat, ksize: i32, scratch: &mut Scratch
     let col_sum_bytes = checked_scratch_bytes(row_bytes.checked_mul(8), "box_blur")?;
     let scratch_len = checked_scratch_bytes(tmp_bytes.checked_add(col_sum_bytes), "box_blur")?;
 
+    let (tmp, col_sums_raw) = scratch
+        .try_as_mut_slice(scratch_len)?
+        .split_at_mut(tmp_bytes);
+
     dst.ensure_size(src.rows, src.cols, src.channels, ElementType::U8)?;
     dst.color_space = src.color_space;
     dst.color_range = src.color_range;
 
-    let (tmp, col_sums_raw) = scratch.as_mut_slice(scratch_len).split_at_mut(tmp_bytes);
     let k = ksize as usize;
 
     // Pass 1: Horizontal O(1) sliding-window average (`src -> tmp`).
@@ -859,17 +872,21 @@ pub fn canny_into(
     }
     let scratch_bytes = checked_scratch_bytes(pixels.checked_mul(8), "canny")?;
 
-    dst.ensure_size(src.rows, src.cols, 1, ElementType::U8)?;
-    dst.color_space = src.color_space;
-    dst.color_range = src.color_range;
-
     // Images narrower than 3 pixels in either axis have no interior NMS neighborhood.
     if rows < 3 || cols < 3 {
+        dst.ensure_size(src.rows, src.cols, 1, ElementType::U8)?;
+        dst.color_space = src.color_space;
+        dst.color_range = src.color_range;
         dst.data.fill(0);
         return Ok(());
     }
 
-    let workspace = scratch.as_mut_slice(scratch_bytes);
+    let workspace = scratch.try_as_mut_slice(scratch_bytes)?;
+
+    dst.ensure_size(src.rows, src.cols, 1, ElementType::U8)?;
+    dst.color_space = src.color_space;
+    dst.color_range = src.color_range;
+
     let (buf_a, rest) = workspace.split_at_mut(pixels);
     let (buf_b, rest) = rest.split_at_mut(pixels);
     let (buf_mag, buf_stack) = rest.split_at_mut(pixels * 2);
@@ -1075,14 +1092,20 @@ pub fn threshold(src: &Mat, kind: ThresholdType) -> Result<(Mat, u8)> {
 ///
 /// ## Algorithm
 ///
-/// All strategies produce a binary `{0, 255}` mask using the unified rule `px >= thresh ? 255 : 0`:
+/// All strategies produce a binary `{0, 255}` mask using the unified inclusive rule
+/// `px >= thresh ? 255 : 0`:
 /// - [`ThresholdType::Binary`]: uses the caller-supplied threshold directly.
 /// - [`ThresholdType::Mean`]: computes the exact integer floor mean `sum / pixels`.
 /// - [`ThresholdType::Otsu`]: builds a 256-bin stack histogram and maximizes between-class
 ///   variance `σ_B^2(t) = w_b(t) * w_f(t) * (μ_b(t) - μ_f(t))^2` separating background (`<= t`)
-///   from foreground (`> t`). When multiple adjacent thresholds tie across an empty valley
-///   between bimodal peaks, their integer midpoint is chosen and incremented by `1` so
-///   `px >= thresh` is identical to `px > t` with optimal margin between modes.
+///   from foreground (`> t`). When adjacent thresholds tie across a contiguous empty valley
+///   between bimodal peaks, only that contiguous plateau's integer midpoint is chosen (ignoring
+///   disjoint secondary global optima on symmetric multimodal histograms) and incremented by `1`
+///   so `px >= thresh` is identical to `px > t` with optimal margin between modes.
+///
+/// On uniform constant images—including all-black images where every pixel is `0`—both `Mean`
+/// and `Otsu` yield the constant intensity itself (`0` for all-black), so `px >= thresh` maps
+/// every pixel to `255`.
 ///
 /// # Errors
 ///
@@ -1148,8 +1171,7 @@ fn compute_otsu_threshold(src: &Mat) -> Result<u8> {
     let mut w_b = 0.0_f64;
     let mut sum_b = 0.0_f64;
     let mut best_var = -1.0_f64;
-    let mut best_t_sum = 0u32;
-    let mut best_t_count = 0u32;
+    let mut best_plateau: Option<(usize, usize)> = None;
 
     for (t, &count) in hist.iter().enumerate().take(255) {
         w_b += count as f64;
@@ -1168,22 +1190,25 @@ fn compute_otsu_threshold(src: &Mat) -> Result<u8> {
 
         if between_var > best_var {
             best_var = between_var;
-            best_t_sum = t as u32;
-            best_t_count = 1;
+            best_plateau = Some((t, t));
         } else if between_var == best_var {
-            // Average tied plateau splits (e.g., empty valleys between bimodal peaks) to place
-            // the decision boundary centrally between modes.
-            best_t_sum += t as u32;
-            best_t_count += 1;
+            if let Some((_, ref mut best_t_end)) = best_plateau {
+                if t == *best_t_end + 1 {
+                    // Extend only a contiguous optimal plateau (e.g., an empty valley between
+                    // adjacent modes). Disjoint tied optima on symmetric multimodal histograms
+                    // are not averaged together so the midpoint never lands in a suboptimal peak.
+                    *best_t_end = t;
+                }
+            }
         }
     }
 
     // Uniform image: every pixel has the exact same intensity (`first_nonzero`).
-    if best_t_count == 0 {
+    let Some((best_t_start, best_t_end)) = best_plateau else {
         return Ok(first_nonzero);
-    }
+    };
 
-    let split_t = (best_t_sum / best_t_count) as u8;
+    let split_t = ((best_t_start + best_t_end) / 2) as u8;
     // Convert `px > split_t` into the unified `px >= thresh` convention.
     Ok(split_t.saturating_add(1))
 }
@@ -1214,21 +1239,22 @@ pub fn clahe(src: &Mat, clip_limit: f32, tile_grid_size: (i32, i32)) -> Result<M
 /// Apply CLAHE local contrast enhancement into `dst`, storing per-tile CDF lookup tables inside
 /// `scratch` for zero steady-state heap allocations.
 ///
-/// ## Algorithm (Zuiderveld 1994)
+/// ## Algorithm (Standard Fixed-256-Bin Zuiderveld / OpenCV CLAHE)
 ///
-/// 1. **Active intensity span**: Scans the image dynamic range `[img_min, img_max]`. Constant
-///    images (`img_min == img_max`) are copied unchanged. For standard full-range images
-///    (`[0, 255]`), `span = 256`; for narrow low-contrast inputs, clipping and redistribution
-///    operate over the occupied `[img_min, img_max]` span (following Zuiderveld's `Min`/`Max`
-///    formulation) so contrast limiting bounds local amplification relative to the actual signal
-///    range while still expanding compressed dynamic ranges across `[0, 255]`.
-/// 2. **Per-tile clipped CDF LUTs**: Partitions the image into `eff_tx × eff_ty` contiguous tiles
-///    (clamped to image dimensions so every tile is non-empty). For each tile, accumulates a
-///    256-bin stack histogram, iteratively clips excess counts above
-///    `limit = max(round(clip_limit * tile_pixels / span), ceil(tile_pixels / span))` when
-///    `clip_limit > 0.0`, redistributes excess uniformly across `[img_min..=img_max]`, and builds
-///    a normalized `[0..=255]` CDF lookup table written directly into `scratch`
-///    (`eff_tx * eff_ty * 256` bytes).
+/// 1. **Per-tile clipped histograms over fixed `[0..=255]` domain**: Partitions the image into
+///    `eff_tx × eff_ty` contiguous tiles (clamped to image dimensions so every tile is non-empty,
+///    using `u64` partition arithmetic safe on 32-bit `wasm32`). For each tile, accumulates a
+///    256-bin `[u64; 256]` stack histogram over the full `[0..=255]` intensity domain. When
+///    `clip_limit > 0.0`, bins are clipped at
+///    `limit = max(round(clip_limit * tile_pixels / 256.0), ceil(tile_pixels / 256))` and the
+///    excess is redistributed uniformly across all 256 bins while preserving exact total mass
+///    `sum(hist) == tile_pixels` (`clip_limit == 0.0` disables clipping).
+/// 2. **Direct CDF mapping**: Maps each tile's cumulative histogram directly into `[0..=255]` via
+///    `round(cdf * 255 / tile_pixels)` without global `[min, max]` shrinking or `cdf_min`
+///    subtraction, writing the resulting `eff_tx * eff_ty * 256`-byte LUT table into `scratch`.
+///    Operating strictly on the fixed 256-bin domain bounds local contrast amplification to at most
+///    `clip_limit` (preventing noise explosion on flat scenes) and guarantees zero single-outlier
+///    flicker across video frames because an isolated outlier pixel cannot shift distant tiles.
 /// 3. **Seamless bilinear interpolation**: Maps each output pixel `(x, y)` by bilinearly
 ///    interpolating the LUT responses of the 4 nearest tile centers, clamping tile indices at
 ///    image borders so edges and corners transition smoothly without block seams.
@@ -1269,46 +1295,27 @@ pub fn clahe_into(
         "clahe",
     )?;
 
+    let luts = scratch.try_as_mut_slice(lut_bytes)?;
+
     dst.ensure_size(src.rows, src.cols, 1, ElementType::U8)?;
     dst.color_space = src.color_space;
     dst.color_range = src.color_range;
 
-    // Determine global image intensity range `[img_min, img_max]` (row-by-row for strided `src`).
-    let mut img_min = 255u8;
-    let mut img_max = 0u8;
-    for r in 0..src.rows {
-        for &px in src.try_row_bytes(r)? {
-            img_min = img_min.min(px);
-            img_max = img_max.max(px);
-        }
-    }
-
-    // Constant image has zero contrast to enhance; copy packed rows unchanged.
-    if img_min == img_max {
-        for r in 0..src.rows {
-            let src_row = src.try_row_bytes(r)?;
-            let dst_row = dst.try_row_bytes_mut(r)?;
-            dst_row.copy_from_slice(src_row);
-        }
-        return Ok(());
-    }
-
-    let lo = usize::from(img_min);
-    let hi = usize::from(img_max);
-    let span = hi - lo + 1;
-
-    let luts = scratch.as_mut_slice(lut_bytes);
+    let rows_u64 = rows as u64;
+    let cols_u64 = cols as u64;
+    let eff_tx_u64 = eff_tx as u64;
+    let eff_ty_u64 = eff_ty as u64;
 
     // Build one 256-entry CDF LUT per tile directly into `scratch`.
     for gy in 0..eff_ty {
-        let y0 = gy * rows / eff_ty;
-        let y1 = (gy + 1) * rows / eff_ty;
+        let y0 = ((gy as u64 * rows_u64) / eff_ty_u64) as usize;
+        let y1 = (((gy as u64 + 1) * rows_u64) / eff_ty_u64) as usize;
 
         for gx in 0..eff_tx {
-            let x0 = gx * cols / eff_tx;
-            let x1 = (gx + 1) * cols / eff_tx;
+            let x0 = ((gx as u64 * cols_u64) / eff_tx_u64) as usize;
+            let x1 = (((gx as u64 + 1) * cols_u64) / eff_tx_u64) as usize;
 
-            let mut hist = [0u32; 256];
+            let mut hist = [0u64; 256];
             for y in y0..y1 {
                 let row = src.try_row_bytes(y as i32)?;
                 for &px in &row[x0..x1] {
@@ -1316,19 +1323,18 @@ pub fn clahe_into(
                 }
             }
 
-            let tile_pixels = ((x1 - x0) * (y1 - y0)) as u32;
+            let tile_pixels = ((x1 - x0) as u64) * ((y1 - y0) as u64);
 
-            // Iterative contrast limiting + uniform excess redistribution over `[lo..=hi]`.
+            // Iterative contrast limiting + uniform excess redistribution across all 256 bins.
             if clip_limit > 0.0 {
-                let min_limit = tile_pixels.div_ceil(span as u32);
-                let raw_limit = (f64::from(clip_limit) * f64::from(tile_pixels) / (span as f64))
-                    .round()
-                    .max(1.0) as u32;
+                let min_limit = tile_pixels.div_ceil(256);
+                let raw_limit =
+                    (f64::from(clip_limit) * (tile_pixels as f64) / 256.0).round() as u64;
                 let limit = raw_limit.max(min_limit);
-                clip_and_redistribute(&mut hist[lo..=hi], limit);
+                clip_and_redistribute(&mut hist, limit);
             }
 
-            // Normalize cumulative histogram into `[0..=255]`.
+            // Map cumulative histogram directly into `[0..=255]`.
             let lut_off = (gy * eff_tx + gx) * 256;
             let tile_lut = &mut luts[lut_off..lut_off + 256];
             build_tile_cdf_lut(&hist, tile_pixels, tile_lut);
@@ -1379,12 +1385,12 @@ pub fn clahe_into(
 }
 
 /// Clips histogram bins exceeding `limit` and iteratively redistributes the clipped excess
-/// uniformly across `bins` while preserving exact total mass (`sum(bins)`).
+/// uniformly across all 256 bins while preserving exact total mass (`sum(bins)`).
 ///
-/// Caller guarantees `limit * bins.len() >= sum(bins)`, ensuring strict monotonic convergence.
-fn clip_and_redistribute(bins: &mut [u32], limit: u32) {
-    let span = bins.len();
-    let mut excess = 0u32;
+/// Caller guarantees `256 * limit >= sum(bins)`, ensuring strict monotonic convergence.
+fn clip_and_redistribute(bins: &mut [u64; 256], limit: u64) {
+    const SPAN: u64 = 256;
+    let mut excess = 0u64;
 
     for bin in bins.iter_mut() {
         if *bin > limit {
@@ -1394,9 +1400,9 @@ fn clip_and_redistribute(bins: &mut [u32], limit: u32) {
     }
 
     while excess > 0 {
-        let avg_inc = excess / (span as u32);
+        let avg_inc = excess / SPAN;
         if avg_inc > 0 {
-            let mut rem = excess % (span as u32);
+            let mut rem = excess % SPAN;
             for bin in bins.iter_mut() {
                 let room = limit - *bin;
                 if avg_inc <= room {
@@ -1408,12 +1414,12 @@ fn clip_and_redistribute(bins: &mut [u32], limit: u32) {
             }
             excess = rem;
         } else {
-            // Fewer than `span` excess pixels remain: spread evenly across bins with room.
-            let step = ((span as u32) / excess).max(1) as usize;
+            // Fewer than 256 excess pixels remain: spread evenly across bins with room.
+            let step = (SPAN / excess).max(1) as usize;
             let mut offset = 0usize;
             while excess > 0 {
                 let mut i = offset;
-                while i < span && excess > 0 {
+                while i < 256 && excess > 0 {
                     if bins[i] < limit {
                         bins[i] += 1;
                         excess -= 1;
@@ -1426,22 +1432,15 @@ fn clip_and_redistribute(bins: &mut [u32], limit: u32) {
     }
 }
 
-/// Converts a 256-bin histogram (`sum == tile_pixels`) into a normalized `[0..=255]` CDF LUT.
-fn build_tile_cdf_lut(hist: &[u32; 256], tile_pixels: u32, tile_lut: &mut [u8]) {
-    let cdf_min = hist.iter().copied().find(|&c| c > 0).unwrap_or(0);
-    if tile_pixels <= cdf_min {
-        for (v, entry) in tile_lut.iter_mut().enumerate() {
-            *entry = v as u8;
-        }
-        return;
-    }
-
-    let denom = u64::from(tile_pixels - cdf_min);
+/// Converts a 256-bin histogram (`sum == tile_pixels`) directly into a `[0..=255]` CDF LUT
+/// via `round(cdf * 255 / tile_pixels)` without `cdf_min` subtraction.
+fn build_tile_cdf_lut(hist: &[u64; 256], tile_pixels: u64, tile_lut: &mut [u8]) {
+    let denom = u128::from(tile_pixels);
     let half_denom = denom / 2;
-    let mut cdf = 0u32;
+    let mut cdf = 0u64;
     for (v, entry) in tile_lut.iter_mut().enumerate() {
         cdf += hist[v];
-        let num = u64::from(cdf.saturating_sub(cdf_min)) * 255 + half_denom;
+        let num = u128::from(cdf) * 255 + half_denom;
         *entry = (num / denom).min(255) as u8;
     }
 }
@@ -1834,8 +1833,8 @@ mod tests {
     }
 
     #[test]
-    fn threshold_otsu_constant_and_adjacent_peaks() {
-        // Constant image does not divide by zero or panic.
+    fn threshold_otsu_constant_adjacent_and_symmetric_multimodal() {
+        // Constant image does not divide by zero or panic; inclusive `>=` maps all pixels to 255.
         for &val in &[0u8, 128, 255] {
             let mut flat = Mat::try_new(8, 8, 1).unwrap();
             flat.data.fill(val);
@@ -1855,15 +1854,43 @@ mod tests {
         assert_eq!(t, 101);
         assert_eq!(out.row_bytes(0)[0], 0);
         assert_eq!(out.row_bytes(0)[7], 255);
+
+        // Symmetric multimodal histogram `{0: 64, 96: 64, 100: 128, 104: 64, 200: 64}` has two
+        // disjoint globally optimal plateaus (`t in 0..=95` and `t in 104..=199`). Contiguous
+        // plateau tie-breaking must choose a genuinely optimal split rather than averaging across
+        // disjoint optima into `100` (which slices the suboptimal center peak).
+        let mut multi = Mat::try_new(1, 384, 1).unwrap();
+        let row = multi.row_bytes_mut(0);
+        row[0..64].fill(0);
+        row[64..128].fill(96);
+        row[128..256].fill(100);
+        row[256..320].fill(104);
+        row[320..384].fill(200);
+
+        let (_, t_multi) = threshold(&multi, ThresholdType::Otsu).unwrap();
+        assert_ne!(
+            t_multi, 100,
+            "Otsu must not average disjoint global optima into middle peak 100"
+        );
+        assert!(
+            (1..=96).contains(&t_multi) || (105..=200).contains(&t_multi),
+            "Otsu threshold {t_multi} must lie inside one of the optimal valleys (1..=96 or 105..=200)"
+        );
     }
 
     #[test]
     fn clahe_edge_cases_constant_oversized_grid_and_no_clip() {
-        // Constant image preserved unchanged.
-        let mut flat = Mat::try_new(16, 16, 1).unwrap();
+        // Constant image produces uniform output with zero seams across tiles, and at
+        // clip_limit = 1.0 with 256-pixel tiles stays within 1 LSB of the input intensity.
+        let mut flat = Mat::try_new(64, 64, 1).unwrap();
         flat.data.fill(77);
-        let out_flat = clahe(&flat, 2.0, (4, 4)).unwrap();
-        assert!(out_flat.data.iter().all(|&v| v == 77));
+        let out_flat = clahe(&flat, 1.0, (4, 4)).unwrap();
+        let first = out_flat.data[0];
+        assert!(out_flat.data.iter().all(|&v| v == first));
+        assert!(
+            first.abs_diff(77) <= 1,
+            "constant 77 at clip_limit=1.0 drifted to {first}"
+        );
 
         // Tile grid larger than image dimensions clamps gracefully without panicking.
         let tiny = make_strided_u8(3, 3, 1, 5);
@@ -1884,6 +1911,85 @@ mod tests {
             clahe(&grad, f32::INFINITY, (4, 4)),
             Err(RustCvError::InvalidDimensions(_))
         ));
+    }
+
+    #[test]
+    fn clahe_standard_zuiderveld_bounded_noise_no_outlier_flicker_and_expansion() {
+        // (a) Flat noisy scene `[127, 129]` at `clip_limit = 1.0` stays tightly bounded
+        //     (fixed 256-bin domain prevents 128x noise explosion).
+        let mut noisy = Mat::try_new(64, 64, 1).unwrap();
+        for r in 0..64usize {
+            let row = noisy.row_bytes_mut(r as i32);
+            for (c, px) in row.iter_mut().enumerate() {
+                *px = 127 + ((r * 7 + c * 13) % 3) as u8;
+            }
+        }
+        let noisy_out = clahe(&noisy, 1.0, (4, 4)).unwrap();
+        let noisy_min = *noisy_out.data.iter().min().unwrap();
+        let noisy_max = *noisy_out.data.iter().max().unwrap();
+        assert!(
+            noisy_max - noisy_min <= 4,
+            "noisy [127, 129] at clip_limit=1.0 exploded to {noisy_min}..={noisy_max}"
+        );
+        assert!(
+            noisy_min >= 120 && noisy_max <= 136,
+            "noisy [127, 129] shifted unexpectedly to {noisy_min}..={noisy_max}"
+        );
+
+        // (b) Adding a single `0` and `255` outlier pixel does NOT collapse or violently shift
+        //     interior pixels (zero single-outlier flicker in video streams).
+        let mut ramp = Mat::try_new(64, 64, 1).unwrap();
+        for r in 0..64 {
+            let row = ramp.row_bytes_mut(r);
+            for (c, px) in row.iter_mut().enumerate() {
+                *px = 100 + ((c * 30) / 63) as u8;
+            }
+        }
+        let mut ramp_with_outliers = ramp.clone();
+        ramp_with_outliers.row_bytes_mut(0)[0] = 0;
+        ramp_with_outliers.row_bytes_mut(63)[63] = 255;
+
+        let base_out = clahe(&ramp, 4.0, (4, 4)).unwrap();
+        let outlier_out = clahe(&ramp_with_outliers, 4.0, (4, 4)).unwrap();
+
+        // Strictly interior pixels (between inner tile centers 23.5..40.5) have zero bilinear
+        // weight from the corner tiles (0, 0) and (3, 3), so they must be bit-for-bit identical.
+        for r in 24..40 {
+            assert_eq!(
+                &base_out.row_bytes(r)[24..40],
+                &outlier_out.row_bytes(r)[24..40],
+                "interior row {r} shifted due to distant corner outliers"
+            );
+        }
+        // Even non-outlier pixels inside the corner tiles must shift negligibly.
+        let mut max_non_outlier_diff = 0u8;
+        for r in 0..64 {
+            for c in 0..64usize {
+                if (r == 0 && c == 0) || (r == 63 && c == 63) {
+                    continue;
+                }
+                let d = base_out.row_bytes(r)[c].abs_diff(outlier_out.row_bytes(r)[c]);
+                max_non_outlier_diff = max_non_outlier_diff.max(d);
+            }
+        }
+        assert!(
+            max_non_outlier_diff <= 2,
+            "single outliers caused excessive shift ({max_non_outlier_diff}) on non-outlier pixels"
+        );
+
+        // (c) Low-contrast `[100, 130]` expands cleanly with higher `clip_limit` while staying
+        //     bounded: clip_limit = 4.0 expands notably beyond input span 30 and clip_limit = 1.0.
+        let low_clip = clahe(&ramp, 1.0, (4, 4)).unwrap();
+        let low_span = low_clip.data.iter().max().unwrap() - low_clip.data.iter().min().unwrap();
+        let high_span = base_out.data.iter().max().unwrap() - base_out.data.iter().min().unwrap();
+        assert!(
+            high_span > 45 && high_span < 140,
+            "clip_limit=4.0 span should expand cleanly while staying bounded, got {high_span}"
+        );
+        assert!(
+            high_span > low_span + 15,
+            "higher clip_limit (span={high_span}) must expand more than clip_limit=1.0 (span={low_span})"
+        );
     }
 
     #[test]
@@ -1977,5 +2083,71 @@ mod tests {
         assert_eq!(dst.data.as_ptr(), dst_ptr);
         assert_eq!(dst.data.capacity(), dst_cap);
         assert_eq!(scratch.capacity(), scratch_cap);
+    }
+
+    #[test]
+    fn into_variants_preserve_dst_strong_exception_safety_on_error() {
+        use crate::core::mat::{ColorRange, ColorSpace};
+
+        let mut dst = Mat::try_new(4, 5, 3).unwrap();
+        dst.data.fill(0x5C);
+        dst.color_space = ColorSpace::Bt709;
+        dst.color_range = ColorRange::Limited;
+        let snapshot = dst.data.clone();
+        let mut scratch = ScratchBuf::new();
+
+        let assert_dst_untouched = |d: &Mat| {
+            assert_eq!(
+                (d.rows, d.cols, d.channels, d.elem_type),
+                (4, 5, 3, ElementType::U8)
+            );
+            assert_eq!(d.color_space, ColorSpace::Bt709);
+            assert_eq!(d.color_range, ColorRange::Limited);
+            assert_eq!(d.data, snapshot);
+        };
+
+        let empty = Mat::empty();
+        let bgr = Mat::try_new(8, 8, 3).unwrap();
+        let gray = Mat::try_new(8, 8, 1).unwrap();
+        let f32_img = Mat::try_new_with_type(8, 8, 1, ElementType::F32).unwrap();
+        let mut truncated = Mat::try_new(8, 8, 1).unwrap();
+        truncated.data.truncate(10);
+
+        assert!(gaussian_blur_into(&empty, &mut dst, BlurKernel::Size5, &mut scratch).is_err());
+        assert!(gaussian_blur_into(&f32_img, &mut dst, BlurKernel::Size3, &mut scratch).is_err());
+        assert!(gaussian_blur_into(&truncated, &mut dst, BlurKernel::Size3, &mut scratch).is_err());
+        assert_dst_untouched(&dst);
+
+        assert!(box_blur_into(&bgr, &mut dst, 4, &mut scratch).is_err());
+        assert!(box_blur_into(&bgr, &mut dst, 0, &mut scratch).is_err());
+        assert!(box_blur_into(&truncated, &mut dst, 3, &mut scratch).is_err());
+        assert_dst_untouched(&dst);
+
+        assert!(sharpen_into(&empty, &mut dst).is_err());
+        assert!(sharpen_into(&f32_img, &mut dst).is_err());
+        assert_dst_untouched(&dst);
+
+        assert!(sobel_into(&bgr, &mut dst).is_err());
+        assert!(sobel_into(&truncated, &mut dst).is_err());
+        assert_dst_untouched(&dst);
+
+        assert!(canny_into(&gray, &mut dst, 120, 40, &mut scratch).is_err());
+        assert!(canny_into(&bgr, &mut dst, 20, 60, &mut scratch).is_err());
+        assert!(canny_into(&truncated, &mut dst, 20, 60, &mut scratch).is_err());
+        assert_dst_untouched(&dst);
+
+        assert!(threshold_into(&bgr, &mut dst, ThresholdType::Otsu).is_err());
+        assert!(threshold_into(&truncated, &mut dst, ThresholdType::Mean).is_err());
+        assert_dst_untouched(&dst);
+
+        assert!(clahe_into(&gray, &mut dst, -1.0, (4, 4), &mut scratch).is_err());
+        assert!(clahe_into(&gray, &mut dst, 2.0, (0, 4), &mut scratch).is_err());
+        assert!(clahe_into(&bgr, &mut dst, 2.0, (4, 4), &mut scratch).is_err());
+        assert!(clahe_into(&truncated, &mut dst, 2.0, (4, 4), &mut scratch).is_err());
+        assert_dst_untouched(&dst);
+
+        assert!(apply_color_map_into(&bgr, &mut dst, ColorMap::Jet).is_err());
+        assert!(apply_color_map_into(&truncated, &mut dst, ColorMap::Inferno).is_err());
+        assert_dst_untouched(&dst);
     }
 }

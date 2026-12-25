@@ -53,6 +53,18 @@ fn measure_allocs<F: FnOnce()>(f: F) -> usize {
 
 #[test]
 fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
+    // Self-check: verify `CountingAllocator` genuinely intercepts heap allocations so a `0`
+    // count below cannot be a false positive from an inactive allocator or dead-code elimination.
+    let probe_allocs = measure_allocs(|| {
+        let mut v = Vec::<u8>::with_capacity(64);
+        v.push(1);
+        std::hint::black_box(v);
+    });
+    assert!(
+        probe_allocs > 0,
+        "CountingAllocator self-check failed: expected > 0 allocations, observed 0"
+    );
+
     let mut bgr = Mat::try_new(64, 96, 3).unwrap();
     for (i, b) in bgr.data.iter_mut().enumerate() {
         *b = (i % 251) as u8;
@@ -62,6 +74,42 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
         *g = ((i * 7) % 256) as u8;
     }
     let bgra = Mat::try_new(64, 96, 4).unwrap();
+
+    // Strided inputs with trailing row padding (`step > cols * channels`) to prove strided paths
+    // never fall back to temporary packing allocations.
+    let strided_bgr_step = 96 * 3 + 16;
+    let mut strided_bgr_raw = vec![0xA5u8; 64 * strided_bgr_step];
+    for r in 0..64usize {
+        for c in 0..(96 * 3) {
+            strided_bgr_raw[r * strided_bgr_step + c] = ((r * 13 + c * 7) % 256) as u8;
+        }
+    }
+    let strided_bgr = Mat::from_raw_parts(
+        strided_bgr_raw,
+        64,
+        96,
+        strided_bgr_step,
+        3,
+        ElementType::U8,
+    )
+    .unwrap();
+
+    let strided_gray_step = 96 + 16;
+    let mut strided_gray_raw = vec![0xA5u8; 64 * strided_gray_step];
+    for r in 0..64usize {
+        for c in 0..96usize {
+            strided_gray_raw[r * strided_gray_step + c] = ((r * 17 + c * 11) % 256) as u8;
+        }
+    }
+    let strided_gray = Mat::from_raw_parts(
+        strided_gray_raw,
+        64,
+        96,
+        strided_gray_step,
+        1,
+        ElementType::U8,
+    )
+    .unwrap();
 
     // Prepare F32 remap lookup tables
     let mut map_x = Mat::try_new_with_type(64, 96, 1, ElementType::F32).unwrap();
@@ -78,20 +126,21 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
     let affine = get_rotation_matrix_2d(48.0, 32.0, 15.0, 1.0);
     let homography = [1.0, 0.02, 0.0, -0.01, 1.0, 0.0, 0.0001, 0.0, 1.0];
 
-    // Warm up destination buffers and scratch workspace to peak byte capacity.
-    let mut dst = Mat::try_new(64, 96, 4).unwrap();
+    // Warm up destination buffer to cover 280x280x4 (exceeding resize X_TILE=128 & Y_TILE=256)
+    // and scratch workspace to peak byte capacity.
+    let mut dst = Mat::try_new(280, 280, 4).unwrap();
     let mut scratch = ScratchBuf::with_capacity(64 * 96 * 12);
 
     // Warm up one call of each operator family so internal ScratchBuf capacities settle.
     cvt_color_into(&bgr, &mut dst, ColorConversionCode::BgrToBgra).unwrap();
     flip_into(&bgr, &mut dst, FlipCode::Horizontal).unwrap();
     rotate_into(&bgr, &mut dst, RotateCode::Rotate90Cw).unwrap();
-    resize_into(&bgr, &mut dst, 64, 48, Interpolation::Bilinear).unwrap();
+    resize_into(&strided_bgr, &mut dst, 280, 280, Interpolation::Bilinear).unwrap();
     letterbox_into(
-        &bgr,
+        &strided_bgr,
         &mut dst,
-        64,
-        64,
+        280,
+        280,
         Scalar::all(114),
         Interpolation::Bilinear,
     )
@@ -152,20 +201,23 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
         rotate_into(&bgr, &mut dst, RotateCode::Rotate180).unwrap();
         rotate_into(&bgr, &mut dst, RotateCode::Rotate90Ccw).unwrap();
 
-        // Sprint 3.2: Resize, letterbox, affine, perspective, remap
+        // Sprint 3.2: Resize (including > X_TILE=128 / Y_TILE=256 strided 280x280),
+        // letterbox, affine, perspective, remap
         resize_into(&bgr, &mut dst, 48, 32, Interpolation::Nearest).unwrap();
         resize_into(&bgr, &mut dst, 64, 48, Interpolation::Bilinear).unwrap();
+        resize_into(&strided_bgr, &mut dst, 280, 280, Interpolation::Nearest).unwrap();
+        resize_into(&strided_bgr, &mut dst, 280, 280, Interpolation::Bilinear).unwrap();
         letterbox_into(
-            &bgr,
+            &strided_bgr,
             &mut dst,
-            64,
-            64,
+            280,
+            280,
             Scalar::all(114),
             Interpolation::Bilinear,
         )
         .unwrap();
         warp_affine_into(
-            &bgr,
+            &strided_bgr,
             &mut dst,
             &affine,
             96,
@@ -175,7 +227,7 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
         )
         .unwrap();
         warp_perspective_into(
-            &bgr,
+            &strided_bgr,
             &mut dst,
             &homography,
             96,
@@ -185,7 +237,7 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
         )
         .unwrap();
         remap_into(
-            &bgr,
+            &strided_bgr,
             &mut dst,
             &map_x,
             &map_y,
@@ -195,18 +247,19 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
         .unwrap();
 
         // Sprint 3.2: Spatial filtering, edge detection, thresholding, CLAHE, colormaps
-        gaussian_blur_into(&bgr, &mut dst, BlurKernel::Size3, &mut scratch).unwrap();
-        gaussian_blur_into(&bgr, &mut dst, BlurKernel::Size5, &mut scratch).unwrap();
-        box_blur_into(&bgr, &mut dst, 5, &mut scratch).unwrap();
-        sharpen_into(&bgr, &mut dst).unwrap();
-        sobel_into(&gray, &mut dst).unwrap();
-        canny_into(&gray, &mut dst, 30, 90, &mut scratch).unwrap();
-        threshold_into(&gray, &mut dst, ThresholdType::Binary(128)).unwrap();
-        threshold_into(&gray, &mut dst, ThresholdType::Mean).unwrap();
-        threshold_into(&gray, &mut dst, ThresholdType::Otsu).unwrap();
-        clahe_into(&gray, &mut dst, 2.5, (4, 4), &mut scratch).unwrap();
-        apply_color_map_into(&gray, &mut dst, ColorMap::Jet).unwrap();
-        apply_color_map_into(&gray, &mut dst, ColorMap::Inferno).unwrap();
+        // (exercising both packed and strided inputs)
+        gaussian_blur_into(&strided_bgr, &mut dst, BlurKernel::Size3, &mut scratch).unwrap();
+        gaussian_blur_into(&strided_bgr, &mut dst, BlurKernel::Size5, &mut scratch).unwrap();
+        box_blur_into(&strided_bgr, &mut dst, 5, &mut scratch).unwrap();
+        sharpen_into(&strided_bgr, &mut dst).unwrap();
+        sobel_into(&strided_gray, &mut dst).unwrap();
+        canny_into(&strided_gray, &mut dst, 30, 90, &mut scratch).unwrap();
+        threshold_into(&strided_gray, &mut dst, ThresholdType::Binary(128)).unwrap();
+        threshold_into(&strided_gray, &mut dst, ThresholdType::Mean).unwrap();
+        threshold_into(&strided_gray, &mut dst, ThresholdType::Otsu).unwrap();
+        clahe_into(&strided_gray, &mut dst, 2.5, (4, 4), &mut scratch).unwrap();
+        apply_color_map_into(&strided_gray, &mut dst, ColorMap::Jet).unwrap();
+        apply_color_map_into(&strided_gray, &mut dst, ColorMap::Inferno).unwrap();
 
         // In-place drawing primitives + 5x7 bitmap text rendering
         let poly = [Point::new(4, 4), Point::new(40, 4), Point::new(20, 40)];

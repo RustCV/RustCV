@@ -7,6 +7,7 @@
 use thiserror::Error;
 
 /// Unified error type returned by all fallible operations in `rustcv`.
+#[non_exhaustive]
 #[derive(Debug, Error)]
 pub enum RustCvError {
     /// Underlying camera capture or hardware decoding error.

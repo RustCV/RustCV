@@ -402,8 +402,12 @@ fn invert_affine(m: &[f64; 6]) -> Result<[f64; 6]> {
     Ok(inv)
 }
 
-/// Analytically inverts a `3×3` forward homography `H = [h00..h22]` using exact cofactor/adjugate
-/// expansion (`H^{-1} = adj(H) / det(H)`).
+/// Analytically inverts a `3×3` forward homography `H = [h00..h22]` using scale-normalized
+/// cofactor/adjugate expansion (`H^{-1} = adj(H) / det(H)`).
+///
+/// Both `H` and its resulting inverse are normalized by their respective maximum absolute element
+/// so inversion and per-pixel homogeneous division are exactly projective-scale-invariant
+/// (`H ~ λH` for any non-zero finite scalar `λ`, including unit-Frobenius DLT homographies).
 fn invert_homography(h: &[f64; 9]) -> Result<[f64; 9]> {
     if !h.iter().all(|v| v.is_finite()) {
         return Err(RustCvError::InvalidDimensions(
@@ -411,7 +415,14 @@ fn invert_homography(h: &[f64; 9]) -> Result<[f64; 9]> {
         ));
     }
 
-    let [h00, h01, h02, h10, h11, h12, h20, h21, h22] = *h;
+    let max_abs = h.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+    if max_abs == 0.0 || !max_abs.is_finite() {
+        return Err(RustCvError::InvalidDimensions(
+            "homography matrix is zero or non-finite".to_string(),
+        ));
+    }
+
+    let [h00, h01, h02, h10, h11, h12, h20, h21, h22] = h.map(|v| v / max_abs);
 
     // Cofactor matrix C where C_{i,j} = (-1)^(i+j) * det(minor(i, j)).
     let c00 = h11 * h22 - h12 * h21;
@@ -427,14 +438,14 @@ fn invert_homography(h: &[f64; 9]) -> Result<[f64; 9]> {
     let c22 = h00 * h11 - h01 * h10;
 
     let det = h00 * c00 + h01 * c01 + h02 * c02;
-    if !det.is_finite() || det.abs() <= SINGULAR_EPS {
+    if !det.is_finite() || det.abs() < SINGULAR_EPS {
         return Err(RustCvError::InvalidDimensions(format!(
-            "homography matrix is singular or ill-conditioned (det = {det})"
+            "homography matrix is singular or ill-conditioned (normalized det = {det})"
         )));
     }
 
     // Adjugate is the transpose of the cofactor matrix: adj(H)_{i,j} = C_{j,i}.
-    let inv = [
+    let raw_inv = [
         c00 / det,
         c10 / det,
         c20 / det,
@@ -445,9 +456,17 @@ fn invert_homography(h: &[f64; 9]) -> Result<[f64; 9]> {
         c12 / det,
         c22 / det,
     ];
-    if !inv.iter().all(|v| v.is_finite()) {
+    let inv_max_abs = raw_inv.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+    if inv_max_abs == 0.0 || !inv_max_abs.is_finite() {
         return Err(RustCvError::InvalidDimensions(
             "inverted homography matrix overflowed to non-finite entries".to_string(),
+        ));
+    }
+
+    let inv = raw_inv.map(|v| v / inv_max_abs);
+    if !inv.iter().all(|v| v.is_finite()) {
+        return Err(RustCvError::InvalidDimensions(
+            "inverted homography matrix contains non-finite entries".to_string(),
         ));
     }
     Ok(inv)
@@ -1119,6 +1138,196 @@ mod tests {
         for dy in 0..6 {
             assert_eq!(out_horizon.at_bgr(dy, 4), Some([42, 43, 44]));
         }
+
+        // BorderMode::Replicate on horizon singularity (w == 0) falls back cleanly to zero
+        // without NaN/Inf/panic across both Nearest and Bilinear interpolation.
+        for interp in [Interpolation::Nearest, Interpolation::Bilinear] {
+            let out_horizon_rep =
+                warp_perspective(&src, &horizon_h, 8, 6, interp, BorderMode::Replicate).unwrap();
+            for dy in 0..6 {
+                assert_eq!(out_horizon_rep.at_bgr(dy, 4), Some([0, 0, 0]));
+                // Non-horizon pixel dx = 0 has w = -1.0 -> (sx, sy) = (0, -dy) -> clamped to (0, 0)
+                assert_eq!(out_horizon_rep.at_bgr(dy, 0), src.at_bgr(0, 0));
+            }
+        }
+    }
+
+    fn ref_sample_bilinear_f64(src: &Mat, sx: f64, sy: f64, border: BorderMode) -> Vec<u8> {
+        let ch = usize::from(src.channels);
+        let bpx = border_pixel(border);
+        if !sx.is_finite() || !sy.is_finite() {
+            return bpx[..ch].to_vec();
+        }
+        match border {
+            BorderMode::Replicate => {
+                let cx = sx.clamp(0.0, f64::from(src.cols - 1));
+                let cy = sy.clamp(0.0, f64::from(src.rows - 1));
+                let x0 = cx.floor() as i32;
+                let y0 = cy.floor() as i32;
+                let x1 = (x0 + 1).min(src.cols - 1);
+                let y1 = (y0 + 1).min(src.rows - 1);
+                let wx = cx - f64::from(x0);
+                let wy = cy - f64::from(y0);
+                let p00 = get_px(src, y0, x0);
+                let p01 = get_px(src, y0, x1);
+                let p10 = get_px(src, y1, x0);
+                let p11 = get_px(src, y1, x1);
+                (0..ch)
+                    .map(|c| {
+                        let top = f64::from(p00[c]) + (f64::from(p01[c]) - f64::from(p00[c])) * wx;
+                        let bot = f64::from(p10[c]) + (f64::from(p11[c]) - f64::from(p10[c])) * wx;
+                        (top + (bot - top) * wy).round().clamp(0.0, 255.0) as u8
+                    })
+                    .collect()
+            }
+            BorderMode::Constant(_) => {
+                if sx <= -1.0
+                    || sx >= f64::from(src.cols)
+                    || sy <= -1.0
+                    || sy >= f64::from(src.rows)
+                {
+                    return bpx[..ch].to_vec();
+                }
+                let x0 = sx.floor() as i32;
+                let y0 = sy.floor() as i32;
+                let x1 = x0 + 1;
+                let y1 = y0 + 1;
+                let wx = sx - f64::from(x0);
+                let wy = sy - f64::from(y0);
+                let tap = |y: i32, x: i32, c: usize| -> f64 {
+                    if (0..src.rows).contains(&y) && (0..src.cols).contains(&x) {
+                        f64::from(get_px(src, y, x)[c])
+                    } else {
+                        f64::from(bpx[c])
+                    }
+                };
+                (0..ch)
+                    .map(|c| {
+                        let v00 = tap(y0, x0, c);
+                        let v01 = tap(y0, x1, c);
+                        let v10 = tap(y1, x0, c);
+                        let v11 = tap(y1, x1, c);
+                        let top = v00 + (v01 - v00) * wx;
+                        let bot = v10 + (v11 - v10) * wx;
+                        (top + (bot - top) * wy).round().clamp(0.0, 255.0) as u8
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    #[test]
+    fn warp_perspective_projective_scale_invariance_and_4k_unit_frobenius() {
+        let src = make_strided_u8(16, 20, 3, 5);
+        let h_base = [1.1, 0.08, 2.0, -0.05, 0.95, 1.5, 0.004, -0.002, 1.0];
+        let border = BorderMode::Constant(Scalar::new(9, 18, 27));
+
+        let ref_out =
+            warp_perspective(&src, &h_base, 20, 16, Interpolation::Bilinear, border).unwrap();
+
+        // Exact projective scale invariance: H ~ lambda * H across 18 orders of magnitude & sign.
+        for scale in [1e-5_f64, 1e13_f64, -3.75_f64, 1e-120_f64, 1e120_f64] {
+            let scaled = h_base.map(|v| v * scale);
+            let out =
+                warp_perspective(&src, &scaled, 20, 16, Interpolation::Bilinear, border).unwrap();
+            assert_eq!(
+                out.data, ref_out.data,
+                "warp_perspective broke projective scale invariance for lambda={scale:e}"
+            );
+        }
+
+        // Unit-Frobenius DLT homography on 4K coordinates (3840x2160 translation scale).
+        let h_4k = [1.0, 0.01, 3840.0, -0.01, 1.0, 2160.0, 1e-5, -5e-6, 1.0];
+        let frob = h_4k.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let h_4k_unit = h_4k.map(|v| v / frob);
+
+        let inv_raw = invert_homography(&h_4k).unwrap();
+        let inv_unit = invert_homography(&h_4k_unit).unwrap();
+        for (a, b) in inv_raw.iter().zip(inv_unit.iter()) {
+            assert!(
+                (a - b).abs() < 1e-12,
+                "4K unit-Frobenius inverse diverged: {a} vs {b}"
+            );
+        }
+
+        // Verify the inverse maps forward-projected 4K points back to their source coordinates.
+        for &(sx, sy) in &[(0.0_f64, 0.0_f64), (10.5, 7.25), (19.0, 15.0)] {
+            let fw = h_4k_unit[6] * sx + h_4k_unit[7] * sy + h_4k_unit[8];
+            let dx = (h_4k_unit[0] * sx + h_4k_unit[1] * sy + h_4k_unit[2]) / fw;
+            let dy = (h_4k_unit[3] * sx + h_4k_unit[4] * sy + h_4k_unit[5]) / fw;
+
+            let bw = inv_unit[6] * dx + inv_unit[7] * dy + inv_unit[8];
+            assert!(
+                bw.abs() >= SINGULAR_EPS,
+                "normalized inverse w too small: {bw}"
+            );
+            let rx = (inv_unit[0] * dx + inv_unit[1] * dy + inv_unit[2]) / bw;
+            let ry = (inv_unit[3] * dx + inv_unit[4] * dy + inv_unit[5]) / bw;
+            assert!((rx - sx).abs() < 1e-9 && (ry - sy).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn warp_perspective_bilinear_matches_f64_reference() {
+        let h = [1.1, 0.08, 2.0, -0.05, 0.95, 1.5, 0.004, -0.002, 1.0];
+        let inv = invert_homography(&h).unwrap();
+
+        for &ch in &[1u8, 3, 4] {
+            let src = make_strided_u8(14, 18, ch, 7);
+            for border in [
+                BorderMode::Constant(Scalar::new(13, 29, 47)),
+                BorderMode::Replicate,
+            ] {
+                let out =
+                    warp_perspective(&src, &h, 18, 14, Interpolation::Bilinear, border).unwrap();
+                for dy in 0..14 {
+                    for dx in 0..18 {
+                        let w = inv[6] * f64::from(dx) + inv[7] * f64::from(dy) + inv[8];
+                        let sx = (inv[0] * f64::from(dx) + inv[1] * f64::from(dy) + inv[2]) / w;
+                        let sy = (inv[3] * f64::from(dx) + inv[4] * f64::from(dy) + inv[5]) / w;
+                        let expected = ref_sample_bilinear_f64(&src, sx, sy, border);
+                        assert_eq!(
+                            get_px(&out, dy, dx),
+                            expected.as_slice(),
+                            "bilinear warp_perspective mismatch ch={ch} border={border:?} at ({dy},{dx})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn remap_fractional_bilinear_matches_f64_reference() {
+        for &ch in &[1u8, 3, 4] {
+            let src = make_strided_u8(10, 12, ch, 9);
+            // Fractional coordinates covering interior, boundary apron (-0.6..cols-0.4), and OOB.
+            let map_x = make_strided_f32_map(8, 10, 12, |r, c| {
+                -0.6_f32 + (c as f32) * 1.43 + (r as f32) * 0.17
+            });
+            let map_y = make_strided_f32_map(8, 10, 8, |r, c| {
+                -0.45_f32 + (r as f32) * 1.37 + (c as f32) * 0.13
+            });
+
+            for border in [
+                BorderMode::Constant(Scalar::new(21, 42, 63)),
+                BorderMode::Replicate,
+            ] {
+                let out = remap(&src, &map_x, &map_y, Interpolation::Bilinear, border).unwrap();
+                for dy in 0..8 {
+                    for dx in 0..10 {
+                        let sx = f64::from(map_x.at_f32(dy, dx).unwrap());
+                        let sy = f64::from(map_y.at_f32(dy, dx).unwrap());
+                        let expected = ref_sample_bilinear_f64(&src, sx, sy, border);
+                        assert_eq!(
+                            get_px(&out, dy, dx),
+                            expected.as_slice(),
+                            "fractional bilinear remap mismatch ch={ch} border={border:?} at ({dy},{dx})"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -1309,10 +1518,11 @@ mod tests {
             assert_dst_untouched(&dst);
         }
 
-        // Singular, near-singular, NaN, and Inf homography matrices
+        // Singular, ill-conditioned, zero, NaN, and Inf homography matrices
         for bad_h in [
+            [0.0; 9],
             [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-            [1e-5, 0.0, 0.0, 0.0, 1e-5, 0.0, 0.0, 0.0, 1e-5], // det = 1e-15 <= 1e-12
+            [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1e-13], // normalized det = 1e-13 < 1e-12
             [1.0, 0.0, 0.0, 0.0, f64::NAN, 0.0, 0.0, 0.0, 1.0],
             [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, f64::NEG_INFINITY, 1.0],
         ] {

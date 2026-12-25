@@ -21,6 +21,7 @@ use crate::core::types::Rect;
 use crate::error::{Result, RustCvError};
 
 /// Primitive element type stored inside a [`Mat`].
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ElementType {
     /// 8-bit unsigned integer (standard RGB/BGR/Grayscale images).
@@ -44,6 +45,7 @@ impl ElementType {
 }
 
 /// Color space metadata carried alongside pixel data.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ColorSpace {
     /// Standard sRGB / IEC 61966-2-1 color space (default for decoded BGR/RGB images).
@@ -88,8 +90,54 @@ impl ScratchBuf {
         }
     }
 
+    /// Fallibly ensure at least `len` bytes exist and return a mutable slice of length `len`.
+    ///
+    /// Does not reallocate once `capacity() >= len`. The contents of the returned slice are
+    /// **unspecified** (may contain stale bytes from previous uses); callers that require
+    /// zero-initialized workspace must use [`Self::try_as_zeroed_slice`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RustCvError::MemoryLimitExceeded`] if `len` exceeds `isize::MAX` or the
+    /// backing allocation fails.
+    pub fn try_as_mut_slice(&mut self, len: usize) -> Result<&mut [u8]> {
+        if len > isize::MAX as usize {
+            return Err(RustCvError::MemoryLimitExceeded(format!(
+                "scratch buffer size {} exceeds address space limit",
+                len
+            )));
+        }
+        if len > self.buf.capacity() {
+            let additional = len - self.buf.len();
+            self.buf.try_reserve_exact(additional).map_err(|_| {
+                RustCvError::MemoryLimitExceeded(format!(
+                    "failed to allocate {} bytes for ScratchBuf",
+                    len
+                ))
+            })?;
+        }
+        if self.buf.len() < len {
+            self.buf.resize(len, 0);
+        }
+        Ok(&mut self.buf[..len])
+    }
+
+    /// Fallibly ensure at least `len` bytes exist, zero them, and return a mutable slice.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RustCvError::MemoryLimitExceeded`] if allocation fails.
+    pub fn try_as_zeroed_slice(&mut self, len: usize) -> Result<&mut [u8]> {
+        let slice = self.try_as_mut_slice(len)?;
+        slice.fill(0);
+        Ok(slice)
+    }
+
     /// Ensure at least `len` bytes exist and return a mutable slice of length `len`.
-    /// Does not reallocate once `capacity() >= len`.
+    ///
+    /// Does not reallocate once `capacity() >= len`. The contents of the returned slice are
+    /// **unspecified** (may contain stale bytes from prior uses); use [`Self::as_zeroed_slice`]
+    /// if zeroed memory is required, or [`Self::try_as_mut_slice`] for fallible OOM handling.
     pub fn as_mut_slice(&mut self, len: usize) -> &mut [u8] {
         if self.buf.len() < len {
             self.buf.resize(len, 0);
@@ -293,6 +341,10 @@ impl Mat {
 
     /// Reconfigure and resize this `Mat` in-place to tightly packed dimensions,
     /// reusing the existing `Vec<u8>` allocation whenever capacity suffices.
+    ///
+    /// Resets [`Self::color_space`] and [`Self::color_range`] to their defaults
+    /// (`ColorSpace::Srgb` and `ColorRange::Full`) so reused destination matrices
+    /// never carry stale colorimetry tags across unrelated operations.
     pub fn ensure_size(
         &mut self,
         rows: i32,
@@ -318,6 +370,8 @@ impl Mat {
         self.step = step;
         self.channels = channels;
         self.elem_type = elem_type;
+        self.color_space = ColorSpace::default();
+        self.color_range = ColorRange::default();
         Ok(())
     }
 
@@ -468,12 +522,12 @@ impl Mat {
     /// Borrow a zero-copy, bounds-checked read-only Region of Interest (ROI).
     pub fn roi(&self, rect: Rect) -> Result<MatView<'_>> {
         let (base_offset, span) = self.validate_roi(rect)?;
-        let slice = self
-            .data
-            .get(base_offset..base_offset + span)
-            .ok_or_else(|| {
-                RustCvError::InvalidRoi("ROI exceeds backing buffer length".to_string())
-            })?;
+        let end = base_offset
+            .checked_add(span)
+            .ok_or_else(|| RustCvError::InvalidRoi("ROI end offset overflow".to_string()))?;
+        let slice = self.data.get(base_offset..end).ok_or_else(|| {
+            RustCvError::InvalidRoi("ROI exceeds backing buffer length".to_string())
+        })?;
         Ok(MatView {
             data: slice,
             rows: rect.height,
@@ -489,17 +543,17 @@ impl Mat {
     /// Borrow a zero-copy, bounds-checked mutable Region of Interest (ROI).
     pub fn roi_mut(&mut self, rect: Rect) -> Result<MatViewMut<'_>> {
         let (base_offset, span) = self.validate_roi(rect)?;
+        let end = base_offset
+            .checked_add(span)
+            .ok_or_else(|| RustCvError::InvalidRoi("ROI end offset overflow".to_string()))?;
         let step = self.step;
         let channels = self.channels;
         let elem_type = self.elem_type;
         let color_space = self.color_space;
         let color_range = self.color_range;
-        let slice = self
-            .data
-            .get_mut(base_offset..base_offset + span)
-            .ok_or_else(|| {
-                RustCvError::InvalidRoi("ROI exceeds backing buffer length".to_string())
-            })?;
+        let slice = self.data.get_mut(base_offset..end).ok_or_else(|| {
+            RustCvError::InvalidRoi("ROI exceeds backing buffer length".to_string())
+        })?;
         Ok(MatViewMut {
             data: slice,
             rows: rect.height,
@@ -968,5 +1022,74 @@ mod tests {
 
         assert!(m.ensure_size(-1, 4, 3, ElementType::U8).is_err());
         assert_eq!((m.rows, m.cols), (2, 4));
+    }
+
+    #[test]
+    fn scratch_buf_try_methods_reuse_zero_and_reject_overflow() {
+        let mut scratch = ScratchBuf::new();
+
+        let s = scratch.try_as_mut_slice(128).unwrap();
+        assert_eq!(s.len(), 128);
+        s.fill(0xCD);
+        let ptr = s.as_ptr();
+        let cap = scratch.capacity();
+        assert!(cap >= 128);
+
+        let zeroed = scratch.try_as_zeroed_slice(64).unwrap();
+        assert_eq!(zeroed.as_ptr(), ptr);
+        assert_eq!(zeroed.len(), 64);
+        assert!(zeroed.iter().all(|&b| b == 0));
+
+        assert!(matches!(
+            scratch.try_as_mut_slice(usize::MAX),
+            Err(RustCvError::MemoryLimitExceeded(_))
+        ));
+        assert!(matches!(
+            scratch.try_as_zeroed_slice(usize::MAX),
+            Err(RustCvError::MemoryLimitExceeded(_))
+        ));
+        assert!(matches!(
+            scratch.try_as_mut_slice((isize::MAX as usize) + 1),
+            Err(RustCvError::MemoryLimitExceeded(_))
+        ));
+        assert_eq!(scratch.capacity(), cap);
+    }
+
+    #[test]
+    fn roi_and_roi_mut_reject_base_offset_plus_span_overflow() {
+        // Choose `step` so `base_offset` (`1 * step`) and `span` (`1 * step + 1`) each fit
+        // individually in `usize`, while `base_offset + span` overflows `usize`.
+        let step = (usize::MAX / 2) + 1;
+        let mut mat = Mat {
+            data: vec![0u8; 16],
+            rows: 4,
+            cols: 4,
+            step,
+            channels: 1,
+            elem_type: ElementType::U8,
+            color_space: ColorSpace::Srgb,
+            color_range: ColorRange::Full,
+        };
+        let rect = Rect::new(0, 1, 1, 2);
+
+        assert!(matches!(mat.roi(rect), Err(RustCvError::InvalidRoi(_))));
+        assert!(matches!(mat.roi_mut(rect), Err(RustCvError::InvalidRoi(_))));
+    }
+
+    #[test]
+    fn ensure_size_resets_colorimetry_on_success_and_preserves_on_error() {
+        let mut m = Mat::try_new(4, 4, 3).unwrap();
+        m.color_space = ColorSpace::Bt601;
+        m.color_range = ColorRange::Limited;
+
+        // Failed validation must leave existing colorimetry intact.
+        assert!(m.ensure_size(-1, 4, 3, ElementType::U8).is_err());
+        assert_eq!(m.color_space, ColorSpace::Bt601);
+        assert_eq!(m.color_range, ColorRange::Limited);
+
+        // Successful resize resets colorimetry to defaults so reused mats do not carry stale tags.
+        m.ensure_size(2, 4, 3, ElementType::U8).unwrap();
+        assert_eq!(m.color_space, ColorSpace::Srgb);
+        assert_eq!(m.color_range, ColorRange::Full);
     }
 }

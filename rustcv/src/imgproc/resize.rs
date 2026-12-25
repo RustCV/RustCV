@@ -95,17 +95,29 @@ impl LetterboxInfo {
     /// Map a point `(x, y)` from letterboxed destination coordinates back to source image space,
     /// clamping to `[0, src_width]` and `[0, src_height]`.
     ///
-    /// Returns `(0.0, 0.0)` safely if `self.scale` is non-positive or non-finite, and replaces
-    /// `NaN` input coordinates with `0.0`.
+    /// Uses the actual applied per-axis scale ratios `resized_width / src_width` and
+    /// `resized_height / src_height` so inverse coordinates remain exact even when rounding or
+    /// minimum-1px clamping introduces slight anisotropy (e.g., letterboxing `25×13` into `1×1`).
+    ///
+    /// Returns `(0.0, 0.0)` safely if `self.scale` or any dimension is non-positive/non-finite,
+    /// and replaces `NaN` input coordinates with `0.0`.
     pub fn map_point_to_src(&self, x: f64, y: f64) -> (f64, f64) {
-        if self.scale <= 0.0 || !self.scale.is_finite() {
+        if self.scale <= 0.0
+            || !self.scale.is_finite()
+            || self.resized_width <= 0
+            || self.resized_height <= 0
+            || self.src_width <= 0
+            || self.src_height <= 0
+        {
             return (0.0, 0.0);
         }
-        let max_x = f64::from(self.src_width.max(0));
-        let max_y = f64::from(self.src_height.max(0));
+        let max_x = f64::from(self.src_width);
+        let max_y = f64::from(self.src_height);
+        let scale_x = f64::from(self.resized_width) / max_x;
+        let scale_y = f64::from(self.resized_height) / max_y;
 
-        let raw_x = (x - f64::from(self.pad_x)) / self.scale;
-        let raw_y = (y - f64::from(self.pad_y)) / self.scale;
+        let raw_x = (x - f64::from(self.pad_x)) / scale_x;
+        let raw_y = (y - f64::from(self.pad_y)) / scale_y;
 
         let sx = if raw_x.is_nan() {
             0.0
@@ -449,7 +461,7 @@ fn resize_nearest_region<const C: usize>(
 
     let mut y_start = 0;
     while y_start < region_h {
-        let y_end = (y_start + Y_TILE).min(region_h);
+        let y_end = y_start.saturating_add(Y_TILE).min(region_h);
 
         let mut x_start = 0usize;
         while x_start < region_w_usize {
@@ -516,7 +528,7 @@ fn resize_bilinear_region<const C: usize>(
 
     let mut y_start = 0;
     while y_start < region_h {
-        let y_end = (y_start + Y_TILE).min(region_h);
+        let y_end = y_start.saturating_add(Y_TILE).min(region_h);
 
         let mut x_start = 0usize;
         while x_start < region_w_usize {
@@ -930,6 +942,46 @@ mod tests {
                 Rect::new(0, 0, 0, 0)
             );
         }
+        for bad_info in [
+            LetterboxInfo {
+                resized_width: 0,
+                ..info
+            },
+            LetterboxInfo {
+                resized_height: -1,
+                ..info
+            },
+            LetterboxInfo {
+                src_width: 0,
+                ..info
+            },
+            LetterboxInfo {
+                src_height: -4,
+                ..info
+            },
+        ] {
+            assert_eq!(bad_info.map_point_to_src(20.0, 20.0), (0.0, 0.0));
+            assert_eq!(
+                bad_info.map_rect_to_src(Rect::new(10, 10, 20, 20)),
+                Rect::new(0, 0, 0, 0)
+            );
+        }
+
+        // Extreme clamping: 25x13 source letterboxed into 1x1 clamps both resized dims to 1x1.
+        // Using actual applied axis scales recovers the exact source center (12.5, 6.5) from (0.5, 0.5).
+        let src_25x13 = make_strided_pattern(13, 25, 3, 4);
+        let (_, info_1x1) =
+            letterbox(&src_25x13, 1, 1, Scalar::all(0), Interpolation::Bilinear).unwrap();
+        assert_eq!((info_1x1.resized_width, info_1x1.resized_height), (1, 1));
+        let (cx, cy) = info_1x1.map_point_to_src(0.5, 0.5);
+        assert!(
+            (cx - 12.5).abs() < 1e-9 && (cy - 6.5).abs() < 1e-9,
+            "expected exact center (12.5, 6.5) for 25x13->1x1, got ({cx}, {cy})"
+        );
+        assert_eq!(
+            info_1x1.map_rect_to_src(Rect::new(0, 0, 1, 1)),
+            Rect::new(0, 0, 25, 13)
+        );
     }
 
     #[test]

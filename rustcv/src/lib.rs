@@ -44,6 +44,8 @@ pub use core::types::{Point, Rect, Scalar};
 pub use error::{Result, RustCvError};
 #[cfg(all(feature = "camera", not(target_arch = "wasm32")))]
 pub use rustcv_camera::{Camera, CameraConfig, Frame, OwnedFrame, PixelFormat};
+#[cfg(all(feature = "camera", not(target_arch = "wasm32")))]
+pub use videoio::VideoCapture;
 
 /// Convenience prelude (`use rustcv::prelude::*;`).
 pub mod prelude {

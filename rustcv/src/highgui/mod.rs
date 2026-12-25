@@ -29,9 +29,16 @@
 //! Native windowing toolkits—most notably macOS AppKit / Cocoa—require window creation,
 //! rendering, and event polling to execute on the process main thread and may abort or
 //! leave windows unresponsive if called from background threads.
+//!
+//! Window handles are stored in thread-local storage (`RefCell<HashMap<...>>`) paired with
+//! a process-wide [`std::sync::OnceLock`] recording the first GUI thread's [`std::thread::ThreadId`].
+//! Any call from a different thread returns [`RustCvError::Window`] cleanly with zero `unsafe`
+//! code and zero risk of mutex poisoning.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::sync::OnceLock;
+use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 use minifb::{Key, KeyRepeat, Window, WindowOptions};
@@ -60,37 +67,62 @@ pub const KEY_DOWN: i32 = 84;
 
 /// Wrapper pairing a `minifb::Window` with a reusable `0x00RRGGBB` (`u32`) framebuffer so hot
 /// capture loops avoid per-frame multi-megabyte allocations.
-struct SendWindow {
+struct ManagedWindow {
     /// Underlying native `minifb` window handle.
     window: Window,
-    /// Persistent `width * height` `0x00RRGGBB` pixel buffer reused across frames and window recreations.
+    /// Persistent `buf_w * buf_h` `0x00RRGGBB` pixel buffer reused across frames and window recreations.
     buffer: Vec<u32>,
+    /// Pixel width of the image buffer currently bound to this window.
+    buf_w: usize,
+    /// Pixel height of the image buffer currently bound to this window.
+    buf_h: usize,
     /// Tracks whether `imshow` already presented a frame and pumped native OS events via
     /// `update_with_buffer` on the current loop iteration, allowing the immediately following
     /// `wait_key` call to skip a redundant `window.update()`.
     frame_presented: bool,
 }
 
-// SAFETY: `minifb::Window` holds raw platform window handles (e.g., X11 display pointers on
-// Linux) and therefore does not implement `Send`. `SendWindow` is stored exclusively inside
-// the process-global `WINDOW_MANAGER: LazyLock<Mutex<...>>`, which serializes all access,
-// and every public entry point in this module documents the invariant that HighGUI functions
-// must only be invoked from the main thread (required by macOS AppKit / Cocoa). Under that
-// main-thread contract the inner `Window` is never transferred across or accessed from
-// background threads; `Send` solely satisfies `Mutex`'s static-storage trait bound.
-unsafe impl Send for SendWindow {}
+/// Records the first thread that accesses the HighGUI registry so cross-thread calls are
+/// rejected deterministically instead of silently creating isolated registries or violating
+/// main-thread OS toolkit contracts.
+static GUI_THREAD: OnceLock<ThreadId> = OnceLock::new();
 
-/// Process-global registry mapping HighGUI window titles to their live `minifb` handles and
-/// reusable framebuffers.
-static WINDOW_MANAGER: LazyLock<Mutex<HashMap<String, SendWindow>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+thread_local! {
+    /// Thread-local registry mapping HighGUI window titles to their live `minifb` handles and
+    /// reusable framebuffers. Because `minifb::Window` is `!Send`, storing it in thread-local
+    /// storage eliminates `unsafe impl Send` and global mutex contention/poisoning.
+    static WINDOWS: RefCell<HashMap<String, ManagedWindow>> = RefCell::new(HashMap::new());
+}
 
-/// Acquire the global window registry lock, translating mutex poisoning into a structured
-/// [`RustCvError::Window`] instead of panicking.
-fn lock_manager() -> Result<MutexGuard<'static, HashMap<String, SendWindow>>> {
-    WINDOW_MANAGER
-        .lock()
-        .map_err(|_| RustCvError::Window("window manager mutex poisoned".to_string()))
+/// Verify that the caller executes on the thread recorded in `slot` (initializing it on first use).
+fn ensure_gui_thread_in(slot: &OnceLock<ThreadId>) -> Result<()> {
+    let current = std::thread::current().id();
+    let owner = *slot.get_or_init(|| current);
+    if owner != current {
+        return Err(RustCvError::Window(
+            "HighGUI functions must all be called from the same GUI/main thread".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Verify that the caller executes on the process GUI thread.
+fn ensure_gui_thread() -> Result<()> {
+    ensure_gui_thread_in(&GUI_THREAD)
+}
+
+/// Borrow the thread-local HighGUI window registry after validating GUI-thread affinity.
+fn with_windows<T, F>(f: F) -> Result<T>
+where
+    F: FnOnce(&mut HashMap<String, ManagedWindow>) -> Result<T>,
+{
+    ensure_gui_thread()?;
+    WINDOWS.with(|cell| {
+        let mut manager = cell.try_borrow_mut().map_err(|_| {
+            RustCvError::Window("re-entrant HighGUI access is not permitted".to_string())
+        })?;
+        f(&mut manager)
+    })
 }
 
 /// Pre-validated geometric and byte-stride layout extracted from a displayable `U8` [`Mat`].
@@ -176,12 +208,14 @@ fn validate_display_mat(mat: &Mat) -> Result<DisplayLayout> {
 /// Supported formats are 1-channel grayscale, 3-channel BGR, and 4-channel BGRA (alpha
 /// channel ignored), with arbitrary row stride padding.
 ///
-/// If an existing window named `winname` was closed by the user or no longer matches the
-/// dimensions of `mat`, its stale handle is removed and a fresh window is created while
-/// reusing the internal `u32` framebuffer allocation.
+/// If an existing window named `winname` was closed by the user or the input `mat` resolution
+/// changed compared to the previously bound framebuffer (`buf_w × buf_h`), its stale handle
+/// is replaced while reusing the internal `u32` framebuffer allocation. Manual OS window
+/// resizing (or tiling window manager layout changes) does **not** recreate the window.
 ///
 /// # Main-Thread Safety
-/// Must be called on the main thread (strictly required on macOS AppKit / Cocoa).
+/// Must be called on the main thread (strictly required on macOS AppKit / Cocoa). Calling from
+/// another thread after the GUI thread has been established returns [`RustCvError::Window`].
 ///
 /// # Errors
 /// Returns:
@@ -189,81 +223,89 @@ fn validate_display_mat(mat: &Mat) -> Result<DisplayLayout> {
 ///   truncated backing buffer.
 /// - [`RustCvError::UnsupportedFormat`] if `mat.elem_type != ElementType::U8`.
 /// - [`RustCvError::UnsupportedChannels`] if `mat.channels` is not `1`, `3`, or `4`.
-/// - [`RustCvError::Window`] if creating or updating the native window fails.
+/// - [`RustCvError::Window`] if called from a non-GUI thread or if creating/updating the
+///   native window fails.
 pub fn imshow(winname: &str, mat: &Mat) -> Result<()> {
     let layout = validate_display_mat(mat)?;
     let width = layout.width;
     let height = layout.height;
 
-    let mut manager = lock_manager()?;
+    with_windows(|manager| {
+        // Compare against the last submitted framebuffer dimensions (`buf_w × buf_h`), NOT
+        // `entry.window.get_size()`, so manual user window resizing or tiling window managers
+        // (i3, sway, aerospace) never trigger a destroy/recreate flicker loop.
+        let need_recreate = match manager.get(winname) {
+            Some(entry) if entry.window.is_open() => entry.buf_w != width || entry.buf_h != height,
+            _ => true,
+        };
 
-    let need_recreate = match manager.get(winname) {
-        Some(entry) if entry.window.is_open() => {
-            let (win_w, win_h) = entry.window.get_size();
-            win_w != width || win_h != height
+        if need_recreate {
+            // Remove any closed or resolution-changed window before creating the replacement,
+            // salvaging its `u32` framebuffer to avoid unnecessary reallocation.
+            let mut buffer = manager
+                .remove(winname)
+                .map(|entry| entry.buffer)
+                .unwrap_or_default();
+
+            let mut window = Window::new(
+                winname,
+                width,
+                height,
+                WindowOptions {
+                    resize: true,
+                    ..WindowOptions::default()
+                },
+            )
+            .map_err(|e| {
+                RustCvError::Window(format!("failed to create window '{winname}': {e}"))
+            })?;
+
+            // Disable `minifb`'s built-in 60 Hz frame limiter (~16.67 ms software sleep inside
+            // `update()` / `update_with_buffer()`). Hardware cameras are already paced by their
+            // own sensor exposure/VSYNC clock (30/60/90/120 fps); leaving the 60 Hz limiter
+            // enabled causes beat-frequency phase drift against 60 fps cameras (periodic frame
+            // drops and extra latency) and artificially caps >60 fps cameras or fast offline
+            // playback. Setting `0` disables internal sleeping so capture hardware or
+            // `wait_key(delay)` governs pacing.
+            window.set_target_fps(0);
+
+            fill_u32_buffer(mat, &layout, &mut buffer);
+
+            window
+                .update_with_buffer(&buffer, width, height)
+                .map_err(|e| {
+                    RustCvError::Window(format!(
+                        "initial update failed for window '{winname}': {e}"
+                    ))
+                })?;
+
+            // Mark `frame_presented = true`: `update_with_buffer` both presents the framebuffer
+            // and pumps the OS event loop, so an immediately following `wait_key(1)` need not
+            // call `window.update()` a second time for this frame.
+            manager.insert(
+                winname.to_string(),
+                ManagedWindow {
+                    window,
+                    buffer,
+                    buf_w: width,
+                    buf_h: height,
+                    frame_presented: true,
+                },
+            );
+        } else if let Some(entry) = manager.get_mut(winname) {
+            fill_u32_buffer(mat, &layout, &mut entry.buffer);
+            entry
+                .window
+                .update_with_buffer(&entry.buffer, width, height)
+                .map_err(|e| {
+                    RustCvError::Window(format!("window update failed for '{winname}': {e}"))
+                })?;
+            // Record that OS events were already pumped by `update_with_buffer` for this iteration.
+            entry.frame_presented = true;
         }
-        _ => true,
-    };
 
-    if need_recreate {
-        // Remove any closed or dimension-mismatched window before creating the replacement,
-        // salvaging its `u32` framebuffer to avoid unnecessary reallocation.
-        let mut buffer = manager
-            .remove(winname)
-            .map(|entry| entry.buffer)
-            .unwrap_or_default();
-
-        let mut window = Window::new(
-            winname,
-            width,
-            height,
-            WindowOptions {
-                resize: true,
-                ..WindowOptions::default()
-            },
-        )
-        .map_err(|e| RustCvError::Window(format!("failed to create window '{winname}': {e}")))?;
-
-        // Disable `minifb`'s built-in 60 Hz frame limiter (~16.67 ms software sleep inside
-        // `update()` / `update_with_buffer()`). Hardware cameras are already paced by their own
-        // sensor exposure/VSYNC clock (30/60/90/120 fps); leaving the 60 Hz limiter enabled
-        // causes beat-frequency phase drift against 60 fps cameras (periodic frame drops and
-        // extra latency) and artificially caps >60 fps cameras or fast offline playback. Setting
-        // `0` disables internal sleeping so capture hardware or `wait_key(delay)` governs pacing.
-        window.set_target_fps(0);
-
-        fill_u32_buffer(mat, &layout, &mut buffer);
-
-        window
-            .update_with_buffer(&buffer, width, height)
-            .map_err(|e| {
-                RustCvError::Window(format!("initial update failed for window '{winname}': {e}"))
-            })?;
-
-        // Mark `frame_presented = true`: `update_with_buffer` both presents the framebuffer and
-        // pumps the OS event loop, so an immediately following `wait_key(1)` need not call
-        // `window.update()` a second time for this frame.
-        manager.insert(
-            winname.to_string(),
-            SendWindow {
-                window,
-                buffer,
-                frame_presented: true,
-            },
-        );
-    } else if let Some(entry) = manager.get_mut(winname) {
-        fill_u32_buffer(mat, &layout, &mut entry.buffer);
-        entry
-            .window
-            .update_with_buffer(&entry.buffer, width, height)
-            .map_err(|e| {
-                RustCvError::Window(format!("window update failed for '{winname}': {e}"))
-            })?;
-        // Record that OS events were already pumped by `update_with_buffer` for this iteration.
-        entry.frame_presented = true;
-    }
-
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Returns `true` if a window named `winname` is currently registered and still open.
@@ -275,23 +317,26 @@ pub fn imshow(winname: &str, mat: &Mat) -> Result<()> {
 /// Must be called on the main thread (strictly required on macOS AppKit / Cocoa).
 ///
 /// # Errors
-/// Returns [`RustCvError::Window`] if the global window manager lock is poisoned.
+/// Returns [`RustCvError::Window`] if called from a thread other than the GUI thread.
 pub fn is_window_open(winname: &str) -> Result<bool> {
-    let mut manager = lock_manager()?;
-    match manager.get(winname) {
+    with_windows(|manager| match manager.get(winname) {
         Some(entry) if entry.window.is_open() => Ok(true),
         Some(_) => {
             manager.remove(winname);
             Ok(false)
         }
         None => Ok(false),
-    }
+    })
 }
 
-/// Polls HighGUI window events and keyboard input, optionally waiting up to `delay` ms.
+/// Polls HighGUI window events and keyboard input, optionally waiting indefinitely or up to
+/// `delay` ms.
 ///
 /// # Delay Behavior
-/// - `delay <= 1`: Performs an immediate, non-blocking poll without sleeping. OpenCV idioms
+/// - `delay <= 0`: Matches OpenCV `waitKey(0)` semantics—blocks until a key is pressed or all
+///   open windows are closed, pumping native events in short slices (10 ms). Returns `Ok(-1)`
+///   immediately if no windows are currently open so headless callers and tests never hang.
+/// - `delay == 1`: Performs an immediate, non-blocking poll without sleeping. OpenCV idioms
 ///   frequently pass `wait_key(1)` inside video loops, and sleeping 1 ms on macOS coalesces
 ///   to 2–5 ms and drops camera frames.
 /// - `delay > 1`: Polls window events via `window.update()` in short slices (up to 10 ms)
@@ -318,7 +363,8 @@ pub fn is_window_open(winname: &str) -> Result<bool> {
 /// - Letters `A`–`Z`: ASCII lowercase `97`–`122` (`b'a'..=b'z'`, e.g., `'q'` is `113`)
 /// - Arrow keys Left / Up / Right / Down: `81` / `82` / `83` / `84` ([`KEY_LEFT`], [`KEY_UP`],
 ///   [`KEY_RIGHT`], [`KEY_DOWN`])
-/// - Plus (`=`/`+` and NumPad `+`): ASCII `43` (`b'+'`)
+/// - Equals (`=`): ASCII `61` (`b'='`)
+/// - NumPad Plus (`+`): ASCII `43` (`b'+'`)
 /// - Minus (`-` and NumPad `-`): ASCII `45` (`b'-'`)
 /// - No key pressed: `-1`
 ///
@@ -326,49 +372,73 @@ pub fn is_window_open(winname: &str) -> Result<bool> {
 /// Must be called on the main thread (strictly required on macOS AppKit / Cocoa).
 ///
 /// # Errors
-/// Returns [`RustCvError::Window`] if the global window manager lock is poisoned.
+/// Returns [`RustCvError::Window`] if called from a thread other than the GUI thread.
 pub fn wait_key(delay: i32) -> Result<i32> {
-    let mut manager = lock_manager()?;
-
-    // Perform an immediate poll first so pending keystrokes or window closes from the preceding
-    // `imshow` frame are observed with zero sleep latency.
-    match pump_and_poll(&mut manager) {
-        PollOutcome::Key(code) => return Ok(code),
-        PollOutcome::AllWindowsClosed => return Ok(KEY_ESCAPE),
-        PollOutcome::None => {}
-    }
-
-    // Never sleep when `delay <= 1` (standard OpenCV `wait_key(1)` loops would otherwise suffer
-    // 2–5 ms OS timer-coalescing oversleeps on macOS/Windows and drop camera frames) or when no
-    // windows are currently open.
-    if delay <= 1 || manager.is_empty() {
-        return Ok(-1);
-    }
-
-    // For `delay > 1`, slice the wait into <=10 ms increments rather than sleeping the full
-    // duration at once so the OS event loop stays responsive (preventing unresponsive-window
-    // dialogs) and keystrokes or title-bar close clicks are detected within ~10 ms.
-    let deadline = Instant::now() + Duration::from_millis(delay as u64);
-    const POLL_SLICE: Duration = Duration::from_millis(10);
-
-    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
-        if remaining.is_zero() {
-            break;
-        }
-        std::thread::sleep(remaining.min(POLL_SLICE));
-
-        match pump_and_poll(&mut manager) {
+    with_windows(|manager| {
+        // Perform an immediate poll first so pending keystrokes or window closes from the
+        // preceding `imshow` frame are observed with zero sleep latency.
+        match pump_and_poll(manager) {
             PollOutcome::Key(code) => return Ok(code),
             PollOutcome::AllWindowsClosed => return Ok(KEY_ESCAPE),
-            PollOutcome::None => {
-                if manager.is_empty() {
-                    break;
+            PollOutcome::None => {}
+        }
+
+        // Return immediately when no windows are open (including for `delay <= 0`) so headless
+        // callers and automated tests never block forever.
+        if manager.is_empty() {
+            return Ok(-1);
+        }
+
+        // Fast single-poll path for `delay == 1` (standard OpenCV `wait_key(1)` loops would
+        // otherwise suffer 2–5 ms OS timer-coalescing oversleeps on macOS/Windows and drop frames).
+        if delay == 1 {
+            return Ok(-1);
+        }
+
+        const POLL_SLICE: Duration = Duration::from_millis(10);
+
+        // OpenCV `waitKey(0)` semantics: wait indefinitely while at least one window remains open,
+        // pumping OS events in 10 ms slices until a key is pressed or all windows close.
+        if delay <= 0 {
+            loop {
+                std::thread::sleep(POLL_SLICE);
+
+                match pump_and_poll(manager) {
+                    PollOutcome::Key(code) => return Ok(code),
+                    PollOutcome::AllWindowsClosed => return Ok(KEY_ESCAPE),
+                    PollOutcome::None => {
+                        if manager.is_empty() {
+                            return Ok(-1);
+                        }
+                    }
                 }
             }
         }
-    }
 
-    Ok(-1)
+        // For `delay > 1`, slice the wait into <=10 ms increments rather than sleeping the full
+        // duration at once so the OS event loop stays responsive (preventing unresponsive-window
+        // dialogs) and keystrokes or title-bar close clicks are detected within ~10 ms.
+        let deadline = Instant::now() + Duration::from_millis(delay as u64);
+
+        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            if remaining.is_zero() {
+                break;
+            }
+            std::thread::sleep(remaining.min(POLL_SLICE));
+
+            match pump_and_poll(manager) {
+                PollOutcome::Key(code) => return Ok(code),
+                PollOutcome::AllWindowsClosed => return Ok(KEY_ESCAPE),
+                PollOutcome::None => {
+                    if manager.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+
+        Ok(-1)
+    })
 }
 
 /// Destroys a single named HighGUI window.
@@ -379,11 +449,12 @@ pub fn wait_key(delay: i32) -> Result<i32> {
 /// Must be called on the main thread (strictly required on macOS AppKit / Cocoa).
 ///
 /// # Errors
-/// Returns [`RustCvError::Window`] if the global window manager lock is poisoned.
+/// Returns [`RustCvError::Window`] if called from a thread other than the GUI thread.
 pub fn destroy_window(winname: &str) -> Result<()> {
-    let mut manager = lock_manager()?;
-    manager.remove(winname);
-    Ok(())
+    with_windows(|manager| {
+        manager.remove(winname);
+        Ok(())
+    })
 }
 
 /// Destroys all currently managed HighGUI windows.
@@ -392,11 +463,12 @@ pub fn destroy_window(winname: &str) -> Result<()> {
 /// Must be called on the main thread (strictly required on macOS AppKit / Cocoa).
 ///
 /// # Errors
-/// Returns [`RustCvError::Window`] if the global window manager lock is poisoned.
+/// Returns [`RustCvError::Window`] if called from a thread other than the GUI thread.
 pub fn destroy_all_windows() -> Result<()> {
-    let mut manager = lock_manager()?;
-    manager.clear();
-    Ok(())
+    with_windows(|manager| {
+        manager.clear();
+        Ok(())
+    })
 }
 
 /// Outcome of a single [`pump_and_poll`] iteration across all managed windows.
@@ -411,7 +483,7 @@ enum PollOutcome {
 
 /// Pump native OS events for windows that have not already presented a frame on this iteration,
 /// prune closed windows, and inspect edge-triggered keyboard input.
-fn pump_and_poll(manager: &mut HashMap<String, SendWindow>) -> PollOutcome {
+fn pump_and_poll(manager: &mut HashMap<String, ManagedWindow>) -> PollOutcome {
     // Deduplicate `window.update()` inside `imshow(...)` + `wait_key(1)` loops:
     // `imshow` calls `window.update_with_buffer(...)`, which already uploads pixels *and* pumps
     // the OS event queue, setting `frame_presented = true`. Consuming that flag here skips a
@@ -451,7 +523,7 @@ fn pump_and_poll(manager: &mut HashMap<String, SendWindow>) -> PollOutcome {
 }
 
 /// Scan all currently open windows for newly pressed keys using strictly edge-triggered input.
-fn poll_pressed_key(manager: &HashMap<String, SendWindow>) -> Option<i32> {
+fn poll_pressed_key(manager: &HashMap<String, ManagedWindow>) -> Option<i32> {
     let mut first_key: Option<i32> = None;
     for entry in manager.values() {
         // Use `KeyRepeat::No` (edge-triggered down transitions only) rather than `KeyRepeat::Yes`:
@@ -521,7 +593,8 @@ fn map_key_to_code(key: Key) -> Option<i32> {
         Key::Up => Some(KEY_UP),
         Key::Right => Some(KEY_RIGHT),
         Key::Down => Some(KEY_DOWN),
-        Key::Equal | Key::NumPadPlus => Some(i32::from(b'+')),
+        Key::Equal => Some(i32::from(b'=')),
+        Key::NumPadPlus => Some(i32::from(b'+')),
         Key::Minus | Key::NumPadMinus => Some(i32::from(b'-')),
         _ => None,
     }
@@ -837,7 +910,7 @@ mod tests {
         assert_eq!(map_key_to_code(Key::Right), Some(KEY_RIGHT));
         assert_eq!(map_key_to_code(Key::Down), Some(KEY_DOWN));
 
-        assert_eq!(map_key_to_code(Key::Equal), Some(i32::from(b'+')));
+        assert_eq!(map_key_to_code(Key::Equal), Some(i32::from(b'=')));
         assert_eq!(map_key_to_code(Key::NumPadPlus), Some(i32::from(b'+')));
         assert_eq!(map_key_to_code(Key::Minus), Some(i32::from(b'-')));
         assert_eq!(map_key_to_code(Key::NumPadMinus), Some(i32::from(b'-')));
@@ -848,11 +921,49 @@ mod tests {
     }
 
     #[test]
-    fn headless_window_queries_when_no_windows_open() {
+    fn ensure_gui_thread_rejects_other_threads() {
+        let slot = std::sync::Arc::new(OnceLock::new());
+        ensure_gui_thread_in(&slot).expect("initial thread claims GUI slot");
+        ensure_gui_thread_in(&slot).expect("same thread continues to succeed");
+
+        let slot_bg = std::sync::Arc::clone(&slot);
+        let bg_result = std::thread::spawn(move || ensure_gui_thread_in(&slot_bg))
+            .join()
+            .expect("background thread should not panic");
+        assert!(matches!(bg_result, Err(RustCvError::Window(_))));
+    }
+
+    #[test]
+    fn headless_window_queries_and_cross_thread_rejection() {
         assert!(!is_window_open("nonexistent-window").unwrap());
         destroy_window("nonexistent-window").unwrap();
         destroy_all_windows().unwrap();
+        // Headless `wait_key(0)` and negative delays must return `-1` immediately without hanging.
+        assert_eq!(wait_key(0).unwrap(), -1);
+        assert_eq!(wait_key(-10).unwrap(), -1);
         assert_eq!(wait_key(1).unwrap(), -1);
         assert_eq!(wait_key(25).unwrap(), -1);
+
+        // Once the GUI thread has been established, calls from any other thread are rejected
+        // cleanly with `RustCvError::Window` before touching native window APIs.
+        let bg_checks = std::thread::spawn(|| {
+            let valid = Mat::try_new(1, 1, 3).unwrap();
+            assert!(matches!(
+                imshow("cross-thread", &valid),
+                Err(RustCvError::Window(_))
+            ));
+            assert!(matches!(wait_key(0), Err(RustCvError::Window(_))));
+            assert!(matches!(
+                is_window_open("cross-thread"),
+                Err(RustCvError::Window(_))
+            ));
+            assert!(matches!(
+                destroy_window("cross-thread"),
+                Err(RustCvError::Window(_))
+            ));
+            assert!(matches!(destroy_all_windows(), Err(RustCvError::Window(_))));
+        })
+        .join();
+        assert!(bg_checks.is_ok());
     }
 }

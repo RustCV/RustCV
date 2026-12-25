@@ -10,12 +10,12 @@
 //! [`Mat`] is returned:
 //! 1. **Decoder-level limits**: [`ImageDecodeLimits`] are installed as `image::Limits` on
 //!    `image::ImageReader` before container header parsing begins.
-//! 2. **Pre-decode header verification**: `decoder.dimensions()` and `decoder.total_bytes()`
-//!    are re-checked explicitly before pixel allocation because individual container
-//!    decoders may enforce `max_alloc` non-strictly.
-//! 3. **Post-EXIF dimension verification**: Oriented dimensions are re-checked after
-//!    EXIF transposition (`5`–`8`), which swaps width and height and can violate asymmetric
-//!    `max_width` / `max_height` limits.
+//! 2. **Pre-decode header & EXIF dimension verification**: `decoder.dimensions()`,
+//!    `decoder.total_bytes()`, and the post-EXIF oriented dimensions (for transposing
+//!    orientations `5`–`8`) are checked explicitly *before* pixel decoding or allocation,
+//!    preventing rejected decompression bombs from allocating full framebuffers.
+//! 3. **Post-EXIF defense-in-depth verification**: Final oriented dimensions are re-checked
+//!    after applying EXIF orientation transforms.
 //! 4. **Post-conversion layout verification**: Overflow-checked output byte size
 //!    (`width * height * target_channels`) is validated against `max_alloc_bytes` to guard
 //!    against channel expansion (e.g., 1-channel grayscale expanded to 3-channel `BGR24`).
@@ -44,6 +44,7 @@ use crate::core::mat::{ElementType, Mat};
 use crate::error::{Result, RustCvError};
 
 /// Supported image container formats for in-memory encoding via [`imencode`].
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageFormat {
     /// Lossless Portable Network Graphics (`.png`).
@@ -106,15 +107,19 @@ impl ImageDecodeLimits {
 
 /// Channel layout mode used when decoding images via [`imread_with_mode`],
 /// [`imread_with_limits`], [`imdecode`], or [`imdecode_with_limits`].
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ImreadMode {
     /// Decode as 3-channel 8-bit BGR (`BGR24`, OpenCV default).
     #[default]
     Color,
-    /// Decode as 1-channel 8-bit grayscale (`U8`).
+    /// Decode as 1-channel 8-bit grayscale (`U8`) using the `image` crate's
+    /// Rec. 709 luma weights (`0.2126 R + 0.7152 G + 0.0722 B`).
     Grayscale,
-    /// Preserve source channel layout as 1-channel grayscale (`L8`/`L16`), 4-channel
-    /// `BGRA32` (for any alpha-bearing `La*`/`Rgba*` source), or 3-channel `BGR24`.
+    /// Preserve source channel layout as 8-bit (`U8`) pixels: 1-channel grayscale
+    /// (`L8`/`L16`), 4-channel `BGRA32` (for any alpha-bearing `La*`/`Rgba*` source), or
+    /// 3-channel `BGR24`. Higher bit-depth sources (e.g. 16-bit images) are converted to
+    /// 8-bit in `v0.3.0`.
     Unchanged,
 }
 
@@ -189,7 +194,13 @@ pub fn imdecode_with_limits(
     let reader = image::ImageReader::new(Cursor::new(buf))
         .with_guessed_format()
         .map_err(|e| RustCvError::ImageCodec(e.to_string()))?;
-    decode_reader(reader, mode, limits)
+    decode_reader(reader, mode, limits).map_err(|err| match err {
+        // In-memory `Cursor<&[u8]>` never performs OS/disk I/O; any I/O error raised
+        // during in-memory decoding (e.g., `UnexpectedEof` or invalid negative seek)
+        // indicates a truncated or malformed image payload.
+        RustCvError::Io(io_err) => RustCvError::ImageCodec(io_err.to_string()),
+        other => other,
+    })
 }
 
 /// Save a `U8` [`Mat`] (1-channel grayscale, 3-channel `BGR24`, or 4-channel `BGRA32`) to a file.
@@ -202,8 +213,9 @@ pub fn imdecode_with_limits(
 /// # Errors
 /// Returns [`RustCvError::InvalidDimensions`] if `mat` is empty or has invalid/truncated row
 /// storage, [`RustCvError::UnsupportedFormat`] if `mat.elem_type != ElementType::U8`,
-/// [`RustCvError::UnsupportedChannels`] if `mat.channels` is not `1`, `3`, or `4`, or
-/// [`RustCvError::ImageCodec`] if encoding or file writing fails.
+/// [`RustCvError::UnsupportedChannels`] if `mat.channels` is not `1`, `3`, or `4`,
+/// [`RustCvError::MemoryLimitExceeded`] if allocating the packed staging buffer fails,
+/// [`RustCvError::Io`] if writing the file fails, or [`RustCvError::ImageCodec`] if encoding fails.
 pub fn imwrite<P: AsRef<Path>>(path: P, mat: &Mat) -> Result<()> {
     let path_ref = path.as_ref();
     let img = mat_to_dynamic_image(mat)?;
@@ -234,7 +246,8 @@ pub fn imwrite<P: AsRef<Path>>(path: P, mat: &Mat) -> Result<()> {
 /// # Errors
 /// Returns [`RustCvError::InvalidDimensions`] if `mat` is empty or has invalid/truncated row
 /// storage, [`RustCvError::UnsupportedFormat`] if `mat.elem_type != ElementType::U8`,
-/// [`RustCvError::UnsupportedChannels`] if `mat.channels` is not `1`, `3`, or `4`, or
+/// [`RustCvError::UnsupportedChannels`] if `mat.channels` is not `1`, `3`, or `4`,
+/// [`RustCvError::MemoryLimitExceeded`] if allocating the packed staging buffer fails, or
 /// [`RustCvError::ImageCodec`] if the container encoder fails.
 pub fn imencode(format: ImageFormat, mat: &Mat) -> Result<Vec<u8>> {
     let img = mat_to_dynamic_image(mat)?;
@@ -253,15 +266,39 @@ pub fn imencode(format: ImageFormat, mat: &Mat) -> Result<Vec<u8>> {
 }
 
 /// Classify `image` crate errors into structured `RustCvError` variants so callers can
-/// distinguish decompression-bomb / policy rejections (`MemoryLimitExceeded`) from corrupt
-/// or unsupported container payloads (`ImageCodec`).
+/// distinguish decompression-bomb / policy rejections (`MemoryLimitExceeded`), underlying
+/// filesystem or stream I/O failures (`Io`), and corrupt or unsupported payloads (`ImageCodec`).
 fn map_image_error(err: image::ImageError) -> RustCvError {
     match err {
         image::ImageError::Limits(limit_err) => {
             RustCvError::MemoryLimitExceeded(limit_err.to_string())
         }
+        // Truncated container streams surface as `UnexpectedEof` from the reader; classify
+        // them as codec errors while preserving all real disk/permission failures as `Io`.
+        image::ImageError::IoError(io_err)
+            if io_err.kind() == std::io::ErrorKind::UnexpectedEof =>
+        {
+            RustCvError::ImageCodec(io_err.to_string())
+        }
+        image::ImageError::IoError(io_err) => RustCvError::Io(io_err),
         other => RustCvError::ImageCodec(other.to_string()),
     }
+}
+
+/// Validate `(width, height)` against configured [`ImageDecodeLimits`].
+fn validate_decoded_dimensions(
+    width: u32,
+    height: u32,
+    limits: &ImageDecodeLimits,
+    label: &str,
+) -> Result<()> {
+    if width > limits.max_width || height > limits.max_height {
+        return Err(RustCvError::MemoryLimitExceeded(format!(
+            "{label} {width}x{height} exceed configured limit {}x{}",
+            limits.max_width, limits.max_height
+        )));
+    }
+    Ok(())
 }
 
 /// Core hardened decoding pipeline shared by [`imread_with_limits`] and [`imdecode_with_limits`].
@@ -289,12 +326,7 @@ fn decode_reader<R: BufRead + Seek>(
     // decoders inside `image` may treat `Limits::max_alloc` as non-strict or defer checks
     // until mid-decode; checking here guarantees a fail-fast `MemoryLimitExceeded`.
     let (raw_w, raw_h) = decoder.dimensions();
-    if raw_w > decode_limits.max_width || raw_h > decode_limits.max_height {
-        return Err(RustCvError::MemoryLimitExceeded(format!(
-            "image dimensions {raw_w}x{raw_h} exceed configured limit {}x{}",
-            decode_limits.max_width, decode_limits.max_height
-        )));
-    }
+    validate_decoded_dimensions(raw_w, raw_h, decode_limits, "image dimensions")?;
     let decoded_bytes = decoder.total_bytes();
     if decoded_bytes > decode_limits.max_alloc_bytes {
         return Err(RustCvError::MemoryLimitExceeded(format!(
@@ -311,20 +343,34 @@ fn decode_reader<R: BufRead + Seek>(
         .orientation()
         .unwrap_or(image::metadata::Orientation::NoTransforms);
 
+    // Pre-decode oriented dimension check: EXIF orientations 5–8 transpose width and height
+    // (90°/270° rotation with or without flip). Checking the post-rotation dimensions *before*
+    // decoding prevents rejected asymmetric inputs from allocating decoded + rotated buffers.
+    let (oriented_w, oriented_h) = match orientation {
+        image::metadata::Orientation::Rotate90
+        | image::metadata::Orientation::Rotate270
+        | image::metadata::Orientation::Rotate90FlipH
+        | image::metadata::Orientation::Rotate270FlipH => (raw_h, raw_w),
+        _ => (raw_w, raw_h),
+    };
+    validate_decoded_dimensions(
+        oriented_w,
+        oriented_h,
+        decode_limits,
+        "oriented image dimensions",
+    )?;
+
     let mut img = image::DynamicImage::from_decoder(decoder).map_err(map_image_error)?;
     img.apply_orientation(orientation);
 
-    // Stage 3 (post-EXIF secondary dimension check): EXIF orientations 5–8 transpose width and
-    // height (90°/270° rotation with or without flip). Under asymmetric limits (`max_width !=
-    // max_height`), a raw landscape header that passed Stage 2 can exceed `max_height` (or vice
-    // versa) after rotation, so we re-validate the final oriented dimensions here.
-    let (final_w, final_h) = (img.width(), img.height());
-    if final_w > decode_limits.max_width || final_h > decode_limits.max_height {
-        return Err(RustCvError::MemoryLimitExceeded(format!(
-            "oriented image dimensions {final_w}x{final_h} exceed configured limit {}x{}",
-            decode_limits.max_width, decode_limits.max_height
-        )));
-    }
+    // Stage 3 (post-EXIF defense-in-depth dimension check): Re-validate the actual oriented
+    // `DynamicImage` dimensions in case a decoder reports adjusted dimensions post-decode.
+    validate_decoded_dimensions(
+        img.width(),
+        img.height(),
+        decode_limits,
+        "oriented image dimensions",
+    )?;
 
     dynamic_image_to_mat(img, mode, decode_limits.max_alloc_bytes)
 }
@@ -433,6 +479,17 @@ fn dynamic_image_to_bgra(img: image::DynamicImage, max_alloc_bytes: u64) -> Resu
     Mat::from_raw_parts(data, rows, cols, step, 4, ElementType::U8)
 }
 
+/// Fallibly pre-allocate a staging byte buffer for image encoding without aborting on OOM.
+fn try_alloc_encode_buf(total: usize) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(total).map_err(|_| {
+        RustCvError::MemoryLimitExceeded(format!(
+            "failed to allocate {total} bytes for image encoding"
+        ))
+    })?;
+    Ok(buf)
+}
+
 /// Convert a `U8` [`Mat`] (1ch grayscale, 3ch `BGR24`, or 4ch `BGRA32`) into a tightly packed
 /// `image::DynamicImage` suitable for container encoding.
 ///
@@ -469,7 +526,7 @@ fn mat_to_dynamic_image(mat: &Mat) -> Result<image::DynamicImage> {
                 })?;
             // Pack active scanlines directly into a contiguous `Luma8` buffer, stripping any
             // trailing stride padding (`step - cols`) on every row via `try_row_bytes`.
-            let mut luma = Vec::with_capacity(total);
+            let mut luma = try_alloc_encode_buf(total)?;
             for r in 0..mat.rows {
                 luma.extend_from_slice(mat.try_row_bytes(r)?);
             }
@@ -488,7 +545,7 @@ fn mat_to_dynamic_image(mat: &Mat) -> Result<image::DynamicImage> {
             // Fuse stride stripping (`try_row_bytes` excludes trailing `step - cols * 3` bytes)
             // with `BGR → RGB` swizzling via `as_chunks::<3>()` in a single pass into one
             // pre-sized output allocation, avoiding an intermediate de-strided buffer.
-            let mut rgb = Vec::with_capacity(total);
+            let mut rgb = try_alloc_encode_buf(total)?;
             for r in 0..mat.rows {
                 let row = mat.try_row_bytes(r)?;
                 let (pixels, _) = row.as_chunks::<3>();
@@ -513,7 +570,7 @@ fn mat_to_dynamic_image(mat: &Mat) -> Result<image::DynamicImage> {
             // Fuse stride stripping (`try_row_bytes` excludes trailing `step - cols * 4` bytes)
             // with `BGRA → RGBA` swizzling via `as_chunks::<4>()` in a single pass into one
             // pre-sized output allocation.
-            let mut rgba = Vec::with_capacity(total);
+            let mut rgba = try_alloc_encode_buf(total)?;
             for r in 0..mat.rows {
                 let row = mat.try_row_bytes(r)?;
                 let (pixels, _) = row.as_chunks::<4>();
@@ -1282,5 +1339,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn imwrite_io_failure_preserves_io_error_variant() {
+        let img = Mat::try_new(4, 4, 3).unwrap();
+        let bad_path = std::env::temp_dir()
+            .join(format!("rustcv_nonexistent_dir_{}", std::process::id()))
+            .join("out.png");
+        let err = imwrite(&bad_path, &img);
+        assert!(
+            matches!(err, Err(RustCvError::Io(_))),
+            "expected RustCvError::Io for nonexistent parent directory, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn try_alloc_encode_buf_rejects_excessive_allocation() {
+        assert!(matches!(
+            try_alloc_encode_buf(usize::MAX),
+            Err(RustCvError::MemoryLimitExceeded(_))
+        ));
     }
 }

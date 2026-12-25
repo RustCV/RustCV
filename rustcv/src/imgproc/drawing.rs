@@ -337,15 +337,42 @@ fn clip_segment(p1: Point64, p2: Point64, bounds: Bounds64) -> Option<(Point64, 
     Some((c1, c2))
 }
 
-/// Bounded image-space scan fallback for extremely thick lines (`thickness > 2 * (cols + rows)`).
+/// Bounded image-space scan fallback for thick lines whose Bresenham brush stamping cost would
+/// exceed a single canvas scan.
 ///
 /// Stamping a disk brush along every centerline pixel of a clipped segment of length `L`
-/// performs up to `O(L * thickness^2)` pixel work (and expanding the clip box by `thickness / 2`
-/// makes `L` itself scale with `thickness`, which would stall on inputs like `thickness = i32::MAX`).
-/// Scanning only the canvas pixels bounds work strictly to `O(cols * rows)`, testing each pixel's
-/// exact squared distance to the closest projected point on segment `pt1 -> pt2` against
-/// `(thickness / 2)^2`.
+/// performs up to `O(L * thickness^2)` pixel writes (and expanding the clip box by `thickness / 2`
+/// makes `L` itself scale with `thickness`, which would stall on thick 1080p lines or
+/// `thickness = i32::MAX`). Scanning only the clamped segment bounding box within the canvas
+/// bounds work strictly to `O(cols * rows)`, testing each pixel's exact squared distance to the
+/// closest projected point on segment `pt1 -> pt2` against `(thickness / 2)^2`.
 fn draw_thick_line_scan(mat: &mut Mat, pt1: Point, pt2: Point, thickness: i32, color: Scalar) {
+    let r_pad = i64::from(thickness / 2).saturating_add(1);
+    let cols = i64::from(mat.cols);
+    let rows = i64::from(mat.rows);
+
+    let x_min = i64::from(pt1.x)
+        .min(i64::from(pt2.x))
+        .saturating_sub(r_pad)
+        .clamp(0, cols) as i32;
+    let x_max = i64::from(pt1.x)
+        .max(i64::from(pt2.x))
+        .saturating_add(r_pad)
+        .saturating_add(1)
+        .clamp(0, cols) as i32;
+    let y_min = i64::from(pt1.y)
+        .min(i64::from(pt2.y))
+        .saturating_sub(r_pad)
+        .clamp(0, rows) as i32;
+    let y_max = i64::from(pt1.y)
+        .max(i64::from(pt2.y))
+        .saturating_add(r_pad)
+        .saturating_add(1)
+        .clamp(0, rows) as i32;
+    if x_min >= x_max || y_min >= y_max {
+        return;
+    }
+
     let ax = f64::from(pt1.x);
     let ay = f64::from(pt1.y);
     let dx = f64::from(pt2.x) - ax;
@@ -354,9 +381,9 @@ fn draw_thick_line_scan(mat: &mut Mat, pt1: Point, pt2: Point, thickness: i32, c
     let radius = f64::from(thickness) * 0.5;
     let radius_sq = radius * radius;
 
-    for y in 0..mat.rows {
+    for y in y_min..y_max {
         let py = f64::from(y);
-        for x in 0..mat.cols {
+        for x in x_min..x_max {
             let px = f64::from(x);
             // Clamped orthogonal projection parameter `t ∈ [0, 1]` onto the segment.
             let t = if len_sq > 0.0 {
@@ -379,17 +406,17 @@ fn draw_thick_line_scan(mat: &mut Mat, pt1: Point, pt2: Point, thickness: i32, c
 ///
 /// Supports 1-channel grayscale and 3-channel BGR `U8` images. Safe no-op if `thickness <= 0`
 /// or `mat` is not drawable; clips cleanly without panicking for out-of-bounds endpoints and
-/// falls back to a bounded `O(cols * rows)` canvas scan when `thickness` greatly exceeds the
-/// image dimensions.
+/// switches to a bounded `O(cols * rows)` canvas scan whenever brush stamping work would exceed
+/// the canvas scan budget.
 pub fn line(mat: &mut Mat, pt1: Point, pt2: Point, color: Scalar, thickness: i32) {
     if !is_drawable(mat) || thickness <= 0 {
         return;
     }
 
-    // Avoid `O(L * thickness^2)` brush-stamping blowup when `thickness` dwarfs the canvas by
-    // switching to a bounded `O(cols * rows)` image-space distance scan.
+    let t64 = i64::from(thickness);
+    // Guard against huge thickness inflating clip-box padding before Liang-Barsky clipping.
     let max_normal_thickness = (i64::from(mat.cols) + i64::from(mat.rows)) * 2;
-    if i64::from(thickness) > max_normal_thickness {
+    if t64 > max_normal_thickness {
         draw_thick_line_scan(mat, pt1, pt2, thickness, color);
         return;
     }
@@ -416,6 +443,21 @@ pub fn line(mat: &mut Mat, pt1: Point, pt2: Point, color: Scalar, thickness: i32
     let Some((c1, c2)) = clip_segment(p1, p2, bounds) else {
         return;
     };
+
+    // Switch to bounded image-space scan whenever estimated Bresenham disk-stamping pixel writes
+    // `O(L * thickness^2)` exceed full-canvas scan cost (avoiding billions of redundant writes
+    // on thick high-resolution lines).
+    let len_est = (c2.x - c1.x)
+        .abs()
+        .max((c2.y - c1.y).abs())
+        .saturating_add(1);
+    let canvas_budget = i64::from(mat.cols)
+        .saturating_mul(i64::from(mat.rows))
+        .saturating_mul(2);
+    if t64 > 2 && len_est.saturating_mul(t64).saturating_mul(t64) > canvas_budget {
+        draw_thick_line_scan(mat, pt1, pt2, thickness, color);
+        return;
+    }
 
     // Generalized all-octant integer Bresenham line algorithm:
     // `dx >= 0`, `dy <= 0`, unit step signs `sx, sy ∈ {-1, +1}`, and combined decision variable
@@ -786,12 +828,19 @@ pub fn put_text_with_font(
 
     for glyph in font.inner.layout(text, scale, start) {
         if let Some(bounding_box) = glyph.pixel_bounding_box() {
+            if bounding_box.max.x <= 0
+                || bounding_box.min.x >= cols
+                || bounding_box.max.y <= 0
+                || bounding_box.min.y >= rows
+            {
+                continue;
+            }
             glyph.draw(|x, y, v| {
-                // Clamp anti-aliased glyph coverage to `[0.0, 1.0]`; skip transparent pixels.
-                let alpha = v.clamp(0.0, 1.0);
-                if alpha <= 0.0 {
+                // Skip non-positive or NaN coverage values cleanly; cap upper bound at 1.0.
+                if v.is_nan() || v <= 0.0 {
                     return;
                 }
+                let alpha = v.min(1.0);
                 let Some(px) = i32::try_from(x)
                     .ok()
                     .and_then(|xi| xi.checked_add(bounding_box.min.x))
@@ -1070,6 +1119,23 @@ mod tests {
         assert_eq!(gray_px(&thick, 5, 5), 255);
         assert_eq!(gray_px(&thick, 6, 5), 255);
         assert_eq!(gray_px(&thick, 3, 5), 0);
+
+        // Moderately thick long line switches to bounded canvas scan (L * t^2 > 2 * cols * rows)
+        // and renders exact capsule geometry without redundant brush-stamping blowup.
+        let mut large_thick = Mat::try_new(200, 200, 1).unwrap();
+        line(
+            &mut large_thick,
+            Point::new(20, 100),
+            Point::new(180, 100),
+            Scalar::all(222),
+            41,
+        );
+        assert_eq!(gray_px(&large_thick, 100, 100), 222);
+        assert_eq!(gray_px(&large_thick, 80, 100), 222); // dy = -20 <= 20.5
+        assert_eq!(gray_px(&large_thick, 120, 100), 222); // dy = +20 <= 20.5
+        assert_eq!(gray_px(&large_thick, 79, 100), 0); // dy = -21 > 20.5
+        assert_eq!(gray_px(&large_thick, 121, 100), 0); // dy = +21 > 20.5
+        assert_eq!(gray_px(&large_thick, 0, 0), 0);
     }
 
     #[test]
