@@ -6,7 +6,7 @@ The RustCV maintainers take the security and memory safety of `rustcv`, `rustcv-
 
 | Version | Status | Security Fixes |
 | :--- | :--- | :--- |
-| `0.3.x` | Active development | Yes |
+| `0.3.x` | Current release (supported) | Yes |
 | `0.2.x` | Maintenance | Yes (security fixes) |
 | `< 0.2.0` | End of life | No |
 
