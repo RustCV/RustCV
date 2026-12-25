@@ -3,9 +3,53 @@ name: RustCV CI
 on:
   push:
     branches: ["main"]
+    paths-ignore:
+      - "docs/**"
+      - "assets/**"
+      - "README.md"
+      - "README_zh.md"
+      - "CHANGELOG.md"
+      - "SECURITY.md"
+      - "cliff.toml"
+      - "website/src/**"
+      - "website/integrations/**"
+      - "website/public/llms*.txt"
+      - "website/public/*.png"
+      - "website/public/robots.txt"
+      - "website/public/CNAME"
+      - "website/astro.config.mjs"
+      - "website/package*.json"
+      - "website/tsconfig.json"
+      - ".github/ISSUE_TEMPLATE/**"
+      - ".github/workflows/website.yml"
+      - ".github/workflows/release.yml"
   pull_request:
     branches: ["main"]
+    paths-ignore:
+      - "docs/**"
+      - "assets/**"
+      - "README.md"
+      - "README_zh.md"
+      - "CHANGELOG.md"
+      - "SECURITY.md"
+      - "cliff.toml"
+      - "website/src/**"
+      - "website/integrations/**"
+      - "website/public/llms*.txt"
+      - "website/public/*.png"
+      - "website/public/robots.txt"
+      - "website/public/CNAME"
+      - "website/astro.config.mjs"
+      - "website/package*.json"
+      - "website/tsconfig.json"
+      - ".github/ISSUE_TEMPLATE/**"
+      - ".github/workflows/website.yml"
+      - ".github/workflows/release.yml"
   workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -14,6 +58,7 @@ jobs:
   test:
     name: Test on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
 
     strategy:
       fail-fast: false
@@ -36,18 +81,17 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Check Formatting
+        if: matrix.os == 'ubuntu-latest'
         run: cargo fmt --all -- --check
 
-      - name: Cargo Check
-        run: cargo check --workspace --all-targets --verbose
-
-      - name: Clippy
+      - name: Clippy (All Targets)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run Unit, Integration & Zero-Alloc Tests
         run: cargo test --workspace --verbose
 
       - name: Check Rustdoc (Zero Warnings)
+        if: matrix.os == 'ubuntu-latest'
         shell: bash
         env:
           RUSTDOCFLAGS: "-D warnings"
@@ -56,9 +100,11 @@ jobs:
           cargo doc -p rustcv --no-deps --features camera,highgui,imgcodecs,ttf-font
 
       - name: Run Doc-Tests
+        if: matrix.os == 'ubuntu-latest'
         run: cargo test --doc --workspace
 
       - name: Smoke-Test Hardware-Free Examples
+        if: matrix.os == 'ubuntu-latest'
         shell: bash
         run: |
           cargo run -p rustcv --example mat_roi_demo
