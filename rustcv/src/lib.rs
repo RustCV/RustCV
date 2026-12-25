@@ -11,7 +11,7 @@
 //! | `camera` | Yes | Synchronous zero-copy hardware capture (`videoio`, re-exports from `rustcv-camera`). |
 //! | `highgui` | Yes | Cross-platform desktop preview windows (`minifb`). |
 //! | `imgcodecs` | Yes | Image file and memory codecs (`imread`, `imwrite`, `imdecode`, `imencode`) with EXIF orientation and decode limits. |
-//! | `ttf-font` | No | Optional TrueType font loading (`Font::from_file` / `Font::from_bytes`) via `rusttype`. |
+//! | `ttf-font` | No | Optional TrueType/OpenType font loading (`Font::from_file` / `Font::from_bytes`) via `ab_glyph`. |
 //! | `turbojpeg` | No | Optional SIMD-accelerated MJPEG decoding via `libjpeg-turbo` (enables `camera`). |
 //!
 //! For minimal headless edge builds, disable defaults and pick only what you need:

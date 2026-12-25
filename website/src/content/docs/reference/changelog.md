@@ -12,7 +12,7 @@ Both `rustcv` (`0.3.0`) and `rustcv-camera` (`0.3.0`) are released together with
 - **Expanded `Mat` public fields (`elem_type`, `color_space`, `color_range`)**: `Mat` now carries explicit element-type and colorimetry metadata. Callers that previously constructed `v0.2` struct literals (`Mat { data, rows, cols, step, channels }`) should switch to `Mat::from_raw_parts` or `Mat::try_new`.
 - **OpenCV-compatible blocking `highgui::wait_key(0)`**: `highgui::wait_key(0)` now blocks indefinitely until a key is pressed or the last window closes (matching OpenCV's `cv::waitKey(0)`). Use `wait_key(1)` for live polling loops.
 - **Removed 8.2 MB bundled `font.ttf` and `embedded-font` feature**: Lightweight 95-character printable ASCII 5×7 bitmap `put_text` is now the zero-payload default. TrueType rendering moved behind the opt-in `ttf-font` feature with user-supplied fonts (`Font::from_file` / `Font::from_bytes` + `put_text_with_font`).
-- **Fine-grained Cargo feature gates**: `default = ["camera", "highgui", "imgcodecs"]`, with optional `ttf-font` and `turbojpeg`. Use `default-features = false, features = ["camera"]` for headless edge builds or `default-features = false` for compact `wasm32` builds pulling zero `image`/`minifb`/`rusttype`/`rustcv-camera`.
+- **Fine-grained Cargo feature gates**: `default = ["camera", "highgui", "imgcodecs"]`, with optional `ttf-font` and `turbojpeg`. Use `default-features = false, features = ["camera"]` for headless edge builds or `default-features = false` for compact `wasm32` builds pulling zero `image`/`minifb`/`ab_glyph`/`rustcv-camera`.
 - **Example rename in `rustcv-camera`**: The low-level hardware preview example in `rustcv-camera` is renamed from `camera_demo` to `raw_camera_demo`.
 
 ### Added

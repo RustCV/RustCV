@@ -22,7 +22,7 @@ rustcv = "0.3"
 | `camera` | 是 | 跨平台同步零拷贝硬件采集（`videoio`，重导出 `rustcv-camera`）。 |
 | `highgui` | 是 | 基于 `minifb` `0.28` 的跨平台桌面预览窗口。 |
 | `imgcodecs` | 是 | 基于 `image` `0.25` 的加固版图像编解码（`imread`、`imwrite`、`imdecode`、`imencode`），含 EXIF 自动校正与解压缩炸弹限制。 |
-| `ttf-font` | 否 | 可选 TrueType 字体渲染（通过 `rusttype` 提供 `Font::from_file` / `Font::from_bytes` + `put_text_with_font`）。默认 `put_text` 使用零资源体积的 5×7 可打印 ASCII 位图字体。 |
+| `ttf-font` | 否 | 可选 TrueType/OpenType 字体渲染（通过 `ab_glyph` 提供 `Font::from_file` / `Font::from_bytes` + `put_text_with_font`）。默认 `put_text` 使用零资源体积的 5×7 可打印 ASCII 位图字体。 |
 | `turbojpeg` | 否 | 可选 `libjpeg-turbo` SIMD 加速 MJPEG 解码（自动启用 `camera`）。 |
 
 ### 常见裁剪配置
@@ -50,7 +50,7 @@ rustcv = { version = "0.3", default-features = false, features = ["camera"] }
 
 **极简 WebAssembly（`wasm32-unknown-unknown`）（仅 `core` + `imgproc`）：**
 
-零引入 `image`、`minifb`、`rusttype`、`rustcv-camera`（官网 7 模式实测 WASM 体积仅 **43,549 字节，约 42.5 KiB，Gzip 约 19.0 KiB**）：
+零引入 `image`、`minifb`、`ab_glyph`、`rustcv-camera`（官网 7 模式实测 WASM 体积仅 **43,549 字节，约 42.5 KiB，Gzip 约 19.0 KiB**）：
 
 ```toml
 [dependencies]

@@ -22,7 +22,7 @@ rustcv = "0.3"
 | `camera` | Yes | Synchronous zero-copy hardware capture (`videoio`, re-exports from `rustcv-camera`). |
 | `highgui` | Yes | Cross-platform desktop preview windows backed by `minifb` `0.28`. |
 | `imgcodecs` | Yes | Hardened image file and memory codecs (`imread`, `imwrite`, `imdecode`, `imencode`) via `image` `0.25` with EXIF orientation and decode limits. |
-| `ttf-font` | No | Optional TrueType font loading (`Font::from_file` / `Font::from_bytes` + `put_text_with_font`) via `rusttype`. Default `put_text` uses a zero-payload 5×7 printable ASCII bitmap renderer. |
+| `ttf-font` | No | Optional TrueType/OpenType font loading (`Font::from_file` / `Font::from_bytes` + `put_text_with_font`) via `ab_glyph`. Default `put_text` uses a zero-payload 5×7 printable ASCII bitmap renderer. |
 | `turbojpeg` | No | Optional SIMD-accelerated MJPEG decoding via `libjpeg-turbo` (automatically enables `camera`). |
 
 ### Common Build Profiles
@@ -50,7 +50,7 @@ rustcv = { version = "0.3", default-features = false, features = ["camera"] }
 
 **Compact WebAssembly (`wasm32-unknown-unknown`) (`core` + `imgproc` only):**
 
-Pulls zero `image`, `minifb`, `rusttype`, or `rustcv-camera` dependencies (the live 7-mode demo on `rustcv.org` compiles to **43,549 bytes (~42.5 KiB; ~19.0 KiB gzip)**):
+Pulls zero `image`, `minifb`, `ab_glyph`, or `rustcv-camera` dependencies (the live 7-mode demo on `rustcv.org` compiles to **43,549 bytes (~42.5 KiB; ~19.0 KiB gzip)**):
 
 ```toml
 [dependencies]

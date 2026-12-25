@@ -763,7 +763,7 @@ pub fn put_text(mat: &mut Mat, text: &str, org: Point, font_scale: f32, color: S
 #[cfg(feature = "ttf-font")]
 #[derive(Clone)]
 pub struct Font {
-    inner: rusttype::Font<'static>,
+    inner: std::sync::Arc<ab_glyph::FontVec>,
 }
 
 #[cfg(feature = "ttf-font")]
@@ -781,10 +781,14 @@ impl Font {
     ///
     /// Returns [`RustCvError::UnsupportedFormat`] if `bytes` is not a valid TrueType/OpenType font.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
-        let inner = rusttype::Font::try_from_vec(bytes).ok_or_else(|| {
-            RustCvError::UnsupportedFormat("failed to parse TrueType font bytes".to_string())
+        let inner = ab_glyph::FontVec::try_from_vec(bytes).map_err(|_| {
+            RustCvError::UnsupportedFormat(
+                "failed to parse TrueType/OpenType font bytes".to_string(),
+            )
         })?;
-        Ok(Self { inner })
+        Ok(Self {
+            inner: std::sync::Arc::new(inner),
+        })
     }
 
     /// Load a TrueType/OpenType font from a file on disk.
@@ -799,7 +803,7 @@ impl Font {
     }
 }
 
-/// Render anti-aliased text onto `mat` using a user-supplied TrueType [`Font`].
+/// Render anti-aliased text onto `mat` using a user-supplied TrueType/OpenType [`Font`].
 ///
 /// Anchors the text baseline at `org` with pixel height `font_scale * 20.0` (clamped to
 /// `4 * max(cols, rows, 1)`). Supports both 1-channel grayscale and 3-channel BGR `U8` images,
@@ -816,47 +820,65 @@ pub fn put_text_with_font(
     color: Scalar,
     font: &Font,
 ) {
+    use ab_glyph::{Font as _, PxScale, ScaleFont as _};
+
     if !is_drawable(mat) || text.is_empty() || !font_scale.is_finite() || font_scale <= 0.0 {
         return;
     }
 
     // Clamp rasterized pixel height relative to canvas size to prevent excessive glyph buffers.
     let max_px = (mat.cols.max(mat.rows).max(1) as f32) * 4.0;
-    let scale = rusttype::Scale::uniform((font_scale * 20.0).min(max_px));
-    let start = rusttype::point(org.x as f32, org.y as f32);
+    let scale = PxScale::from((font_scale * 20.0).min(max_px));
+    let scaled_font = font.inner.as_scaled(scale);
     let cols = mat.cols;
     let rows = mat.rows;
     let step = mat.step;
     let channels = mat.channels as usize;
 
-    for glyph in font.inner.layout(text, scale, start) {
-        if let Some(bounding_box) = glyph.pixel_bounding_box() {
-            if bounding_box.max.x <= 0
-                || bounding_box.min.x >= cols
-                || bounding_box.max.y <= 0
-                || bounding_box.min.y >= rows
+    let mut caret_x = org.x as f32;
+    let baseline_y = org.y as f32;
+    let mut prev_glyph: Option<ab_glyph::GlyphId> = None;
+
+    for ch in text.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if !caret_x.is_finite() {
+            break;
+        }
+        let glyph_id = scaled_font.glyph_id(ch);
+        if let Some(prev) = prev_glyph {
+            caret_x += scaled_font.kern(prev, glyph_id);
+        }
+        let glyph = glyph_id.with_scale_and_position(scale, ab_glyph::point(caret_x, baseline_y));
+        caret_x += scaled_font.h_advance(glyph_id);
+        prev_glyph = Some(glyph_id);
+
+        if let Some(outlined) = font.inner.outline_glyph(glyph) {
+            let bounds = outlined.px_bounds();
+            if !bounds.min.x.is_finite()
+                || !bounds.min.y.is_finite()
+                || !bounds.max.x.is_finite()
+                || !bounds.max.y.is_finite()
+                || bounds.max.x <= 0.0
+                || bounds.min.x >= cols as f32
+                || bounds.max.y <= 0.0
+                || bounds.min.y >= rows as f32
             {
                 continue;
             }
-            glyph.draw(|x, y, v| {
+            let base_x = bounds.min.x.floor() as i64;
+            let base_y = bounds.min.y.floor() as i64;
+
+            outlined.draw(|x, y, v| {
                 // Skip non-positive or NaN coverage values cleanly; cap upper bound at 1.0.
                 if v.is_nan() || v <= 0.0 {
                     return;
                 }
                 let alpha = v.min(1.0);
-                let Some(px) = i32::try_from(x)
-                    .ok()
-                    .and_then(|xi| xi.checked_add(bounding_box.min.x))
-                else {
-                    return;
-                };
-                let Some(py) = i32::try_from(y)
-                    .ok()
-                    .and_then(|yi| yi.checked_add(bounding_box.min.y))
-                else {
-                    return;
-                };
-                if px < 0 || px >= cols || py < 0 || py >= rows {
+                let px = base_x + i64::from(x);
+                let py = base_y + i64::from(y);
+                if px < 0 || px >= i64::from(cols) || py < 0 || py >= i64::from(rows) {
                     return;
                 }
                 let Some(idx) = (py as usize)

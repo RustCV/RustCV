@@ -12,7 +12,7 @@ description: RustCV 版本演进、架构里程碑与升级迁移指南。
 - **`Mat` 新增公开字段（`elem_type`、`color_space`、`color_range`）**：`Mat` 现携带显式的元素类型与色彩空间元数据。原 `v0.2` 中通过结构体字面量 `Mat { data, rows, cols, step, channels }` 构造的代码需切换为 `Mat::from_raw_parts` 或 `Mat::try_new`。
 - **兼容 OpenCV 的阻塞式 `highgui::wait_key(0)`**：`highgui::wait_key(0)` 现会一直阻塞直到有按键按下或最后一个窗口关闭（与 OpenCV `cv::waitKey(0)` 行为一致）；实时轮询循环请继续使用 `wait_key(1)`。
 - **移除 8.2 MB 内置 `font.ttf` 与 `embedded-font` 特性**：轻量 95 字符可打印 ASCII 5×7 位图 `put_text` 成为零资源体积默认实现；TrueType 渲染改为可选 `ttf-font` 特性，由用户通过 `Font::from_file` / `Font::from_bytes` 加载自有字体并调用 `put_text_with_font`。
-- **精细 Cargo Feature 裁剪**：默认特性调整为 `default = ["camera", "highgui", "imgcodecs"]`，可选 `ttf-font` 与 `turbojpeg`。无头边缘端可使用 `default-features = false, features = ["camera"]`，极简 `wasm32` 构建使用 `default-features = false`（零引入 `image`/`minifb`/`rusttype`/`rustcv-camera`）。
+- **精细 Cargo Feature 裁剪**：默认特性调整为 `default = ["camera", "highgui", "imgcodecs"]`，可选 `ttf-font` 与 `turbojpeg`。无头边缘端可使用 `default-features = false, features = ["camera"]`，极简 `wasm32` 构建使用 `default-features = false`（零引入 `image`/`minifb`/`ab_glyph`/`rustcv-camera`）。
 - **`rustcv-camera` 示例更名**：`rustcv-camera` 底层硬件预览示例由 `camera_demo` 更名为 `raw_camera_demo`。
 
 ### 新增功能与加固

@@ -23,7 +23,7 @@ RustCV is a pure-Rust, zero-copy computer vision framework designed as the spiri
 | `camera` | Yes | Synchronous zero-copy hardware capture (`videoio`, re-exports from `rustcv-camera`). |
 | `highgui` | Yes | Cross-platform desktop preview windows (`minifb 0.28`). |
 | `imgcodecs` | Yes | Hardened image file/memory codecs (`image 0.25`, EXIF orientation `1..=8`, `ImageDecodeLimits`). |
-| `ttf-font` | No | Optional TrueType font loading (`Font::from_file` / `Font::from_bytes` + `put_text_with_font` via `rusttype`). Default `put_text` uses a zero-payload 95-char printable ASCII 5×7 bitmap renderer. |
+| `ttf-font` | No | Optional TrueType/OpenType font loading (`Font::from_file` / `Font::from_bytes` + `put_text_with_font` via `ab_glyph`). Default `put_text` uses a zero-payload 95-char printable ASCII 5×7 bitmap renderer. |
 | `turbojpeg` | No | Optional SIMD-accelerated MJPEG decoding via `libjpeg-turbo` (enables `camera`). |
 
 ```toml
@@ -40,7 +40,7 @@ rustcv = "0.3"
 # Headless edge / robotics (capture + Mat + imgproc, no GUI or codecs):
 # rustcv = { version = "0.3", default-features = false, features = ["camera"] }
 
-# Compact WebAssembly (core + imgproc only; pulls zero image/minifb/rusttype/rustcv-camera):
+# Compact WebAssembly (core + imgproc only; pulls zero image/minifb/ab_glyph/rustcv-camera):
 # rustcv = { version = "0.3", default-features = false }
 ```
 
