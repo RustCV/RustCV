@@ -1,5 +1,4 @@
 //! Windows Media Foundation (MSMF) camera backend — pure synchronous implementation.
-//! Windows Media Foundation (MSMF) 摄像头后端 —— 纯同步实现（无 Tokio 依赖）。
 //!
 //! Uses `IMFSourceReader` with an `IMFSourceReaderCallback` bridged to blocking
 //! `dequeue()` via `std::sync::{Mutex, Condvar}`.

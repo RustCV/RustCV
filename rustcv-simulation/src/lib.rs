@@ -1,5 +1,4 @@
 //! Hardware-free synthetic camera frame generator for RustCV testing and CI.
-//! 无硬件依赖的模拟帧源，用于 RustCV 端到端管线测试与 CI 自动化验证。
 
 use rustcv_camera::{Frame, OwnedFrame, PixelFormat};
 

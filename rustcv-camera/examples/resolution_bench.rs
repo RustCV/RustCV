@@ -1,11 +1,7 @@
 /// Resolution benchmark — compare live FPS at 480p, 720p, and 1080p.
-/// 分辨率基准测试 —— 对比 480p、720p、1080p 下的实时 FPS。
 ///
 /// Opens a preview window for each resolution, displays live FPS overlay,
 /// then prints a summary comparison table.
-///
-/// 为每个分辨率打开预览窗口并显示实时 FPS 叠加，
-/// 最后打印对比汇总表。
 ///
 /// Run with:
 ///   cargo run --release --example resolution_bench -p rustcv-camera
@@ -17,7 +13,6 @@ use minifb::{Key, Window, WindowOptions};
 use rustcv_camera::{CameraConfig, Mat, VideoCapture};
 
 /// Test configuration for a single resolution run.
-/// 单次分辨率测试的配置。
 struct ResolutionTest {
     width: u32,
     height: u32,
@@ -64,7 +59,6 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     }
 
     // Print summary table.
-    // 打印汇总表。
     println!("\n╔══════════╦════════════════╦══════════╦══════════╗");
     println!("║ Resolution ║ Actual         ║  FPS     ║ Format   ║");
     println!("╠══════════╬════════════════╬══════════╬══════════╣");
@@ -80,10 +74,8 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Run a single resolution test with live preview window.
-/// 运行单次分辨率测试，带实时预览窗口。
 ///
 /// Captures frames for ~5 seconds (or until ESC), returns average FPS.
-/// 采集约 5 秒的帧（或按 ESC 退出），返回平均 FPS。
 fn run_resolution_test(
     test: &ResolutionTest,
 ) -> std::result::Result<(f64, String), Box<dyn std::error::Error>> {
@@ -102,7 +94,6 @@ fn run_resolution_test(
     );
 
     // Create window sized to actual resolution.
-    // 创建与实际分辨率匹配的窗口。
     let title = format!("rustcv-camera {} ({}x{})", test.label, actual_w, actual_h);
     let mut window = Window::new(&title, actual_w, actual_h, WindowOptions::default())?;
     window.set_target_fps(0);
@@ -117,7 +108,6 @@ fn run_resolution_test(
     let mut total_frames: u64 = 0;
 
     // Run for ~5 seconds or until ESC.
-    // 运行约 5 秒或按 ESC 退出。
     while window.is_open() && !window.is_key_down(Key::Escape) && start.elapsed().as_secs() < 5 {
         if !cap.read(&mut frame)? {
             break;
@@ -142,7 +132,6 @@ fn run_resolution_test(
 }
 
 /// Convert BGR byte slice to u32 display buffer (0x00RRGGBB).
-/// 将 BGR 字节切片转换为 u32 显示缓冲区（0x00RRGGBB）。
 fn bgr_to_u32(bgr: &[u8], buf: &mut [u32]) {
     for (pixel, chunk) in buf.iter_mut().zip(bgr.as_chunks::<3>().0.iter()) {
         let b = chunk[0] as u32;
@@ -153,7 +142,6 @@ fn bgr_to_u32(bgr: &[u8], buf: &mut [u32]) {
 }
 
 /// Draw FPS and resolution label overlay.
-/// 绘制 FPS 和分辨率标签叠加。
 fn draw_fps_overlay(buf: &mut [u32], stride: usize, fps: f64, label: &str) {
     let text = format!("{} FPS:{:.1}", label, fps);
     let scale = 2;
@@ -161,7 +149,6 @@ fn draw_fps_overlay(buf: &mut [u32], stride: usize, fps: f64, label: &str) {
     let y0 = 8;
 
     // Black background.
-    // 黑色背景。
     let text_w = text.len() * 6 * scale;
     let text_h = 7 * scale;
     for dy in 0..text_h + 4 {
