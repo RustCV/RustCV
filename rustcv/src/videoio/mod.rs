@@ -146,25 +146,9 @@ impl VideoCapture {
         let has_frame = match read_res {
             Ok(has_frame) => has_frame,
             Err(err) => {
-                // Synchronize metadata with `cam_mat` if it was resized during decoding, or
-                // clear dimensions to zero if uninitialized, so `mat` is always self-consistent.
-                if cam_rows > 0 && cam_cols > 0 {
-                    if let (Ok(r), Ok(c), Ok(ch)) = (
-                        i32::try_from(cam_rows),
-                        i32::try_from(cam_cols),
-                        u8::try_from(cam_channels),
-                    ) {
-                        mat.rows = r;
-                        mat.cols = c;
-                        mat.channels = ch;
-                        mat.step = cam_step;
-                        mat.elem_type = ElementType::U8;
-                    } else {
-                        clear_mat_metadata(mat);
-                    }
-                } else {
-                    clear_mat_metadata(mat);
-                }
+                // Always clear metadata on decode/capture failure while preserving `mat.data`
+                // capacity so callers never observe half-decoded frames or stale colorimetry.
+                clear_mat_metadata(mat);
                 return Err(err);
             }
         };

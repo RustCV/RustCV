@@ -4,7 +4,7 @@ description: Add RustCV or rustcv-camera to your Rust project and configure Carg
 ---
 
 **Minimum Supported Rust Version (MSRV):** Rust **1.88** (enforced in CI).  
-The packaged `rustcv` crate on crates.io is ~141 KiB (`< 200 KiB`) with zero bundled font assets.
+The packaged `rustcv` crate on crates.io is ~152 KiB (`< 200 KiB`) with zero bundled font assets.
 
 ## Adding `rustcv`
 
@@ -50,7 +50,7 @@ rustcv = { version = "0.3", default-features = false, features = ["camera"] }
 
 **Compact WebAssembly (`wasm32-unknown-unknown`) (`core` + `imgproc` only):**
 
-Pulls zero `image`, `minifb`, `rusttype`, or `rustcv-camera` dependencies (the live 7-mode demo on `rustcv.org` compiles to **46,438 bytes (~45.4 KiB)**):
+Pulls zero `image`, `minifb`, `rusttype`, or `rustcv-camera` dependencies (the live 7-mode demo on `rustcv.org` compiles to **49,279 bytes (~48.1 KiB)**):
 
 ```toml
 [dependencies]

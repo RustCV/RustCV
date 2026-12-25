@@ -373,10 +373,13 @@ fn draw_thick_line_scan(mat: &mut Mat, pt1: Point, pt2: Point, thickness: i32, c
         return;
     }
 
-    let ax = f64::from(pt1.x);
-    let ay = f64::from(pt1.y);
-    let dx = f64::from(pt2.x) - ax;
-    let dy = f64::from(pt2.y) - ay;
+    // Match `stamp_brush`'s half-pixel centering for even thicknesses (`2k`) so stroke width
+    // remains consistent (`2k` pixels rather than `2k + 1`) across the Bresenham/scan boundary.
+    let half_shift = if thickness % 2 == 0 { 0.5 } else { 0.0 };
+    let ax = f64::from(pt1.x) + half_shift;
+    let ay = f64::from(pt1.y) + half_shift;
+    let dx = f64::from(pt2.x) + half_shift - ax;
+    let dy = f64::from(pt2.y) + half_shift - ay;
     let len_sq = dx * dx + dy * dy;
     let radius = f64::from(thickness) * 0.5;
     let radius_sq = radius * radius;

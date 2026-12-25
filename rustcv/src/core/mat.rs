@@ -893,8 +893,8 @@ mod tests {
         // Legacy `new()` returns empty instead of panicking
         let bad = Mat::new(-4, 10, 3);
         assert!(bad.is_empty());
-        assert_eq!(bad.row_bytes(0), &[]);
-        assert_eq!(bad.row_bytes(-1), &[]);
+        assert!(bad.row_bytes(0).is_empty());
+        assert!(bad.row_bytes(-1).is_empty());
     }
 
     #[test]
@@ -956,18 +956,18 @@ mod tests {
         assert!(mat.roi(Rect::new(0, 0, 0, 2)).is_err());
 
         // `MatView` & `MatViewMut` getters, `as_view()`, and OOB row_bytes never panic
-        assert_eq!(view.row_bytes(-1), &[]);
-        assert_eq!(view.row_bytes(view.rows()), &[]);
+        assert!(view.row_bytes(-1).is_empty());
+        assert!(view.row_bytes(view.rows()).is_empty());
         assert_eq!(view.elem_type(), ElementType::U8);
         assert_eq!(view.color_space(), ColorSpace::Srgb);
         assert_eq!(view.color_range(), ColorRange::Full);
         assert!(!view.is_empty());
 
         let mut roi_mut = mat.roi_mut(Rect::new(0, 0, 2, 2)).unwrap();
-        assert_eq!(roi_mut.row_bytes(-1), &[]);
-        assert_eq!(roi_mut.row_bytes(roi_mut.rows()), &[]);
-        assert_eq!(roi_mut.row_bytes_mut(-1), &mut []);
-        assert_eq!(roi_mut.row_bytes_mut(roi_mut.rows()), &mut []);
+        assert!(roi_mut.row_bytes(-1).is_empty());
+        assert!(roi_mut.row_bytes(roi_mut.rows()).is_empty());
+        assert!(roi_mut.row_bytes_mut(-1).is_empty());
+        assert!(roi_mut.row_bytes_mut(roi_mut.rows()).is_empty());
         assert_eq!(roi_mut.as_view().row_bytes(0), roi_mut.row_bytes(0));
     }
 

@@ -5,10 +5,10 @@ All notable changes to RustCV are documented in this file.
 ## [0.3.0] - 2026-12-25
 
 ### Breaking Changes
-- **Structured error API (`anyhow::Result` → `rustcv::Result<T>`)**: Public fallible functions across `rustcv` now return `rustcv::Result<T>` backed by the strongly typed `RustCvError` (`thiserror`) enum (`Camera`, `InvalidDimensions`, `InvalidRoi`, `UnsupportedFormat`, `UnsupportedChannels`, `MemoryLimitExceeded`, `ImageCodec`, `Window`, `Io`) instead of `anyhow::Result`. `RustCvError`, `ElementType`, `ImreadMode`, and `ImageFormat` are marked `#[non_exhaustive]` for forward-compatible additions.
+- **Structured error API (`anyhow::Result` → `rustcv::Result<T>`)**: Public fallible functions across `rustcv` now return `rustcv::Result<T>` backed by the strongly typed `RustCvError` (`thiserror`) enum (`Camera`, `InvalidDimensions`, `InvalidRoi`, `UnsupportedFormat`, `UnsupportedChannels`, `MemoryLimitExceeded`, `ImageCodec`, `Window`, `Io`) instead of `anyhow::Result`. `RustCvError`, `ElementType`, `ColorSpace`, `ImreadMode`, and `ImageFormat` are marked `#[non_exhaustive]` for forward-compatible additions.
 - **Expanded `Mat` public fields (`elem_type`, `color_space`, `color_range`)**: `Mat` now carries explicit element-type and colorimetry metadata. Callers constructing `v0.2` struct literals (`Mat { data, rows, cols, step, channels }`) should switch to `Mat::from_raw_parts` or `Mat::try_new`.
 - **OpenCV-compatible blocking `highgui::wait_key(0)`**: `highgui::wait_key(0)` now blocks indefinitely until a key is pressed or the last open window closes (matching OpenCV's `cv::waitKey(0)`). Use `wait_key(1)` for live polling loops.
-- **Removed 8.2 MB bundled `font.ttf` & `embedded-font` feature**: Deleted `rustcv/src/assets/font.ttf` and removed the `embedded-font` feature, shrinking the packaged `rustcv` `.crate` tarball from **8.3 MB → ~141 KiB** (`< 200 KiB` CI gate). The built-in 95-character printable ASCII 5×7 bitmap font is now the zero-payload default for `imgproc::put_text`. For arbitrary TrueType/Unicode/CJK rendering, enable the optional `ttf-font` feature and load your own font via `Font::from_file` or `Font::from_bytes` with `put_text_with_font`.
+- **Removed 8.2 MB bundled `font.ttf` & `embedded-font` feature**: Deleted `rustcv/src/assets/font.ttf` and removed the `embedded-font` feature, shrinking the packaged `rustcv` `.crate` tarball from **8.3 MB → ~152 KiB** (`< 200 KiB` CI gate). The built-in 95-character printable ASCII 5×7 bitmap font is now the zero-payload default for `imgproc::put_text`. For arbitrary TrueType/Unicode/CJK rendering, enable the optional `ttf-font` feature and load your own font via `Font::from_file` or `Font::from_bytes` with `put_text_with_font`.
 - **Fine-grained Cargo feature gates**: Replaced `default = ["embedded-font"]` with `default = ["camera", "highgui", "imgcodecs"]` plus optional `ttf-font` and `turbojpeg`. With `default-features = false`, `rustcv` pulls **zero** `image`, `minifb`, `rusttype`, or `rustcv-camera` dependencies.
 - **Explicit MSRV (`1.88`)**: Locked `rust-version = "1.88"` across the workspace (verified in CI against Rust `1.88.0`).
 - **Renamed low-level `rustcv-camera` example**: Renamed `rustcv-camera/examples/camera_demo.rs` to `raw_camera_demo.rs` to eliminate the Cargo output filename collision warning with `rustcv/examples/camera_demo.rs`.
@@ -26,13 +26,13 @@ All notable changes to RustCV are documented in this file.
   - **2D Drawing**: Expanded `drawing` with `line`, `circle`, `polylines`, filled primitives (`thickness < 0`), full 95-char ASCII 5×7 `put_text`, optional `ttf-font` (`Font` + `put_text_with_font`), and 1-channel/3-channel strided safety.
 - **Hardened `imgcodecs`, `highgui` & `videoio` ergonomics**:
   - Upgraded `image` `0.24` → `0.25` (`>= 0.25.4`); added in-memory `imdecode`/`imencode`, `ImreadMode`, 1/3/4-channel strided encoding, automatic **EXIF Orientation (`1`–`8`)** handling, and `ImageDecodeLimits` decompression-bomb defense.
-  - Hardened `highgui` (`minifb 0.28`, `std::sync::LazyLock` replacing `once_cell`): OpenCV-compatible blocking `wait_key(0)`, window close detection, `is_window_open`, `destroy_window`, expanded key mapping, 1/3/4ch stride support, and `set_target_fps(0)`.
+  - Hardened `highgui` (`minifb 0.28`, `thread_local!` + `std::sync::OnceLock` (zero `unsafe`) replacing `once_cell`): OpenCV-compatible blocking `wait_key(0)`, window close detection, `is_window_open`, `destroy_window`, expanded key mapping, 1/3/4ch stride support, and `set_target_fps(0)`.
   - Re-exported `VideoCapture` directly at the crate root (`rustcv::VideoCapture`, in addition to `rustcv::videoio::VideoCapture` and `rustcv::prelude::*`).
 - **Verification, Benchmarks, Examples & Governance**:
   - Added Golden Reference tests (`rustcv/tests/golden_imgproc.rs`, `max_abs_diff <= 1`) and a custom `#[global_allocator]` test (`rustcv/tests/zero_alloc.rs`) proving **0 steady-state heap allocations** across every `*_into` operator and drawing primitive.
   - Added Criterion benchmarks (`rustcv/benches/imgproc.rs`) and published scalar baseline numbers in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
   - Added 7 hardware-free per-feature examples (`mat_roi_demo`, `imgcodecs_demo`, `color_transform_demo`, `drawing_demo`, `resize_letterbox_demo`, `warp_remap_demo`, `filter_edges_demo`) smoke-tested in CI alongside `simulation_demo` (8 hardware-free / 9 total).
-  - Unified `website/wasm/src/lib.rs` to call `rustcv::imgproc::*_into` directly (deleting all hand-rolled WASM CV loops) while shrinking the website `.wasm` bundle to **46,438 bytes (~45.4 KiB)**.
+  - Unified `website/wasm/src/lib.rs` to call `rustcv::imgproc::*_into` directly (deleting all hand-rolled WASM CV loops) while shrinking the website `.wasm` bundle to **49,279 bytes (~48.1 KiB)**.
   - Added `SECURITY.md`, `deny.toml` (`cargo-deny` CI audit), GitHub Issue Templates, `#![warn(missing_docs)]` + Rustdoc `-D warnings` CI gate, MSRV `1.88.0` CI gate, and automated crate (`< 200 KiB`) / WASM (`< 60 KiB`) size gates.
 
 ### Migration Guide (`v0.2` → `v0.3`)
@@ -46,9 +46,9 @@ All notable changes to RustCV are documented in this file.
    use rustcv::Result;
    fn main() -> Result<()> { ... }
    ```
-   (`RustCvError` implements `std::error::Error + Send + Sync + 'static`, so `?` still integrates seamlessly if your application uses `anyhow::Result` internally. Because `RustCvError`, `ElementType`, `ImreadMode`, and `ImageFormat` are `#[non_exhaustive]`, include a `_ => ...` wildcard arm when matching them in downstream crates.)
+   (`RustCvError` implements `std::error::Error + Send + Sync + 'static`, so `?` still integrates seamlessly if your application uses `anyhow::Result` internally. Because `RustCvError`, `ElementType`, `ColorSpace`, `ImreadMode`, and `ImageFormat` are `#[non_exhaustive]`, include a `_ => ...` wildcard arm when matching them in downstream crates.)
 2. **Replace `v0.2` `Mat` struct literals with safe constructors**:
-   - `Mat` now has public `elem_type`, `color_space`, and `color_range` fields. Replace direct `Mat { data, rows, cols, step, channels }` struct literals with `Mat::from_raw_parts(data, rows, cols, step, channels)` or `Mat::try_new(rows, cols, channels)`.
+   - `Mat` now has public `elem_type`, `color_space`, and `color_range` fields. Replace direct `Mat { data, rows, cols, step, channels }` struct literals with `Mat::from_raw_parts(data, rows, cols, step, channels, ElementType::U8)` or `Mat::try_new(rows, cols, channels)`.
 3. **Update `highgui::wait_key(0)` & optional `VideoCapture` imports**:
    - `highgui::wait_key(0)` now blocks until a key is pressed or the last window closes (matching OpenCV `waitKey(0)`). Keep using `wait_key(1)` for continuous preview loops.
    - `VideoCapture` is now also re-exported at `rustcv::VideoCapture` (in addition to `rustcv::prelude::*` and `rustcv::videoio::VideoCapture`).

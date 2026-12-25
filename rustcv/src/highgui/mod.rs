@@ -164,6 +164,16 @@ fn validate_display_mat(mat: &Mat) -> Result<DisplayLayout> {
     let pixel_count = width
         .checked_mul(height)
         .ok_or_else(|| RustCvError::InvalidDimensions("image pixel count overflow".to_string()))?;
+    let u32_bytes = pixel_count
+        .checked_mul(std::mem::size_of::<u32>())
+        .ok_or_else(|| {
+            RustCvError::MemoryLimitExceeded("framebuffer byte size overflow".to_string())
+        })?;
+    if u32_bytes > isize::MAX as usize {
+        return Err(RustCvError::MemoryLimitExceeded(format!(
+            "framebuffer size ({u32_bytes} bytes) exceeds address space limit"
+        )));
+    }
     let packed_row = width
         .checked_mul(usize::from(mat.channels))
         .ok_or_else(|| {
@@ -269,7 +279,7 @@ pub fn imshow(winname: &str, mat: &Mat) -> Result<()> {
             // `wait_key(delay)` governs pacing.
             window.set_target_fps(0);
 
-            fill_u32_buffer(mat, &layout, &mut buffer);
+            fill_u32_buffer(mat, &layout, &mut buffer)?;
 
             window
                 .update_with_buffer(&buffer, width, height)
@@ -293,7 +303,7 @@ pub fn imshow(winname: &str, mat: &Mat) -> Result<()> {
                 },
             );
         } else if let Some(entry) = manager.get_mut(winname) {
-            fill_u32_buffer(mat, &layout, &mut entry.buffer);
+            fill_u32_buffer(mat, &layout, &mut entry.buffer)?;
             entry
                 .window
                 .update_with_buffer(&entry.buffer, width, height)
@@ -628,8 +638,17 @@ fn pack_gray(gray: u8) -> u32 {
 ///   per-row slicing and per-pixel bounds checks (aiding LLVM auto-vectorization). When
 ///   `mat.step > layout.packed_row`, each scanline is sliced to `start..start + layout.packed_row`
 ///   at row offset `row_idx * mat.step`, cleanly skipping trailing row alignment padding.
-fn fill_u32_buffer(mat: &Mat, layout: &DisplayLayout, buffer: &mut Vec<u32>) {
-    // Only resize when dimensions change so steady-state frames perform zero heap allocations.
+fn fill_u32_buffer(mat: &Mat, layout: &DisplayLayout, buffer: &mut Vec<u32>) -> Result<()> {
+    // Only reserve/resize when dimensions change so steady-state frames perform zero heap allocations.
+    if layout.pixel_count > buffer.capacity() {
+        let additional = layout.pixel_count - buffer.len();
+        buffer.try_reserve_exact(additional).map_err(|_| {
+            RustCvError::MemoryLimitExceeded(format!(
+                "failed to allocate {} u32 framebuffer pixels",
+                layout.pixel_count
+            ))
+        })?;
+    }
     if buffer.len() != layout.pixel_count {
         buffer.resize(layout.pixel_count, 0);
     }
@@ -693,6 +712,7 @@ fn fill_u32_buffer(mat: &Mat, layout: &DisplayLayout, buffer: &mut Vec<u32>) {
         }
         _ => unreachable!("channels already validated to be 1, 3, or 4"),
     }
+    Ok(())
 }
 
 /// Headless test helper that validates `mat` and converts it into a fresh `0x00RRGGBB` buffer
@@ -700,8 +720,8 @@ fn fill_u32_buffer(mat: &Mat, layout: &DisplayLayout, buffer: &mut Vec<u32>) {
 #[cfg(test)]
 pub(crate) fn mat_to_u32_buffer(mat: &Mat) -> Result<Vec<u32>> {
     let layout = validate_display_mat(mat)?;
-    let mut buffer = Vec::with_capacity(layout.pixel_count);
-    fill_u32_buffer(mat, &layout, &mut buffer);
+    let mut buffer = Vec::new();
+    fill_u32_buffer(mat, &layout, &mut buffer)?;
     Ok(buffer)
 }
 
@@ -880,10 +900,10 @@ mod tests {
         let layout1 = validate_display_mat(&mat1).unwrap();
         let layout2 = validate_display_mat(&mat2).unwrap();
         let mut buffer = Vec::new();
-        fill_u32_buffer(&mat1, &layout1, &mut buffer);
+        fill_u32_buffer(&mat1, &layout1, &mut buffer).unwrap();
         let ptr = buffer.as_ptr();
 
-        fill_u32_buffer(&mat2, &layout2, &mut buffer);
+        fill_u32_buffer(&mat2, &layout2, &mut buffer).unwrap();
         assert_eq!(buffer.as_ptr(), ptr);
         assert_eq!(buffer, vec![0x0009_0807, 0x000C_0B0A]);
     }

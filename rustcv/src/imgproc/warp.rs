@@ -438,32 +438,30 @@ fn invert_homography(h: &[f64; 9]) -> Result<[f64; 9]> {
     let c22 = h00 * h11 - h01 * h10;
 
     let det = h00 * c00 + h01 * c01 + h02 * c02;
-    if !det.is_finite() || det.abs() < SINGULAR_EPS {
+
+    // Adjugate is the transpose of the cofactor matrix: adj(H)_{i,j} = C_{j,i}.
+    let adj = [c00, c10, c20, c01, c11, c21, c02, c12, c22];
+    let adj_max_abs = adj.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+
+    // Check the true max-norm condition number `κ_max(H_norm) = adj_max_abs / |det|` rather than
+    // raw `|det(H_norm)|`: normalizing `H` by pixel-scale translations `O(W)` scales `det`
+    // cubically as `1 / W^3`, which would otherwise falsely reject well-conditioned 4K/8K
+    // small-scale or large-translation homographies.
+    if !det.is_finite()
+        || !adj_max_abs.is_finite()
+        || det == 0.0
+        || adj_max_abs == 0.0
+        || det.abs() < SINGULAR_EPS * adj_max_abs
+    {
         return Err(RustCvError::InvalidDimensions(format!(
-            "homography matrix is singular or ill-conditioned (normalized det = {det})"
+            "homography matrix is singular or ill-conditioned (det = {det}, adj_max = {adj_max_abs})"
         )));
     }
 
-    // Adjugate is the transpose of the cofactor matrix: adj(H)_{i,j} = C_{j,i}.
-    let raw_inv = [
-        c00 / det,
-        c10 / det,
-        c20 / det,
-        c01 / det,
-        c11 / det,
-        c21 / det,
-        c02 / det,
-        c12 / det,
-        c22 / det,
-    ];
-    let inv_max_abs = raw_inv.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
-    if inv_max_abs == 0.0 || !inv_max_abs.is_finite() {
-        return Err(RustCvError::InvalidDimensions(
-            "inverted homography matrix overflowed to non-finite entries".to_string(),
-        ));
-    }
-
-    let inv = raw_inv.map(|v| v / inv_max_abs);
+    // Normalize the inverse directly by `adj_max_abs * sign(det)` to preserve projective sign
+    // and avoid intermediate `c_ij / det` overflow while keeping `max_abs(inv) == 1.0`.
+    let norm_scale = adj_max_abs * det.signum();
+    let inv = adj.map(|v| v / norm_scale);
     if !inv.iter().all(|v| v.is_finite()) {
         return Err(RustCvError::InvalidDimensions(
             "inverted homography matrix contains non-finite entries".to_string(),
@@ -1677,5 +1675,32 @@ mod tests {
         assert_eq!((dst.rows, dst.cols), (12, 16));
         assert_eq!(dst.color_space, ColorSpace::Bt709);
         assert_eq!(dst.color_range, ColorRange::Limited);
+    }
+
+    #[test]
+    fn warp_perspective_accepts_large_translation_and_4k_small_scale_homographies() {
+        let src = make_strided_u8(8, 8, 3, 0);
+
+        // Pure large translation (8K/panorama scale): `det(H_norm) = 1 / 10001^3 ≈ 9.997e-13`,
+        // which is well-conditioned (`κ_max ≈ 1e8`) and must NOT be falsely rejected as singular.
+        let big_shift = [1.0, 0.0, 10001.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        let inv_big = invert_homography(&big_shift).expect("large translation must invert");
+        assert!(inv_big.iter().all(|v| v.is_finite()));
+
+        // 4K 0.05x centered scale + shift (`det(H_norm) ≈ 4.12e-13`) and 1080p 0.05x scale + shift.
+        let scale_4k = [0.05, 0.0, 1824.0, 0.0, 0.05, 1026.0, 0.0, 0.0, 1.0];
+        let scale_1080p = [0.05, 0.0, 1920.0, 0.0, 0.05, 1080.0, 0.0, 0.0, 1.0];
+        for h in [big_shift, scale_4k, scale_1080p] {
+            let out = warp_perspective(
+                &src,
+                &h,
+                8,
+                8,
+                Interpolation::Bilinear,
+                BorderMode::Replicate,
+            )
+            .expect("well-conditioned high-res homography must succeed");
+            assert_eq!((out.rows, out.cols, out.channels), (8, 8, 3));
+        }
     }
 }

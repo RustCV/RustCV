@@ -13,7 +13,7 @@
 [![Platform Linux](https://img.shields.io/badge/platform-Linux-blue)](#)
 [![Platform macOS](https://img.shields.io/badge/platform-macOS-lightgrey)](#)
 [![Platform Windows](https://img.shields.io/badge/platform-Windows-blueviolet)](#)
-[![WASM](https://img.shields.io/badge/wasm32-~45%20KB-654FF0)](https://rustcv.org/zh/)
+[![WASM](https://img.shields.io/badge/wasm32-~48%20KiB-654FF0)](https://rustcv.org/zh/)
 [![License](https://img.shields.io/badge/license-MIT-yellow)](https://github.com/RustCV/RustCV/blob/main/LICENSE)
 
 🌐 [官方网站与浏览器 WASM 实时体验 (rustcv.org)](https://rustcv.org/zh/) · 📊 [性能基线](https://github.com/RustCV/RustCV/blob/main/docs/BENCHMARKS.md) · 🗺️ [路线图](https://github.com/RustCV/RustCV/blob/main/docs/ROADMAP.md) · 📋 [产品级标准](https://github.com/RustCV/RustCV/blob/main/docs/PRODUCTION_STANDARDS.md) · 💬 [Discord 社区](https://discord.gg/HkskXFgWAE)
@@ -32,7 +32,7 @@
 - **对标 OpenCV 与强类型错误**：提供经典的 `VideoCapture`、`Mat`/`MatView`、`imgproc`、`imgcodecs`、`highgui` API，公开接口统一返回结构化 `rustcv::Result<T>`（`RustCvError`）。
 - **稳态零堆分配算子**：所有核心 `imgproc` 算子均成对提供易用封装与 `*_into` + `&mut ScratchBuf` 零分配复用接口，并由自定义计数分配器测试（`rustcv/tests/zero_alloc.rs`）在 CI 中强制守门。
 - **零开销同步采集引擎**：底层直接基于 `rustcv-camera`，无隐藏异步运行时或后台通道拷贝。
-- **模块化超轻量打包**：通过精细化 Cargo Feature 裁剪，发布包体积仅 **~141 KB**（CI `< 200 KB` 门禁），官网 [rustcv.org](https://rustcv.org/zh/) 的 7 算子浏览器实时 WASM 模块仅 **~45 KB**。
+- **模块化超轻量打包**：通过精细化 Cargo Feature 裁剪，发布包体积仅 **~152 KiB**（CI `< 200 KiB` 门禁），官网 [rustcv.org](https://rustcv.org/zh/) 的 7 算子浏览器实时 WASM 模块仅 **~48 KiB**。
 
 ## ✨ 核心特性 (Key Features)
 
@@ -50,7 +50,7 @@
   - **Linux**：直接 `V4L2` `ioctl` + `mmap` 环形缓冲区（无 `libv4l` C 依赖）、`max_fps()`、防低光降帧。
   - **macOS**：原生 `AVFoundation` Objective-C 桥接，精选原生 `activeFormat` 与 UVC 离散帧率协商（分辨率匹配时零缩放开销，`vImage` 回退）。
   - **Windows**：原生同步 `MediaFoundation`（MSMF），支持 2D Stride 拷贝与 `max_fps()`。
-  - **WebAssembly（`wasm32`）**：核心 `Mat` + `imgproc` 关闭默认特性后仅 ~45 KB（[在线体验](https://rustcv.org/zh/)）。
+  - **WebAssembly（`wasm32`）**：核心 `Mat` + `imgproc` 关闭默认特性后仅 ~48 KiB（[在线体验](https://rustcv.org/zh/)）。
 
 ## 🖥️ 平台支持 (Platform Support)
 

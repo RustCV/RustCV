@@ -134,11 +134,22 @@ fn validate_strided_source(
 }
 
 fn validate_nv12_source(src_len: usize, width: usize, height: usize, stride: usize) -> Result<()> {
+    let uv_row_bytes = width.div_ceil(2).checked_mul(2).ok_or_else(|| {
+        CameraError::DecodeError(format!(
+            "NV12 UV row width overflow for {}x{}",
+            width, height
+        ))
+    })?;
     let src_stride = if stride == 0 {
+        if !width.is_multiple_of(2) {
+            return Err(CameraError::DecodeError(format!(
+                "NV12 requires even width (or explicit stride >= {uv_row_bytes}), got odd width {width}"
+            )));
+        }
         width
-    } else if stride < width {
+    } else if stride < uv_row_bytes {
         return Err(CameraError::DecodeError(format!(
-            "NV12 stride ({stride}) is smaller than image width ({width})"
+            "NV12 stride ({stride}) is smaller than required UV row width ({uv_row_bytes})"
         )));
     } else {
         stride
@@ -150,12 +161,6 @@ fn validate_nv12_source(src_len: usize, width: usize, height: usize, stride: usi
         ))
     })?;
     let uv_height = height.div_ceil(2);
-    let uv_row_bytes = width.div_ceil(2).checked_mul(2).ok_or_else(|| {
-        CameraError::DecodeError(format!(
-            "NV12 UV row width overflow for {}x{}",
-            width, height
-        ))
-    })?;
     let min_src = (uv_height - 1)
         .checked_mul(src_stride)
         .and_then(|v| v.checked_add(uv_row_bytes))
@@ -222,8 +227,10 @@ fn decode_mjpeg(
         format: TJPixelFormat::BGR,
     };
 
-    dec.decompress(src, image)
-        .map_err(|e| CameraError::DecodeError(format!("JPEG decompress: {}", e)))?;
+    if let Err(e) = dec.decompress(src, image) {
+        mat.clear_metadata();
+        return Err(CameraError::DecodeError(format!("JPEG decompress: {}", e)));
+    }
 
     Ok(())
 }
@@ -388,14 +395,14 @@ pub fn nv12_to_bgr_strided(src: &[u8], dst: &mut [u8], width: usize, height: usi
     if height == 0 || width == 0 {
         return;
     }
-    let src_stride = stride.max(width);
+    let Some(uv_row_bytes) = width.div_ceil(2).checked_mul(2) else {
+        return;
+    };
+    let src_stride = stride.max(uv_row_bytes);
     let Some(y_plane_size) = src_stride.checked_mul(height) else {
         return;
     };
     let uv_height = height.div_ceil(2);
-    let Some(uv_row_bytes) = width.div_ceil(2).checked_mul(2) else {
-        return;
-    };
     let Some(min_src) = (uv_height - 1)
         .checked_mul(src_stride)
         .and_then(|v| v.checked_add(uv_row_bytes))
@@ -701,6 +708,9 @@ mod tests {
             Frame::from_slice(&[0u8; 8], 2, 2, 0, PixelFormat::Bgra32, 5, 0),
             // Invalid stride smaller than packed row width
             Frame::from_slice(&[0u8; 64], 4, 2, 4, PixelFormat::Bgr24, 6, 0),
+            // Odd NV12 width without explicit even UV stride (would overlap UV rows)
+            Frame::from_slice(&[0u8; 64], 3, 4, 0, PixelFormat::Nv12, 6, 0),
+            Frame::from_slice(&[0u8; 64], 3, 4, 3, PixelFormat::Nv12, 6, 0),
             // Zero dimensions
             Frame::from_slice(&[0u8; 16], 0, 4, 0, PixelFormat::Bgr24, 7, 0),
             // Corrupt and empty MJPEG payloads

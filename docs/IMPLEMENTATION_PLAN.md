@@ -15,7 +15,7 @@ This document details the near-term engineering execution for **`v0.3.0`** (comp
   - Refactor `rustcv/Cargo.toml` with fine-grained, `wasm32`-safe features:
     - `default = ["camera", "highgui", "imgcodecs"]` (replaces `v0.2`'s `default = ["embedded-font"]`).
     - Make `image` optional under `imgcodecs` (upgraded `image` `0.24` → `0.25` for native `Limits` & EXIF orientation support), so `--no-default-features` (including `wasm32`) pulls **zero** `image` / `minifb` / `rusttype` / `rustcv-camera` dependencies.
-    - Remove redundant `once_cell` (uses `std::sync::LazyLock`) and align `minifb 0.28` across `rustcv` and `rustcv-camera` dev-dependencies.
+    - Remove redundant `once_cell` (uses `thread_local!` + `std::sync::OnceLock` with zero `unsafe`) and align `minifb 0.28` across `rustcv` and `rustcv-camera` dev-dependencies.
     - Delete the 8.2 MB `rustcv/src/assets/font.ttf` and remove the `embedded-font` feature; make the lightweight 95-char 5×7 ASCII bitmap renderer the default and expose optional `ttf-font` (`dep:rusttype`, user supplies `Font::from_file` / `Font::from_bytes`) so the published `rustcv` crate shrinks to `< 200 KB`.
     - Gate `TickMeter` cleanly off `wasm32-unknown-unknown`.
   - Update `.github/workflows/ci.yml` with `wasm32-unknown-unknown` (`--no-default-features`), headless edge (`--no-default-features --features camera`), MSRV `1.88.0`, Rustdoc `-D warnings` + doc-tests, hardware-free example smoke runs, crate/WASM size gates, and `cargo-deny` (`deny.toml`) supply-chain auditing (pulled forward from `v0.4.0`).
@@ -49,7 +49,7 @@ This document details the near-term engineering execution for **`v0.3.0`** (comp
   - Criterion benchmarks (`rustcv/benches/imgproc.rs`) and published scalar baseline report ([BENCHMARKS.md](./BENCHMARKS.md)).
   - 7 new hardware-free per-feature examples (`mat_roi_demo`, `imgcodecs_demo`, `color_transform_demo`, `drawing_demo`, `resize_letterbox_demo`, `warp_remap_demo`, `filter_edges_demo`) smoke-tested in CI, plus renamed `rustcv-camera`'s `raw_camera_demo` to eliminate the Cargo output filename collision warning.
 - [x] **Website WASM Unification & `v0.3.0` Release Prep**
-  - Refactored `website/wasm/src/lib.rs` to delete all hand-rolled operators and call `rustcv::imgproc::*_into` + `ScratchBuf` directly (`default-features = false`); rebuilt `website/public/wasm/rustcv_wasm_demo_bg.wasm` at **46,438 bytes (~45.4 KiB)** (`< 60 KB` CI gate).
+  - Refactored `website/wasm/src/lib.rs` to delete all hand-rolled operators and call `rustcv::imgproc::*_into` + `ScratchBuf` directly (`default-features = false`); rebuilt `website/public/wasm/rustcv_wasm_demo_bg.wasm` at **49,279 bytes (~48.1 KiB)** (`< 60 KiB` CI gate).
   - Documented full `v0.3.0` release notes and `v0.2 → v0.3` migration guide in `CHANGELOG.md`, `README.md`, `README_zh.md`, and `rustcv.org` (`website/` EN + ZH + `llms.txt` / `llms-full.txt`).
   - Bumped workspace version cleanly to `0.3.0` (`rustcv 0.3.0` + `rustcv-camera 0.3.0`).
 

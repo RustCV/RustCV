@@ -9,7 +9,7 @@ description: What RustCV is, why it exists, and how it differs from OpenCV C++ b
 
 - **OpenCV-Familiar Facade (`rustcv`)**: Drop-in idioms like `VideoCapture`, multi-type `Mat` + zero-copy `MatView` ROI, 15+ zero-allocation `imgproc::*_into` operators, hardened `imgcodecs` (`imread`/`imwrite`/`imdecode`/`imencode` with EXIF & bomb limits), `highgui::imshow`, and structured `RustCvError`.
 - **Zero-Copy Capture Engine (`rustcv-camera`)**: Pure synchronous OS-native camera capture with compile-time lifetime safety (`Frame<'a>`), zero per-frame heap allocations after warmup, and stride-aware decoders.
-- **Zero-Configuration Cross-Platform & Fine-Grained Features**: Automatically compiles the right native backend based on `target_os` (Linux V4L2, macOS AVFoundation, Windows Media Foundation), keeps the `rustcv` crate ~141 KiB, and compiles `Mat` + `ScratchBuf` + `imgproc` cleanly to a ~45 KiB `wasm32` module with `default-features = false`.
+- **Zero-Configuration Cross-Platform & Fine-Grained Features**: Automatically compiles the right native backend based on `target_os` (Linux V4L2, macOS AVFoundation, Windows Media Foundation), keeps the `rustcv` crate ~152 KiB, and compiles `Mat` + `ScratchBuf` + `imgproc` cleanly to a ~48 KiB `wasm32` module with `default-features = false`.
 - **Testable Without Hardware (`rustcv-simulation`)**: Built-in synthetic frame generator, 8 hardware-free examples, and `CountingAllocator` zero-allocation tests for deterministic CI pipelines.
 
 ## How RustCV Differs from `opencv-rust`
@@ -19,4 +19,4 @@ description: What RustCV is, why it exists, and how it differs from OpenCV C++ b
 | System C++ / OpenCV install | Required (version-sensitive) | **Not required** (pure Rust + OS native APIs) |
 | Build complexity | Clang + LLVM + OpenCV headers | Standard `cargo build` |
 | Camera zero-copy safety | Runtime refcounting | **Compile-time borrow checker (`Frame<'a>`)** |
-| WebAssembly (`wasm32`) | Not supported | **Supported** (`Mat`, `ScratchBuf`, `imgproc`, optional `imgcodecs`; ~45 KiB demo) |
+| WebAssembly (`wasm32`) | Not supported | **Supported** (`Mat`, `ScratchBuf`, `imgproc`, optional `imgcodecs`; ~48 KiB demo) |

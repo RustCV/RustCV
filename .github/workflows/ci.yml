@@ -101,8 +101,10 @@ jobs:
       - name: Check Image Codecs (imgcodecs only)
         run: cargo check -p rustcv --no-default-features --features imgcodecs
 
-      - name: Check TTF Font (ttf-font only)
-        run: cargo check -p rustcv --no-default-features --features ttf-font
+      - name: Check & Test TTF Font (ttf-font only)
+        run: |
+          cargo check -p rustcv --no-default-features --features ttf-font
+          cargo test -p rustcv --no-default-features --features ttf-font --lib
 
       - name: Check WASM32 Targets
         run: |

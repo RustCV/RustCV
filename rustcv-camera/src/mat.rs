@@ -103,9 +103,18 @@ impl Mat {
         Ok(())
     }
 
-    /// Returns `true` if this `Mat` contains no data.
+    /// Clear dimension metadata to zero while preserving the backing buffer's capacity.
+    #[cfg_attr(not(feature = "turbojpeg"), allow(dead_code))]
+    pub(crate) fn clear_metadata(&mut self) {
+        self.rows = 0;
+        self.cols = 0;
+        self.channels = 0;
+        self.step = 0;
+    }
+
+    /// Returns `true` if this `Mat` contains no pixels.
     pub fn is_empty(&self) -> bool {
-        self.data.is_empty()
+        self.data.is_empty() || self.rows == 0 || self.cols == 0
     }
 
     /// Access the raw pixel data as a byte slice.

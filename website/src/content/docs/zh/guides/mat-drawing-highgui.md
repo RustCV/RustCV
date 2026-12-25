@@ -103,7 +103,7 @@ imgproc::polylines(
 imgproc::put_text(&mut mat, "RustCV 0.3", Point::new(50, 40), 1.0, Scalar::new(0, 0, 255));
 ```
 
-- **默认 `put_text`**：使用内置 95 字符可打印 ASCII 5×7 位图渲染器，**零内置字体体积**（使 `rustcv` 打包体积保持在 ~141 KiB，WASM 仅 ~45 KiB）。
+- **默认 `put_text`**：使用内置 95 字符可打印 ASCII 5×7 位图渲染器，**零内置字体体积**（使 `rustcv` 打包体积保持在 ~152 KiB，WASM 仅 ~48 KiB）。
 - **可选 TrueType（`features = ["ttf-font"]`）**：通过 `imgproc::Font::from_file` 或 `imgproc::Font::from_bytes` 加载自有 `.ttf`/`.otf` 字体，并使用 `imgproc::put_text_with_font` 进行抗锯齿渲染：
 
 ```rust

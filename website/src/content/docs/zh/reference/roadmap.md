@@ -23,7 +23,7 @@ RustCV 正从高性能、零分配的纯 Rust 跨平台视觉框架（**v0.3.0**
 | 版本 | 状态 | 核心主题 |
 | :--- | :--- | :--- |
 | **`v0.2.1`** | **已发布** | 统一 `rustcv-camera` 零拷贝引擎、Linux/macOS/Windows 原生采集、`CameraConfig::max_fps()`、macOS 原生 `activeFormat` 与 UVC 离散帧率协商、初步 `wasm32` 支持、`rustcv-simulation` |
-| **`v0.3.0`** | **已发布** | 多类型 `Mat`（`u8`/`u16`/`f32`）、零拷贝 `MatView` ROI、强类型 `RustCvError`、精细 Feature 裁剪（crate ~141 KiB、MSRV `1.88`）、15+ 纯 Rust `imgproc` 算子与全量 `*_into` + `ScratchBuf` 零分配契约、加固版 `imgcodecs`（EXIF + 炸弹限制）与 `highgui`、统一 ~45 KiB 真实 `rustcv::imgproc` 官网 WASM Demo、Criterion 基准测试、`SECURITY.md` 与 `deny.toml` |
+| **`v0.3.0`** | **已发布** | 多类型 `Mat`（`u8`/`u16`/`f32`）、零拷贝 `MatView` ROI、强类型 `RustCvError`、精细 Feature 裁剪（crate ~152 KiB、MSRV `1.88`）、15+ 纯 Rust `imgproc` 算子与全量 `*_into` + `ScratchBuf` 零分配契约、加固版 `imgcodecs`（EXIF + 炸弹限制）与 `highgui`、统一 ~48 KiB 真实 `rustcv::imgproc` 官网 WASM Demo、Criterion 基准测试、`SECURITY.md` 与 `deny.toml` |
 | **`v0.4.0`** | **下一里程碑** | 公开 `CameraBackend` HAL、双时间戳与 `FrameMetadata`、含 USB 拓扑的 `list_devices()` 与 `open_by_id()`、同步 `CameraControls`、`CancelHandle` 与超时控制、权限预检 API、MJPEG 缺 DHT 自动补全、`rustcv-doctor` 诊断工具与 HCL、`vivid` 真驱动 CI 与 `cargo-semver-checks` |
 | **`v0.5.0`** | 规划中 | ARM64 NEON + x86 AVX2 + WASM SIMD128、可控 `rayon` 并行、`MatPool`、`i16`/`f16` + `HWC`/`CHW`、CPU **DLPack** 零拷贝导出、YOLOv8（`ort`）旗舰示例、OpenCV 迁移指南与公开基准测试 |
 | **`v0.6.0`** | 规划中 | 可选 `video-io`（视频文件读写与编码透传）、离线 MCAP/LeRobot 数据集回放后端、纯 Rust `uvc`（`nusb`）、`android`（Camera2 NDK）、实验性 Linux `libcamera` |
