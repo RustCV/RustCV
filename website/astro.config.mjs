@@ -1,6 +1,7 @@
 import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
 import sitemap from '@astrojs/sitemap';
+import minifyDist from './integrations/minify-dist.mjs';
 
 const structuredData = {
   '@context': 'https://schema.org',
@@ -241,5 +242,6 @@ export default defineConfig({
       ],
     }),
     sitemap(),
+    minifyDist(),
   ],
 });

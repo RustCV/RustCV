@@ -143,251 +143,297 @@ const t =
   </div>
 </div>
 
-<script is:inline>
-  (() => {
-    const roots = document.querySelectorAll('[data-rustcv-demo]');
-    roots.forEach((root) => {
-      if (root.dataset.initialized) return;
-      root.dataset.initialized = '1';
+<script>
+  interface RustCvProcessorInstance {
+    process_rgba(
+      data: Uint8ClampedArray,
+      width: number,
+      height: number,
+      fps: number,
+      drawBox: boolean,
+      drawHud: boolean,
+      mode: number
+    ): void;
+    render_simulated(
+      data: Uint8ClampedArray,
+      width: number,
+      height: number,
+      frameIdx: number,
+      fps: number,
+      drawBox: boolean,
+      drawHud: boolean,
+      mode: number
+    ): void;
+  }
 
-      const canvas = root.querySelector('canvas');
-      const ctx = canvas.getContext('2d', { willReadFrequently: true });
-      const video = root.querySelector('video');
-      const placeholder = root.querySelector('[data-placeholder]');
-      const statusEl = root.querySelector('[data-status]');
-      const btnCamera = root.querySelector('[data-action="camera"]');
-      const btnSim = root.querySelector('[data-action="sim"]');
-      const btnStop = root.querySelector('[data-action="stop"]');
-      const resSelect = root.querySelector('[data-res-select]');
-      const modeBtns = root.querySelectorAll('[data-mode]');
-      const boxToggle = root.querySelector('[data-toggle="box"]');
-      const hudToggle = root.querySelector('[data-toggle="hud"]');
-      const metricMs = root.querySelector('[data-metric-ms]');
-      const metricFps = root.querySelector('[data-metric-fps]');
-      const metricMp = root.querySelector('[data-metric-mp]');
-      const metricRes = root.querySelector('[data-metric-res]');
+  interface RustCvWasmModule {
+    default(input: { module_or_path: string }): Promise<unknown>;
+    RustCvProcessor: new () => RustCvProcessorInstance;
+  }
 
-      let wasmModule = null;
-      let wasmInitPromise = null;
-      let processor = null;
-      let stream = null;
-      let simImageData = null;
-      let sessionId = 0;
-      let rafId = 0;
-      let runningMode = null; // 'camera' | 'sim' | null
-      let filterMode = 0;
-      let frameCount = 0;
-      let simFrameIdx = 0;
-      let wasmMsAccum = 0;
-      let wasmMsSamples = 0;
-      let lastFpsTime = performance.now();
-      let fps = 30.0;
+  const WASM_JS_URL = '/wasm/rustcv_wasm_demo.js';
+  const WASM_BIN_URL = '/wasm/rustcv_wasm_demo_bg.wasm';
 
-      function getTargetRes() {
-        const [w, h] = (resSelect.value || '640x480').split('x').map(Number);
-        return { w: w || 640, h: h || 480 };
+  const roots = document.querySelectorAll<HTMLElement>('[data-rustcv-demo]');
+  roots.forEach((root) => {
+    if (root.dataset.initialized) return;
+    root.dataset.initialized = '1';
+
+    const canvas = root.querySelector<HTMLCanvasElement>('canvas');
+    const ctx = canvas?.getContext('2d', { willReadFrequently: true });
+    const video = root.querySelector<HTMLVideoElement>('video');
+    const placeholder = root.querySelector<HTMLElement>('[data-placeholder]');
+    const statusEl = root.querySelector<HTMLElement>('[data-status]');
+    const btnCamera = root.querySelector<HTMLButtonElement>('[data-action="camera"]');
+    const btnSim = root.querySelector<HTMLButtonElement>('[data-action="sim"]');
+    const btnStop = root.querySelector<HTMLButtonElement>('[data-action="stop"]');
+    const resSelect = root.querySelector<HTMLSelectElement>('[data-res-select]');
+    const modeBtns = root.querySelectorAll<HTMLButtonElement>('[data-mode]');
+    const boxToggle = root.querySelector<HTMLInputElement>('[data-toggle="box"]');
+    const hudToggle = root.querySelector<HTMLInputElement>('[data-toggle="hud"]');
+    const metricMs = root.querySelector<HTMLElement>('[data-metric-ms]');
+    const metricFps = root.querySelector<HTMLElement>('[data-metric-fps]');
+    const metricMp = root.querySelector<HTMLElement>('[data-metric-mp]');
+    const metricRes = root.querySelector<HTMLElement>('[data-metric-res]');
+
+    if (
+      !canvas ||
+      !ctx ||
+      !video ||
+      !placeholder ||
+      !statusEl ||
+      !btnCamera ||
+      !btnSim ||
+      !btnStop ||
+      !resSelect ||
+      !boxToggle ||
+      !hudToggle ||
+      !metricMs ||
+      !metricFps ||
+      !metricMp ||
+      !metricRes
+    ) {
+      return;
+    }
+
+    let wasmInitPromise: Promise<void> | null = null;
+    let processor: RustCvProcessorInstance | null = null;
+    let stream: MediaStream | null = null;
+    let simImageData: ImageData | null = null;
+    let sessionId = 0;
+    let rafId = 0;
+    let runningMode: 'camera' | 'sim' | null = null;
+    let filterMode = 0;
+    let frameCount = 0;
+    let simFrameIdx = 0;
+    let wasmMsAccum = 0;
+    let wasmMsSamples = 0;
+    let lastFpsTime = performance.now();
+    let fps = 30.0;
+
+    function getTargetRes() {
+      const [w, h] = (resSelect!.value || '640x480').split('x').map(Number);
+      return { w: w || 640, h: h || 480 };
+    }
+
+    modeBtns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        filterMode = Number(btn.dataset.mode || 0);
+        modeBtns.forEach((b) => b.classList.toggle('active', b === btn));
+      });
+    });
+
+    resSelect.addEventListener('change', () => {
+      if (runningMode === 'camera') {
+        startCamera();
+      } else if (runningMode === 'sim') {
+        startSim();
+      } else {
+        const { w, h } = getTargetRes();
+        metricRes.textContent = `${w}×${h}`;
       }
+    });
 
-      modeBtns.forEach((btn) => {
-        btn.addEventListener('click', () => {
-          filterMode = Number(btn.dataset.mode || 0);
-          modeBtns.forEach((b) => b.classList.toggle('active', b === btn));
+    function ensureWasm() {
+      if (processor) return Promise.resolve();
+      statusEl!.textContent = root.dataset.statusLoading ?? '';
+      if (!wasmInitPromise) {
+        wasmInitPromise = (async () => {
+          const mod = (await import(/* @vite-ignore */ WASM_JS_URL)) as RustCvWasmModule;
+          await mod.default({ module_or_path: WASM_BIN_URL });
+          processor = new mod.RustCvProcessor();
+        })().catch((err) => {
+          wasmInitPromise = null;
+          throw err;
         });
-      });
-
-      resSelect.addEventListener('change', () => {
-        if (runningMode === 'camera') {
-          startCamera();
-        } else if (runningMode === 'sim') {
-          startSim();
-        } else {
-          const { w, h } = getTargetRes();
-          metricRes.textContent = `${w}×${h}`;
-        }
-      });
-
-      function ensureWasm() {
-        if (processor) return Promise.resolve();
-        statusEl.textContent = root.dataset.statusLoading;
-        if (!wasmInitPromise) {
-          wasmInitPromise = (async () => {
-            const mod = await import('/wasm/rustcv_wasm_demo.js');
-            await mod.default({ module_or_path: '/wasm/rustcv_wasm_demo_bg.wasm' });
-            wasmModule = mod;
-            processor = new wasmModule.RustCvProcessor();
-          })().catch((err) => {
-            wasmInitPromise = null;
-            throw err;
-          });
-        }
-        return wasmInitPromise;
       }
+      return wasmInitPromise;
+    }
 
-      function stopAll() {
-        sessionId += 1;
-        runningMode = null;
-        if (rafId) {
-          cancelAnimationFrame(rafId);
-          rafId = 0;
-        }
-        if (stream) {
-          stream.getTracks().forEach((track) => track.stop());
-          stream = null;
-        }
-        video.srcObject = null;
-        btnStop.disabled = true;
-        placeholder.style.display = 'flex';
-        statusEl.textContent = root.dataset.statusIdle;
-        metricMs.textContent = '-- ms';
-        metricFps.textContent = '-- FPS';
-        metricMp.textContent = '-- MP/s';
+    function stopAll() {
+      sessionId += 1;
+      runningMode = null;
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
       }
+      if (stream) {
+        stream.getTracks().forEach((track) => track.stop());
+        stream = null;
+      }
+      video!.srcObject = null;
+      btnStop!.disabled = true;
+      placeholder!.style.display = 'flex';
+      statusEl!.textContent = root.dataset.statusIdle ?? '';
+      metricMs!.textContent = '-- ms';
+      metricFps!.textContent = '-- FPS';
+      metricMp!.textContent = '-- MP/s';
+    }
 
-      function tick() {
-        if (!runningMode || !processor) return;
+    function tick() {
+      if (!runningMode || !processor) return;
 
-        const w = canvas.width;
-        const h = canvas.height;
-        const drawBox = boxToggle.checked;
-        const drawHud = hudToggle.checked;
+      const w = canvas!.width;
+      const h = canvas!.height;
+      const drawBox = boxToggle!.checked;
+      const drawHud = hudToggle!.checked;
 
-        if (runningMode === 'camera') {
-          if (video.readyState >= 2) {
-            ctx.drawImage(video, 0, 0, w, h);
-            const imgData = ctx.getImageData(0, 0, w, h);
-            const t0 = performance.now();
-            processor.process_rgba(imgData.data, w, h, fps, drawBox, drawHud, filterMode);
-            wasmMsAccum += performance.now() - t0;
-            wasmMsSamples += 1;
-            ctx.putImageData(imgData, 0, 0);
-            frameCount += 1;
-          }
-        } else if (runningMode === 'sim') {
-          if (!simImageData || simImageData.width !== w || simImageData.height !== h) {
-            simImageData = ctx.createImageData(w, h);
-          }
-          simFrameIdx += 1;
+      if (runningMode === 'camera') {
+        if (video!.readyState >= 2) {
+          ctx!.drawImage(video!, 0, 0, w, h);
+          const imgData = ctx!.getImageData(0, 0, w, h);
           const t0 = performance.now();
-          processor.render_simulated(
-            simImageData.data,
-            w,
-            h,
-            simFrameIdx,
-            fps,
-            drawBox,
-            drawHud,
-            filterMode
-          );
+          processor.process_rgba(imgData.data, w, h, fps, drawBox, drawHud, filterMode);
           wasmMsAccum += performance.now() - t0;
           wasmMsSamples += 1;
-          ctx.putImageData(simImageData, 0, 0);
+          ctx!.putImageData(imgData, 0, 0);
           frameCount += 1;
         }
-
-        const now = performance.now();
-        if (now - lastFpsTime >= 350) {
-          fps = (frameCount * 1000) / (now - lastFpsTime);
-          const avgMs = wasmMsSamples > 0 ? wasmMsAccum / wasmMsSamples : 0;
-          const mpPerSec = (w * h * fps) / 1_000_000;
-
-          metricMs.textContent = `${avgMs.toFixed(2)} ms`;
-          metricFps.textContent = `${fps.toFixed(1)} FPS`;
-          metricMp.textContent = `${mpPerSec.toFixed(1)} MP/s`;
-          metricRes.textContent = `${w}×${h}`;
-
-          frameCount = 0;
-          wasmMsAccum = 0;
-          wasmMsSamples = 0;
-          lastFpsTime = now;
+      } else if (runningMode === 'sim') {
+        if (!simImageData || simImageData.width !== w || simImageData.height !== h) {
+          simImageData = ctx!.createImageData(w, h);
         }
-
-        rafId = requestAnimationFrame(tick);
+        simFrameIdx += 1;
+        const t0 = performance.now();
+        processor.render_simulated(
+          simImageData.data,
+          w,
+          h,
+          simFrameIdx,
+          fps,
+          drawBox,
+          drawHud,
+          filterMode
+        );
+        wasmMsAccum += performance.now() - t0;
+        wasmMsSamples += 1;
+        ctx!.putImageData(simImageData, 0, 0);
+        frameCount += 1;
       }
 
-      async function startCamera() {
+      const now = performance.now();
+      if (now - lastFpsTime >= 350) {
+        fps = (frameCount * 1000) / (now - lastFpsTime);
+        const avgMs = wasmMsSamples > 0 ? wasmMsAccum / wasmMsSamples : 0;
+        const mpPerSec = (w * h * fps) / 1_000_000;
+
+        metricMs!.textContent = `${avgMs.toFixed(2)} ms`;
+        metricFps!.textContent = `${fps.toFixed(1)} FPS`;
+        metricMp!.textContent = `${mpPerSec.toFixed(1)} MP/s`;
+        metricRes!.textContent = `${w}×${h}`;
+
+        frameCount = 0;
+        wasmMsAccum = 0;
+        wasmMsSamples = 0;
+        lastFpsTime = now;
+      }
+
+      rafId = requestAnimationFrame(tick);
+    }
+
+    async function startCamera() {
+      stopAll();
+      const mySession = ++sessionId;
+      let acquiredStream: MediaStream | null = null;
+      try {
+        await ensureWasm();
+        if (mySession !== sessionId) return;
+
+        const { w, h } = getTargetRes();
+        acquiredStream = await navigator.mediaDevices.getUserMedia({
+          video: { width: { ideal: w }, height: { ideal: h } },
+          audio: false,
+        });
+        if (mySession !== sessionId) {
+          acquiredStream.getTracks().forEach((track) => track.stop());
+          return;
+        }
+
+        stream = acquiredStream;
+        video!.srcObject = stream;
+        await video!.play();
+        if (mySession !== sessionId) {
+          if (stream === acquiredStream) {
+            stream = null;
+            video!.srcObject = null;
+          }
+          acquiredStream.getTracks().forEach((track) => track.stop());
+          return;
+        }
+
+        canvas!.width = video!.videoWidth || w;
+        canvas!.height = video!.videoHeight || h;
+        metricRes!.textContent = `${canvas!.width}×${canvas!.height}`;
+        placeholder!.style.display = 'none';
+        btnStop!.disabled = false;
+        runningMode = 'camera';
+        lastFpsTime = performance.now();
+        frameCount = 0;
+        wasmMsAccum = 0;
+        wasmMsSamples = 0;
+        statusEl!.textContent = root.dataset.statusLive ?? '';
+        tick();
+      } catch (err) {
+        if (acquiredStream) {
+          acquiredStream.getTracks().forEach((track) => track.stop());
+        }
+        if (mySession !== sessionId) return;
+        console.error(err);
         stopAll();
-        const mySession = ++sessionId;
-        let acquiredStream = null;
-        try {
-          await ensureWasm();
-          if (mySession !== sessionId) return;
-
-          const { w, h } = getTargetRes();
-          acquiredStream = await navigator.mediaDevices.getUserMedia({
-            video: { width: { ideal: w }, height: { ideal: h } },
-            audio: false,
-          });
-          if (mySession !== sessionId) {
-            acquiredStream.getTracks().forEach((track) => track.stop());
-            return;
-          }
-
-          stream = acquiredStream;
-          video.srcObject = stream;
-          await video.play();
-          if (mySession !== sessionId) {
-            if (stream === acquiredStream) {
-              stream = null;
-              video.srcObject = null;
-            }
-            acquiredStream.getTracks().forEach((track) => track.stop());
-            return;
-          }
-
-          canvas.width = video.videoWidth || w;
-          canvas.height = video.videoHeight || h;
-          metricRes.textContent = `${canvas.width}×${canvas.height}`;
-          placeholder.style.display = 'none';
-          btnStop.disabled = false;
-          runningMode = 'camera';
-          lastFpsTime = performance.now();
-          frameCount = 0;
-          wasmMsAccum = 0;
-          wasmMsSamples = 0;
-          statusEl.textContent = root.dataset.statusLive;
-          tick();
-        } catch (err) {
-          if (acquiredStream) {
-            acquiredStream.getTracks().forEach((track) => track.stop());
-          }
-          if (mySession !== sessionId) return;
-          console.error(err);
-          stopAll();
-          statusEl.textContent = root.dataset.statusErr;
-        }
+        statusEl!.textContent = root.dataset.statusErr ?? '';
       }
+    }
 
-      async function startSim() {
+    async function startSim() {
+      stopAll();
+      const mySession = ++sessionId;
+      try {
+        await ensureWasm();
+        if (mySession !== sessionId) return;
+
+        const { w, h } = getTargetRes();
+        canvas!.width = w;
+        canvas!.height = h;
+        metricRes!.textContent = `${w}×${h}`;
+        placeholder!.style.display = 'none';
+        btnStop!.disabled = false;
+        runningMode = 'sim';
+        lastFpsTime = performance.now();
+        frameCount = 0;
+        wasmMsAccum = 0;
+        wasmMsSamples = 0;
+        statusEl!.textContent = root.dataset.statusSim ?? '';
+        tick();
+      } catch (err) {
+        if (mySession !== sessionId) return;
+        console.error(err);
         stopAll();
-        const mySession = ++sessionId;
-        try {
-          await ensureWasm();
-          if (mySession !== sessionId) return;
-
-          const { w, h } = getTargetRes();
-          canvas.width = w;
-          canvas.height = h;
-          metricRes.textContent = `${w}×${h}`;
-          placeholder.style.display = 'none';
-          btnStop.disabled = false;
-          runningMode = 'sim';
-          lastFpsTime = performance.now();
-          frameCount = 0;
-          wasmMsAccum = 0;
-          wasmMsSamples = 0;
-          statusEl.textContent = root.dataset.statusSim;
-          tick();
-        } catch (err) {
-          if (mySession !== sessionId) return;
-          console.error(err);
-          stopAll();
-          statusEl.textContent = String(err);
-        }
+        statusEl!.textContent = String(err);
       }
+    }
 
-      btnCamera.addEventListener('click', startCamera);
-      btnSim.addEventListener('click', startSim);
-      btnStop.addEventListener('click', stopAll);
-    });
-  })();
+    btnCamera.addEventListener('click', startCamera);
+    btnSim.addEventListener('click', startSim);
+    btnStop.addEventListener('click', stopAll);
+  });
 </script>
