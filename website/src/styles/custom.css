@@ -233,15 +233,19 @@
 
 .demo-showcase-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  /* Proportional tracks matching natural aspect ratios (640/512 vs 1280/752)
+     keep both screenshots identical in rendered height with zero cropping or distortion. */
+  grid-template-columns: minmax(0, 1.25fr) minmax(0, 1.7021fr);
   gap: 1.25rem;
   margin: 1.25rem 0;
+  align-items: start;
 }
 
 .demo-showcase-card {
   display: flex;
   flex-direction: column;
   gap: 0.5rem;
+  min-width: 0;
 }
 
 .demo-showcase-caption {
@@ -251,11 +255,11 @@
 }
 
 .demo-showcase-img {
+  display: block;
   width: 100%;
   height: auto;
   border-radius: 12px;
-  border: 1px solid var(--sl-color-hairline);
-  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.28);
+  box-shadow: 0 0 0 1px var(--sl-color-hairline), 0 12px 30px rgba(0, 0, 0, 0.28);
 }
 
 @media (max-width: 50rem) {
