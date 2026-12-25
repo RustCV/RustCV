@@ -24,7 +24,7 @@
 //! ```
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use rustcv::imgcodecs::{
@@ -33,7 +33,13 @@ use rustcv::imgcodecs::{
 };
 use rustcv::prelude::*;
 
-const OUTPUT_DIR: &str = "target/example_outputs/imgcodecs_demo";
+fn example_output_dir(demo_name: &str) -> PathBuf {
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../target"));
+    target_dir.join("example_outputs").join(demo_name)
+}
 
 fn make_synthetic_gray(rows: i32, cols: i32) -> Result<Mat> {
     let mut gray = Mat::try_new(rows, cols, 1)?;
@@ -195,8 +201,8 @@ fn mean_abs_diff(a: &Mat, b: &Mat) -> f64 {
 
 fn main() -> Result<()> {
     let total_start = Instant::now();
-    let out_dir = Path::new(OUTPUT_DIR);
-    fs::create_dir_all(out_dir)?;
+    let out_dir = example_output_dir("imgcodecs_demo");
+    fs::create_dir_all(&out_dir)?;
 
     println!("=== RustCV: Image Codecs, EXIF & Safety Limits Demo ===");
     println!("Output directory: {}\n", out_dir.display());

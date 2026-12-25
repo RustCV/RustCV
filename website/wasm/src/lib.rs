@@ -4,8 +4,9 @@
 //! or synthesized in-WASM), converts to `rustcv::Mat` (BGR24), and dispatches all
 //! real-time CV operators (Grayscale, 3x3 Sobel Edges, 5x5 Separable Gaussian Blur,
 //! 3x3 Sharpen, Mean Binary Threshold, Thermal Jet Colormap) plus drawing overlays
-//! directly to `rustcv::imgproc::*_into` using pre-allocated `Mat` and `ScratchBuf`
-//! buffers (zero per-frame heap allocation after warmup).
+//! directly to `rustcv::imgproc::*_into`. Internal `Mat` and `ScratchBuf` buffers are
+//! reused with zero steady-state heap allocations after warmup (while `wasm-bindgen`
+//! copies the JS RGBA slice across the WASM FFI boundary on each call).
 
 use rustcv::core::mat::{ElementType, Mat, ScratchBuf};
 use rustcv::imgproc::{
@@ -115,12 +116,12 @@ impl RustCvProcessor {
         }
 
         // Synthesize scrolling color bars on row 0 and replicate across all rows.
-        let shift = frame_idx.wrapping_mul(3) as usize;
+        let shift_mod = (frame_idx.wrapping_mul(3) as usize) % w;
         let row_bytes = w * 3;
         {
             let (first_row_px, _) = self.mat.data[..row_bytes].as_chunks_mut::<3>();
             for (x, px) in first_row_px.iter_mut().enumerate() {
-                let stripe = ((x.wrapping_add(shift)) * 6 / w) % 6;
+                let stripe = ((((x as u64) + (shift_mod as u64)) * 6 / (w as u64)) % 6) as usize;
                 *px = match stripe {
                     0 => [32, 22, 16],
                     1 => [64, 42, 28],
@@ -138,8 +139,9 @@ impl RustCvProcessor {
 
         // Draw moving Rust-orange target disk via `rustcv::imgproc::circle`.
         let cx = (frame_idx.wrapping_mul(4) % width) as i32;
-        let cy = (height as i32 / 2)
-            + (fast_sin((frame_idx as f32) * 0.08) * (height as f32 * 0.25)) as i32;
+        let phase = ((frame_idx as f64) * 0.08).rem_euclid(std::f64::consts::TAU) as f32;
+        let cy =
+            (height as i32 / 2).saturating_add((fast_sin(phase) * (height as f32 * 0.25)) as i32);
         let radius = (height as i32 / 10).max(24);
         imgproc::circle(
             &mut self.mat,
@@ -174,14 +176,17 @@ impl RustCvProcessor {
                     ColorConversionCode::BgrToGray,
                 )
                 .is_ok()
-                {
-                    let _ = imgproc::cvt_color_into(
+                    && imgproc::cvt_color_into(
                         &self.gray,
                         &mut self.mat,
                         ColorConversionCode::GrayToBgr,
-                    );
+                    )
+                    .is_ok()
+                {
+                    "GRAY"
+                } else {
+                    "COLOR"
                 }
-                "GRAY"
             }
             2 => {
                 // 3x3 Sobel edge gradient magnitude with high-contrast cyan tint
@@ -197,8 +202,10 @@ impl RustCvProcessor {
                     for (&mag, px) in self.tmp_mat.data.iter().zip(dst_px.iter_mut()) {
                         *px = [mag, mag, mag / 3];
                     }
+                    "SOBEL"
+                } else {
+                    "COLOR"
                 }
-                "SOBEL"
             }
             3 => {
                 // Separable 5x5 Gaussian blur
@@ -211,15 +218,19 @@ impl RustCvProcessor {
                 .is_ok()
                 {
                     std::mem::swap(&mut self.mat, &mut self.tmp_mat);
+                    "BLUR5X5"
+                } else {
+                    "COLOR"
                 }
-                "BLUR5X5"
             }
             4 => {
                 // 3x3 Laplacian sharpen
                 if imgproc::sharpen_into(&self.mat, &mut self.tmp_mat).is_ok() {
                     std::mem::swap(&mut self.mat, &mut self.tmp_mat);
+                    "SHARPEN"
+                } else {
+                    "COLOR"
                 }
-                "SHARPEN"
             }
             5 => {
                 // Global mean binary threshold
@@ -231,14 +242,17 @@ impl RustCvProcessor {
                 .is_ok()
                     && imgproc::threshold_into(&self.gray, &mut self.tmp_mat, ThresholdType::Mean)
                         .is_ok()
-                {
-                    let _ = imgproc::cvt_color_into(
+                    && imgproc::cvt_color_into(
                         &self.tmp_mat,
                         &mut self.mat,
                         ColorConversionCode::GrayToBgr,
-                    );
+                    )
+                    .is_ok()
+                {
+                    "THRESH"
+                } else {
+                    "COLOR"
                 }
-                "THRESH"
             }
             6 => {
                 // Thermal / Jet false-color colormap
@@ -248,17 +262,20 @@ impl RustCvProcessor {
                     ColorConversionCode::BgrToGray,
                 )
                 .is_ok()
+                    && imgproc::apply_color_map_into(&self.gray, &mut self.mat, ColorMap::Jet)
+                        .is_ok()
                 {
-                    let _ = imgproc::apply_color_map_into(&self.gray, &mut self.mat, ColorMap::Jet);
+                    "THERMAL"
+                } else {
+                    "COLOR"
                 }
-                "THERMAL"
             }
             _ => "COLOR",
         };
 
         if draw_box {
-            let bw = (width as i32) * 3 / 8;
-            let bh = (height as i32) * 3 / 8;
+            let bw = ((i64::from(width as i32) * 3) / 8) as i32;
+            let bh = ((i64::from(height as i32) * 3) / 8) as i32;
             let bx = (width as i32 - bw) / 2;
             let by = (height as i32 - bh) / 2;
             imgproc::rectangle(
@@ -356,8 +373,11 @@ impl HudBuf {
 /// float ops, avoiding pulling `libm::sinf` + `rem_pio2_large` (~5.8 KB) into the bundle.
 #[inline]
 fn fast_sin(angle: f32) -> f32 {
+    if !angle.is_finite() {
+        return 0.0;
+    }
     let turns = angle * (0.5 / core::f32::consts::PI);
-    let t = (turns - (turns + 0.5).floor()) * 2.0;
+    let t = ((turns - turns.round_ties_even()) * 2.0).clamp(-1.0, 1.0);
     let y = 4.0 * t * (1.0 - t.abs());
     0.225 * (y * y.abs() - y) + y
 }

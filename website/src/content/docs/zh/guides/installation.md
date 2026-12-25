@@ -4,7 +4,7 @@ description: 在 Cargo 项目中引入 rustcv 或 rustcv-camera，配置精细 F
 ---
 
 **最低支持 Rust 版本（MSRV）：** Rust **1.88**（由 CI 门禁持续验证）。  
-`rustcv` 在 crates.io 的打包体积仅约 141 KB（`< 200 KB`），不包含任何大体积内置字体文件。
+`rustcv` 在 crates.io 的打包体积仅约 141 KiB（`< 200 KiB`），不包含任何大体积内置字体文件。
 
 ## 引入 `rustcv`
 
@@ -50,7 +50,7 @@ rustcv = { version = "0.3", default-features = false, features = ["camera"] }
 
 **极简 WebAssembly（`wasm32-unknown-unknown`）（仅 `core` + `imgproc`）：**
 
-零引入 `image`、`minifb`、`rusttype`、`rustcv-camera`（官网 7 算子实测 WASM 体积仅 **46,438 字节，约 45 KB**）：
+零引入 `image`、`minifb`、`rusttype`、`rustcv-camera`（官网 7 模式实测 WASM 体积仅 **46,438 字节，约 45.4 KiB**）：
 
 ```toml
 [dependencies]

@@ -2,7 +2,7 @@
 
 This document records reproducible single-threaded, pure-Rust scalar performance baselines for **`rustcv 0.3.0`** before the upcoming `v0.5.0` SIMD (ARM64 NEON / x86 AVX2 / WASM SIMD128) and optional `rayon` parallelization sprint.
 
-All measured operators execute in **steady-state zero-allocation mode** (`*_into` with pre-warmed destination [`Mat`] and [`ScratchBuf`]), independently verified to perform **0 heap allocations** by `rustcv/tests/zero_alloc.rs`.
+All measured operators execute in **steady-state zero-allocation mode** (`*_into` with pre-warmed destination `Mat` and `ScratchBuf`), independently verified to perform **0 heap allocations** by `rustcv/tests/zero_alloc.rs`.
 
 ---
 
@@ -51,8 +51,8 @@ All measured operators execute in **steady-state zero-allocation mode** (`*_into
 
 | Metric | `v0.3.0` Measurement | Policy Gate |
 | :--- | :---: | :---: |
-| Packaged `rustcv` `.crate` tarball | **~141 KB (144,393 B)** (down from 8.3 MB in `v0.2.1`) | `< 200 KB` (CI enforced) |
-| Website WASM bundle (`rustcv_wasm_demo_bg.wasm`) | **46,438 B (~45.4 KiB)** | `< 60 KB` (CI enforced) |
+| Packaged `rustcv` `.crate` tarball | **155,633 B (~152.0 KiB)** (down from 8.3 MB in `v0.2.1`) | `< 200 KiB` (204,800 B, CI enforced) |
+| Website WASM bundle (`rustcv_wasm_demo_bg.wasm`) | **49,279 B (~48.1 KiB)** | `< 60 KiB` (61,440 B, CI enforced) |
 | Steady-state heap allocations across all `*_into` operators | **0 allocations** | `== 0` (`tests/zero_alloc.rs`) |
 
 ---

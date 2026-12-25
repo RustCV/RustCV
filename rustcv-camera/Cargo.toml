@@ -43,7 +43,7 @@ cc = "1"
 version = "1.4"
 optional = true
 
-[dev-dependencies]
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 criterion = { version = "0.8.2", features = ["html_reports"] }
 minifb = "0.28.0"
 

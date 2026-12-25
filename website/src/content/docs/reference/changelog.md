@@ -5,10 +5,12 @@ description: Release notes, architecture milestones, and migration guides for Ru
 
 ## 0.3.0 (2026-12-25)
 
-Both `rustcv` (`0.3.0`) and `rustcv-camera` (`0.3.0`) are released together with **MSRV `1.88`** and a packaged `rustcv` crate size of **~141 KB (`< 200 KB`)**.
+Both `rustcv` (`0.3.0`) and `rustcv-camera` (`0.3.0`) are released together with **MSRV `1.88`** and a packaged `rustcv` crate size of **~141 KiB (`< 200 KiB`)**.
 
 ### Breaking Changes
-- **Structured `rustcv::Result<T>` / `RustCvError` replaces `anyhow::Result`**: All fallible public APIs in `rustcv` (`Mat`, `VideoCapture`, `FrameSource`, `imgproc`, `imgcodecs`, `highgui`) now return `rustcv::Result<T>` backed by `RustCvError` (`thiserror`), enabling callers to match on typed failure categories without string inspection.
+- **Structured `rustcv::Result<T>` / `RustCvError` replaces `anyhow::Result`**: All fallible public APIs in `rustcv` (`Mat`, `VideoCapture`, `FrameSource`, `imgproc`, `imgcodecs`, `highgui`) now return `rustcv::Result<T>` backed by `RustCvError` (`thiserror`), enabling callers to match on typed failure categories without string inspection. `RustCvError`, `ElementType`, `ImreadMode`, and `ImageFormat` are marked `#[non_exhaustive]` for forward-compatible additions.
+- **Expanded `Mat` public fields (`elem_type`, `color_space`, `color_range`)**: `Mat` now carries explicit element-type and colorimetry metadata. Callers that previously constructed `v0.2` struct literals (`Mat { data, rows, cols, step, channels }`) should switch to `Mat::from_raw_parts` or `Mat::try_new`.
+- **OpenCV-compatible blocking `highgui::wait_key(0)`**: `highgui::wait_key(0)` now blocks indefinitely until a key is pressed or the last window closes (matching OpenCV's `cv::waitKey(0)`). Use `wait_key(1)` for live polling loops.
 - **Removed 8.2 MB bundled `font.ttf` and `embedded-font` feature**: Lightweight 95-character printable ASCII 5×7 bitmap `put_text` is now the zero-payload default. TrueType rendering moved behind the opt-in `ttf-font` feature with user-supplied fonts (`Font::from_file` / `Font::from_bytes` + `put_text_with_font`).
 - **Fine-grained Cargo feature gates**: `default = ["camera", "highgui", "imgcodecs"]`, with optional `ttf-font` and `turbojpeg`. Use `default-features = false, features = ["camera"]` for headless edge builds or `default-features = false` for compact `wasm32` builds pulling zero `image`/`minifb`/`rusttype`/`rustcv-camera`.
 - **Example rename in `rustcv-camera`**: The low-level hardware preview example in `rustcv-camera` is renamed from `camera_demo` to `raw_camera_demo`.
@@ -21,13 +23,13 @@ Both `rustcv` (`0.3.0`) and `rustcv-camera` (`0.3.0`) are released together with
   - *Filtering & Edges*: `gaussian_blur` (3×3 & 5×5), `box_blur`, `sharpen`, `sobel`, `canny`, `threshold` (`Binary`/`Mean`/`Otsu`), `clahe`, `apply_color_map` (`Jet`/`Inferno`)
   - *Drawing*: `rectangle`, `line`, `circle`, `polylines`, `put_text` (filled & stroked, 1ch & 3ch)
 - **Hardened `imgcodecs` (`image 0.25`)**: Added `imdecode`/`imencode`, `imread_with_mode`/`imread_with_limits`/`imdecode_with_limits`, `ImreadMode` (`Color`/`Grayscale`/`Unchanged`), strided 1/3/4ch encode, automatic EXIF orientation (`1..=8`), and four-stage `ImageDecodeLimits` decompression-bomb defense.
-- **Hardened `highgui` (`minifb 0.28`)**: Added window close detection (`wait_key` returns `KEY_ESCAPE` when the last window closes), `is_window_open`, framebuffer reuse across resizes, single event pump per frame, and expanded edge-triggered key mapping.
-- **Unified Website WASM Demo (~45 KB)**: `website/wasm/src/lib.rs` now delegates every operator directly to `rustcv::imgproc::*_into` + `ScratchBuf` (zero hand-rolled CV loops, **46,438 bytes (~45 KB)**, zero steady-state WASM memory growth).
-- **Examples, Benchmarks & Supply-Chain Security**: Added 8 hardware-free examples (9 total in `rustcv` including `camera_demo`), Criterion benchmarks (`rustcv/benches/imgproc.rs`), `SECURITY.md`, `deny.toml` supply-chain audit, and an MSRV `1.88` CI gate.
+- **Hardened `highgui` (`minifb 0.28`) & `VideoCapture` re-export**: Added OpenCV-compatible blocking `wait_key(0)`, window close detection (`wait_key` returns `KEY_ESCAPE` when the last window closes), `is_window_open`, framebuffer reuse across resizes, single event pump per frame, and expanded edge-triggered key mapping. `VideoCapture` is now also re-exported directly at `rustcv::VideoCapture`.
+- **Unified Website WASM Demo (~45 KiB)**: `website/wasm/src/lib.rs` now delegates every operator directly to `rustcv::imgproc::*_into` + `ScratchBuf` (zero hand-rolled CV loops, **46,438 bytes (~45.4 KiB)**, zero steady-state WASM memory growth).
+- **Examples, Benchmarks & Supply-Chain Security**: Added 7 new hardware-free examples (8 hardware-free / 9 total in `rustcv` including `camera_demo`), Criterion benchmarks (`rustcv/benches/imgproc.rs`), `SECURITY.md`, `deny.toml` supply-chain audit, and an MSRV `1.88` CI gate.
 
 ### `v0.2 → v0.3` Migration Guide
 
-1. **Replace `anyhow::Result` with `rustcv::Result`**:
+1. **Replace `anyhow::Result` with `rustcv::Result` & handle `#[non_exhaustive]` enums**:
    ```rust
    // Before (v0.2)
    use anyhow::Result;
@@ -35,13 +37,20 @@ Both `rustcv` (`0.3.0`) and `rustcv-camera` (`0.3.0`) are released together with
    // After (v0.3) — or use `rustcv::prelude::*`, which re-exports `Result` & `RustCvError`
    use rustcv::Result;
    ```
-   Update custom `FrameSource` implementations (`next_frame`, `set_resolution`) to return `rustcv::Result<...>`.
+   Update custom `FrameSource` implementations (`next_frame`, `set_resolution`) to return `rustcv::Result<...>`. Because `RustCvError`, `ElementType`, `ImreadMode`, and `ImageFormat` are `#[non_exhaustive]`, include a `_ => ...` wildcard arm when matching them externally.
 
-2. **Switch from `embedded-font` to default 5×7 bitmap or opt-in `ttf-font`**:
+2. **Replace `v0.2` `Mat` struct literals with safe constructors**:
+   - `Mat` gained public `elem_type`, `color_space`, and `color_range` fields. Replace `Mat { data, rows, cols, step, channels }` struct literals with `Mat::from_raw_parts(data, rows, cols, step, channels)` or `Mat::try_new(rows, cols, channels)`.
+
+3. **Note blocking `highgui::wait_key(0)` & root `rustcv::VideoCapture` re-export**:
+   - `highgui::wait_key(0)` now blocks until a key is pressed or the last window closes (like OpenCV `waitKey(0)`); use `wait_key(1)` for live preview loops.
+   - `VideoCapture` is now also available at `rustcv::VideoCapture` (alongside `rustcv::prelude::*` and `rustcv::videoio::VideoCapture`).
+
+4. **Switch from `embedded-font` to default 5×7 bitmap or opt-in `ttf-font`**:
    - If the built-in 95-char printable ASCII 5×7 HUD renderer fits your needs, remove `embedded-font` from `Cargo.toml` and keep calling `imgproc::put_text(...)` with zero font payload.
-   - If you need anti-aliased TrueType glyphs, enable `features = ["ttf-font"]`, load your own font via `imgproc::Font::from_file` or `Font::from_bytes`, and call `imgproc::put_text_with_font(...)`.
+   - If you need anti-aliased TrueType glyphs, enable `features = ["ttf-font"]`, load your own font via `imgproc::Font::from_file` or `Font::from_bytes`, and call `imgproc::put_text_with_font(...)` (note `font_scale` is scaled by 20 px, e.g. `1.4` for ~28 px tall glyphs).
 
-3. **Review Cargo features for headless edge or WASM targets**:
+5. **Review Cargo features for headless edge or WASM targets**:
    ```toml
    # Standard desktop (camera + highgui + imgcodecs)
    rustcv = "0.3"

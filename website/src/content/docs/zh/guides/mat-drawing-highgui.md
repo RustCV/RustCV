@@ -103,7 +103,7 @@ imgproc::polylines(
 imgproc::put_text(&mut mat, "RustCV 0.3", Point::new(50, 40), 1.0, Scalar::new(0, 0, 255));
 ```
 
-- **默认 `put_text`**：使用内置 95 字符可打印 ASCII 5×7 位图渲染器，**零内置字体体积**（使 `rustcv` 打包体积保持在 ~141 KB，WASM 仅 ~45 KB）。
+- **默认 `put_text`**：使用内置 95 字符可打印 ASCII 5×7 位图渲染器，**零内置字体体积**（使 `rustcv` 打包体积保持在 ~141 KiB，WASM 仅 ~45 KiB）。
 - **可选 TrueType（`features = ["ttf-font"]`）**：通过 `imgproc::Font::from_file` 或 `imgproc::Font::from_bytes` 加载自有 `.ttf`/`.otf` 字体，并使用 `imgproc::put_text_with_font` 进行抗锯齿渲染：
 
 ```rust
@@ -148,7 +148,7 @@ fn codec_roundtrip() -> Result<()> {
 
 ## 加固版窗口显示（`highgui`，仅桌面端）
 
-基于 `minifb` `0.28`，支持 1/3/4 通道带 padding 步长渲染、跨帧与跨分辨率复用 `u32` 帧缓冲、关闭软件 60Hz 节流（`set_target_fps(0)`）以及边沿触发按键检测：
+基于 `minifb` `0.28`，支持 1/3/4 通道带 padding 步长渲染、跨帧与跨分辨率复用 `u32` 帧缓冲、关闭软件 60Hz 节流（`set_target_fps(0)`）、兼容 OpenCV 的阻塞式 `wait_key(0)`（实时轮询循环请使用 `wait_key(1)`）以及边沿触发按键检测：
 
 ```rust
 use rustcv::highgui::{self, KEY_ESCAPE, KEY_SPACE};

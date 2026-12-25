@@ -8,7 +8,7 @@ description: 兼容 OpenCV 习惯的同步视频采集、Mat 内存零拷贝复�
 ## 打开摄像头
 
 ```rust
-use rustcv::{CameraConfig, PixelFormat, VideoCapture};
+use rustcv::{prelude::*, CameraConfig, PixelFormat};
 
 // 默认稳健 640x480 @ 30fps（兼顾弱光曝光与多摄 USB 带宽）
 let mut cap = VideoCapture::new(0)?;

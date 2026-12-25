@@ -103,7 +103,7 @@ imgproc::polylines(
 imgproc::put_text(&mut mat, "RustCV 0.3", Point::new(50, 40), 1.0, Scalar::new(0, 0, 255));
 ```
 
-- **Default (`put_text`)**: Uses a built-in 95-character printable ASCII 5×7 bitmap renderer with **zero bundled font payload** (keeps the `rustcv` crate ~141 KB and WASM builds ~45 KB).
+- **Default (`put_text`)**: Uses a built-in 95-character printable ASCII 5×7 bitmap renderer with **zero bundled font payload** (keeps the `rustcv` crate ~141 KiB and WASM builds ~45 KiB).
 - **Optional TrueType (`features = ["ttf-font"]`)**: Load your own `.ttf`/`.otf` font via `imgproc::Font::from_file` or `imgproc::Font::from_bytes` and render anti-aliased glyphs with `imgproc::put_text_with_font`:
 
 ```rust
@@ -148,7 +148,7 @@ fn codec_roundtrip() -> Result<()> {
 
 ## Hardened HighGUI (`highgui`, desktop only)
 
-Powered by `minifb` `0.28` with stride-aware 1/3/4-channel rendering, per-window `u32` framebuffer reuse across frames and resizes, no double-throttling (`set_target_fps(0)`), and edge-triggered keyboard input:
+Powered by `minifb` `0.28` with stride-aware 1/3/4-channel rendering, per-window `u32` framebuffer reuse across frames and resizes, no double-throttling (`set_target_fps(0)`), OpenCV-compatible blocking `wait_key(0)` (use `wait_key(1)` for live polling loops), and edge-triggered keyboard input:
 
 ```rust
 use rustcv::highgui::{self, KEY_ESCAPE, KEY_SPACE};

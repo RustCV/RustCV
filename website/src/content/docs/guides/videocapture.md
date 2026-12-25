@@ -8,7 +8,7 @@ description: OpenCV-compatible synchronous capture with zero-copy Mat buffer reu
 ## Opening a Camera
 
 ```rust
-use rustcv::{CameraConfig, PixelFormat, VideoCapture};
+use rustcv::{prelude::*, CameraConfig, PixelFormat};
 
 // Default safe 640x480 @ 30fps (low-light & multi-camera USB friendly)
 let mut cap = VideoCapture::new(0)?;

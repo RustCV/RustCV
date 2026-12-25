@@ -15,7 +15,7 @@ body:
     attributes:
       label: RustCV Version
       description: Crate version(s) from Cargo.toml / Cargo.lock, or git commit SHA.
-      placeholder: "e.g., rustcv 0.3.0 / rustcv-camera 0.2.1 / git main@abc1234"
+      placeholder: "e.g., rustcv 0.3.0 / rustcv-camera 0.3.0 / git main@abc1234"
     validations:
       required: true
 

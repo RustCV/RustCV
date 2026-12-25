@@ -1,11 +1,27 @@
 //! Hardware-free end-to-end demo using `rustcv-simulation`.
-//! 无摄像头硬件的端到端演示：模拟帧源 → VideoCapture 解码 → imgproc 绘图 → imgcodecs 保存与读取。
+//!
+//! Exercises the full pipeline without camera hardware: simulated frame source ->
+//! `VideoCapture` decoding -> `imgproc` drawing -> `imgcodecs` save & reload.
+//! Output PNG is saved under `target/example_outputs/simulation_demo/`.
 //!
 //! Run with:
-//!   cargo run --example simulation_demo -p rustcv
+//! ```bash
+//! cargo run --example simulation_demo -p rustcv
+//! ```
+
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use rustcv::{imgcodecs, imgproc, prelude::*, videoio::FrameSource, OwnedFrame, PixelFormat};
 use rustcv_simulation::{Pattern, SimulatedCamera};
+
+fn example_output_dir(demo_name: &str) -> PathBuf {
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../target"));
+    target_dir.join("example_outputs").join(demo_name)
+}
 
 struct SimSource(SimulatedCamera);
 
@@ -31,7 +47,7 @@ impl FrameSource for SimSource {
 fn main() -> Result<()> {
     println!("=== RustCV: Hardware-Free Simulation Demo ===");
 
-    // 1. 创建模拟摄像头：YUYV 格式 + 16 字节行对齐填充 + 彩条图案
+    // 1. Create a simulated camera: YUYV format + 16-byte row alignment padding + color bars.
     let sim = SimulatedCamera::new(320, 240)
         .with_pixel_format(PixelFormat::Yuyv)
         .with_row_padding(16)
@@ -41,7 +57,7 @@ fn main() -> Result<()> {
     let mut cap = VideoCapture::from_source(Box::new(SimSource(sim)));
     let mut frame = Mat::empty();
 
-    // 2. 读取前 2 帧并验证 Mat 缓冲区复用（无额外堆分配）
+    // 2. Read the first 2 frames and verify Mat buffer reuse (zero extra heap allocations).
     assert!(cap.read(&mut frame)?);
     let buf_ptr = frame.data.as_ptr();
     println!(
@@ -56,12 +72,12 @@ fn main() -> Result<()> {
     assert_eq!(frame.data.as_ptr(), buf_ptr, "Mat buffer should be reused");
     println!("Frame 2: buffer reused cleanly (zero reallocation)");
 
-    // 3. 动态热重载分辨率至 640x480
+    // 3. Dynamically hot-reload resolution to 640x480.
     cap.set_resolution(640, 480)?;
     assert!(cap.read(&mut frame)?);
     println!("Frame 3 (after hot-reload): {}x{}", frame.cols, frame.rows);
 
-    // 4. 在帧上绘制绿色追踪框与 HUD 文字
+    // 4. Draw a green tracking rectangle and HUD text on the frame.
     imgproc::rectangle(
         &mut frame,
         imgproc::Rect::new(160, 100, 320, 280),
@@ -76,8 +92,10 @@ fn main() -> Result<()> {
         imgproc::Scalar::new(0, 0, 255),
     );
 
-    // 5. 保存为 PNG 并回读验证
-    let out_path = std::env::temp_dir().join("rustcv_simulation_demo.png");
+    // 5. Save to PNG under target/example_outputs/simulation_demo/ and reload to verify.
+    let out_dir = example_output_dir("simulation_demo");
+    fs::create_dir_all(&out_dir)?;
+    let out_path = out_dir.join("simulated_frame.png");
     imgcodecs::imwrite(&out_path, &frame)?;
     let reloaded = imgcodecs::imread(&out_path)?;
     assert_eq!((reloaded.cols, reloaded.rows), (640, 480));

@@ -83,7 +83,7 @@ fn bench_cvt_color(c: &mut Criterion) {
                     ColorConversionCode::BgrToGray,
                 )
                 .expect("BgrToGray");
-                black_box(gray_dst.data.len());
+                black_box(gray_dst.data.as_slice());
             });
         });
 
@@ -98,7 +98,7 @@ fn bench_cvt_color(c: &mut Criterion) {
                     ColorConversionCode::BgrToHsv,
                 )
                 .expect("BgrToHsv");
-                black_box(hsv_dst.data.len());
+                black_box(hsv_dst.data.as_slice());
             });
         });
     }
@@ -125,7 +125,7 @@ fn bench_resize(c: &mut Criterion) {
                     Interpolation::Bilinear,
                 )
                 .expect("resize 640x640");
-                black_box(dst_640.data.len());
+                black_box(dst_640.data.as_slice());
             });
         });
 
@@ -146,7 +146,7 @@ fn bench_resize(c: &mut Criterion) {
                     Interpolation::Bilinear,
                 )
                 .expect("resize half-res");
-                black_box(dst_half.data.len());
+                black_box(dst_half.data.as_slice());
             });
         });
     }
@@ -175,7 +175,7 @@ fn bench_letterbox(c: &mut Criterion) {
                     Interpolation::Bilinear,
                 )
                 .expect("letterbox");
-                black_box(info);
+                black_box((info, dst.data.as_slice()));
             });
         });
     }
@@ -216,7 +216,7 @@ fn bench_warp_affine(c: &mut Criterion) {
                         BorderMode::Constant(Scalar::all(0)),
                     )
                     .expect("warp_affine");
-                    black_box(dst.data.len());
+                    black_box(dst.data.as_slice());
                 });
             },
         );
@@ -243,7 +243,7 @@ fn bench_gaussian_blur(c: &mut Criterion) {
                     &mut scratch,
                 )
                 .expect("gaussian_blur");
-                black_box(dst.data.len());
+                black_box(dst.data.as_slice());
             });
         });
     }
@@ -261,7 +261,7 @@ fn bench_sobel(c: &mut Criterion) {
         group.bench_with_input(BenchmarkId::new("gray_3x3", label), &gray, |b, input| {
             b.iter(|| {
                 imgproc::sobel_into(black_box(input), &mut dst).expect("sobel");
-                black_box(dst.data.len());
+                black_box(dst.data.as_slice());
             });
         });
     }
@@ -281,7 +281,7 @@ fn bench_canny(c: &mut Criterion) {
             b.iter(|| {
                 imgproc::canny_into(black_box(input), &mut dst, 40, 120, &mut scratch)
                     .expect("canny");
-                black_box(dst.data.len());
+                black_box(dst.data.as_slice());
             });
         });
     }
@@ -301,7 +301,7 @@ fn bench_clahe(c: &mut Criterion) {
             b.iter(|| {
                 imgproc::clahe_into(black_box(input), &mut dst, 3.0, (8, 8), &mut scratch)
                     .expect("clahe");
-                black_box(dst.data.len());
+                black_box(dst.data.as_slice());
             });
         });
     }

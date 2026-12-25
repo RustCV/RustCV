@@ -11,7 +11,7 @@
 
 ## Workspace Crates
 
-- `rustcv` (`0.3.0`, ~141 KB packaged crate): OpenCV-compatible facade (`VideoCapture`, multi-type `Mat` + `MatView` ROI + `ScratchBuf`, structured `RustCvError`, 15+ pure-Rust `imgproc` operators with zero-allocation `*_into` variants, hardened `imgcodecs` on `image 0.25`, hardened `highgui` on `minifb 0.28`, fine-grained Cargo feature gates: default `camera`, `highgui`, `imgcodecs`; optional `ttf-font`, `turbojpeg`). Compiles cleanly to `wasm32-unknown-unknown` (~45 KB real `rustcv::imgproc` live demo with `default-features = false`).
+- `rustcv` (`0.3.0`, ~141 KiB packaged crate): OpenCV-compatible facade (`VideoCapture`, multi-type `Mat` + `MatView` ROI + `ScratchBuf`, `#[non_exhaustive]` `RustCvError`, 15+ pure-Rust `imgproc` operators with zero-allocation `*_into` variants, hardened `imgcodecs` on `image 0.25.4+`, hardened `highgui` on `minifb 0.28` with blocking `wait_key(0)`, fine-grained Cargo feature gates: default `camera`, `highgui`, `imgcodecs`; optional `ttf-font`, `turbojpeg`). Compiles cleanly to `wasm32-unknown-unknown` (~45 KiB real `rustcv::imgproc` live 7-mode demo with `default-features = false`).
 - `rustcv-camera` (`0.3.0`): Cross-platform synchronous zero-copy camera capture engine (Linux V4L2 direct `ioctl`+`mmap`, macOS AVFoundation native `activeFormat` + discrete UVC FPS negotiation + Accelerate `vImage`, Windows pure-synchronous Media Foundation) with explicit `CameraConfig::max_fps()` support.
 - `rustcv-simulation`: Hardware-free synthetic frame generator (`BGR24`, `RGB24`, `BGRA32`, `YUYV`, `NV12` with configurable row stride padding) for deterministic CI testing.
 
@@ -35,7 +35,7 @@
 
 ## Documentation (简体中文)
 
-- [中文首页](https://rustcv.org/zh/): RustCV 中文官网与 ~45 KB 真实 `rustcv::imgproc` 浏览器实时 WASM 摄像头演示。
+- [中文首页](https://rustcv.org/zh/): RustCV 中文官网与 ~45 KiB 真实 `rustcv::imgproc` 浏览器实时 7 模式 WASM 摄像头演示。
 - [项目简介](https://rustcv.org/zh/guides/introduction/): 项目定位与设计理念。
 - [安装指南](https://rustcv.org/zh/guides/installation/): Cargo 特性表、MSRV `1.88`、无头边缘端与 `wasm32` 配置。
 - [快速开始](https://rustcv.org/zh/guides/quick-start/): 完整摄像头高帧率采集、热重载与 8 个无硬件示例。

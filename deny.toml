@@ -13,12 +13,13 @@ targets = [
 all-features = false
 
 [advisories]
-version = 2
 yanked = "warn"
+# Flag unmaintained workspace/direct crates while avoiding false-positive CI breaks
+# from transitive `instant 0.1.13` (RUSTSEC-2024-0384) pulled in via `minifb 0.28`.
+unmaintained = "workspace"
 ignore = []
 
 [licenses]
-version = 2
 confidence-threshold = 0.8
 allow = [
     "MIT",
@@ -36,6 +37,7 @@ allow = [
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+allow-wildcard-paths = true
 highlight = "all"
 
 [sources]

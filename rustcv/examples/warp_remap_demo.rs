@@ -19,14 +19,20 @@
 //! ```
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use rustcv::imgcodecs;
 use rustcv::imgproc::{self, BorderMode, Interpolation};
 use rustcv::prelude::*;
 
-const OUT_DIR: &str = "target/example_outputs/warp_remap_demo";
+fn example_output_dir(demo_name: &str) -> PathBuf {
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../target"));
+    target_dir.join("example_outputs").join(demo_name)
+}
 
 /// Generate a crisp `320x240` BGR checkerboard with a colored frame border, central
 /// coordinate axes (`+X` red, `+Y` green), and distinct corner markers.
@@ -209,8 +215,8 @@ fn build_barrel_distortion_maps(width: i32, height: i32, k1: f64) -> Result<(Mat
 fn main() -> Result<()> {
     println!("=== RustCV: Geometric Warp & Remap Demo ===");
 
-    let out_dir = Path::new(OUT_DIR);
-    fs::create_dir_all(out_dir)?;
+    let out_dir = example_output_dir("warp_remap_demo");
+    fs::create_dir_all(&out_dir)?;
 
     // 1. Build 320x240 checkerboard + colored axis calibration target.
     let width = 320;

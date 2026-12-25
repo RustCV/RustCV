@@ -48,6 +48,7 @@ jobs:
         run: cargo test --workspace --verbose
 
       - name: Check Rustdoc (Zero Warnings)
+        shell: bash
         env:
           RUSTDOCFLAGS: "-D warnings"
         run: |
@@ -58,6 +59,7 @@ jobs:
         run: cargo test --doc --workspace
 
       - name: Smoke-Test Hardware-Free Examples
+        shell: bash
         run: |
           cargo run -p rustcv --example mat_roi_demo
           cargo run -p rustcv --example imgcodecs_demo
@@ -93,6 +95,9 @@ jobs:
       - name: Check Headless Edge (camera only)
         run: cargo check -p rustcv --no-default-features --features camera
 
+      - name: Check HighGUI (highgui only)
+        run: cargo check -p rustcv --no-default-features --features highgui
+
       - name: Check Image Codecs (imgcodecs only)
         run: cargo check -p rustcv --no-default-features --features imgcodecs
 
@@ -102,9 +107,10 @@ jobs:
       - name: Check WASM32 Targets
         run: |
           cargo check -p rustcv --target wasm32-unknown-unknown --no-default-features
+          cargo check -p rustcv --target wasm32-unknown-unknown --no-default-features --features imgcodecs,ttf-font
           cargo check --manifest-path website/wasm/Cargo.toml --target wasm32-unknown-unknown
 
-      - name: Enforce Crate (<200 KB) & WASM (<60 KB) Size Gates
+      - name: Enforce Crate (<200 KiB) & WASM (<60 KiB) Size Gates
         shell: bash
         run: |
           python3 - <<'PY'
@@ -127,12 +133,12 @@ jobs:
                       tf.add("README.md", arcname=f)
           gz = len(buf.getvalue())
           print(f"Packaged rustcv payload: {raw} B raw, {gz} B gzipped ({gz / 1024:.1f} KiB)")
-          assert gz < 204800, f"ERROR: rustcv crate exceeds 200 KB limit ({gz} bytes)"
+          assert gz < 204800, f"ERROR: rustcv crate exceeds 200 KiB (204800 B) limit ({gz} B)"
 
           wasm_path = "website/public/wasm/rustcv_wasm_demo_bg.wasm"
           wasm_bytes = os.path.getsize(wasm_path)
-          print(f"Website WASM bundle size: {wasm_bytes} bytes ({wasm_bytes / 1024:.2f} KiB)")
-          assert wasm_bytes < 61440, f"ERROR: website WASM exceeds 60 KB limit ({wasm_bytes} bytes)"
+          print(f"Website WASM bundle size: {wasm_bytes} B ({wasm_bytes / 1024:.2f} KiB)")
+          assert wasm_bytes < 61440, f"ERROR: website WASM exceeds 60 KiB (61440 B) limit ({wasm_bytes} B)"
           PY
 
   msrv:
@@ -153,6 +159,7 @@ jobs:
         run: |
           cargo check --workspace --lib
           cargo check -p rustcv --no-default-features --lib
+          cargo check -p rustcv --no-default-features --features ttf-font --lib
 
   supply-chain:
     name: Supply-Chain & License Audit (cargo-deny)

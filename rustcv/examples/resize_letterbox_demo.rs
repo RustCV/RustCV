@@ -17,14 +17,20 @@
 //! ```
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use rustcv::imgcodecs;
 use rustcv::imgproc::{self, Interpolation, LetterboxInfo};
 use rustcv::prelude::*;
 
-const OUT_DIR: &str = "target/example_outputs/resize_letterbox_demo";
+fn example_output_dir(demo_name: &str) -> PathBuf {
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../target"));
+    target_dir.join("example_outputs").join(demo_name)
+}
 
 /// Synthesize a crisp 16:9 BGR scene with a subtle grid background and a high-contrast
 /// target rectangle at `target_rect`.
@@ -139,8 +145,8 @@ fn draw_detection_overlay(
 fn main() -> Result<()> {
     println!("=== RustCV: Resize & Letterbox Demo ===");
 
-    let out_dir = Path::new(OUT_DIR);
-    fs::create_dir_all(out_dir)?;
+    let out_dir = example_output_dir("resize_letterbox_demo");
+    fs::create_dir_all(&out_dir)?;
 
     // 1. Generate synthetic 640x360 (16:9) test image with a known target bounding box.
     let src_w = 640;

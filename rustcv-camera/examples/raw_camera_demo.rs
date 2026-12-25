@@ -6,6 +6,7 @@
 //! Optional SIMD JPEG acceleration:
 //!   cargo run --release --example raw_camera_demo -p rustcv-camera --features turbojpeg
 
+use std::fmt::Write as _;
 use std::time::Instant;
 
 use minifb::{Key, Window, WindowOptions};
@@ -33,10 +34,11 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let mut frame = Mat::new();
     let mut display_buf: Vec<u32> = vec![0; width * height];
 
-    // Rolling 1-second FPS tracker.
+    // Rolling 1-second FPS tracker with a cached HUD string (zero per-frame heap allocations).
     let mut fps_timer = Instant::now();
     let mut fps_count: u32 = 0;
-    let mut fps_display: f64 = 0.0;
+    let mut fps_text = String::with_capacity(16);
+    fps_text.push_str("FPS: 0.0");
 
     println!("Press ESC to exit.");
 
@@ -49,14 +51,16 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         bgr_to_u32(frame.data(), &mut display_buf);
 
         // Draw minimal 5x7 bitmap FPS overlay in the top-left corner.
-        draw_fps_overlay(&mut display_buf, width, fps_display);
+        draw_fps_overlay(&mut display_buf, width, &fps_text);
 
         window.update_with_buffer(&display_buf, width, height)?;
 
         fps_count += 1;
         let elapsed = fps_timer.elapsed().as_secs_f64();
         if elapsed >= 1.0 {
-            fps_display = fps_count as f64 / elapsed;
+            let fps_display = fps_count as f64 / elapsed;
+            fps_text.clear();
+            let _ = write!(&mut fps_text, "FPS: {:.1}", fps_display);
             fps_count = 0;
             fps_timer = Instant::now();
         }
@@ -77,19 +81,22 @@ fn bgr_to_u32(bgr: &[u8], buf: &mut [u32]) {
 }
 
 /// Draw FPS telemetry in white pixels over a dark backdrop in the top-left corner.
-fn draw_fps_overlay(buf: &mut [u32], stride: usize, fps: f64) {
-    let text = format!("FPS: {:.1}", fps);
+fn draw_fps_overlay(buf: &mut [u32], stride: usize, text: &str) {
+    if stride == 0 {
+        return;
+    }
+    let height = buf.len() / stride;
     let scale = 2;
     let x0 = 8;
     let y0 = 8;
 
-    let text_w = text.len() * 6 * scale;
+    let text_w = text.chars().count() * 6 * scale;
     let text_h = 7 * scale;
     for dy in 0..text_h + 4 {
-        for dx in 0..text_w + 8 {
+        for dx in 0..text_w + 4 {
             let px = x0 + dx - 2;
             let py = y0 + dy - 2;
-            if py < buf.len() / stride && px < stride {
+            if py < height && px < stride {
                 buf[py * stride + px] = 0x00000000;
             }
         }
@@ -104,7 +111,7 @@ fn draw_fps_overlay(buf: &mut [u32], stride: usize, fps: f64) {
                         for sx in 0..scale {
                             let px = x0 + ci * 6 * scale + col * scale + sx;
                             let py = y0 + row * scale + sy;
-                            if py < buf.len() / stride && px < stride {
+                            if py < height && px < stride {
                                 buf[py * stride + px] = 0x00FFFFFF;
                             }
                         }

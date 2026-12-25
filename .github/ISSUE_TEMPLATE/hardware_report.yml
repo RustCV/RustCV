@@ -56,7 +56,7 @@ body:
     attributes:
       label: RustCV / rustcv-camera Version
       description: Crate version(s) or git commit SHA tested.
-      placeholder: "e.g., rustcv 0.3.0 / rustcv-camera 0.2.1 / git main@abc1234"
+      placeholder: "e.g., rustcv 0.3.0 / rustcv-camera 0.3.0 / git main@abc1234"
     validations:
       required: true
 

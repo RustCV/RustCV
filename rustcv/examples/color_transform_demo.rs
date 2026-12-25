@@ -19,7 +19,7 @@
 //! ```
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use rustcv::imgcodecs::imwrite;
@@ -28,7 +28,13 @@ use rustcv::imgproc::{
 };
 use rustcv::prelude::*;
 
-const OUTPUT_DIR: &str = "target/example_outputs/color_transform_demo";
+fn example_output_dir(demo_name: &str) -> PathBuf {
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../target"));
+    target_dir.join("example_outputs").join(demo_name)
+}
 
 /// Build a 320x240 BGR24 test pattern:
 /// - Upper half (y < 120): 8 calibrated color bars (White, Yellow, Cyan, Green, Magenta, Red, Blue, Black)
@@ -78,8 +84,8 @@ fn build_test_pattern(width: i32, height: i32) -> Result<Mat> {
 
 fn main() -> Result<()> {
     let total_start = Instant::now();
-    let out_dir = Path::new(OUTPUT_DIR);
-    fs::create_dir_all(out_dir)?;
+    let out_dir = example_output_dir("color_transform_demo");
+    fs::create_dir_all(&out_dir)?;
 
     println!("=== RustCV: Color Conversions, Flips & Rotations Demo ===");
     println!("Output directory: {}\n", out_dir.display());

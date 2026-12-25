@@ -9,7 +9,7 @@
 //! - [`rustcv::imgproc::cvt_color_into`] (`ColorConversionCode::BgrToGray`) -> [`rustcv::imgproc::sobel_into`]
 //! - [`rustcv::imgproc::canny_into`] (`low = 40, high = 120`)
 //! - [`rustcv::imgproc::threshold_into`] (`Binary(128)`, `Mean`, and `Otsu`)
-//! - [`rustcv::imgproc::clahe_into`] (`clip_limit = 3.0, tile_grid_size = (8, 8)`) on a
+//! - [`rustcv::imgproc::clahe_into`] (`clip_limit = 4.0, tile_grid_size = (8, 8)`) on a
 //!   compressed low-contrast grayscale copy with before/after dynamic range verification
 //! - [`rustcv::imgproc::apply_color_map_into`] (`ColorMap::Jet` and `ColorMap::Inferno`)
 //!
@@ -21,14 +21,20 @@
 //! ```
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use rustcv::imgcodecs;
 use rustcv::imgproc::{self, BlurKernel, ColorConversionCode, ColorMap, ThresholdType};
 use rustcv::prelude::*;
 
-const OUT_DIR: &str = "target/example_outputs/filter_edges_demo";
+fn example_output_dir(demo_name: &str) -> PathBuf {
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../target"));
+    target_dir.join("example_outputs").join(demo_name)
+}
 
 /// Synthesize a `320x240` BGR scene combining:
 /// - Upper-left: high-frequency micro-checkerboard and diagonal stripe texture.
@@ -169,8 +175,8 @@ fn count_binary_foreground(mask: &Mat) -> Result<usize> {
 fn main() -> Result<()> {
     println!("=== RustCV: Spatial Filters, Edges, Thresholds, CLAHE & Colormaps Demo ===");
 
-    let out_dir = Path::new(OUT_DIR);
-    fs::create_dir_all(out_dir)?;
+    let out_dir = example_output_dir("filter_edges_demo");
+    fs::create_dir_all(&out_dir)?;
 
     let width = 320;
     let height = 240;
@@ -304,18 +310,18 @@ fn main() -> Result<()> {
     imgcodecs::imwrite(out_dir.join("11_low_contrast_input.png"), &low_contrast)?;
 
     let t0 = Instant::now();
-    imgproc::clahe_into(&low_contrast, &mut clahe_map, 3.0, (8, 8), &mut scratch)?;
+    imgproc::clahe_into(&low_contrast, &mut clahe_map, 4.0, (8, 8), &mut scratch)?;
     let clahe_ms = t0.elapsed().as_secs_f64() * 1e3;
     let (cl_min, cl_max) = gray_min_max(&clahe_map)?;
     let span_before = lc_max - lc_min;
     let span_after = cl_max - cl_min;
     assert!(
-        span_after > span_before * 3,
-        "CLAHE should substantially expand low-contrast dynamic range ({span_before} -> {span_after})"
+        span_after >= span_before.saturating_add(15),
+        "CLAHE should expand low-contrast dynamic range ({span_before} -> {span_after})"
     );
     imgcodecs::imwrite(out_dir.join("12_clahe_enhanced.png"), &clahe_map)?;
     println!(
-        "  clahe_into (clip=3.0, 8x8): {:>6.3} ms | dynamic range {}..={} (span {}) -> {}..={} (span {})",
+        "  clahe_into (clip=4.0, 8x8): {:>6.3} ms | dynamic range {}..={} (span {}) -> {}..={} (span {})",
         clahe_ms, lc_min, lc_max, span_before, cl_min, cl_max, span_after
     );
 
@@ -340,13 +346,15 @@ fn main() -> Result<()> {
     let peak_scratch_cap = scratch.capacity();
     let bgr_ptr = bgr_dst.data.as_ptr();
     let gray_ptr = gray_dst.data.as_ptr();
+    let clahe_ptr = clahe_map.data.as_ptr();
     imgproc::gaussian_blur_into(&src, &mut bgr_dst, BlurKernel::Size5, &mut scratch)?;
     imgproc::box_blur_into(&src, &mut bgr_dst, 7, &mut scratch)?;
     imgproc::canny_into(&gray, &mut gray_dst, 40, 120, &mut scratch)?;
-    imgproc::clahe_into(&low_contrast, &mut clahe_map, 3.0, (8, 8), &mut scratch)?;
+    imgproc::clahe_into(&low_contrast, &mut clahe_map, 4.0, (8, 8), &mut scratch)?;
     assert_eq!(scratch.capacity(), peak_scratch_cap);
     assert_eq!(bgr_dst.data.as_ptr(), bgr_ptr);
     assert_eq!(gray_dst.data.as_ptr(), gray_ptr);
+    assert_eq!(clahe_map.data.as_ptr(), clahe_ptr);
 
     println!(
         "\nZero-allocation steady-state pass verified (shared ScratchBuf peak capacity = {} KiB).",

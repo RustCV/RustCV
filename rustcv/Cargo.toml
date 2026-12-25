@@ -20,8 +20,10 @@ categories = [
     "multimedia::images",
     "wasm",
 ]
-exclude = ["assets/*", ".github/*"]
 readme = "../README.md"
+
+[package.metadata.docs.rs]
+features = ["ttf-font"]
 
 [features]
 default = ["camera", "highgui", "imgcodecs"]
@@ -35,7 +37,7 @@ turbojpeg = ["camera", "rustcv-camera/turbojpeg"]
 thiserror = "2"
 
 # --- Optional pure-Rust image codecs & TTF rendering (Native + wasm32) ---
-image = { version = "0.25", optional = true, default-features = false, features = [
+image = { version = "0.25.4", optional = true, default-features = false, features = [
     "jpeg",
     "png",
     "bmp",
