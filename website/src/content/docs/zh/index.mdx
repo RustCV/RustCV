@@ -26,7 +26,7 @@ import WasmCameraDemo from '../../../components/WasmCameraDemo.astro';
 
 ## 在浏览器中实时体验 RustCV
 
-点击授权摄像头或运行内置模拟帧源——画面中的绿色追踪框、实时 FPS HUD 以及 7 种实时模式（原色 + 6 种 `imgproc` 算子：灰度、Sobel 边缘、5×5 高斯模糊、锐化、均值二值化、热力伪彩）全部直接调用**真实 `rustcv::imgproc::*_into` + `ScratchBuf`，编译为约 48 KiB 的 WebAssembly 模块**（49,139 字节，稳态运行零内存增长）在本地浏览器逐帧计算。
+点击授权摄像头或运行内置模拟帧源——画面中的绿色追踪框、实时 FPS HUD 以及 7 种实时模式（原色 + 6 种 `imgproc` 算子：灰度、Sobel 边缘、5×5 高斯模糊、锐化、均值二值化、热力伪彩）全部直接调用**真实 `rustcv::imgproc::*_into` + `ScratchBuf`，编译为约 42.5 KiB 的 WebAssembly 模块**（43,549 字节，Gzip 约 19.0 KiB，稳态运行零内存增长）在本地浏览器逐帧计算。
 
 <WasmCameraDemo lang="zh" />
 
@@ -97,7 +97,7 @@ fn main() -> rustcv::Result<()> {
     完整处理硬件行对齐填充，覆盖 <code>YUYV</code>、<code>NV12</code>、<code>BGRA32</code>、<code>RGB24</code>、<code>BGR24</code>、<code>MJPEG</code>，并提供加固版 <code>imgcodecs</code>（EXIF 自动校正、解压缩炸弹防护）与 <code>highgui</code>。
   </Card>
   <Card title="无硬件 CI 与极简 WASM" icon="approve-check">
-    内置 <code>rustcv-simulation</code> 与 8 个无硬件示例可直接在无头 CI 运行；关闭默认特性后可将真实 <code>rustcv::imgproc</code> 编译为 ~48 KiB <code>wasm32</code> 模块。
+    内置 <code>rustcv-simulation</code> 与 8 个无硬件示例可直接在无头 CI 运行；关闭默认特性后可将真实 <code>rustcv::imgproc</code> 编译为 ~42.5 KiB <code>wasm32</code> 模块。
   </Card>
 </CardGrid>
 
@@ -108,7 +108,7 @@ fn main() -> rustcv::Result<()> {
 | **Linux** | **V4L2** | 稳定支持 | 直接 `ioctl` + `mmap` 零拷贝、YUYV/NV12/MJPEG、防低光降帧、`max_fps()`、动态热重载 |
 | **macOS** | **AVFoundation** | 稳定支持 | 薄 ObjC 桥接、原生 `activeFormat` 与 UVC 离散帧率协商、`max_fps()`、`vImage` 回退缩放 |
 | **Windows** | **MSMF** | 稳定支持 | 纯同步 Media Foundation、2D Stride 拷贝、YUYV/NV12/BGRA32/MJPEG、`max_fps()`、热重载 |
-| **Web** | **WASM (`wasm32`)** | 已支持 | `Mat`、`ScratchBuf`、`imgproc` 与可选 `imgcodecs` 原生支持 `wasm32-unknown-unknown`（官网实测 ~48 KiB） |
+| **Web** | **WASM (`wasm32`)** | 已支持 | `Mat`、`ScratchBuf`、`imgproc` 与可选 `imgcodecs` 原生支持 `wasm32-unknown-unknown`（官网实测 ~42.5 KiB） |
 
 ## 桌面端实拍效果
 

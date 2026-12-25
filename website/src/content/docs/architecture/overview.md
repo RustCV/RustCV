@@ -21,7 +21,7 @@ RustCV Workspace
 3. **Zero-Allocation Hot-Path Contract (`*_into` + `ScratchBuf`)**:
    Every core `imgproc` operator pairs a convenient allocating wrapper with an in-place destination reuse variant (`*_into`, borrowing `&mut ScratchBuf` when intermediate planes are needed), verified to perform **0 steady-state heap allocations** by a custom `#[global_allocator]` test in CI (`rustcv/tests/zero_alloc.rs`).
 4. **Structured Errors & Fine-Grained Feature Decoupling**:
-   All public fallible APIs return `rustcv::Result<T>` (`RustCvError`, `#[non_exhaustive]`). Default features (`camera`, `highgui`, `imgcodecs`) can be disabled cleanly—with `default-features = false`, `rustcv` pulls zero `image`, `minifb`, `rusttype`, or `rustcv-camera` dependencies (keeping the published crate at `~152 KiB` and the live `wasm32` demo at `~48 KiB`).
+   All public fallible APIs return `rustcv::Result<T>` (`RustCvError`, `#[non_exhaustive]`). Default features (`camera`, `highgui`, `imgcodecs`) can be disabled cleanly—with `default-features = false`, `rustcv` pulls zero `image`, `minifb`, `rusttype`, or `rustcv-camera` dependencies (keeping the published crate at `~152 KiB` and the live `wasm32` demo at `~42.5 KiB`).
 5. **WebAssembly Compatibility**:
    On `wasm32-unknown-unknown`, `rustcv` compiles `Mat`, `MatView`, `ScratchBuf`, `imgproc`, and optional `imgcodecs` / `ttf-font` cleanly while gating out desktop-only `videoio` and `highgui`.
 6. **Legacy Async Crates**:

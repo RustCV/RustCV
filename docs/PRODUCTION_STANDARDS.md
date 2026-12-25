@@ -88,7 +88,7 @@ To serve global edge platforms (NVIDIA Jetson, Apple Silicon, x86) and domestic 
 
 | # | Standard | Scope | Timing | Status |
 | :-: | :--- | :--- | :--- | :---: |
-| 29 | **Remove 8.2 MB Embedded Font (`<200 KiB` Crate)** | Deleted 8.2 MB `src/assets/font.ttf` and `embedded-font`, made the 95-char 5×7 bitmap renderer the zero-payload default, and exposed optional `ttf-font` (`Font::from_file` / `Font::from_bytes`); CI enforces `<200 KiB` `.crate` and `<60 KiB` WASM gates. | **Pre-1.0** (`v0.3`) | `Done` (`v0.3`, ~152 KiB crate & ~48 KiB WASM) |
+| 29 | **Remove 8.2 MB Embedded Font (`<200 KiB` Crate)** | Deleted 8.2 MB `src/assets/font.ttf` and `embedded-font`, made the 95-char 5×7 bitmap renderer the zero-payload default, and exposed optional `ttf-font` (`Font::from_file` / `Font::from_bytes`); CI enforces `<200 KiB` `.crate` and `<60 KiB` WASM gates. | **Pre-1.0** (`v0.3`) | `Done` (`v0.3`, ~152 KiB crate & ~42.5 KiB WASM) |
 | 30 | **Pre-Flight Permissions UX & OS Sandboxes** | Non-blocking `Camera::permission_status()` / `request_permission()` API (`v0.4`) + macOS `NSCameraUsageDescription` docs; Linux XDG Desktop Portal (Flatpak/Snap) and macOS Continuity Camera / CMIO Virtual Camera compatibility (`v1.x`). | **Pre-1.0 / Post-1.0** (`v0.4`, `v1.x`) | `Planned` |
 | 31 | **Headless Remote Visualization** | Native Rerun SDK / Foxglove Bridge exporters (`v0.9`) and a lightweight MJPEG/WebRTC remote preview server (`v1.x`) for headless robots and servers. | **Pre-1.0 / Post-1.0** (`v0.9`, `v1.x`) | `Planned` |
 

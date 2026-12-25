@@ -14,6 +14,16 @@ use rustcv::imgproc::{
 };
 use wasm_bindgen::prelude::*;
 
+// Use `lol_alloc`'s compact ~1 KiB free-list allocator instead of `std`'s ~11 KiB `dlmalloc`
+// on single-threaded `wasm32` targets, saving ~10 KiB raw WASM while supporting full `dealloc`
+// reuse across 480p <-> 720p resolution switches and `wasm-bindgen` slice handoffs.
+#[cfg(target_arch = "wasm32")]
+#[global_allocator]
+// SAFETY: `wasm32-unknown-unknown` without the `atomics` target feature executes strictly on a
+// single thread; no concurrent access to the global allocator is possible.
+static ALLOCATOR: lol_alloc::AssumeSingleThreaded<lol_alloc::FreeListAllocator> =
+    unsafe { lol_alloc::AssumeSingleThreaded::new(lol_alloc::FreeListAllocator::new()) };
+
 #[wasm_bindgen]
 pub struct RustCvProcessor {
     mat: Mat,

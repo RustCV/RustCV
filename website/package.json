@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "astro dev",
     "build": "astro build",
+    "build:wasm": "REPO_ROOT=$(git rev-parse --show-toplevel) && RUSTFLAGS=\"--remap-path-prefix=${REPO_ROOT}=. --remap-path-prefix=${HOME}=~\" wasm-pack build wasm --target web --out-dir ../public/wasm --out-name rustcv_wasm_demo --release --no-pack --no-gitignore",
     "preview": "astro preview",
     "astro": "astro"
   },

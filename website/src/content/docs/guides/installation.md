@@ -50,7 +50,7 @@ rustcv = { version = "0.3", default-features = false, features = ["camera"] }
 
 **Compact WebAssembly (`wasm32-unknown-unknown`) (`core` + `imgproc` only):**
 
-Pulls zero `image`, `minifb`, `rusttype`, or `rustcv-camera` dependencies (the live 7-mode demo on `rustcv.org` compiles to **49,139 bytes (~48.0 KiB)**):
+Pulls zero `image`, `minifb`, `rusttype`, or `rustcv-camera` dependencies (the live 7-mode demo on `rustcv.org` compiles to **43,549 bytes (~42.5 KiB; ~19.0 KiB gzip)**):
 
 ```toml
 [dependencies]

@@ -13,7 +13,7 @@ English | [简体中文](https://github.com/RustCV/RustCV/blob/main/README_zh.md
 [![Platform Linux](https://img.shields.io/badge/platform-Linux-blue)](#)
 [![Platform macOS](https://img.shields.io/badge/platform-macOS-lightgrey)](#)
 [![Platform Windows](https://img.shields.io/badge/platform-Windows-blueviolet)](#)
-[![WASM](https://img.shields.io/badge/wasm32-~48%20KiB-654FF0)](https://rustcv.org)
+[![WASM](https://img.shields.io/badge/wasm32-~42.5%20KiB-654FF0)](https://rustcv.org)
 [![License](https://img.shields.io/badge/license-MIT-yellow)](https://github.com/RustCV/RustCV/blob/main/LICENSE)
 
 🌐 [Website & Live WASM Demo (rustcv.org)](https://rustcv.org) · 📊 [Benchmarks](https://github.com/RustCV/RustCV/blob/main/docs/BENCHMARKS.md) · 🗺️ [Roadmap](https://github.com/RustCV/RustCV/blob/main/docs/ROADMAP.md) · 📋 [Production Standards](https://github.com/RustCV/RustCV/blob/main/docs/PRODUCTION_STANDARDS.md) · 💬 [Discord](https://discord.gg/HkskXFgWAE)
@@ -32,7 +32,7 @@ It provides a unified Facade layer, allowing you to enjoy Rust's memory safety, 
 - **OpenCV Parity & Typed Errors**: Familiar `VideoCapture`, `Mat`/`MatView`, `imgproc`, `imgcodecs`, and `highgui` APIs backed by structured `rustcv::Result<T>` (`RustCvError`).
 - **Zero-Allocation Hot Paths**: Every core `imgproc` operator pairs an ergonomic wrapper with a `*_into` + `&mut ScratchBuf` steady-state counterpart—verified to perform **0 heap allocations** in CI (`rustcv/tests/zero_alloc.rs`).
 - **Zero-Overhead Synchronous Capture**: Powered directly by `rustcv-camera` with compile-time lifetime zero-copy frame access—no hidden async runtime or background channel copies.
-- **Modular & Ultra-Lightweight**: Fine-grained feature gates shrink the published `rustcv` crate to **~152 KiB** (`< 200 KiB` CI gate) and power the live 7-operator browser demo at [rustcv.org](https://rustcv.org) in **~48 KiB of WebAssembly**.
+- **Modular & Ultra-Lightweight**: Fine-grained feature gates shrink the published `rustcv` crate to **~152 KiB** (`< 200 KiB` CI gate) and power the live 7-operator browser demo at [rustcv.org](https://rustcv.org) in **~42.5 KiB of WebAssembly**.
 
 ## ✨ Key Features
 
@@ -50,7 +50,7 @@ It provides a unified Facade layer, allowing you to enjoy Rust's memory safety, 
   - **Linux**: Direct `V4L2` `ioctl` + `mmap` ring buffers (no `libv4l` C dependency), `max_fps()`, low-light FPS lock.
   - **macOS**: Native `AVFoundation` Objective-C bridge with direct `activeFormat` + UVC discrete FPS negotiation (`32BGRA`, zero scaling when native matches, Accelerate `vImage` fallback).
   - **Windows**: Native synchronous `MediaFoundation` (MSMF) with 2D stride copy and `max_fps()`.
-  - **WebAssembly (`wasm32`)**: Core `Mat` + `imgproc` compile with `default-features = false` to ~48 KiB WASM ([Live Demo](https://rustcv.org)).
+  - **WebAssembly (`wasm32`)**: Core `Mat` + `imgproc` compile with `default-features = false` to ~42.5 KiB WASM ([Live Demo](https://rustcv.org)).
 
 ## 🖥️ Platform Support
 
