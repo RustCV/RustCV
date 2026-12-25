@@ -37,6 +37,7 @@ const copy = isZh
         { label: '参与贡献', href: `${prefix}/reference/contributing/` },
       ],
       copyright: '© 2026 RustCV Contributors · 基于 MIT 协议开源',
+      authorPrefix: '作者 ',
     }
   : {
       tagline: 'Modern, zero-copy computer vision framework for the Rust era.',
@@ -67,6 +68,7 @@ const copy = isZh
         { label: 'Contributing', href: `${prefix}/reference/contributing/` },
       ],
       copyright: '© 2026 RustCV Contributors · Released under the MIT License.',
+      authorPrefix: 'Created by ',
     };
 ---
 
@@ -120,6 +122,6 @@ const copy = isZh
 
   <div class="rustcv-footer-bottom">
     <span>{copy.copyright}</span>
-    <span>rustcv.org</span>
+    <span>{copy.authorPrefix}<a href="https://liyang.me" target="_blank" rel="noopener noreferrer">Leon Li</a> · rustcv.org</span>
   </div>
 </footer>
