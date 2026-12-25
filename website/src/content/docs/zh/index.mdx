@@ -105,10 +105,10 @@ fn main() -> rustcv::Result<()> {
 
 | 平台 | 后端技术 | 状态 | 核心能力 |
 | :--- | :--- | :--- | :--- |
-| **Linux** | **V4L2** | 稳定支持 | 直接 `ioctl` + `mmap` 零拷贝、YUYV/NV12/MJPEG、防低光降帧、`max_fps()`、动态热重载 |
-| **macOS** | **AVFoundation** | 稳定支持 | 薄 ObjC 桥接、原生 `activeFormat` 与 UVC 离散帧率协商、`max_fps()`、`vImage` 回退缩放 |
-| **Windows** | **MSMF** | 稳定支持 | 纯同步 Media Foundation、2D Stride 拷贝、YUYV/NV12/BGRA32/MJPEG、`max_fps()`、热重载 |
-| **Web** | **WASM (`wasm32`)** | 已支持 | `Mat`、`ScratchBuf`、`imgproc` 与可选 `imgcodecs` 原生支持 `wasm32-unknown-unknown`（官网实测 ~42.5 KiB） |
+| [**Linux**](/zh/platforms/linux-v4l2/) | **V4L2** | 稳定支持 | 直接 `ioctl` + `mmap` 零拷贝、YUYV/NV12/MJPEG、防低光降帧、`max_fps()`、动态热重载 |
+| [**macOS**](/zh/platforms/macos-avf/) | **AVFoundation** | 稳定支持 | 薄 ObjC 桥接、原生 `activeFormat` 与 UVC 离散帧率协商、`max_fps()`、`vImage` 回退缩放 |
+| [**Windows**](/zh/platforms/windows-msmf/) | **MSMF** | 稳定支持 | 纯同步 Media Foundation、2D Stride 拷贝、YUYV/NV12/BGRA32/MJPEG、`max_fps()`、热重载 |
+| [**Web**](/zh/platforms/web-wasm/) | **WASM (`wasm32`)** | 已支持 | `Mat`、`ScratchBuf`、`imgproc` 与可选 `imgcodecs` 原生支持 `wasm32-unknown-unknown`（官网实测 ~42.5 KiB） |
 
 ## 桌面端实拍效果
 

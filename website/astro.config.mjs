@@ -227,6 +227,7 @@ export default defineConfig({
             { slug: 'platforms/linux-v4l2' },
             { slug: 'platforms/macos-avf' },
             { slug: 'platforms/windows-msmf' },
+            { slug: 'platforms/web-wasm' },
           ],
         },
         {

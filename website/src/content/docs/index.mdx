@@ -105,10 +105,10 @@ fn main() -> rustcv::Result<()> {
 
 | Platform | Backend | Status | Key Capabilities |
 | :--- | :--- | :--- | :--- |
-| **Linux** | **V4L2** | Stable | Direct `ioctl` + `mmap` zero-copy, YUYV/NV12/MJPEG, low-light FPS lock, `max_fps()`, dynamic hot-reload |
-| **macOS** | **AVFoundation** | Stable | Thin ObjC bridge, native `activeFormat` & UVC discrete FPS negotiation, `max_fps()`, `vImage` fallback |
-| **Windows** | **MSMF** | Stable | Pure synchronous Media Foundation, 2D stride copy, YUYV/NV12/BGRA32/MJPEG, `max_fps()`, hot-reload |
-| **Web** | **WASM (`wasm32`)** | Supported | `Mat`, `ScratchBuf`, `imgproc`, and optional `imgcodecs` compile cleanly to `wasm32-unknown-unknown` (~42.5 KiB live demo) |
+| [**Linux**](/platforms/linux-v4l2/) | **V4L2** | Stable | Direct `ioctl` + `mmap` zero-copy, YUYV/NV12/MJPEG, low-light FPS lock, `max_fps()`, dynamic hot-reload |
+| [**macOS**](/platforms/macos-avf/) | **AVFoundation** | Stable | Thin ObjC bridge, native `activeFormat` & UVC discrete FPS negotiation, `max_fps()`, `vImage` fallback |
+| [**Windows**](/platforms/windows-msmf/) | **MSMF** | Stable | Pure synchronous Media Foundation, 2D stride copy, YUYV/NV12/BGRA32/MJPEG, `max_fps()`, hot-reload |
+| [**Web**](/platforms/web-wasm/) | **WASM (`wasm32`)** | Supported | `Mat`, `ScratchBuf`, `imgproc`, and optional `imgcodecs` compile cleanly to `wasm32-unknown-unknown` (~42.5 KiB live demo) |
 
 ## Live Desktop Pipeline
 

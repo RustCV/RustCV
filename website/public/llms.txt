@@ -28,6 +28,7 @@
 - [Linux (V4L2)](https://rustcv.org/platforms/linux-v4l2/): Direct kernel `ioctl` + `mmap`, zero `libv4l` C dependency, `VIDIOC_ENUM_FRAMEINTERVALS` `max_fps()`, and low-light FPS lock.
 - [macOS (AVFoundation)](https://rustcv.org/platforms/macos-avf/): Objective-C ARC bridge, native `activeFormat` & discrete UVC FPS negotiation, `32BGRA`, `vImage` fallback, and stride-safe copying.
 - [Windows (MSMF)](https://rustcv.org/platforms/windows-msmf/): Pure-synchronous Media Foundation (`IMFSourceReaderCallback` + `Mutex`/`Condvar`), `max_fps()`, and 2D stride handling.
+- [Web (WebAssembly)](https://rustcv.org/platforms/web-wasm/): Pure-Rust `Mat`, `ScratchBuf`, and 15+ zero-allocation `imgproc` operators on `wasm32-unknown-unknown` (~42.5 KiB live demo, optional `imgcodecs`/`ttf-font`).
 - [Simulation & Testing](https://rustcv.org/testing/simulation/): Hardware-free end-to-end testing with `rustcv-simulation`, `FrameSource` (`rustcv::Result`), `CountingAllocator` zero-alloc tests, and Criterion benchmarks.
 - [Roadmap & Architecture Vision](https://rustcv.org/reference/roadmap/): `v0.3.0` shipped, `v0.4.0` → `v1.0.0` LTS plan, dual pluggable HALs (`CameraBackend` + `AccelBackend`), Embodied AI robotics, and heterogeneous/domestic edge compute.
 - [Changelog](https://rustcv.org/reference/changelog/): Release history including `v0.3.0` (+ `v0.2 → v0.3` Migration Guide), `v0.2.1`, and `v0.2.0`.
@@ -39,8 +40,16 @@
 - [项目简介](https://rustcv.org/zh/guides/introduction/): 项目定位与设计理念。
 - [安装指南](https://rustcv.org/zh/guides/installation/): Cargo 特性表、MSRV `1.88`、无头边缘端与 `wasm32` 配置。
 - [快速开始](https://rustcv.org/zh/guides/quick-start/): 完整摄像头高帧率采集、热重载与 8 个无硬件示例。
+- [VideoCapture API](https://rustcv.org/zh/guides/videocapture/): OpenCV 风格同步采集、`CameraConfig::max_fps()` 与零拷贝 `Mat` 复用。
+- [零拷贝 Camera API](https://rustcv.org/zh/guides/zero-copy-camera/): `Camera::next_frame() -> Frame<'_>` 编译期生命周期安全与 `OwnedFrame`。
+- [像素格式与解码](https://rustcv.org/zh/guides/pixel-formats/): Stride 感知 `YUYV`、`NV12`、`BGRA32`、`RGB24`、`BGR24` 与 `MJPEG` 解码。
 - [Mat、Imgproc、编解码与 HighGUI](https://rustcv.org/zh/guides/mat-drawing-highgui/): 多类型 `Mat`、零拷贝 ROI、15+ 零分配算子、加固版编解码与窗口显示。
 - [架构总览](https://rustcv.org/zh/architecture/overview/): 三 Crate 零拷贝同步架构说明。
+- [Linux (V4L2)](https://rustcv.org/zh/platforms/linux-v4l2/): 直接内核 `ioctl` + `mmap` 零拷贝采集、`max_fps()` 与低光防降帧。
+- [macOS (AVFoundation)](https://rustcv.org/zh/platforms/macos-avf/): 薄 Objective-C ARC 桥接、原生 `activeFormat` 与 UVC 离散帧率协商、`vImage` 回退。
+- [Windows (MSMF)](https://rustcv.org/zh/platforms/windows-msmf/): 纯同步 Media Foundation、`max_fps()` 与 2D Stride 拷贝。
+- [Web (WebAssembly)](https://rustcv.org/zh/platforms/web-wasm/): `wasm32-unknown-unknown` 纯 Rust `Mat`、`ScratchBuf` 与 15+ 零分配 `imgproc` 算子（官网 ~42.5 KiB 演示）。
 - [仿真与无硬件测试](https://rustcv.org/zh/testing/simulation/): 使用 `rustcv-simulation` 编写无摄像头 CI 测试与 Criterion 基准。
 - [演进路线图](https://rustcv.org/zh/reference/roadmap/): `v0.3.0` 已发布、双插件化 HAL、具身智能机器人、异构/国产算力与 `v1.0.0` LTS 规划。
 - [更新日志](https://rustcv.org/zh/reference/changelog/): `v0.3.0` 发布说明与 `v0.2 → v0.3` 迁移指南。
+- [参与贡献](https://rustcv.org/zh/reference/contributing/): MSRV `1.88`、本地校验命令、Criterion 基准、`SECURITY.md` 与 `deny.toml`。
