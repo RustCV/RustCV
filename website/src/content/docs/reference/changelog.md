@@ -24,7 +24,7 @@ Both `rustcv` (`0.3.0`) and `rustcv-camera` (`0.3.0`) are released together with
   - *Drawing*: `rectangle`, `line`, `circle`, `polylines`, `put_text` (filled & stroked, 1ch & 3ch)
 - **Hardened `imgcodecs` (`image 0.25`)**: Added `imdecode`/`imencode`, `imread_with_mode`/`imread_with_limits`/`imdecode_with_limits`, `ImreadMode` (`Color`/`Grayscale`/`Unchanged`), strided 1/3/4ch encode, automatic EXIF orientation (`1..=8`), and four-stage `ImageDecodeLimits` decompression-bomb defense.
 - **Hardened `highgui` (`minifb 0.28`) & `VideoCapture` re-export**: Added OpenCV-compatible blocking `wait_key(0)`, window close detection (`wait_key` returns `KEY_ESCAPE` when the last window closes), `is_window_open`, framebuffer reuse across resizes, single event pump per frame, and expanded edge-triggered key mapping. `VideoCapture` is now also re-exported directly at `rustcv::VideoCapture`.
-- **Unified Website WASM Demo (~48 KiB)**: `website/wasm/src/lib.rs` now delegates every operator directly to `rustcv::imgproc::*_into` + `ScratchBuf` (zero hand-rolled CV loops, **49,279 bytes (~48.1 KiB)**, zero steady-state WASM memory growth).
+- **Unified Website WASM Demo (~48 KiB)**: `website/wasm/src/lib.rs` now delegates every operator directly to `rustcv::imgproc::*_into` + `ScratchBuf` (zero hand-rolled CV loops, **49,139 bytes (~48.0 KiB)**, zero steady-state WASM memory growth).
 - **Examples, Benchmarks & Supply-Chain Security**: Added 7 new hardware-free examples (8 hardware-free / 9 total in `rustcv` including `camera_demo`), Criterion benchmarks (`rustcv/benches/imgproc.rs`), `SECURITY.md`, `deny.toml` supply-chain audit, and an MSRV `1.88` CI gate.
 
 ### `v0.2 → v0.3` Migration Guide

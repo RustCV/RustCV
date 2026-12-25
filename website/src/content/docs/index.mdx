@@ -26,7 +26,7 @@ import WasmCameraDemo from '../../components/WasmCameraDemo.astro';
 
 ## Try RustCV Live in Your Browser
 
-Authorize your webcam or launch the built-in synthetic frame source below — every tracking box, HUD overlay, and all 7 live modes (Color + 6 `imgproc` operators: Grayscale, Sobel, 5×5 Blur, Sharpen, Mean Threshold, Thermal Jet) run locally inside **real `rustcv::imgproc::*_into` + `ScratchBuf` compiled to a ~48 KiB WebAssembly module** (49,279 bytes, zero steady-state WASM memory growth).
+Authorize your webcam or launch the built-in synthetic frame source below — every tracking box, HUD overlay, and all 7 live modes (Color + 6 `imgproc` operators: Grayscale, Sobel, 5×5 Blur, Sharpen, Mean Threshold, Thermal Jet) run locally inside **real `rustcv::imgproc::*_into` + `ScratchBuf` compiled to a ~48 KiB WebAssembly module** (49,139 bytes, zero steady-state WASM memory growth).
 
 <WasmCameraDemo lang="en" />
 

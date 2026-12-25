@@ -52,7 +52,7 @@ All measured operators execute in **steady-state zero-allocation mode** (`*_into
 | Metric | `v0.3.0` Measurement | Policy Gate |
 | :--- | :---: | :---: |
 | Packaged `rustcv` `.crate` tarball | **155,633 B (~152.0 KiB)** (down from 8.3 MB in `v0.2.1`) | `< 200 KiB` (204,800 B, CI enforced) |
-| Website WASM bundle (`rustcv_wasm_demo_bg.wasm`) | **49,279 B (~48.1 KiB)** | `< 60 KiB` (61,440 B, CI enforced) |
+| Website WASM bundle (`rustcv_wasm_demo_bg.wasm`) | **49,139 B (~48.0 KiB)** | `< 60 KiB` (61,440 B, CI enforced) |
 | Steady-state heap allocations across all `*_into` operators | **0 allocations** | `== 0` (`tests/zero_alloc.rs`) |
 
 ---

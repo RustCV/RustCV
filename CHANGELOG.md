@@ -32,7 +32,7 @@ All notable changes to RustCV are documented in this file.
   - Added Golden Reference tests (`rustcv/tests/golden_imgproc.rs`, `max_abs_diff <= 1`) and a custom `#[global_allocator]` test (`rustcv/tests/zero_alloc.rs`) proving **0 steady-state heap allocations** across every `*_into` operator and drawing primitive.
   - Added Criterion benchmarks (`rustcv/benches/imgproc.rs`) and published scalar baseline numbers in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
   - Added 7 hardware-free per-feature examples (`mat_roi_demo`, `imgcodecs_demo`, `color_transform_demo`, `drawing_demo`, `resize_letterbox_demo`, `warp_remap_demo`, `filter_edges_demo`) smoke-tested in CI alongside `simulation_demo` (8 hardware-free / 9 total).
-  - Unified `website/wasm/src/lib.rs` to call `rustcv::imgproc::*_into` directly (deleting all hand-rolled WASM CV loops) while shrinking the website `.wasm` bundle to **49,279 bytes (~48.1 KiB)**.
+  - Unified `website/wasm/src/lib.rs` to call `rustcv::imgproc::*_into` directly (deleting all hand-rolled WASM CV loops) while shrinking the website `.wasm` bundle to **49,139 bytes (~48.0 KiB)**.
   - Added `SECURITY.md`, `deny.toml` (`cargo-deny` CI audit), GitHub Issue Templates, `#![warn(missing_docs)]` + Rustdoc `-D warnings` CI gate, MSRV `1.88.0` CI gate, and automated crate (`< 200 KiB`) / WASM (`< 60 KiB`) size gates.
 
 ### Migration Guide (`v0.2` → `v0.3`)

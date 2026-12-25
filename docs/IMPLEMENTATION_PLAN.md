@@ -49,7 +49,7 @@ This document details the near-term engineering execution for **`v0.3.0`** (comp
   - Criterion benchmarks (`rustcv/benches/imgproc.rs`) and published scalar baseline report ([BENCHMARKS.md](./BENCHMARKS.md)).
   - 7 new hardware-free per-feature examples (`mat_roi_demo`, `imgcodecs_demo`, `color_transform_demo`, `drawing_demo`, `resize_letterbox_demo`, `warp_remap_demo`, `filter_edges_demo`) smoke-tested in CI, plus renamed `rustcv-camera`'s `raw_camera_demo` to eliminate the Cargo output filename collision warning.
 - [x] **Website WASM Unification & `v0.3.0` Release Prep**
-  - Refactored `website/wasm/src/lib.rs` to delete all hand-rolled operators and call `rustcv::imgproc::*_into` + `ScratchBuf` directly (`default-features = false`); rebuilt `website/public/wasm/rustcv_wasm_demo_bg.wasm` at **49,279 bytes (~48.1 KiB)** (`< 60 KiB` CI gate).
+  - Refactored `website/wasm/src/lib.rs` to delete all hand-rolled operators and call `rustcv::imgproc::*_into` + `ScratchBuf` directly (`default-features = false`); rebuilt `website/public/wasm/rustcv_wasm_demo_bg.wasm` at **49,139 bytes (~48.0 KiB)** (`< 60 KiB` CI gate).
   - Documented full `v0.3.0` release notes and `v0.2 → v0.3` migration guide in `CHANGELOG.md`, `README.md`, `README_zh.md`, and `rustcv.org` (`website/` EN + ZH + `llms.txt` / `llms-full.txt`).
   - Bumped workspace version cleanly to `0.3.0` (`rustcv 0.3.0` + `rustcv-camera 0.3.0`).
 

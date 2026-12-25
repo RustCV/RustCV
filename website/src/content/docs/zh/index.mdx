@@ -26,7 +26,7 @@ import WasmCameraDemo from '../../../components/WasmCameraDemo.astro';
 
 ## 在浏览器中实时体验 RustCV
 
-点击授权摄像头或运行内置模拟帧源——画面中的绿色追踪框、实时 FPS HUD 以及 7 种实时模式（原色 + 6 种 `imgproc` 算子：灰度、Sobel 边缘、5×5 高斯模糊、锐化、均值二值化、热力伪彩）全部直接调用**真实 `rustcv::imgproc::*_into` + `ScratchBuf`，编译为约 48 KiB 的 WebAssembly 模块**（49,279 字节，稳态运行零内存增长）在本地浏览器逐帧计算。
+点击授权摄像头或运行内置模拟帧源——画面中的绿色追踪框、实时 FPS HUD 以及 7 种实时模式（原色 + 6 种 `imgproc` 算子：灰度、Sobel 边缘、5×5 高斯模糊、锐化、均值二值化、热力伪彩）全部直接调用**真实 `rustcv::imgproc::*_into` + `ScratchBuf`，编译为约 48 KiB 的 WebAssembly 模块**（49,139 字节，稳态运行零内存增长）在本地浏览器逐帧计算。
 
 <WasmCameraDemo lang="zh" />
 

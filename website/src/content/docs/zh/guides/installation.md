@@ -50,7 +50,7 @@ rustcv = { version = "0.3", default-features = false, features = ["camera"] }
 
 **极简 WebAssembly（`wasm32-unknown-unknown`）（仅 `core` + `imgproc`）：**
 
-零引入 `image`、`minifb`、`rusttype`、`rustcv-camera`（官网 7 模式实测 WASM 体积仅 **49,279 字节，约 48.1 KiB**）：
+零引入 `image`、`minifb`、`rusttype`、`rustcv-camera`（官网 7 模式实测 WASM 体积仅 **49,139 字节，约 48.0 KiB**）：
 
 ```toml
 [dependencies]

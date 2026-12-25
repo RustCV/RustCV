@@ -24,7 +24,7 @@ description: RustCV 版本演进、架构里程碑与升级迁移指南。
   - *原地绘图*：`rectangle`、`line`、`circle`、`polylines`、`put_text`（支持填充与描边、1 通道与 3 通道）
 - **加固版 `imgcodecs`（`image 0.25`）**：新增 `imdecode`/`imencode`、`imread_with_mode`/`imread_with_limits`/`imdecode_with_limits`、`ImreadMode`（`Color`/`Grayscale`/`Unchanged`）、1/3/4 通道带 stride 编码、EXIF 方向（`1..=8`）自动校正与四阶段 `ImageDecodeLimits` 解压缩炸弹防护。
 - **加固版 `highgui`（`minifb 0.28`）与 `VideoCapture` 根导出**：新增兼容 OpenCV 的阻塞式 `wait_key(0)`、窗口关闭检测（最后窗口关闭时 `wait_key` 返回 `KEY_ESCAPE`）、`is_window_open`、跨分辨率帧缓冲复用、单帧事件泵去重以及扩展边沿触发按键映射；同时在 crate 根路径直接重导出 `rustcv::VideoCapture`。
-- **官网 WASM Demo 统一为真实 `rustcv::imgproc`（~48 KiB）**：`website/wasm/src/lib.rs` 彻底移除手写 CV 循环，直接调用 `rustcv::imgproc::*_into` + `ScratchBuf`，成品仅 **49,279 字节（约 48.1 KiB）**，稳态运行零内存增长。
+- **官网 WASM Demo 统一为真实 `rustcv::imgproc`（~48 KiB）**：`website/wasm/src/lib.rs` 彻底移除手写 CV 循环，直接调用 `rustcv::imgproc::*_into` + `ScratchBuf`，成品仅 **49,139 字节（约 48.0 KiB）**，稳态运行零内存增长。
 - **示例、基准测试与供应链安全**：新增 7 个无硬件示例（共 8 个无硬件示例 / 总计 9 个，含 `camera_demo`）、Criterion 性能基准（`rustcv/benches/imgproc.rs`）、`SECURITY.md`、`deny.toml` 供应链审计及 MSRV `1.88` CI 门禁。
 
 ### `v0.2 → v0.3` 迁移指南
