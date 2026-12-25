@@ -16,7 +16,7 @@ This document details the near-term engineering execution for **`v0.3.0`** (comp
     - `default = ["camera", "highgui", "imgcodecs"]` (replaces `v0.2`'s `default = ["embedded-font"]`).
     - Make `image` optional under `imgcodecs` (upgraded `image` `0.24` → `0.25` for native `Limits` & EXIF orientation support), so `--no-default-features` (including `wasm32`) pulls **zero** `image` / `minifb` / `rusttype` / `rustcv-camera` dependencies.
     - Remove redundant `once_cell` (uses `thread_local!` + `std::sync::OnceLock` with zero `unsafe`) and align `minifb 0.28` across `rustcv` and `rustcv-camera` dev-dependencies.
-    - Delete the 8.2 MB `rustcv/src/assets/font.ttf` and remove the `embedded-font` feature; make the lightweight 95-char 5×7 ASCII bitmap renderer the default and expose optional `ttf-font` (`dep:rusttype`, user supplies `Font::from_file` / `Font::from_bytes`) so the published `rustcv` crate shrinks to `< 200 KB`.
+    - Delete the 8.2 MB `rustcv/src/assets/font.ttf` and remove the `embedded-font` feature; make the lightweight 95-char 5×7 ASCII bitmap renderer the default and expose optional `ttf-font` (`dep:rusttype`, user supplies `Font::from_file` / `Font::from_bytes`) so the published `rustcv` crate shrinks to `< 200 KiB`.
     - Gate `TickMeter` cleanly off `wasm32-unknown-unknown`.
   - Update `.github/workflows/ci.yml` with `wasm32-unknown-unknown` (`--no-default-features`), headless edge (`--no-default-features --features camera`), MSRV `1.88.0`, Rustdoc `-D warnings` + doc-tests, hardware-free example smoke runs, crate/WASM size gates, and `cargo-deny` (`deny.toml`) supply-chain auditing (pulled forward from `v0.4.0`).
 - [x] **Structured Error Type (`rustcv/src/error.rs`)**
