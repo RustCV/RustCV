@@ -1,0 +1,151 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing Git tag to release (e.g. v0.3.0)"
+        required: true
+        type: string
+      draft:
+        description: "Create as draft release instead of publishing immediately"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  github-release:
+    name: Create GitHub Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository (full history & tags)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Resolve Release Metadata & Verify Cargo.toml Version
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+          # Verify workspace Cargo.toml version matches tag (base semver)
+          BASE_VERSION="${VERSION%%-*}"
+          CARGO_VER=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          echo "Tag: ${TAG} | Cargo.toml version: ${CARGO_VER}"
+          if [ "${CARGO_VER}" != "${BASE_VERSION}" ] && [ "${CARGO_VER}" != "${VERSION}" ]; then
+            echo "ERROR: Tag ${TAG} does not match Cargo.toml version ${CARGO_VER}"
+            exit 1
+          fi
+
+          # Detect previous reachable release tag for exact commit range & Full Changelog link
+          PREV_TAG=$(git describe --tags --abbrev=0 --match 'v[0-9]*' "${TAG}^" 2>/dev/null || true)
+          echo "prev_tag=${PREV_TAG}" >> "$GITHUB_OUTPUT"
+          if [ -n "${PREV_TAG}" ]; then
+            echo "range=${PREV_TAG}..${TAG}" >> "$GITHUB_OUTPUT"
+          else
+            echo "range=${TAG}" >> "$GITHUB_OUTPUT"
+          fi
+          echo "Previous tag: ${PREV_TAG:-<none>}"
+
+          if [[ "${TAG}" == *-* ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Extract Curated Notes from CHANGELOG.md
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          python3 - <<'PY'
+          import os, re
+
+          version = os.environ["RELEASE_VERSION"]
+          with open("CHANGELOG.md", encoding="utf-8") as f:
+              text = f.read()
+
+          pattern = re.compile(
+              rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
+              re.MULTILINE | re.DOTALL,
+          )
+          m = pattern.search(text)
+          section = m.group(1).strip() if m else ""
+          with open("changelog_section.md", "w", encoding="utf-8") as out:
+              out.write(section)
+          print(f"Extracted {len(section)} chars for [{version}] from CHANGELOG.md")
+          PY
+
+      - name: Generate Categorized Commit Log & Contributors (git-cliff)
+        uses: orhun/git-cliff-action@v4
+        with:
+          config: cliff.toml
+          args: --verbose --tag ${{ steps.meta.outputs.tag }} ${{ steps.meta.outputs.range }} --strip header --output cliff_section.md
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Assemble Final Release Notes
+        shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          PREV_TAG: ${{ steps.meta.outputs.prev_tag }}
+        run: |
+          python3 - <<'PY'
+          import os
+
+          tag = os.environ["TAG"]
+          version = os.environ["VERSION"]
+          prev_tag = os.environ.get("PREV_TAG", "").strip()
+
+          changelog = open("changelog_section.md", encoding="utf-8").read().strip()
+          cliff = open("cliff_section.md", encoding="utf-8").read().strip()
+
+          parts = [
+              f"📦 **Crates.io:** [`rustcv {version}`](https://crates.io/crates/rustcv/{version}) · [`rustcv-camera {version}`](https://crates.io/crates/rustcv-camera/{version})  \n"
+              f"🌐 **Website & Live WASM Demo:** [rustcv.org](https://rustcv.org) · 📚 **Docs:** [docs.rs/rustcv](https://docs.rs/rustcv/{version}) · 📊 **Benchmarks:** [`docs/BENCHMARKS.md`](https://github.com/RustCV/RustCV/blob/{tag}/docs/BENCHMARKS.md)"
+          ]
+
+          if changelog:
+              parts.append(changelog)
+
+          if cliff:
+              parts.append("---\n\n" + cliff)
+
+          if prev_tag:
+              parts.append(
+                  f"**Full Changelog**: https://github.com/RustCV/RustCV/compare/{prev_tag}...{tag}"
+              )
+
+          body = "\n\n".join(parts) + "\n"
+          with open("release_notes.md", "w", encoding="utf-8") as out:
+              out.write(body)
+          print(f"Assembled release_notes.md ({len(body)} bytes)")
+          PY
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: RustCV ${{ steps.meta.outputs.tag }}
+          body_path: release_notes.md
+          draft: ${{ inputs.draft || false }}
+          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
