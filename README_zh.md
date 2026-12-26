@@ -16,7 +16,7 @@
 [![WASM](https://img.shields.io/badge/wasm32-~42.5%20KiB-654FF0)](https://rustcv.org/zh/)
 [![License](https://img.shields.io/badge/license-MIT-yellow)](https://github.com/RustCV/RustCV/blob/main/LICENSE)
 
-🌐 [官方网站与浏览器 WASM 实时体验 (rustcv.org)](https://rustcv.org/zh/) · 📊 [性能基线](https://github.com/RustCV/RustCV/blob/main/docs/BENCHMARKS.md) · 🗺️ [路线图](https://github.com/RustCV/RustCV/blob/main/docs/ROADMAP.md) · 📋 [产品级标准](https://github.com/RustCV/RustCV/blob/main/docs/PRODUCTION_STANDARDS.md) · 💬 [Discord 社区](https://discord.gg/HkskXFgWAE)
+🌐 [官方网站与浏览器 WASM 实时体验 (rustcv.org)](https://rustcv.org/zh/) · 🩺 [硬件兼容表 (HCL)](https://github.com/RustCV/RustCV/blob/main/docs/HCL.md) · 📊 [性能基线](https://github.com/RustCV/RustCV/blob/main/docs/BENCHMARKS.md) · 🗺️ [路线图](https://github.com/RustCV/RustCV/blob/main/docs/ROADMAP.md) · 📋 [产品级标准](https://github.com/RustCV/RustCV/blob/main/docs/PRODUCTION_STANDARDS.md) · 💬 [Discord 社区](https://discord.gg/HkskXFgWAE)
 
 **RustCV 是 OpenCV 在 Rust 时代的精神续作。**
 它提供统一的门面层（Facade），让你用最熟悉的 API 风格，享受 Rust 的内存安全、零拷贝采集与零堆分配图像处理性能。
@@ -46,10 +46,11 @@
 - 🖼️ **生产级加固 `imgcodecs` 与 `highgui`**：
   - 文件与内存编解码 `imread`/`imwrite`/`imdecode`/`imencode`（PNG/JPEG/BMP、1/3/4 通道 Stride 支持），自动应用 **EXIF 旋转方向（`1`–`8`）**，内置 `ImageDecodeLimits` 防解压炸弹。
   - 跨平台 `minifb 0.28` 预览窗口，支持窗口关闭检测（`is_window_open`）、步长渲染与完整键盘映射。
-- 🎥 **全平台原生零拷贝采集驱动**：
-  - **Linux**：直接 `V4L2` `ioctl` + `mmap` 环形缓冲区（无 `libv4l` C 依赖）、`max_fps()`、防低光降帧。
-  - **macOS**：原生 `AVFoundation` Objective-C 桥接，精选原生 `activeFormat` 与 UVC 离散帧率协商（分辨率匹配时零缩放开销，`vImage` 回退）。
-  - **Windows**：原生同步 `MediaFoundation`（MSMF），支持 2D Stride 拷贝与 `max_fps()`。
+- 🎥 **可插拔相机 HAL（`CameraBackend`）与生产级加固驱动（`v0.4.0`）**：
+  - 公开零开销 `CameraBackend` trait（`Camera<B = PlatformBackend>` + `Box<dyn CameraBackend>`）、`Camera::list_devices()`（含 USB `bus_info` 拓扑）与 `open_by_id()`、权限预检 `permission_status()`、`timeout()` + 跨线程 `CancelHandle`、同步硬件控制 `CameraControls`（曝光/增益/对焦/白平衡）、双时间戳与 `StreamStats`、热切分辨率失败自动回滚、色彩空间感知解码 + MJPEG 缺失 DHT 自动修复，以及一键体检工具 **`rustcv-doctor`**。
+  - **Linux**：直接 `V4L2` `ioctl` + `mmap` + `poll`/`eventfd` 取消唤醒（无 `libv4l` C 依赖）、`max_fps()`、防低光降帧与 V4L2 硬件控制。
+  - **macOS**：原生 `AVFoundation` ObjC 桥接（`AVCaptureDeviceDiscoverySession`、`pthread_cond_timedwait`、精选 `activeFormat` 与 UVC 离散帧率协商、`vImage` 回退）。
+  - **Windows**：原生同步 `MediaFoundation`（MSMF），支持 `FrameSlot` 超时/拔线断连唤醒、负步长 2D 拷贝与 `IAMCameraControl`/`IAMVideoProcAmp` 控制。
   - **WebAssembly（`wasm32`）**：核心 `Mat` + `imgproc` 关闭默认特性后仅 ~42.5 KiB（[在线体验](https://rustcv.org/zh/)）。
 
 ## 🖥️ 平台支持 (Platform Support)
@@ -68,16 +69,16 @@
 ```toml
 [dependencies]
 # 默认桌面完整配置（camera + highgui + imgcodecs）
-rustcv = "0.3"
+rustcv = "0.4"
 
 # 可选：启用 SIMD TurboJPEG 解码或自定义 TrueType 字体渲染
-# rustcv = { version = "0.3", features = ["turbojpeg", "ttf-font"] }
+# rustcv = { version = "0.4", features = ["turbojpeg", "ttf-font"] }
 
 # 极简无头边缘设备采集（无 GUI、无图像编解码依赖）
-# rustcv = { version = "0.3", default-features = false, features = ["camera"] }
+# rustcv = { version = "0.4", default-features = false, features = ["camera"] }
 
 # 超轻量 WebAssembly / 纯核心算法模式（零额外重量级依赖）
-# rustcv = { version = "0.3", default-features = false }
+# rustcv = { version = "0.4", default-features = false }
 ```
 
 | Feature | 默认开启 | 说明 |
@@ -202,7 +203,9 @@ while let Ok(frame) = cam.next_frame() {
 | **`resize_letterbox_demo`** | `cargo run --example resize_letterbox_demo -p rustcv` | `resize_into`（Nearest/Bilinear）+ YOLO/VLA `letterbox_into` 坐标反映射 |
 | **`warp_remap_demo`** | `cargo run --example warp_remap_demo -p rustcv` | `warp_affine_into`、`warp_perspective_into`、桶形畸变 LUT `remap_into` |
 | **`filter_edges_demo`** | `cargo run --example filter_edges_demo -p rustcv` | `gaussian_blur`、`box_blur`、`sharpen`、`sobel`、`canny`、`threshold`（Otsu）、`clahe`、伪彩 |
-| **`simulation_demo`** | `cargo run --example simulation_demo -p rustcv` | 无硬件 `SimulatedCamera` → `VideoCapture` 端到端采集与保存 |
+| **`simulation_demo`** | `cargo run --example simulation_demo -p rustcv` | 无硬件 `SimulatedCamera`（`CameraBackend`）→ `VideoCapture` 端到端采集与保存 |
+| **`list_cameras`** | `cargo run --example list_cameras -p rustcv` | 设备发现、系统相机权限检查、USB `bus_info` 拓扑与原生模式列表 |
+| **`rustcv-doctor`** | `cargo run -p rustcv-doctor --release` | 一键硬件体检与 3 秒实采帧率/抖动/丢帧诊断工具 |
 | **`camera_demo`** | `cargo run --release --example camera_demo -p rustcv` | 真实摄像头 `max_fps()` 采集、HUD 渲染、480p ↔ 720p 热重载 |
 
 ```bash
@@ -217,8 +220,9 @@ cargo bench -p rustcv --bench imgproc
 
 RustCV 采用**门面模式 (Facade Pattern)**，底层由 `rustcv-camera` 驱动，正面向通用视觉、具身智能机器人与异构边缘算力演进双插件化 HAL（`CameraBackend` + `AccelBackend`）。
 
+- **硬件兼容清单（HCL）**：[`docs/HCL.md`](https://github.com/RustCV/RustCV/blob/main/docs/HCL.md)
 - **纯标量性能基线（`v0.3.0`）**：[`docs/BENCHMARKS.md`](https://github.com/RustCV/RustCV/blob/main/docs/BENCHMARKS.md)
-- **演进路线图（`v0.3.0` → `v1.0.0` LTS）**：[`docs/ROADMAP.md`](https://github.com/RustCV/RustCV/blob/main/docs/ROADMAP.md)
+- **演进路线图（`v0.4.0` → `v1.0.0` LTS）**：[`docs/ROADMAP.md`](https://github.com/RustCV/RustCV/blob/main/docs/ROADMAP.md)
 - **38 项商业/产品级工程标准**：[`docs/PRODUCTION_STANDARDS.md`](https://github.com/RustCV/RustCV/blob/main/docs/PRODUCTION_STANDARDS.md)
 - **近期迭代实施计划**：[`docs/IMPLEMENTATION_PLAN.md`](https://github.com/RustCV/RustCV/blob/main/docs/IMPLEMENTATION_PLAN.md)
 - **更新日志与迁移指南**：[`CHANGELOG.md`](https://github.com/RustCV/RustCV/blob/main/CHANGELOG.md)

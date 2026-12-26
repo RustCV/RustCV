@@ -16,7 +16,7 @@ English | [简体中文](https://github.com/RustCV/RustCV/blob/main/README_zh.md
 [![WASM](https://img.shields.io/badge/wasm32-~42.5%20KiB-654FF0)](https://rustcv.org)
 [![License](https://img.shields.io/badge/license-MIT-yellow)](https://github.com/RustCV/RustCV/blob/main/LICENSE)
 
-🌐 [Website & Live WASM Demo (rustcv.org)](https://rustcv.org) · 📊 [Benchmarks](https://github.com/RustCV/RustCV/blob/main/docs/BENCHMARKS.md) · 🗺️ [Roadmap](https://github.com/RustCV/RustCV/blob/main/docs/ROADMAP.md) · 📋 [Production Standards](https://github.com/RustCV/RustCV/blob/main/docs/PRODUCTION_STANDARDS.md) · 💬 [Discord](https://discord.gg/HkskXFgWAE)
+🌐 [Website & Live WASM Demo (rustcv.org)](https://rustcv.org) · 🩺 [Hardware Compatibility List](https://github.com/RustCV/RustCV/blob/main/docs/HCL.md) · 📊 [Benchmarks](https://github.com/RustCV/RustCV/blob/main/docs/BENCHMARKS.md) · 🗺️ [Roadmap](https://github.com/RustCV/RustCV/blob/main/docs/ROADMAP.md) · 📋 [Production Standards](https://github.com/RustCV/RustCV/blob/main/docs/PRODUCTION_STANDARDS.md) · 💬 [Discord](https://discord.gg/HkskXFgWAE)
 
 **RustCV is the spiritual successor to OpenCV in the Rust ecosystem.**
 It provides a unified Facade layer, allowing you to enjoy Rust's memory safety, zero-copy capture, and zero-allocation image processing using the familiar classical API style.
@@ -46,10 +46,11 @@ It provides a unified Facade layer, allowing you to enjoy Rust's memory safety, 
 - **🖼️ Hardened `imgcodecs` & `highgui`**:
   - File & in-memory `imread`/`imwrite`/`imdecode`/`imencode` (PNG/JPEG/BMP, 1/3/4ch strided), automatic **EXIF Orientation (`1`–`8`)**, and `ImageDecodeLimits` decompression-bomb defense.
   - Cross-platform `minifb 0.28` preview windows with close detection (`is_window_open`), stride support, and expanded keyboard mapping.
-- **🎥 Full Native Zero-Copy Camera Drivers**:
-  - **Linux**: Direct `V4L2` `ioctl` + `mmap` ring buffers (no `libv4l` C dependency), `max_fps()`, low-light FPS lock.
-  - **macOS**: Native `AVFoundation` Objective-C bridge with direct `activeFormat` + UVC discrete FPS negotiation (`32BGRA`, zero scaling when native matches, Accelerate `vImage` fallback).
-  - **Windows**: Native synchronous `MediaFoundation` (MSMF) with 2D stride copy and `max_fps()`.
+- **🎥 Pluggable Camera HAL (`CameraBackend`) & Hardened Native Drivers (`v0.4.0`)**:
+  - Public `CameraBackend` trait (`Camera<B = PlatformBackend>` + `Box<dyn CameraBackend>`), `Camera::list_devices()` with USB `bus_info` topology & `open_by_id()`, pre-flight `permission_status()`, `timeout()` + cross-thread `CancelHandle`, synchronous `CameraControls` (exposure/gain/focus/WB), dual timestamps + `StreamStats`, atomic `set_resolution` rollback, colorimetry-aware decoders, automatic MJPEG missing-DHT repair, and the **`rustcv-doctor`** diagnostic CLI.
+  - **Linux**: Direct `V4L2` `ioctl` + `mmap` + `poll`/`eventfd` cancellation (no `libv4l` C dependency), `max_fps()`, low-light FPS lock, V4L2 `CameraControls`.
+  - **macOS**: Native `AVFoundation` Objective-C bridge (`AVCaptureDeviceDiscoverySession`, `pthread_cond_timedwait`, `activeFormat` + UVC discrete FPS negotiation, Accelerate `vImage` fallback).
+  - **Windows**: Native synchronous `MediaFoundation` (MSMF) with `FrameSlot` timeout/disconnect safety, negative-pitch 2D stride copy, and `IAMCameraControl`/`IAMVideoProcAmp` controls.
   - **WebAssembly (`wasm32`)**: Core `Mat` + `imgproc` compile with `default-features = false` to ~42.5 KiB WASM ([Live Demo](https://rustcv.org)).
 
 ## 🖥️ Platform Support
@@ -68,16 +69,16 @@ Requires **Rust 1.88+** (MSRV verified in CI). Add `rustcv` to your `Cargo.toml`
 ```toml
 [dependencies]
 # Default desktop configuration (camera + highgui + imgcodecs)
-rustcv = "0.3"
+rustcv = "0.4"
 
 # Optional: SIMD TurboJPEG decoding or custom TrueType fonts
-# rustcv = { version = "0.3", features = ["turbojpeg", "ttf-font"] }
+# rustcv = { version = "0.4", features = ["turbojpeg", "ttf-font"] }
 
 # Minimal headless edge capture (no GUI, no image codecs)
-# rustcv = { version = "0.3", default-features = false, features = ["camera"] }
+# rustcv = { version = "0.4", default-features = false, features = ["camera"] }
 
 # Compact WebAssembly / pure core + imgproc (zero extra deps)
-# rustcv = { version = "0.3", default-features = false }
+# rustcv = { version = "0.4", default-features = false }
 ```
 
 | Feature | Default | Description |
@@ -203,7 +204,9 @@ Every core capability ships with a dedicated runnable example (8 of 9 are **100%
 | **`resize_letterbox_demo`** | `cargo run --example resize_letterbox_demo -p rustcv` | `resize_into` (`Nearest`/`Bilinear`) + YOLO/VLA `letterbox_into` inverse box projection |
 | **`warp_remap_demo`** | `cargo run --example warp_remap_demo -p rustcv` | `warp_affine_into`, `warp_perspective_into`, radial lens distortion `remap_into` |
 | **`filter_edges_demo`** | `cargo run --example filter_edges_demo -p rustcv` | `gaussian_blur`, `box_blur`, `sharpen`, `sobel`, `canny`, `threshold` (Otsu), `clahe`, colormaps |
-| **`simulation_demo`** | `cargo run --example simulation_demo -p rustcv` | Hardware-free `SimulatedCamera` → `VideoCapture` end-to-end capture & save |
+| **`simulation_demo`** | `cargo run --example simulation_demo -p rustcv` | Hardware-free `SimulatedCamera` (`CameraBackend`) → `VideoCapture` end-to-end capture & save |
+| **`list_cameras`** | `cargo run --example list_cameras -p rustcv` | Device discovery, OS camera permissions, USB `bus_info` topology & native modes |
+| **`rustcv-doctor`** | `cargo run -p rustcv-doctor --release` | One-command hardware diagnostic & 3-second real capture jitter/drop profiler |
 | **`camera_demo`** | `cargo run --release --example camera_demo -p rustcv` | Live webcam capture (`max_fps()`), HUD overlay, 480p ↔ 720p hot-reload |
 
 ```bash
@@ -218,8 +221,9 @@ cargo bench -p rustcv --bench imgproc
 
 RustCV is designed around the **Facade Pattern** backed by `rustcv-camera`, and is evolving toward dual pluggable HALs (`CameraBackend` + `AccelBackend`) for general computer vision, embodied AI robotics, and heterogeneous edge compute.
 
+- **Hardware Compatibility List (HCL)**: [`docs/HCL.md`](https://github.com/RustCV/RustCV/blob/main/docs/HCL.md)
 - **Scalar Benchmarks (`v0.3.0`)**: [`docs/BENCHMARKS.md`](https://github.com/RustCV/RustCV/blob/main/docs/BENCHMARKS.md)
-- **Roadmap (`v0.3.0` → `v1.0.0` LTS)**: [`docs/ROADMAP.md`](https://github.com/RustCV/RustCV/blob/main/docs/ROADMAP.md)
+- **Roadmap (`v0.4.0` → `v1.0.0` LTS)**: [`docs/ROADMAP.md`](https://github.com/RustCV/RustCV/blob/main/docs/ROADMAP.md)
 - **38-Point Production Standards**: [`docs/PRODUCTION_STANDARDS.md`](https://github.com/RustCV/RustCV/blob/main/docs/PRODUCTION_STANDARDS.md)
 - **Near-Term Implementation Plan**: [`docs/IMPLEMENTATION_PLAN.md`](https://github.com/RustCV/RustCV/blob/main/docs/IMPLEMENTATION_PLAN.md)
 - **Changelog & Migration Guide**: [`CHANGELOG.md`](https://github.com/RustCV/RustCV/blob/main/CHANGELOG.md)

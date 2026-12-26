@@ -1,45 +1,51 @@
 # `rustcv-camera`
 
-Cross-platform, synchronous, zero-copy camera capture engine powering [RustCV](https://github.com/RustCV/RustCV) ([rustcv.org](https://rustcv.org)).
+Cross-platform, synchronous, zero-copy camera capture engine and pluggable [`CameraBackend`] HAL powering [RustCV](https://github.com/RustCV/RustCV) ([rustcv.org](https://rustcv.org)).
 
-## Features
+## Features (`v0.4.0`)
 
-- **Zero-Copy Frame Access**: `Camera::next_frame()` returns `Frame<'_>` with a compile-time lifetime tied to the backend buffer (direct kernel `mmap` slice on Linux V4L2).
-- **Zero Async Runtime Overhead**: Pure synchronous blocking capture—no Tokio, no background channel frame copies.
-- **Explicit Frame-Rate Control**: `Camera::open(0)` keeps a safe `640x480 @ 30fps` default (low-light & multi-camera USB friendly), while `CameraConfig::new().max_fps()` selects the highest hardware FPS supported at the negotiated resolution.
-- **Cross-Platform Native Backends** (selected automatically via `target_os`):
-  - **Linux**: Direct V4L2 `ioctl` + `mmap` ring buffers (no `libv4l` C dependency), `VIDIOC_ENUM_FRAMEINTERVALS` max-FPS negotiation, auto-disables `exposure_dynamic_framerate` to prevent low-light FPS drops.
-  - **macOS**: Thin Objective-C/ARC AVFoundation bridge (`bridge.m`), native `AVCaptureDeviceFormat` & discrete UVC FPS negotiation (`32BGRA`, zero scaling when native resolution matches, Accelerate `vImage` fallback).
-  - **Windows**: Pure-synchronous Media Foundation (`IMFSourceReaderCallback` + `Mutex`/`Condvar`) with 2D stride handling and `max_fps()` negotiation.
-- **Stride-Aware Decoding**: Built-in `YUYV`, `NV12`, `BGRA32`, `RGB24`, `BGR24`, and `MJPEG` decoders.
-  - Optional `turbojpeg` feature reuses a single `turbojpeg::Decompressor` across frames for SIMD-accelerated JPEG decoding.
-  - Without `turbojpeg`, falls back to pure-Rust `jpeg-decoder`; format negotiation prioritizes resolution and achievable FPS first, using uncompressed `YUYV`/`NV12` as a tie-breaker on equal FPS.
-- **Dynamic Resolution Hot-Reload**: `set_resolution(width, height)` cleanly stops, releases, and re-opens the hardware stream while preserving your FPS/format policy.
+- **Pluggable Zero-Cost Camera HAL (`hal::CameraBackend`)**: `Camera<B: CameraBackend = PlatformBackend>` delivers zero-overhead static dispatch for native OS drivers while `impl CameraBackend for Box<dyn CameraBackend>` enables heterogeneous multi-camera containers and external vendor SDK crates (RealSense, Orbbec, ZED, GigE/GenICam, custom RTOS BSPs).
+- **Device Discovery, Stable IDs & Pre-Flight Permissions**: `Camera::list_devices()` enumerates capture devices with `id`, USB `bus_info` topology, and native `CameraMode` lists; `Camera::open_by_id()` binds deterministically across reboots; `Camera::permission_status()` / `request_permission()` provide non-blocking privacy checks with distinct `CameraError::PermissionDenied`.
+- **Timeouts, Graceful Cancellation & Disconnect Safety**: `CameraConfig::timeout(Duration)` and cross-thread `CancelHandle` unblock `next_frame()` / `read_decoded()` cleanly via Linux `poll + eventfd`, macOS `pthread_cond_timedwait`, and Windows `FrameSlot` (`hrstatus` USB disconnect detection).
+- **Dual Timestamps, Colorimetry & Stream Telemetry**: Every `Frame` carries `sensor_timestamp_us`, `host_arrival_timestamp_us`, `ClockDomain`, `ColorSpace`/`ColorRange`, and optional `FrameMetadata`; `Camera::stats()` reports delivered frames, sequence-gap drops, and decode errors.
+- **Synchronous Hardware Controls (`CameraControls`)**: Exposure, gain, focus, and white balance across Linux V4L2 (`VIDIOC_G_CTRL`/`S_CTRL`/`QUERYCTRL`), Windows MSMF (`IAMCameraControl`/`IAMVideoProcAmp`), and macOS AVFoundation (`AVCaptureDevice`).
+- **Hardened Colorimetry-Aware Decoding**: Built-in `YUYV`, `NV12`, `BGRA32`, `RGB24`, `BGR24`, and `MJPEG` decoders respecting `BT.601`/`BT.709` + `Limited`/`Full` ranges, enforcing `FrameDecodeLimits`, and automatically injecting ISO/IEC 10918-1 Annex K Huffman tables (`DHT`) for non-compliant UVC MJPEG cameras.
+- **Atomic Resolution Hot-Reload**: `set_resolution(width, height)` automatically rolls back to the previous working configuration if re-opening fails.
 
 ## Quick Start
 
-### Rust-Idiomatic Zero-Copy API
+### Device Discovery + Zero-Copy Capture with Timeout & CancelHandle
 
 ```rust
+use std::time::Duration;
 use rustcv_camera::{Camera, CameraConfig};
 
 fn main() -> rustcv_camera::Result<()> {
-    // Open at 1280x720 using the highest supported hardware FPS (or `.fps(30)` for fixed 30fps)
-    let config = CameraConfig::new().resolution(1280, 720).max_fps();
+    println!("Permission: {:?}", Camera::permission_status());
+    let devices = Camera::list_devices()?;
+    for dev in &devices {
+        println!("[{}] {} (id={}, bus={:?})", dev.index, dev.name, dev.id, dev.bus_info);
+    }
+
+    let config = CameraConfig::new()
+        .resolution(1280, 720)
+        .max_fps()
+        .timeout(Duration::from_secs(2));
     let mut cam = Camera::open_with(0, config)?;
 
     for _ in 0..100 {
         let frame = cam.next_frame()?;
         println!(
-            "#{} {}x{} {:?} stride={} bytes={}",
+            "#{} {}x{} {:?} sensor={}us host={}us",
             frame.sequence(),
             frame.width(),
             frame.height(),
             frame.pixel_format(),
-            frame.stride(),
-            frame.data().len(),
+            frame.sensor_timestamp_us(),
+            frame.host_arrival_timestamp_us(),
         );
     }
+    println!("Stats: {:?}", cam.stats());
     Ok(())
 }
 ```
@@ -54,7 +60,7 @@ fn main() -> rustcv_camera::Result<()> {
     let mut mat = Mat::new();
 
     while cap.read(&mut mat)? {
-        println!("{}x{} BGR", mat.cols(), mat.rows());
+        println!("{}x{} BGR ({:?})", mat.cols(), mat.rows(), mat.color_space());
     }
     Ok(())
 }
@@ -65,21 +71,23 @@ fn main() -> rustcv_camera::Result<()> {
 ```toml
 [dependencies]
 # Default: pure-Rust JPEG fallback, zero C library dependencies on Linux
-rustcv-camera = "0.3"
+rustcv-camera = "0.4"
 
-# Optional: SIMD-accelerated TurboJPEG MJPEG decoding
-# rustcv-camera = { version = "0.3", features = ["turbojpeg"] }
+# Optional: SIMD-accelerated TurboJPEG MJPEG decoding and/or tracing instrumentation
+# rustcv-camera = { version = "0.4", features = ["turbojpeg", "tracing"] }
 ```
 
-## Examples & Tests
+## Diagnostics, Examples & Tests
 
 ```bash
-# Run unit tests (no camera hardware required)
+# Run hardware-free unit tests
 cargo test -p rustcv-camera --lib
 
-# Run live camera demos (requires camera hardware)
+# One-command hardware diagnostics & 3-second jitter/drop profiler
+cargo run -p rustcv-doctor --release
+
+# Run live camera demos
 cargo run --release --example raw_camera_demo -p rustcv-camera
 cargo run --release --example zero_copy_demo -p rustcv-camera
-cargo run --release --example zero_copy_demo -p rustcv-camera -- 1280 720
 cargo run --release --example resolution_bench -p rustcv-camera
 ```
