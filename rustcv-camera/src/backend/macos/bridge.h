@@ -25,6 +25,7 @@ typedef struct AvfCameraOpaque AvfCameraOpaque;
 #define AVF_ERR_TIMEOUT             (-5)
 #define AVF_ERR_CANCELLED           (-6)
 #define AVF_ERR_CONTROL_UNSUPPORTED (-7)
+#define AVF_ERR_DISCONNECTED        (-8)
 
 /// Permission status values matching `rustcv_camera::PermissionStatus`.
 #define AVF_PERM_GRANTED         0

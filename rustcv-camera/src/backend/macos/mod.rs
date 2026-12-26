@@ -108,6 +108,7 @@ const AVF_ERR_STOPPED: c_int = -4;
 const AVF_ERR_TIMEOUT: c_int = -5;
 const AVF_ERR_CANCELLED: c_int = -6;
 const AVF_ERR_CONTROL_UNSUPPORTED: c_int = -7;
+const AVF_ERR_DISCONNECTED: c_int = -8;
 
 const AVF_PERM_GRANTED: c_int = 0;
 const AVF_PERM_DENIED: c_int = 1;
@@ -225,6 +226,8 @@ pub struct AvfBackend {
     timeout: Option<Duration>,
     /// Reusable BGRA32 staging buffer borrowed by returned [`RawFrame`]s.
     frame_buf: Vec<u8>,
+    /// Per-stream `(raw_pts_us, host_arrival_us)` anchor normalizing PTS onto process epoch.
+    ts_anchor: Option<(u64, u64)>,
 }
 
 // SAFETY: `cam` is owned exclusively by `AvfBackend`; cross-thread cancel synchronizes via `cancel_ptr`.
@@ -258,6 +261,7 @@ impl AvfBackend {
             cancel,
             timeout: None,
             frame_buf: Vec::new(),
+            ts_anchor: None,
         }
     }
 
@@ -359,6 +363,7 @@ impl CameraBackend for AvfBackend {
             return Err(CameraError::StreamNotStarted);
         }
         self.cancel.reset();
+        self.ts_anchor = None;
         // SAFETY: `self.cam` is non-null and owned by `self`.
         unsafe {
             sys::avf_camera_reset_cancel(self.cam);
@@ -384,7 +389,14 @@ impl CameraBackend for AvfBackend {
         }
 
         let timeout_ms: i64 = match self.timeout {
-            Some(d) => i64::try_from(d.as_millis()).unwrap_or(i64::MAX),
+            Some(d) => {
+                let ms = i64::try_from(d.as_millis()).unwrap_or(i64::MAX);
+                if !d.is_zero() && ms == 0 {
+                    1
+                } else {
+                    ms
+                }
+            }
             None => -1,
         };
         let buf_cap = self.frame_buf.len() as c_uint;
@@ -415,6 +427,11 @@ impl CameraBackend for AvfBackend {
             AVF_OK => {}
             AVF_ERR_TIMEOUT => return Err(CameraError::Timeout),
             AVF_ERR_CANCELLED => return Err(CameraError::Cancelled),
+            AVF_ERR_DISCONNECTED => {
+                return Err(CameraError::Disconnected(
+                    "AVFoundation camera disconnected or session runtime error".to_string(),
+                ))
+            }
             AVF_ERR_STOPPED => return Err(CameraError::StreamNotStarted),
             code => {
                 return Err(CameraError::Io(std::io::Error::other(format!(
@@ -424,12 +441,15 @@ impl CameraBackend for AvfBackend {
         }
 
         let host_arrival = monotonic_now_us();
-        let expected = (out_w as usize)
-            .saturating_mul(out_h as usize)
-            .saturating_mul(4);
-        if self.frame_buf.len() < expected {
-            self.frame_buf.resize(expected, 0);
-        }
+        let (sensor_ts, clock_domain) = if out_ts > 0 {
+            let (raw0, host0) = *self.ts_anchor.get_or_insert((out_ts, host_arrival));
+            (
+                host0.saturating_add(out_ts.saturating_sub(raw0)),
+                ClockDomain::StreamRelative,
+            )
+        } else {
+            (host_arrival, ClockDomain::Unknown)
+        };
 
         let metadata = if out_exp_us > 0 {
             Some(FrameMetadata {
@@ -449,9 +469,9 @@ impl CameraBackend for AvfBackend {
             stride: (out_w as usize) * 4,
             pixel_format: PixelFormat::Bgra32,
             sequence: out_seq,
-            sensor_timestamp_us: out_ts,
+            sensor_timestamp_us: sensor_ts,
             host_arrival_timestamp_us: host_arrival,
-            clock_domain: ClockDomain::Monotonic,
+            clock_domain,
             color_space: ColorSpace::Srgb,
             color_range: ColorRange::Full,
             metadata,

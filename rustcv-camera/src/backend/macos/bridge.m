@@ -17,16 +17,20 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/time.h>
+#include <time.h>
 #include "bridge.h"
 
 // ─── AvfCameraOpaque ─────────────────────────────────────────────────────────
 
 struct AvfCameraOpaque {
-    CFTypeRef session;       // AVCaptureSession *
-    CFTypeRef delegate_obj;  // AvfDelegate *
-    CFTypeRef device;        // AVCaptureDevice *
-    int config_lock_held;    // 1 if [device lockForConfiguration] is held until startRunning
+    CFTypeRef session;               // AVCaptureSession *
+    CFTypeRef video_output;          // AVCaptureVideoDataOutput *
+    CFTypeRef capture_queue;         // dispatch_queue_t (bridged as OS object)
+    CFTypeRef delegate_obj;          // AvfDelegate *
+    CFTypeRef device;                // AVCaptureDevice *
+    CFTypeRef disconnect_observer;   // id<NSObject>
+    CFTypeRef runtime_err_observer;  // id<NSObject>
+    int config_lock_held;            // 1 if [device lockForConfiguration] is held until startRunning
 
     uint8_t  *frame_data;
     uint32_t  frame_data_len;
@@ -46,6 +50,7 @@ struct AvfCameraOpaque {
     int has_frame;
     int stopped;
     int cancelled;
+    int disconnected;
 };
 
 // ─── AvfDelegate ─────────────────────────────────────────────────────────────
@@ -63,7 +68,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     (void)output;
     (void)connection;
     struct AvfCameraOpaque *cam = self.cam;
-    if (!cam || cam->stopped) return;
+    if (!cam) return;
 
     CVImageBufferRef imgBuf = CMSampleBufferGetImageBuffer(sampleBuffer);
     if (!imgBuf) return;
@@ -74,9 +79,21 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         return;
     }
 
+    CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
+    uint64_t ts = 0ULL;
+    if (CMTIME_IS_NUMERIC(pts)) {
+        double ptsSec = CMTimeGetSeconds(pts);
+        if (isfinite(ptsSec) && ptsSec > 0.0) {
+            ts = (uint64_t)(ptsSec * 1000000.0);
+        }
+    }
+
+    // Note: AVCaptureDevice.exposureDuration is iOS-only (API_UNAVAILABLE on macOS).
+    uint64_t exp_us = 0;
+
     CVPixelBufferLockBaseAddress(imgBuf, kCVPixelBufferLock_ReadOnly);
 
-    void    *base      = CVPixelBufferGetBaseAddress(imgBuf);
+    void *base = CVPixelBufferGetBaseAddress(imgBuf);
     if (!base) {
         CVPixelBufferUnlockBaseAddress(imgBuf, kCVPixelBufferLock_ReadOnly);
         return;
@@ -85,14 +102,12 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     uint32_t hw_h      = (uint32_t)CVPixelBufferGetHeight(imgBuf);
     size_t   row_bytes = CVPixelBufferGetBytesPerRow(imgBuf);
 
-    CMTime pts    = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
-    double ptsSec = CMTIME_IS_VALID(pts) ? CMTimeGetSeconds(pts) : 0.0;
-    uint64_t ts   = (ptsSec > 0.0) ? (uint64_t)(ptsSec * 1000000.0) : 0ULL;
-
-    // Note: AVCaptureDevice.exposureDuration is iOS-only (API_UNAVAILABLE on macOS).
-    uint64_t exp_us = 0;
-
     pthread_mutex_lock(&cam->mutex);
+    if (cam->stopped || cam->disconnected) {
+        pthread_mutex_unlock(&cam->mutex);
+        CVPixelBufferUnlockBaseAddress(imgBuf, kCVPixelBufferLock_ReadOnly);
+        return;
+    }
 
     uint32_t out_w   = cam->target_w;
     uint32_t out_h   = cam->target_h;
@@ -128,7 +143,12 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
             .width    = out_w,
             .rowBytes = (size_t)out_w * 4,
         };
-        vImageScale_ARGB8888(&src, &dst, NULL, kvImageNoFlags);
+        vImage_Error vErr = vImageScale_ARGB8888(&src, &dst, NULL, kvImageNoFlags);
+        if (vErr != kvImageNoError) {
+            pthread_mutex_unlock(&cam->mutex);
+            CVPixelBufferUnlockBaseAddress(imgBuf, kCVPixelBufferLock_ReadOnly);
+            return;
+        }
     } else {
         size_t dst_row_bytes = (size_t)out_w * 4;
         if (row_bytes == dst_row_bytes) {
@@ -411,6 +431,7 @@ int avf_camera_open_by_id(const char *device_id,
         return AVF_ERR_SESSION;
     }
 
+    @autoreleasepool {
     if (avf_request_permission() != AVF_PERM_GRANTED) {
         return AVF_ERR_PERMISSION;
     }
@@ -602,24 +623,53 @@ int avf_camera_open_by_id(const char *device_id,
         dispatch_queue_create("com.rustcv.camera.capture", DISPATCH_QUEUE_SERIAL);
     [videoOutput setSampleBufferDelegate:delegate queue:queue];
 
-    cam->session          = CFBridgingRetain(session);
-    cam->delegate_obj     = CFBridgingRetain(delegate);
-    cam->device           = CFBridgingRetain(device);
-    cam->config_lock_held = config_lock_held;
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    id disconnectObs = [nc addObserverForName:AVCaptureDeviceWasDisconnectedNotification
+                                       object:device
+                                        queue:nil
+                                   usingBlock:^(NSNotification *note) {
+        (void)note;
+        pthread_mutex_lock(&cam->mutex);
+        cam->disconnected = 1;
+        pthread_cond_broadcast(&cam->cond);
+        pthread_mutex_unlock(&cam->mutex);
+    }];
+    id runtimeErrObs = [nc addObserverForName:AVCaptureSessionRuntimeErrorNotification
+                                       object:session
+                                        queue:nil
+                                   usingBlock:^(NSNotification *note) {
+        (void)note;
+        pthread_mutex_lock(&cam->mutex);
+        cam->disconnected = 1;
+        pthread_cond_broadcast(&cam->cond);
+        pthread_mutex_unlock(&cam->mutex);
+    }];
+
+    cam->session              = CFBridgingRetain(session);
+    cam->video_output         = CFBridgingRetain(videoOutput);
+    cam->capture_queue        = CFBridgingRetain(queue);
+    cam->delegate_obj         = CFBridgingRetain(delegate);
+    cam->device               = CFBridgingRetain(device);
+    cam->disconnect_observer  = CFBridgingRetain(disconnectObs);
+    cam->runtime_err_observer = CFBridgingRetain(runtimeErrObs);
+    cam->config_lock_held     = config_lock_held;
 
     *actual_width  = width;
     *actual_height = height;
     if (actual_fps) *actual_fps = negotiated_fps;
     *out_cam       = cam;
     return AVF_OK;
+    }
 }
 
 void avf_camera_start(struct AvfCameraOpaque *cam)
 {
     if (!cam) return;
     pthread_mutex_lock(&cam->mutex);
-    cam->stopped   = 0;
-    cam->cancelled = 0;
+    cam->has_frame    = 0;
+    cam->stopped      = 0;
+    cam->cancelled    = 0;
+    cam->disconnected = 0;
     pthread_mutex_unlock(&cam->mutex);
 
     AVCaptureSession *session = (__bridge AVCaptureSession *)cam->session;
@@ -634,13 +684,13 @@ void avf_camera_start(struct AvfCameraOpaque *cam)
 void avf_camera_stop(struct AvfCameraOpaque *cam)
 {
     if (!cam) return;
-    AVCaptureSession *session = (__bridge AVCaptureSession *)cam->session;
-    [session stopRunning];
-
     pthread_mutex_lock(&cam->mutex);
     cam->stopped = 1;
     pthread_cond_broadcast(&cam->cond);
     pthread_mutex_unlock(&cam->mutex);
+
+    AVCaptureSession *session = (__bridge AVCaptureSession *)cam->session;
+    [session stopRunning];
 }
 
 void avf_camera_cancel(struct AvfCameraOpaque *cam)
@@ -670,21 +720,34 @@ int avf_camera_dequeue_timeout(struct AvfCameraOpaque *cam,
 {
     if (!cam) return AVF_ERR_STOPPED;
 
-    struct timespec deadline;
+    // Track deadline using monotonic CLOCK_UPTIME_RAW (immune to wall-clock jumps) and
+    // wait with `pthread_cond_timedwait_relative_np` to handle spurious wakeups safely.
+    const int64_t MAX_TIMEOUT_MS = 365LL * 24LL * 3600LL * 1000LL;
     int use_timeout = (timeout_ms >= 0);
+    int64_t clamped_ms = timeout_ms > MAX_TIMEOUT_MS ? MAX_TIMEOUT_MS : timeout_ms;
+    uint64_t deadline_ns = 0;
     if (use_timeout) {
-        struct timeval now;
-        gettimeofday(&now, NULL);
-        int64_t total_ns = (int64_t)now.tv_usec * 1000LL + (timeout_ms % 1000LL) * 1000000LL;
-        deadline.tv_sec  = now.tv_sec + (time_t)(timeout_ms / 1000LL) + (time_t)(total_ns / 1000000000LL);
-        deadline.tv_nsec = (long)(total_ns % 1000000000LL);
+        struct timespec now_ts;
+        clock_gettime(CLOCK_UPTIME_RAW, &now_ts);
+        uint64_t now_ns = (uint64_t)now_ts.tv_sec * 1000000000ULL + (uint64_t)now_ts.tv_nsec;
+        deadline_ns = now_ns + (uint64_t)clamped_ms * 1000000ULL;
     }
 
     pthread_mutex_lock(&cam->mutex);
 
-    while (!cam->has_frame && !cam->stopped && !cam->cancelled) {
+    while (!cam->has_frame && !cam->stopped && !cam->cancelled && !cam->disconnected) {
         if (use_timeout) {
-            int rc = pthread_cond_timedwait(&cam->cond, &cam->mutex, &deadline);
+            struct timespec now_ts;
+            clock_gettime(CLOCK_UPTIME_RAW, &now_ts);
+            uint64_t now_ns = (uint64_t)now_ts.tv_sec * 1000000000ULL + (uint64_t)now_ts.tv_nsec;
+            if (now_ns >= deadline_ns) {
+                break;
+            }
+            uint64_t rem_ns = deadline_ns - now_ns;
+            struct timespec rel;
+            rel.tv_sec  = (time_t)(rem_ns / 1000000000ULL);
+            rel.tv_nsec = (long)(rem_ns % 1000000000ULL);
+            int rc = pthread_cond_timedwait_relative_np(&cam->cond, &cam->mutex, &rel);
             if (rc == ETIMEDOUT) {
                 break;
             }
@@ -696,6 +759,10 @@ int avf_camera_dequeue_timeout(struct AvfCameraOpaque *cam,
     if (cam->cancelled) {
         pthread_mutex_unlock(&cam->mutex);
         return AVF_ERR_CANCELLED;
+    }
+    if (cam->disconnected && !cam->has_frame) {
+        pthread_mutex_unlock(&cam->mutex);
+        return AVF_ERR_DISCONNECTED;
     }
     if (cam->stopped && !cam->has_frame) {
         pthread_mutex_unlock(&cam->mutex);
@@ -811,15 +878,60 @@ void avf_camera_free(struct AvfCameraOpaque *cam)
 {
     if (!cam) return;
 
-    if (cam->config_lock_held && cam->device) {
-        AVCaptureDevice *device = (__bridge AVCaptureDevice *)cam->device;
-        [device unlockForConfiguration];
-        cam->config_lock_held = 0;
-    }
+    @autoreleasepool {
+        // 1. Mark stopped and stop the session.
+        pthread_mutex_lock(&cam->mutex);
+        cam->stopped = 1;
+        pthread_cond_broadcast(&cam->cond);
+        pthread_mutex_unlock(&cam->mutex);
 
-    if (cam->session)      CFRelease(cam->session);
-    if (cam->delegate_obj) CFRelease(cam->delegate_obj);
-    if (cam->device)       CFRelease(cam->device);
+        if (cam->session) {
+            AVCaptureSession *session = (__bridge AVCaptureSession *)cam->session;
+            [session stopRunning];
+        }
+
+        // 2. Remove notification observers before freeing `cam` so no notification block
+        //    can access `cam->mutex` after deallocation.
+        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+        if (cam->disconnect_observer) {
+            [nc removeObserver:(__bridge id)cam->disconnect_observer];
+            CFRelease(cam->disconnect_observer);
+            cam->disconnect_observer = NULL;
+        }
+        if (cam->runtime_err_observer) {
+            [nc removeObserver:(__bridge id)cam->runtime_err_observer];
+            CFRelease(cam->runtime_err_observer);
+            cam->runtime_err_observer = NULL;
+        }
+
+        // 3. Detach sample buffer delegate and drain the serial capture queue synchronously
+        //    so any in-flight or queued callback completes before `cam` is freed (prevents UAF).
+        if (cam->video_output) {
+            AVCaptureVideoDataOutput *videoOutput =
+                (__bridge AVCaptureVideoDataOutput *)cam->video_output;
+            [videoOutput setSampleBufferDelegate:nil queue:NULL];
+        }
+        if (cam->capture_queue) {
+            dispatch_queue_t queue = (__bridge dispatch_queue_t)cam->capture_queue;
+            dispatch_sync(queue, ^{});
+        }
+        if (cam->delegate_obj) {
+            AvfDelegate *delegate = (__bridge AvfDelegate *)cam->delegate_obj;
+            delegate.cam = NULL;
+        }
+
+        if (cam->config_lock_held && cam->device) {
+            AVCaptureDevice *device = (__bridge AVCaptureDevice *)cam->device;
+            [device unlockForConfiguration];
+            cam->config_lock_held = 0;
+        }
+
+        if (cam->video_output)  CFRelease(cam->video_output);
+        if (cam->capture_queue) CFRelease(cam->capture_queue);
+        if (cam->session)       CFRelease(cam->session);
+        if (cam->delegate_obj)  CFRelease(cam->delegate_obj);
+        if (cam->device)        CFRelease(cam->device);
+    }
 
     free(cam->frame_data);
     pthread_mutex_destroy(&cam->mutex);
