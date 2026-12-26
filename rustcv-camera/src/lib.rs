@@ -1,4 +1,5 @@
-//! `rustcv-camera` — Cross-platform camera capture with zero-copy frame access.
+//! `rustcv-camera` — Cross-platform synchronous camera capture with zero-copy frame access
+//! and a pluggable [`CameraBackend`] Hardware Abstraction Layer (HAL).
 //!
 //! # Two API styles
 //!
@@ -9,7 +10,7 @@
 //!
 //! let mut cam = Camera::open(0).unwrap();
 //! while let Ok(frame) = cam.next_frame() {
-//!     // frame.data() is zero-copy: points directly to kernel mmap buffer
+//!     // frame.data() is zero-copy: points directly to kernel/backend buffer
 //!     println!("{}x{} {} bytes", frame.width(), frame.height(), frame.data().len());
 //! }
 //! ```
@@ -22,19 +23,21 @@
 //! let mut cap = VideoCapture::open(0).unwrap();
 //! let mut frame = Mat::new();
 //! while cap.read(&mut frame).unwrap() {
-//!     // frame is decoded BGR, ready for processing
 //!     println!("{}x{}", frame.cols(), frame.rows());
 //! }
 //! ```
 
+#![warn(missing_docs)]
+
 // ─── Modules ────────────────────────────────────────────────────────────────
 
-pub(crate) mod backend;
+mod backend;
 mod camera;
 mod config;
 pub mod decode;
 mod error;
 mod frame;
+pub mod hal;
 mod mat;
 mod negotiate;
 mod pixel_format;
@@ -42,10 +45,15 @@ mod videocapture;
 
 // ─── Public re-exports ──────────────────────────────────────────────────────
 
+pub use backend::PlatformBackend;
 pub use camera::Camera;
-pub use config::{CameraConfig, ResolvedConfig};
+pub use config::{CameraConfig, FrameDecodeLimits, ResolvedConfig};
 pub use error::{CameraError, Result};
 pub use frame::{Frame, OwnedFrame};
+pub use hal::{
+    CameraBackend, CameraControls, CameraMode, CancelHandle, ClockDomain, ColorRange, ColorSpace,
+    DeviceInfo, FrameMetadata, FrameSlot, PermissionStatus, RawFrame, StreamStats,
+};
 pub use mat::Mat;
-pub use pixel_format::PixelFormat;
+pub use pixel_format::{fcc, PixelFormat};
 pub use videocapture::VideoCapture;
