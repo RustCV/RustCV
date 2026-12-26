@@ -36,6 +36,7 @@ pub mod decode;
 mod error;
 mod frame;
 mod mat;
+mod negotiate;
 mod pixel_format;
 mod videocapture;
 

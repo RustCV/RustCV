@@ -15,6 +15,7 @@ use windows::Win32::System::Com::*;
 
 use crate::config::{CameraConfig, ResolvedConfig};
 use crate::error::{CameraError, Result};
+use crate::negotiate::{select_best_mode, FpsCapability, FrameRate, ModeCandidate};
 use crate::pixel_format::PixelFormat;
 
 use super::RawFrame;
@@ -221,6 +222,11 @@ impl MsmfBackend {
             reader: RwLock::new(Weak::new()),
         });
 
+        let mut actual_w = negotiated.width;
+        let mut actual_h = negotiated.height;
+        let mut actual_fps = negotiated.fps;
+        let mut actual_fmt = negotiated.format;
+
         let callback: IMFSourceReaderCallback = MsmfCallback::new(shared.clone()).into();
         let source_reader = unsafe {
             let mut attr: Option<IMFAttributes> = None;
@@ -243,6 +249,30 @@ impl MsmfBackend {
                     &negotiated.media_type,
                 )
                 .map_err(win_err)?;
+
+            // Read back the actual media type applied by Media Foundation.
+            if let Ok(applied_mt) =
+                reader.GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32)
+            {
+                if let Ok(frame_size) = applied_mt.GetUINT64(&MF_MT_FRAME_SIZE) {
+                    let w = ((frame_size >> 32) & 0xFFFF_FFFF) as u32;
+                    let h = (frame_size & 0xFFFF_FFFF) as u32;
+                    if w > 0 && h > 0 {
+                        actual_w = w;
+                        actual_h = h;
+                    }
+                }
+                if let Ok(subtype) = applied_mt.GetGUID(&MF_MT_SUBTYPE) {
+                    let fmt = from_mf_guid(&subtype);
+                    if !matches!(fmt, PixelFormat::Other(_)) || config.pixel_format == Some(fmt) {
+                        actual_fmt = fmt;
+                    }
+                }
+                if let Some(rate) = parse_mf_frame_rate(&applied_mt) {
+                    actual_fps = rate.rounded_fps();
+                }
+            }
+
             reader
         };
 
@@ -251,24 +281,23 @@ impl MsmfBackend {
             *w = Arc::downgrade(&reader_arc);
         }
 
-        let (stride, total_size) =
-            calculate_buffer_size(negotiated.width, negotiated.height, negotiated.format);
+        let (stride, total_size) = calculate_buffer_size(actual_w, actual_h, actual_fmt);
 
         self.reader = Some(reader_arc);
         self.shared = Some(shared);
         self.frame_buf = vec![0u8; total_size.max(1)];
         self.frame_len = 0;
-        self.width = negotiated.width;
-        self.height = negotiated.height;
+        self.width = actual_w;
+        self.height = actual_h;
         self.stride = stride;
-        self.pixel_format = negotiated.format;
+        self.pixel_format = actual_fmt;
         self.sequence = 0;
 
         Ok(ResolvedConfig {
-            width: negotiated.width,
-            height: negotiated.height,
-            fps: negotiated.fps,
-            pixel_format: negotiated.format,
+            width: actual_w,
+            height: actual_h,
+            fps: actual_fps,
+            pixel_format: actual_fmt,
             buffer_count: 1,
         })
     }
@@ -551,12 +580,14 @@ struct NegotiatedFormat {
     media_type: IMFMediaType,
 }
 
-fn negotiate_format(source: &IMFMediaSource, config: &CameraConfig) -> Result<NegotiatedFormat> {
-    let target_w = config.width.unwrap_or(640) as i64;
-    let target_h = config.height.unwrap_or(480) as i64;
-    let max_fps_mode = config.is_max_fps();
-    let target_fps = config.target_fps().unwrap_or(30);
+unsafe fn parse_mf_frame_rate(mt: &IMFMediaType) -> Option<FrameRate> {
+    let packed = mt.GetUINT64(&MF_MT_FRAME_RATE).ok()?;
+    let num = ((packed >> 32) & 0xFFFF_FFFF) as u32;
+    let den = (packed & 0xFFFF_FFFF) as u32;
+    FrameRate::new(num, den)
+}
 
+fn negotiate_format(source: &IMFMediaSource, config: &CameraConfig) -> Result<NegotiatedFormat> {
     unsafe {
         let pd = source.CreatePresentationDescriptor().map_err(win_err)?;
         let mut selected = false.into();
@@ -571,7 +602,9 @@ fn negotiate_format(source: &IMFMediaSource, config: &CameraConfig) -> Result<Ne
             return Err(CameraError::FormatNotSupported);
         }
 
-        let mut best: Option<(i64, NegotiatedFormat)> = None;
+        let mut media_types = Vec::with_capacity(count as usize);
+        let mut candidates = Vec::with_capacity(count as usize);
+
         for index in 0..count {
             let Ok(mt) = handler.GetMediaTypeByIndex(index) else {
                 continue;
@@ -583,65 +616,39 @@ fn negotiate_format(source: &IMFMediaSource, config: &CameraConfig) -> Result<Ne
                 continue;
             };
             let fmt = from_mf_guid(&subtype);
-            if matches!(fmt, PixelFormat::Other(_)) {
-                continue;
-            }
-            if let Some(req_fmt) = config.pixel_format {
-                if fmt != req_fmt {
-                    continue;
-                }
-            }
             let Ok(frame_size) = mt.GetUINT64(&MF_MT_FRAME_SIZE) else {
                 continue;
             };
             let w = ((frame_size >> 32) & 0xFFFF_FFFF) as u32;
             let h = (frame_size & 0xFFFF_FFFF) as u32;
-            let fps = mt
-                .GetUINT64(&MF_MT_FRAME_RATE)
-                .ok()
-                .map(|v| (v >> 32) as u32 / (v & 0xFFFF_FFFF).max(1) as u32)
-                .unwrap_or(30);
-
-            let res_dist = (w as i64 - target_w).abs() + (h as i64 - target_h).abs();
-            let prefer_uncompressed =
-                max_fps_mode || target_fps >= 60 || !cfg!(feature = "turbojpeg");
-            let fmt_penalty: i64 = if prefer_uncompressed {
-                match fmt {
-                    PixelFormat::Yuyv | PixelFormat::Nv12 => 0,
-                    PixelFormat::Bgr24 | PixelFormat::Bgra32 => 20,
-                    PixelFormat::Mjpeg => 50,
-                    _ => 200,
-                }
-            } else {
-                match fmt {
-                    PixelFormat::Mjpeg => 0,
-                    PixelFormat::Yuyv | PixelFormat::Nv12 => 50,
-                    _ => 200,
-                }
-            };
-            let cost = if max_fps_mode {
-                let fps_penalty = (10_000 - fps.min(10_000) as i64) * 100;
-                res_dist * 10_000_000 + fps_penalty + fmt_penalty
-            } else {
-                let fps_dist = (fps as i64 - target_fps as i64).abs();
-                res_dist + fps_dist + fmt_penalty
-            };
-
-            if best.as_ref().is_none_or(|(best_cost, _)| cost < *best_cost) {
-                best = Some((
-                    cost,
-                    NegotiatedFormat {
-                        width: w,
-                        height: h,
-                        fps,
-                        format: fmt,
-                        media_type: mt,
-                    },
-                ));
+            if w == 0 || h == 0 {
+                continue;
             }
+            let fps_caps = match parse_mf_frame_rate(&mt) {
+                Some(rate) => FpsCapability::Discrete(vec![rate]),
+                None => FpsCapability::Unknown,
+            };
+
+            let cand_idx = media_types.len();
+            media_types.push(mt);
+            candidates.push(ModeCandidate {
+                index: cand_idx,
+                pixel_format: fmt,
+                width: w,
+                height: h,
+                fps_caps,
+            });
         }
 
-        best.map(|(_, f)| f).ok_or(CameraError::FormatNotSupported)
+        let winner = select_best_mode(&candidates, config, cfg!(feature = "turbojpeg"))?;
+        let media_type = media_types.swap_remove(winner.index);
+        Ok(NegotiatedFormat {
+            width: winner.width,
+            height: winner.height,
+            fps: winner.target_fps,
+            format: winner.pixel_format,
+            media_type,
+        })
     }
 }
 

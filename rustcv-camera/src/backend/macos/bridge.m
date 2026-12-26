@@ -221,6 +221,33 @@ static NSArray<AVCaptureDevice *> *enumerate_video_devices(void)
 #pragma clang diagnostic pop
 }
 
+/// Lexicographic ranking key mirroring `rustcv-camera/src/negotiate.rs` so
+/// macOS AVFoundation follows the exact same priority order as Linux V4L2 and
+/// Windows MSMF without weighted multipliers:
+///   1. Closest resolution (`res_err`)
+///   2. Closest achievable FPS within ±0.5 fps tolerance (or highest rounded FPS in max_fps)
+///   3. Higher FPS on equidistant misses outside the tolerance bucket
+///   4. Lower format preference penalty (NV12 < YUY2/UYVY < other)
+///   5. Exact milli-fps closeness / higher FPS micro tie-breaker
+typedef struct {
+    int64_t res_err;
+    int64_t primary_fps_key;
+    int     below_target;
+    int     fmt_pen;
+    int64_t raw_fps_err_milli;
+    int64_t neg_fps_milli;
+} AvfModeKey;
+
+static int avf_mode_key_better(AvfModeKey a, AvfModeKey b)
+{
+    if (a.res_err != b.res_err) return a.res_err < b.res_err;
+    if (a.primary_fps_key != b.primary_fps_key) return a.primary_fps_key < b.primary_fps_key;
+    if (a.below_target != b.below_target) return a.below_target < b.below_target;
+    if (a.fmt_pen != b.fmt_pen) return a.fmt_pen < b.fmt_pen;
+    if (a.raw_fps_err_milli != b.raw_fps_err_milli) return a.raw_fps_err_milli < b.raw_fps_err_milli;
+    return a.neg_fps_milli < b.neg_fps_milli;
+}
+
 /// Pick the best frame-rate range on `fmt` for `target_fps` (or highest
 /// supported FPS when `target_fps <= 0.0`), returning the exact `CMTime`
 /// duration accepted by AVFoundation (handles discrete UVC intervals such as
@@ -358,10 +385,11 @@ int avf_camera_open(uint32_t index,
     //    `fps == 0` selects the highest supported FPS at the closest resolution.
     int max_fps_mode = (fps == 0);
     double target_fps = max_fps_mode ? 0.0 : (double)fps;
+    int64_t target_milli = (int64_t)llround(target_fps * 1000.0);
     AVCaptureDeviceFormat *bestFormat = nil;
     CMTime bestDuration = kCMTimeInvalid;
     double bestClampedFps = max_fps_mode ? 30.0 : target_fps;
-    int64_t bestScore = INT64_MAX;
+    AvfModeKey bestKey = { INT64_MAX, INT64_MAX, INT_MAX, INT_MAX, INT64_MAX, INT64_MAX };
 
     for (AVCaptureDeviceFormat *fmt in device.formats) {
         CMFormatDescriptionRef desc = fmt.formatDescription;
@@ -378,12 +406,10 @@ int avf_camera_open(uint32_t index,
         int64_t dw = llabs((int64_t)dim.width  - (int64_t)width);
         int64_t dh = llabs((int64_t)dim.height - (int64_t)height);
         int64_t res_err = dw + dh;
-        int64_t fps_pen = max_fps_mode
-            ? (int64_t)llround(fmax(0.0, 1000.0 - fmtClampedFps) * 50.0)
-            : (int64_t)llround(fabs(fmtClampedFps - target_fps) * 50.0);
+        int64_t fps_milli = (int64_t)llround(fmax(0.0, fmtClampedFps) * 1000.0);
 
         FourCharCode sub = CMFormatDescriptionGetMediaSubType(desc);
-        int64_t fmt_pen = 2;
+        int fmt_pen = 2;
         if (sub == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
             sub == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
             fmt_pen = 0; // NV12 ('420v'/'420f'): low USB bandwidth + native CoreVideo conversion
@@ -392,10 +418,29 @@ int avf_camera_open(uint32_t index,
             fmt_pen = 1; // YUY2/UYVY
         }
 
-        // Resolution match always dominates so max_fps never picks a smaller resolution.
-        int64_t score = res_err * 100000 + fps_pen + fmt_pen;
-        if (score < bestScore) {
-            bestScore      = score;
+        AvfModeKey key;
+        if (max_fps_mode) {
+            int64_t rounded_fps = (fps_milli + 500) / 1000;
+            key.res_err           = res_err;
+            key.primary_fps_key   = -rounded_fps;
+            key.below_target      = 0;
+            key.fmt_pen           = fmt_pen;
+            key.raw_fps_err_milli = 0;
+            key.neg_fps_milli     = -fps_milli;
+        } else {
+            int64_t raw_diff = llabs(fps_milli - target_milli);
+            int64_t bucket   = (raw_diff <= 500) ? 0 : raw_diff;
+            int below        = (bucket > 0 && fps_milli < target_milli) ? 1 : 0;
+            key.res_err           = res_err;
+            key.primary_fps_key   = bucket;
+            key.below_target      = below;
+            key.fmt_pen           = fmt_pen;
+            key.raw_fps_err_milli = raw_diff;
+            key.neg_fps_milli     = -fps_milli;
+        }
+
+        if (!bestFormat || avf_mode_key_better(key, bestKey)) {
+            bestKey        = key;
             bestFormat     = fmt;
             bestDuration   = fmtDuration;
             bestClampedFps = fmtClampedFps;
@@ -415,7 +460,18 @@ int avf_camera_open(uint32_t index,
             device.activeVideoMinFrameDuration = bestDuration;
             device.activeVideoMaxFrameDuration = bestDuration;
         }
-        negotiated_fps   = (uint32_t)llround(bestClampedFps);
+        // Read back the actual applied frame duration from AVFoundation.
+        CMTime appliedMin = device.activeVideoMinFrameDuration;
+        if (CMTIME_IS_VALID(appliedMin) && appliedMin.value > 0 && appliedMin.timescale > 0) {
+            double appliedFps = (double)appliedMin.timescale / (double)appliedMin.value;
+            if (appliedFps >= 0.5 && appliedFps < 100000.0) {
+                negotiated_fps = (uint32_t)llround(appliedFps);
+            } else {
+                negotiated_fps = (uint32_t)fmax(1.0, llround(bestClampedFps));
+            }
+        } else {
+            negotiated_fps = (uint32_t)fmax(1.0, llround(bestClampedFps));
+        }
         config_lock_held = 1;
     } else {
         // Fallback for virtual cameras with empty `device.formats`: use presets.
