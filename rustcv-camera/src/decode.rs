@@ -35,30 +35,29 @@ impl YuvCoeffs {
     /// Unknown colorimetry defaults to standard UVC BT.601 studio/limited range (`[16..235]`),
     /// preserving full compatibility with legacy webcams.
     const fn from_colorimetry(space: ColorSpace, range: ColorRange) -> Self {
-        let is_bt709 = matches!(space, ColorSpace::Bt709 | ColorSpace::Bt2020);
         let is_full = matches!(range, ColorRange::Full);
 
-        match (is_bt709, is_full) {
-            // ITU-R BT.601 Limited (Y: 16..235, Cb/Cr: 16..240)
-            (false, false) => Self {
+        match (space, is_full) {
+            // ITU-R BT.2020 Limited (Y: 16..235, Cb/Cr: 16..240)
+            (ColorSpace::Bt2020, false) => Self {
                 y_offset: 16,
                 y_scale: 298,
-                v_to_r: 409,
-                u_to_g: 100,
-                v_to_g: 208,
-                u_to_b: 516,
+                v_to_r: 430,
+                u_to_g: 48,
+                v_to_g: 167,
+                u_to_b: 548,
             },
-            // ITU-R BT.601 Full (Y/Cb/Cr: 0..255)
-            (false, true) => Self {
+            // ITU-R BT.2020 Full (Y/Cb/Cr: 0..255)
+            (ColorSpace::Bt2020, true) => Self {
                 y_offset: 0,
                 y_scale: 256,
-                v_to_r: 359,
-                u_to_g: 88,
-                v_to_g: 183,
-                u_to_b: 454,
+                v_to_r: 377,
+                u_to_g: 42,
+                v_to_g: 146,
+                u_to_b: 482,
             },
             // ITU-R BT.709 Limited (Y: 16..235, Cb/Cr: 16..240)
-            (true, false) => Self {
+            (ColorSpace::Bt709, false) => Self {
                 y_offset: 16,
                 y_scale: 298,
                 v_to_r: 459,
@@ -67,13 +66,31 @@ impl YuvCoeffs {
                 u_to_b: 541,
             },
             // ITU-R BT.709 Full (Y/Cb/Cr: 0..255)
-            (true, true) => Self {
+            (ColorSpace::Bt709, true) => Self {
                 y_offset: 0,
                 y_scale: 256,
                 v_to_r: 403,
                 u_to_g: 48,
                 v_to_g: 120,
                 u_to_b: 475,
+            },
+            // ITU-R BT.601 Full (Y/Cb/Cr: 0..255)
+            (_, true) => Self {
+                y_offset: 0,
+                y_scale: 256,
+                v_to_r: 359,
+                u_to_g: 88,
+                v_to_g: 183,
+                u_to_b: 454,
+            },
+            // ITU-R BT.601 Limited (Y: 16..235, Cb/Cr: 16..240)
+            (_, false) => Self {
+                y_offset: 16,
+                y_scale: 298,
+                v_to_r: 409,
+                u_to_g: 100,
+                v_to_g: 208,
+                u_to_b: 516,
             },
         }
     }
@@ -116,12 +133,8 @@ pub fn decode_frame_with_limits(
             decode_mjpeg(&repaired, mat, limits, decompressor)?;
             #[cfg(not(feature = "turbojpeg"))]
             decode_mjpeg(&repaired, mat, limits)?;
-            let out_space = if space == ColorSpace::Unknown {
-                ColorSpace::Srgb
-            } else {
-                space
-            };
-            mat.set_colorimetry(out_space, ColorRange::Full);
+            // Both `jpeg-decoder` and `turbojpeg` decode JFIF YCbCr into full-range sRGB/BGR.
+            mat.set_colorimetry(ColorSpace::Srgb, ColorRange::Full);
         }
         PixelFormat::Yuyv => {
             let (width, height) = validate_dims_and_limits(w, h, limits)?;
