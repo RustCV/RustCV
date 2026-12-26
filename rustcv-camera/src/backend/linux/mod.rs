@@ -17,6 +17,10 @@ use sys as v4l2_sys;
 use super::RawFrame;
 use crate::config::{CameraConfig, ResolvedConfig};
 use crate::error::{CameraError, Result};
+use crate::negotiate::{
+    clamp_stepwise_dim, select_best_mode, FpsCapability, FrameRate, ModeCandidate, DEFAULT_HEIGHT,
+    DEFAULT_WIDTH,
+};
 use crate::pixel_format::PixelFormat;
 
 // ─── MmapBuffer ─────────────────────────────────────────────────────────────
@@ -105,16 +109,22 @@ impl V4l2Backend {
             )));
         }
 
-        // 3. Negotiate format (resolution + pixel format + target/max fps).
-        let mut resolved = self.negotiate_format(config)?;
+        // 3. Negotiate format (resolution + pixel format + achievable/max fps).
+        let (mut resolved, negotiated_rate) = self.negotiate_format(config)?;
 
-        // 4. Set frame rate and read back the driver's applied frame interval.
-        if let Ok(applied_parm) = v4l2_sys::set_fps(fd, resolved.fps) {
-            let tpf = unsafe { applied_parm.parm.capture.timeperframe };
-            if let Some(fps) = tpf.denominator.checked_div(tpf.numerator) {
-                if fps > 0 {
-                    resolved.fps = fps;
-                }
+        // 4. Apply frame interval and read back the driver's actual applied interval
+        //    (falling back to VIDIOC_G_PARM if VIDIOC_S_PARM is unsupported).
+        let parm_result = if let Some(rate) = negotiated_rate {
+            let (sec_num, sec_den) = rate.to_v4l2_interval();
+            v4l2_sys::set_frame_interval(fd, sec_num, sec_den)
+        } else {
+            v4l2_sys::set_fps(fd, resolved.fps)
+        };
+        let applied_parm = parm_result.or_else(|_| v4l2_sys::get_fps_parm(fd));
+        if let Ok(parm) = applied_parm {
+            let tpf = unsafe { parm.parm.capture.timeperframe };
+            if let Some(rate) = FrameRate::from_v4l2_interval(tpf.numerator, tpf.denominator) {
+                resolved.fps = rate.rounded_fps();
             }
         }
 
@@ -230,177 +240,173 @@ impl V4l2Backend {
 // ─── Private implementation ─────────────────────────────────────────────────
 
 impl V4l2Backend {
-    /// Query the highest supported FPS for `(fourcc, width, height)` via
+    /// Enumerate supported frame intervals for `(fourcc, width, height)` via
     /// `VIDIOC_ENUM_FRAMEINTERVALS`.
-    fn max_fps_for_mode(fd: RawFd, fourcc: u32, width: u32, height: u32) -> Option<u32> {
-        let mut max_fps: Option<u32> = None;
+    ///
+    /// Returns [`FpsCapability::Unknown`] when the driver does not implement interval
+    /// enumeration (e.g., virtual devices such as `v4l2loopback`).
+    fn enumerate_fps_for_mode(fd: RawFd, fourcc: u32, width: u32, height: u32) -> FpsCapability {
+        let mut discrete_rates = Vec::new();
         let mut idx = 0u32;
         while let Ok(ival) = v4l2_sys::enum_frame_intervals(fd, fourcc, width, height, idx) {
-            let fps = match ival.type_ {
+            match ival.type_ {
                 // V4L2_FRMIVAL_TYPE_DISCRETE = 1
                 1 => {
                     let d = unsafe { ival.__bindgen_anon_1.discrete };
-                    d.denominator.checked_div(d.numerator)
+                    if let Some(rate) = FrameRate::from_v4l2_interval(d.numerator, d.denominator) {
+                        discrete_rates.push(rate);
+                    }
                 }
                 // V4L2_FRMIVAL_TYPE_CONTINUOUS = 2, V4L2_FRMIVAL_TYPE_STEPWISE = 3
                 2 | 3 => {
-                    let min = unsafe { ival.__bindgen_anon_1.stepwise.min };
-                    min.denominator.checked_div(min.numerator)
+                    let sw = unsafe { ival.__bindgen_anon_1.stepwise };
+                    // Shorter interval (`min`) yields the highest FPS; longer interval (`max`)
+                    // yields the lowest FPS.
+                    let max_fps =
+                        FrameRate::from_v4l2_interval(sw.min.numerator, sw.min.denominator)
+                            .map(FrameRate::milli_fps);
+                    let min_fps =
+                        FrameRate::from_v4l2_interval(sw.max.numerator, sw.max.denominator)
+                            .map(FrameRate::milli_fps);
+                    if let (Some(min_milli_fps), Some(max_milli_fps)) = (min_fps, max_fps) {
+                        return FpsCapability::Range {
+                            min_milli_fps,
+                            max_milli_fps,
+                        };
+                    }
+                    if let Some(max_milli_fps) = max_fps {
+                        return FpsCapability::Range {
+                            min_milli_fps: max_milli_fps,
+                            max_milli_fps,
+                        };
+                    }
+                    return FpsCapability::Unknown;
                 }
-                _ => None,
-            };
-            if let Some(f) = fps {
-                max_fps = Some(max_fps.map_or(f, |cur| cur.max(f)));
+                _ => {}
             }
             idx += 1;
         }
-        max_fps
+        if discrete_rates.is_empty() {
+            FpsCapability::Unknown
+        } else {
+            FpsCapability::Discrete(discrete_rates)
+        }
     }
 
     /// Negotiate the best format based on user config and device capabilities.
     ///
-    /// Strategy:
-    /// 1. If user specified pixel_format → use it (error if unsupported).
-    /// 2. If user specified resolution → find formats supporting it.
-    /// 3. If `max_fps()` is requested → maximize FPS within the closest resolution.
-    /// 4. Auto-select format: prefer YUYV/NV12 at >=60fps or without turbojpeg; MJPEG otherwise.
-    fn negotiate_format(&mut self, config: &CameraConfig) -> Result<ResolvedConfig> {
+    /// Uses the unified cross-platform lexicographic policy in [`crate::negotiate`]:
+    /// explicit pixel format -> closest resolution -> closest achievable (or max) FPS
+    /// -> format preference tie-breaker -> driver read-back.
+    fn negotiate_format(
+        &mut self,
+        config: &CameraConfig,
+    ) -> Result<(ResolvedConfig, Option<FrameRate>)> {
         let fd = self.fd;
+        let target_w = config.width.unwrap_or(DEFAULT_WIDTH);
+        let target_h = config.height.unwrap_or(DEFAULT_HEIGHT);
 
-        // Collect all supported formats, resolutions, and (when max_fps is requested) max FPS.
-        let max_fps_mode = config.is_max_fps();
-        let mut supported = Vec::new();
+        let mut candidates = Vec::new();
         let mut fmt_idx = 0;
         while let Ok(desc) = v4l2_sys::enum_formats(fd, fmt_idx) {
             let pf = PixelFormat::from_fourcc(desc.pixelformat);
-            // Enumerate frame sizes for this format.
+            fmt_idx += 1;
+
+            // Avoid enumerating sizes/intervals for formats that will be filtered out.
+            if let Some(req_pf) = config.pixel_format {
+                if pf != req_pf {
+                    continue;
+                }
+            } else if matches!(pf, PixelFormat::Other(_)) {
+                continue;
+            }
+
             let mut size_idx = 0;
             while let Ok(size) = v4l2_sys::enum_frame_sizes(fd, desc.pixelformat, size_idx) {
-                // V4L2_FRMSIZE_TYPE_DISCRETE = 1
-                if size.type_ == 1 {
-                    let discrete = unsafe { &size.__bindgen_anon_1.discrete };
-                    let mode_max_fps = if max_fps_mode {
-                        Self::max_fps_for_mode(
-                            fd,
-                            desc.pixelformat,
-                            discrete.width,
-                            discrete.height,
-                        )
-                    } else {
-                        None
-                    };
-                    supported.push((pf, discrete.width, discrete.height, mode_max_fps));
+                match size.type_ {
+                    // V4L2_FRMSIZE_TYPE_DISCRETE = 1
+                    1 => {
+                        let discrete = unsafe { &size.__bindgen_anon_1.discrete };
+                        if discrete.width > 0 && discrete.height > 0 {
+                            let fps_caps = Self::enumerate_fps_for_mode(
+                                fd,
+                                desc.pixelformat,
+                                discrete.width,
+                                discrete.height,
+                            );
+                            candidates.push(ModeCandidate {
+                                index: candidates.len(),
+                                pixel_format: pf,
+                                width: discrete.width,
+                                height: discrete.height,
+                                fps_caps,
+                            });
+                        }
+                    }
+                    // V4L2_FRMSIZE_TYPE_CONTINUOUS = 2, V4L2_FRMSIZE_TYPE_STEPWISE = 3
+                    2 | 3 => {
+                        let sw = unsafe { &size.__bindgen_anon_1.stepwise };
+                        let w =
+                            clamp_stepwise_dim(target_w, sw.min_width, sw.max_width, sw.step_width);
+                        let h = clamp_stepwise_dim(
+                            target_h,
+                            sw.min_height,
+                            sw.max_height,
+                            sw.step_height,
+                        );
+                        if w > 0 && h > 0 {
+                            let fps_caps = Self::enumerate_fps_for_mode(fd, desc.pixelformat, w, h);
+                            candidates.push(ModeCandidate {
+                                index: candidates.len(),
+                                pixel_format: pf,
+                                width: w,
+                                height: h,
+                                fps_caps,
+                            });
+                        }
+                        break;
+                    }
+                    _ => {}
                 }
                 size_idx += 1;
             }
-            fmt_idx += 1;
         }
 
-        if supported.is_empty() {
-            return Err(CameraError::FormatNotSupported);
-        }
+        let selected = select_best_mode(&candidates, config, cfg!(feature = "turbojpeg"))?;
 
-        // Select the best match.
-        let target_w = config.width.unwrap_or(640);
-        let target_h = config.height.unwrap_or(480);
-        let requested_fps = config.target_fps().unwrap_or(30);
-
-        let selected = if let Some(pf) = config.pixel_format {
-            // User specified format — find matching resolution (preferring higher FPS in max_fps mode).
-            supported
-                .iter()
-                .filter(|(f, _, _, _)| *f == pf)
-                .min_by_key(|(_, w, h, mf)| {
-                    let dw = (*w as i64 - target_w as i64).abs();
-                    let dh = (*h as i64 - target_h as i64).abs();
-                    let fps_pen = if max_fps_mode {
-                        10_000 - mf.unwrap_or(0).min(10_000) as i64
-                    } else {
-                        0
-                    };
-                    (dw + dh) * 100_000 + fps_pen
-                })
-                .copied()
-                .ok_or(CameraError::FormatNotSupported)?
-        } else {
-            // Auto-select: score each candidate.
-            *supported
-                .iter()
-                .min_by_key(|(f, w, h, mf)| {
-                    let dw = (*w as i64 - target_w as i64).abs();
-                    let dh = (*h as i64 - target_h as i64).abs();
-                    let resolution_score = dw + dh;
-
-                    let effective_fps = if max_fps_mode {
-                        mf.unwrap_or(requested_fps)
-                    } else {
-                        requested_fps
-                    };
-                    let fps_penalty = if max_fps_mode {
-                        (10_000 - effective_fps.min(10_000) as i64) * 100
-                    } else {
-                        0
-                    };
-
-                    // Format preference penalty.
-                    // Without turbojpeg, prefer uncompressed formats (YUYV/NV12)
-                    // since pure-Rust JPEG decode has higher CPU cost.
-                    let prefer_uncompressed = effective_fps >= 60 || !cfg!(feature = "turbojpeg");
-                    let format_penalty: i64 = if prefer_uncompressed {
-                        match f {
-                            PixelFormat::Yuyv | PixelFormat::Nv12 => 0,
-                            PixelFormat::Mjpeg => 50,
-                            _ => 200,
-                        }
-                    } else {
-                        match f {
-                            PixelFormat::Mjpeg => 0,
-                            PixelFormat::Yuyv | PixelFormat::Nv12 => 50,
-                            _ => 200,
-                        }
-                    };
-
-                    if max_fps_mode {
-                        resolution_score * 10_000_000 + fps_penalty + format_penalty
-                    } else {
-                        resolution_score + format_penalty
-                    }
-                })
-                .ok_or(CameraError::FormatNotSupported)?
-        };
-
-        let (pf, w, h, mode_max_fps) = selected;
-
-        // Apply the selected format via VIDIOC_S_FMT.
-        let applied = v4l2_sys::set_format(fd, w, h, pf.to_fourcc())?;
+        // Apply the selected format via VIDIOC_S_FMT and read back driver-adjusted values.
+        let applied = v4l2_sys::set_format(
+            fd,
+            selected.width,
+            selected.height,
+            selected.pixel_format.to_fourcc(),
+        )?;
         let actual_pix = unsafe { &applied.fmt.pix };
         self.width = actual_pix.width;
         self.height = actual_pix.height;
         self.bytes_per_line = actual_pix.bytesperline as usize;
         self.pixel_format = PixelFormat::from_fourcc(actual_pix.pixelformat);
 
-        let target_fps = if max_fps_mode {
-            mode_max_fps
-                .or_else(|| {
-                    Self::max_fps_for_mode(
-                        fd,
-                        self.pixel_format.to_fourcc(),
-                        self.width,
-                        self.height,
-                    )
-                })
-                .unwrap_or(30)
+        // Only reuse the exact discrete interval if the driver kept the selected mode intact.
+        let exact_rate = if self.width == selected.width
+            && self.height == selected.height
+            && self.pixel_format == selected.pixel_format
+        {
+            selected.exact_rate
         } else {
-            requested_fps
+            None
         };
 
-        Ok(ResolvedConfig {
-            width: self.width,
-            height: self.height,
-            fps: target_fps,
-            pixel_format: self.pixel_format,
-            buffer_count: config.buffer_count,
-        })
+        Ok((
+            ResolvedConfig {
+                width: self.width,
+                height: self.height,
+                fps: selected.target_fps,
+                pixel_format: self.pixel_format,
+                buffer_count: config.buffer_count,
+            },
+            exact_rate,
+        ))
     }
 
     /// Allocate mmap buffers from the kernel.

@@ -140,7 +140,7 @@ All decoders in `rustcv_camera::decode` convert into tightly packed BGR24 and re
 - `PixelFormat::Bgra32` — 32-bit BGRA (macOS native, stride-aware)
 - `PixelFormat::Rgb24` — 24-bit RGB (channel swap, stride-aware)
 - `PixelFormat::Bgr24` — 24-bit BGR (row copy, stride-aware)
-- `PixelFormat::Mjpeg` — Reusable `turbojpeg::Decompressor` when `turbojpeg` feature is enabled; pure-Rust `jpeg-decoder` fallback otherwise. Linux and Windows format negotiation automatically prefers uncompressed formats when `turbojpeg` is disabled.
+- `PixelFormat::Mjpeg` — Reusable `turbojpeg::Decompressor` when `turbojpeg` feature is enabled; pure-Rust `jpeg-decoder` fallback otherwise. Format negotiation follows a strict lexicographic priority (`explicit format → resolution → achievable FPS → format tie-breaker`), so uncompressed `YUYV`/`NV12` wins only when tied on resolution and FPS (when `turbojpeg` is disabled), while `MJPEG` is selected automatically whenever needed to achieve the requested FPS.
 
 ## 5. Platform Backends & WebAssembly
 

@@ -40,11 +40,17 @@ pub struct CameraConfig {
     /// Requested frame rate preference. `None` = safe default (30fps).
     pub(crate) fps: Option<FpsPreference>,
 
-    /// Requested pixel format. `None` = auto-select based on fps.
+    /// Requested pixel format. `None` = auto-select using the unified cross-platform
+    /// lexicographic negotiation policy:
     ///
-    /// Auto-selection strategy:
-    /// - fps < 60: prefer MJPEG (lower USB bandwidth)
-    /// - fps >= 60: prefer YUYV/NV12 (lower decode overhead)
+    /// 1. Closest resolution match
+    /// 2. Closest achievable FPS (or highest FPS when [`max_fps()`](Self::max_fps) is set)
+    /// 3. Format preference tie-breaker (uncompressed `YUYV`/`NV12` when `turbojpeg` is
+    ///    disabled or at `>= 60fps`; `MJPEG` below `60fps` when `turbojpeg` is enabled)
+    ///
+    /// When explicitly set, only that exact format is accepted (returns
+    /// [`CameraError::FormatNotSupported`](crate::CameraError::FormatNotSupported) if
+    /// unavailable; on macOS AVFoundation, only [`PixelFormat::Bgra32`] is delivered).
     pub(crate) pixel_format: Option<PixelFormat>,
 
     /// Number of kernel mmap buffers to allocate.
@@ -111,7 +117,10 @@ impl CameraConfig {
 
     /// Set the desired pixel format.
     ///
-    /// If not set, the format is auto-selected based on the requested fps.
+    /// If not set, the backend auto-selects the format that best achieves the requested
+    /// resolution and frame rate, using decoding/bandwidth preference only as a tie-breaker.
+    /// If explicitly set to a format the backend cannot deliver, opening returns
+    /// [`CameraError::FormatNotSupported`](crate::CameraError::FormatNotSupported).
     pub fn pixel_format(mut self, format: PixelFormat) -> Self {
         self.pixel_format = Some(format);
         self

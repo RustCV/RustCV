@@ -41,6 +41,7 @@ const VIDIOC_QBUF: u32 = iowr::<v4l2_buffer>(b'V', 15);
 const VIDIOC_DQBUF: u32 = iowr::<v4l2_buffer>(b'V', 17);
 const VIDIOC_STREAMON: u32 = iow::<u32>(b'V', 18);
 const VIDIOC_STREAMOFF: u32 = iow::<u32>(b'V', 19);
+const VIDIOC_G_PARM: u32 = iowr::<v4l2_streamparm>(b'V', 21);
 const VIDIOC_S_PARM: u32 = iowr::<v4l2_streamparm>(b'V', 22);
 const VIDIOC_S_CTRL: u32 = iowr::<v4l2_control>(b'V', 28);
 const VIDIOC_ENUM_FRAMESIZES: u32 = iowr::<v4l2_frmsizeenum>(b'V', 74);
@@ -179,22 +180,39 @@ pub fn set_format(fd: RawFd, width: u32, height: u32, fourcc: u32) -> io::Result
 
 // ─── Frame rate ─────────────────────────────────────────────────────────────
 
-/// Set the frame rate via VIDIOC_S_PARM.
-///
-/// Frame rate is expressed as a fraction: `timeperframe = numerator / denominator`.
-/// For 30fps: numerator=1, denominator=30.
-pub fn set_fps(fd: RawFd, fps: u32) -> io::Result<v4l2_streamparm> {
+/// Get the current stream parameters / frame interval via VIDIOC_G_PARM.
+pub fn get_fps_parm(fd: RawFd) -> io::Result<v4l2_streamparm> {
+    let mut parm: v4l2_streamparm = unsafe { std::mem::zeroed() };
+    parm.type_ = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+
+    unsafe {
+        v4l2_ioctl(fd, VIDIOC_G_PARM, &mut parm as *mut _ as *mut libc::c_void)?;
+    }
+    Ok(parm)
+}
+
+/// Set an exact frame interval via VIDIOC_S_PARM (`timeperframe = numerator / denominator` seconds).
+pub fn set_frame_interval(
+    fd: RawFd,
+    numerator: u32,
+    denominator: u32,
+) -> io::Result<v4l2_streamparm> {
     let mut parm: v4l2_streamparm = unsafe { std::mem::zeroed() };
     parm.type_ = V4L2_BUF_TYPE_VIDEO_CAPTURE;
 
     let capture = unsafe { &mut parm.parm.capture };
-    capture.timeperframe.numerator = 1;
-    capture.timeperframe.denominator = fps;
+    capture.timeperframe.numerator = numerator;
+    capture.timeperframe.denominator = denominator;
 
     unsafe {
         v4l2_ioctl(fd, VIDIOC_S_PARM, &mut parm as *mut _ as *mut libc::c_void)?;
     }
     Ok(parm)
+}
+
+/// Set an integer frame rate via VIDIOC_S_PARM (`timeperframe = 1 / fps` seconds).
+pub fn set_fps(fd: RawFd, fps: u32) -> io::Result<v4l2_streamparm> {
+    set_frame_interval(fd, 1, fps.max(1))
 }
 
 // ─── Controls ───────────────────────────────────────────────────────────────

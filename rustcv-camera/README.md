@@ -13,7 +13,7 @@ Cross-platform, synchronous, zero-copy camera capture engine powering [RustCV](h
   - **Windows**: Pure-synchronous Media Foundation (`IMFSourceReaderCallback` + `Mutex`/`Condvar`) with 2D stride handling and `max_fps()` negotiation.
 - **Stride-Aware Decoding**: Built-in `YUYV`, `NV12`, `BGRA32`, `RGB24`, `BGR24`, and `MJPEG` decoders.
   - Optional `turbojpeg` feature reuses a single `turbojpeg::Decompressor` across frames for SIMD-accelerated JPEG decoding.
-  - Without `turbojpeg`, falls back to pure-Rust `jpeg-decoder` (and prefers uncompressed formats during negotiation).
+  - Without `turbojpeg`, falls back to pure-Rust `jpeg-decoder`; format negotiation prioritizes resolution and achievable FPS first, using uncompressed `YUYV`/`NV12` as a tie-breaker on equal FPS.
 - **Dynamic Resolution Hot-Reload**: `set_resolution(width, height)` cleanly stops, releases, and re-opens the hardware stream while preserving your FPS/format policy.
 
 ## Quick Start

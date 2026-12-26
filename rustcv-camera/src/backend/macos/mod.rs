@@ -96,6 +96,14 @@ impl AvfBackend {
 
     /// Open the camera device at `index` (embedded in the `device` string).
     pub fn open(&mut self, device: &str, config: &CameraConfig) -> Result<ResolvedConfig> {
+        // AVFoundation delivers CoreVideo-converted packed BGRA32 frames to Rust.
+        // Strictly honor explicit `pixel_format` requests by rejecting other formats.
+        if let Some(pf) = config.pixel_format {
+            if pf != PixelFormat::Bgra32 {
+                return Err(CameraError::FormatNotSupported);
+            }
+        }
+
         // On macOS the "device path" is just the numeric index as a string.
         let index: c_uint = device.parse().unwrap_or(0);
         let width = config.width.unwrap_or(640) as c_uint;
@@ -239,6 +247,27 @@ impl Drop for AvfBackend {
             let _ = self.stop();
             unsafe { sys::avf_camera_free(self.cam) };
             self.cam = std::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_non_bgra32_pixel_format_is_rejected_without_opening_hardware() {
+        let mut backend = AvfBackend::new();
+        for unsupported in [PixelFormat::Yuyv, PixelFormat::Mjpeg, PixelFormat::Nv12] {
+            let cfg = CameraConfig::new()
+                .resolution(640, 480)
+                .fps(30)
+                .pixel_format(unsupported);
+            let err = backend.open("0", &cfg).unwrap_err();
+            assert!(
+                matches!(err, CameraError::FormatNotSupported),
+                "expected FormatNotSupported for {unsupported:?}, got {err:?}"
+            );
         }
     }
 }
