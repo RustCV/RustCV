@@ -1,10 +1,10 @@
-/// C interface to the AVFoundation camera capture bridge.
-/// Rust's avf.rs calls these functions via FFI.
+/// C interface to the AVFoundation camera capture bridge (`bridge.m`).
 ///
 /// Thread safety:
-///   avf_camera_open / start / stop / free — call from any single thread.
-///   avf_camera_dequeue_blocking          — call from one consumer thread only.
-///   AVFoundation delivers frames on its own internal capture queue.
+/// - `avf_camera_open_by_id` / `start` / `stop` / `free`: single owner thread.
+/// - `avf_camera_dequeue_timeout`: single consumer thread.
+/// - `avf_camera_cancel`: thread-safe; may be called from any thread while the camera is alive.
+/// - `avf_permission_status` / `avf_request_permission` / `avf_list_devices`: thread-safe.
 
 #pragma once
 #include <stdint.h>
@@ -13,32 +13,67 @@
 extern "C" {
 #endif
 
-/// Opaque handle to a camera capture session.
+/// Opaque handle to an AVFoundation camera capture session.
 typedef struct AvfCameraOpaque AvfCameraOpaque;
 
 /// Return codes.
-#define AVF_OK                   0
-#define AVF_ERR_PERMISSION      (-1)
-#define AVF_ERR_DEVICE_NOT_FOUND (-2)
-#define AVF_ERR_SESSION         (-3)
-#define AVF_ERR_STOPPED         (-4)
+#define AVF_OK                       0
+#define AVF_ERR_PERMISSION          (-1)
+#define AVF_ERR_DEVICE_NOT_FOUND    (-2)
+#define AVF_ERR_SESSION             (-3)
+#define AVF_ERR_STOPPED             (-4)
+#define AVF_ERR_TIMEOUT             (-5)
+#define AVF_ERR_CANCELLED           (-6)
+#define AVF_ERR_CONTROL_UNSUPPORTED (-7)
 
-/// Open a camera by index and begin setup.
-///
-/// @param index        Device index (0 = first camera).
-/// @param width        Requested frame width in pixels.
-/// @param height       Requested frame height in pixels.
-/// @param fps          Requested frames per second (0 = highest supported at resolution).
-/// @param actual_width  Actual negotiated width (output).
-/// @param actual_height Actual negotiated height (output).
-/// @param actual_fps    Actual negotiated frame rate (output).
-/// @param out_cam      Receives the opaque camera handle on success.
-/// @return AVF_OK on success, or a negative AVF_ERR_* code.
-int avf_camera_open(uint32_t index,
-                    uint32_t width, uint32_t height, uint32_t fps,
-                    uint32_t *actual_width, uint32_t *actual_height,
-                    uint32_t *actual_fps,
-                    AvfCameraOpaque **out_cam);
+/// Permission status values matching `rustcv_camera::PermissionStatus`.
+#define AVF_PERM_GRANTED         0
+#define AVF_PERM_DENIED          1
+#define AVF_PERM_NOT_DETERMINED  2
+#define AVF_PERM_RESTRICTED      3
+
+/// Native capture mode advertised by an AVFoundation device.
+typedef struct {
+    uint32_t width;
+    uint32_t height;
+    uint32_t min_fps;
+    uint32_t max_fps;
+} AvfModeInfo;
+
+/// Device entry returned by `avf_list_devices`.
+typedef struct {
+    uint32_t     index;
+    char        *name;
+    char        *unique_id;
+    char        *model_id;
+    AvfModeInfo *modes;
+    uint32_t     mode_count;
+} AvfDeviceInfo;
+
+/// List of discovered video capture devices. Free via `avf_free_device_list`.
+typedef struct {
+    AvfDeviceInfo *devices;
+    uint32_t       count;
+} AvfDeviceList;
+
+/// Query current OS camera authorization status without prompting.
+int avf_permission_status(void);
+
+/// Request OS camera authorization if undetermined, blocking until the user responds.
+int avf_request_permission(void);
+
+/// Enumerate all video capture devices sorted deterministically by `uniqueID`.
+int avf_list_devices(AvfDeviceList *out_list);
+
+/// Release all heap memory allocated by `avf_list_devices`.
+void avf_free_device_list(AvfDeviceList *list);
+
+/// Open a camera by numeric index string (e.g. `"0"`) or stable `AVCaptureDevice.uniqueID`.
+int avf_camera_open_by_id(const char *device_id,
+                          uint32_t width, uint32_t height, uint32_t fps,
+                          uint32_t *actual_width, uint32_t *actual_height,
+                          uint32_t *actual_fps,
+                          AvfCameraOpaque **out_cam);
 
 /// Start the capture session (begin delivering frames).
 void avf_camera_start(AvfCameraOpaque *cam);
@@ -46,22 +81,28 @@ void avf_camera_start(AvfCameraOpaque *cam);
 /// Stop the capture session and wake any blocked dequeue call.
 void avf_camera_stop(AvfCameraOpaque *cam);
 
-/// Block until the next frame is available, then copy it into `buf`.
-///
-/// @param cam       Camera handle.
-/// @param buf       Caller-allocated destination buffer (BGRA32 pixels).
-/// @param buf_cap   Capacity of `buf` in bytes.
-/// @param out_len   Actual bytes written (output).
-/// @param out_width Actual frame width (output).
-/// @param out_height Actual frame height (output).
-/// @param out_seq   Monotonic frame counter (output).
-/// @param out_ts_us Presentation timestamp in microseconds (output).
-/// @return AVF_OK on success, AVF_ERR_STOPPED if the session was stopped.
-int avf_camera_dequeue_blocking(AvfCameraOpaque *cam,
-                                uint8_t *buf, uint32_t buf_cap,
-                                uint32_t *out_len,
-                                uint32_t *out_width, uint32_t *out_height,
-                                uint64_t *out_seq, uint64_t *out_ts_us);
+/// Signal cancellation and wake any thread blocked in `avf_camera_dequeue_timeout`.
+void avf_camera_cancel(AvfCameraOpaque *cam);
+
+/// Reset cancellation flag prior to resuming capture.
+void avf_camera_reset_cancel(AvfCameraOpaque *cam);
+
+/// Block up to `timeout_ms` (`< 0` = wait indefinitely) for the next BGRA32 frame.
+int avf_camera_dequeue_timeout(AvfCameraOpaque *cam,
+                               int64_t timeout_ms,
+                               uint8_t *buf, uint32_t buf_cap,
+                               uint32_t *out_len,
+                               uint32_t *out_width, uint32_t *out_height,
+                               uint64_t *out_seq, uint64_t *out_ts_us,
+                               uint64_t *out_exposure_us);
+
+/// Hardware controls (return `AVF_ERR_CONTROL_UNSUPPORTED` when unsupported by device).
+int avf_set_auto_exposure(AvfCameraOpaque *cam, int enabled);
+int avf_get_auto_exposure(AvfCameraOpaque *cam, int *out_enabled);
+int avf_set_exposure_us(AvfCameraOpaque *cam, uint32_t exposure_us);
+int avf_get_exposure_us(AvfCameraOpaque *cam, uint32_t *out_exposure_us);
+int avf_set_auto_focus(AvfCameraOpaque *cam, int enabled);
+int avf_set_auto_white_balance(AvfCameraOpaque *cam, int enabled);
 
 /// Release all resources associated with the camera handle.
 void avf_camera_free(AvfCameraOpaque *cam);

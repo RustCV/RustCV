@@ -1,37 +1,8 @@
 /// AVFoundation camera capture bridge — Objective-C implementation.
 ///
-/// Design overview:
-///
-///   ┌─────────────────────────────────────────────────────────────────┐
-///   │  AVFoundation (system)                                          │
-///   │    AVCaptureSession → AVCaptureVideoDataOutput                  │
-///   │              ↓ (serial capture queue)                           │
-///   │    AvfDelegate.captureOutput:...                                │
-///   │      - CVPixelBuffer lock (BGRA32, hardware native resolution)  │
-///   │      - if hw_size != target_size:                               │
-///   │          vImageScale_ARGB8888 → cam->frame_data (SIMD scale)   │
-///   │        else:                                                     │
-///   │          memcpy → cam->frame_data                              │
-///   │      - pthread_cond_signal                                      │
-///   └─────────────────────────────────────────────────────────────────┘
-///           ↑ pthread_mutex + pthread_cond
-///   ┌───────────────────────────────────────────────┐
-///   │  Rust thread (avf_camera_dequeue_blocking)    │
-///   │    - pthread_cond_wait until has_frame        │
-///   │    - memcpy frame_data → caller's buffer      │
-///   │    - return AVF_OK                            │
-///   └───────────────────────────────────────────────┘
-///
-/// Pixel format: kCVPixelFormatType_32BGRA (4 bytes per pixel).
-/// This matches PixelFormat::Bgra32 on the Rust side.
-///
-/// Resolution contract:
-/// The bridge always delivers frames at exactly (target_w × target_h).
-/// If the camera hardware outputs at a different native resolution
-/// (e.g. minimum 1280×720 on modern MacBooks), vImageScale_ARGB8888
-/// from Accelerate.framework performs SIMD-accelerated scaling before
-/// signalling the condvar.  The caller therefore always receives the
-/// exact dimensions requested via avf_camera_open().
+/// Delivers packed BGRA32 frames (`kCVPixelFormatType_32BGRA`) at the negotiated resolution
+/// using Accelerate `vImageScale_ARGB8888` when hardware dimensions differ, synchronized via
+/// `pthread_mutex` + `pthread_cond_timedwait` with explicit timeout and cancellation support.
 
 @import AVFoundation;
 @import Accelerate;
@@ -39,45 +10,42 @@
 @import CoreVideo;
 @import Foundation;
 
+#include <errno.h>
+#include <limits.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include <limits.h>
-#include <math.h>
+#include <sys/time.h>
 #include "bridge.h"
 
 // ─── AvfCameraOpaque ─────────────────────────────────────────────────────────
 
 struct AvfCameraOpaque {
-    // AVFoundation objects, retained with CFBridgingRetain.
     CFTypeRef session;       // AVCaptureSession *
     CFTypeRef delegate_obj;  // AvfDelegate *
-    CFTypeRef device;        // AVCaptureDevice * (retained to hold config lock across startRunning)
+    CFTypeRef device;        // AVCaptureDevice *
     int config_lock_held;    // 1 if [device lockForConfiguration] is held until startRunning
 
-    // Frame buffer — written by the delegate, read by dequeue_blocking.
-    // Always contains a frame at (target_w × target_h) BGRA32 after scaling.
     uint8_t  *frame_data;
     uint32_t  frame_data_len;
     uint32_t  frame_data_cap;
 
-    // User-requested output dimensions.  The delegate scales every hardware
-    // frame to exactly these dimensions before signalling has_frame = 1.
     uint32_t  target_w;
     uint32_t  target_h;
 
-    // Frame metadata (reflects post-scale dimensions).
     uint32_t  width;
     uint32_t  height;
     uint64_t  sequence;
     uint64_t  timestamp_us;
+    uint64_t  exposure_us;
 
-    // Synchronisation between the capture callback and dequeue_blocking.
     pthread_mutex_t mutex;
     pthread_cond_t  cond;
-    int has_frame;  // 1 when a new frame is ready to consume
-    int stopped;    // 1 after avf_camera_stop() is called
+    int has_frame;
+    int stopped;
+    int cancelled;
 };
 
 // ─── AvfDelegate ─────────────────────────────────────────────────────────────
@@ -92,21 +60,37 @@ struct AvfCameraOpaque {
 didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
        fromConnection:(AVCaptureConnection *)connection
 {
+    (void)output;
+    (void)connection;
     struct AvfCameraOpaque *cam = self.cam;
     if (!cam || cam->stopped) return;
 
     CVImageBufferRef imgBuf = CMSampleBufferGetImageBuffer(sampleBuffer);
     if (!imgBuf) return;
 
+    // Verify CoreVideo delivered the expected BGRA32 pixel format before copying.
+    OSType pixFmt = CVPixelBufferGetPixelFormatType(imgBuf);
+    if (pixFmt != kCVPixelFormatType_32BGRA) {
+        return;
+    }
+
     CVPixelBufferLockBaseAddress(imgBuf, kCVPixelBufferLock_ReadOnly);
 
     void    *base      = CVPixelBufferGetBaseAddress(imgBuf);
+    if (!base) {
+        CVPixelBufferUnlockBaseAddress(imgBuf, kCVPixelBufferLock_ReadOnly);
+        return;
+    }
     uint32_t hw_w      = (uint32_t)CVPixelBufferGetWidth(imgBuf);
     uint32_t hw_h      = (uint32_t)CVPixelBufferGetHeight(imgBuf);
-    size_t   row_bytes = CVPixelBufferGetBytesPerRow(imgBuf); // may be padded
+    size_t   row_bytes = CVPixelBufferGetBytesPerRow(imgBuf);
 
     CMTime pts    = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
-    uint64_t ts   = (uint64_t)(CMTimeGetSeconds(pts) * 1000000.0);
+    double ptsSec = CMTIME_IS_VALID(pts) ? CMTimeGetSeconds(pts) : 0.0;
+    uint64_t ts   = (ptsSec > 0.0) ? (uint64_t)(ptsSec * 1000000.0) : 0ULL;
+
+    // Note: AVCaptureDevice.exposureDuration is iOS-only (API_UNAVAILABLE on macOS).
+    uint64_t exp_us = 0;
 
     pthread_mutex_lock(&cam->mutex);
 
@@ -120,7 +104,6 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     }
     uint32_t out_cap = (uint32_t)out_cap64;
 
-    // Grow the output buffer if necessary (e.g. first frame or config change).
     if (out_cap > cam->frame_data_cap) {
         uint8_t *grown = (uint8_t *)realloc(cam->frame_data, out_cap);
         if (!grown) {
@@ -133,30 +116,20 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     }
 
     if (hw_w != out_w || hw_h != out_h) {
-        // Hardware resolution differs from the requested resolution.
-        // Use vImageScale_ARGB8888 (Accelerate.framework) for SIMD-accelerated
-        // scaling.  Works for both upscale and downscale.
-        //
-        // Note: vImage treats ARGB8888 and BGRA8888 identically — it scales
-        // each of the 4 channels independently, so the channel order does not
-        // matter here.
         vImage_Buffer src = {
             .data     = base,
             .height   = hw_h,
             .width    = hw_w,
-            .rowBytes = row_bytes,   // actual stride, may include row padding
+            .rowBytes = row_bytes,
         };
         vImage_Buffer dst = {
             .data     = cam->frame_data,
             .height   = out_h,
             .width    = out_w,
-            .rowBytes = (size_t)out_w * 4,  // packed output, no padding
+            .rowBytes = (size_t)out_w * 4,
         };
         vImageScale_ARGB8888(&src, &dst, NULL, kvImageNoFlags);
     } else {
-        // Dimensions already match — direct copy is faster than vImage.
-        // Guard against CVPixelBuffer row padding (row_bytes != out_w * 4)
-        // to avoid heap buffer overflow and stride corruption.
         size_t dst_row_bytes = (size_t)out_w * 4;
         if (row_bytes == dst_row_bytes) {
             memcpy(cam->frame_data, base, out_cap);
@@ -176,6 +149,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     cam->height         = out_h;
     cam->sequence      += 1;
     cam->timestamp_us   = ts;
+    cam->exposure_us    = exp_us;
     cam->has_frame      = 1;
 
     pthread_cond_signal(&cam->cond);
@@ -186,11 +160,27 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 
 @end
 
-// ─── Helpers ─────────────────────────────────────────────────────────────────
+// ─── Permission & Discovery Helpers ──────────────────────────────────────────
 
-/// Request camera permission synchronously (blocks until the user responds).
-/// Returns 1 if authorized, 0 otherwise.
-static int request_camera_permission(void)
+static int map_auth_status(AVAuthorizationStatus status)
+{
+    switch (status) {
+        case AVAuthorizationStatusAuthorized:    return AVF_PERM_GRANTED;
+        case AVAuthorizationStatusDenied:        return AVF_PERM_DENIED;
+        case AVAuthorizationStatusRestricted:    return AVF_PERM_RESTRICTED;
+        case AVAuthorizationStatusNotDetermined: return AVF_PERM_NOT_DETERMINED;
+        default:                                 return AVF_PERM_DENIED;
+    }
+}
+
+int avf_permission_status(void)
+{
+    AVAuthorizationStatus status =
+        [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
+    return map_auth_status(status);
+}
+
+int avf_request_permission(void)
 {
     AVAuthorizationStatus status =
         [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
@@ -206,29 +196,129 @@ static int request_camera_permission(void)
         status = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
     }
 
-    return (status == AVAuthorizationStatusAuthorized) ? 1 : 0;
+    return map_auth_status(status);
 }
 
-/// Enumerate all video capture devices (built-in and external).
+/// Enumerate all video capture devices using modern `AVCaptureDeviceDiscoverySession`
+/// (with external UVC & Continuity Camera support) sorted deterministically by `uniqueID`.
 static NSArray<AVCaptureDevice *> *enumerate_video_devices(void)
 {
-    // Use the deprecated-but-universal API to avoid SDK version #ifdefs.
-    // This works on macOS 10.7–14+ and produces a deprecation warning on 10.15+
-    // which we suppress here.
+    NSMutableArray<AVCaptureDeviceType> *types = [NSMutableArray array];
+    [types addObject:AVCaptureDeviceTypeBuiltInWideAngleCamera];
+#if defined(__MAC_14_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_14_0
+    if (@available(macOS 14.0, *)) {
+        [types addObject:AVCaptureDeviceTypeExternal];
+        [types addObject:AVCaptureDeviceTypeContinuityCamera];
+    } else {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    return [AVCaptureDevice devicesWithMediaType:AVMediaTypeVideo];
+        [types addObject:AVCaptureDeviceTypeExternalUnknown];
 #pragma clang diagnostic pop
+    }
+#else
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    [types addObject:AVCaptureDeviceTypeExternalUnknown];
+#pragma clang diagnostic pop
+#endif
+
+    AVCaptureDeviceDiscoverySession *session =
+        [AVCaptureDeviceDiscoverySession discoverySessionWithDeviceTypes:types
+                                                               mediaType:AVMediaTypeVideo
+                                                                position:AVCaptureDevicePositionUnspecified];
+    NSArray<AVCaptureDevice *> *devices = session.devices;
+    return [devices sortedArrayUsingComparator:^NSComparisonResult(AVCaptureDevice *a,
+                                                                   AVCaptureDevice *b) {
+        return [a.uniqueID compare:b.uniqueID];
+    }];
 }
 
-/// Lexicographic ranking key mirroring `rustcv-camera/src/negotiate.rs` so
-/// macOS AVFoundation follows the exact same priority order as Linux V4L2 and
-/// Windows MSMF without weighted multipliers:
-///   1. Closest resolution (`res_err`)
-///   2. Closest achievable FPS within ±0.5 fps tolerance (or highest rounded FPS in max_fps)
-///   3. Higher FPS on equidistant misses outside the tolerance bucket
-///   4. Lower format preference penalty (NV12 < YUY2/UYVY < other)
-///   5. Exact milli-fps closeness / higher FPS micro tie-breaker
+static char *dup_nsstring(NSString *s)
+{
+    const char *utf8 = s ? [s UTF8String] : "";
+    if (!utf8) utf8 = "";
+    return strdup(utf8);
+}
+
+int avf_list_devices(AvfDeviceList *out_list)
+{
+    if (!out_list) return AVF_ERR_SESSION;
+    out_list->devices = NULL;
+    out_list->count   = 0;
+
+    @autoreleasepool {
+        NSArray<AVCaptureDevice *> *devices = enumerate_video_devices();
+        uint32_t count = (uint32_t)devices.count;
+        if (count == 0) {
+            return AVF_OK;
+        }
+
+        AvfDeviceInfo *arr = (AvfDeviceInfo *)calloc(count, sizeof(AvfDeviceInfo));
+        if (!arr) return AVF_ERR_SESSION;
+
+        for (uint32_t i = 0; i < count; i++) {
+            AVCaptureDevice *dev = devices[i];
+            arr[i].index     = i;
+            arr[i].name      = dup_nsstring(dev.localizedName);
+            arr[i].unique_id = dup_nsstring(dev.uniqueID);
+            arr[i].model_id  = dup_nsstring(dev.modelID);
+
+            NSArray<AVCaptureDeviceFormat *> *formats = dev.formats;
+            uint32_t cap = (uint32_t)formats.count;
+            if (cap > 0) {
+                AvfModeInfo *modes = (AvfModeInfo *)calloc(cap, sizeof(AvfModeInfo));
+                uint32_t m_count = 0;
+                if (modes) {
+                    for (AVCaptureDeviceFormat *fmt in formats) {
+                        CMFormatDescriptionRef desc = fmt.formatDescription;
+                        if (!desc) continue;
+                        CMVideoDimensions dim = CMVideoFormatDescriptionGetDimensions(desc);
+                        if (dim.width <= 0 || dim.height <= 0) continue;
+
+                        double min_fps = INFINITY;
+                        double max_fps = 0.0;
+                        for (AVFrameRateRange *r in fmt.videoSupportedFrameRateRanges) {
+                            if (r.minFrameRate < min_fps) min_fps = r.minFrameRate;
+                            if (r.maxFrameRate > max_fps) max_fps = r.maxFrameRate;
+                        }
+                        if (max_fps <= 0.0) continue;
+                        if (!isfinite(min_fps)) min_fps = max_fps;
+
+                        modes[m_count].width   = (uint32_t)dim.width;
+                        modes[m_count].height  = (uint32_t)dim.height;
+                        modes[m_count].min_fps = (uint32_t)fmax(1.0, llround(min_fps));
+                        modes[m_count].max_fps = (uint32_t)fmax(1.0, llround(max_fps));
+                        m_count++;
+                    }
+                    arr[i].modes      = modes;
+                    arr[i].mode_count = m_count;
+                }
+            }
+        }
+
+        out_list->devices = arr;
+        out_list->count   = count;
+    }
+
+    return AVF_OK;
+}
+
+void avf_free_device_list(AvfDeviceList *list)
+{
+    if (!list || !list->devices) return;
+    for (uint32_t i = 0; i < list->count; i++) {
+        free(list->devices[i].name);
+        free(list->devices[i].unique_id);
+        free(list->devices[i].model_id);
+        free(list->devices[i].modes);
+    }
+    free(list->devices);
+    list->devices = NULL;
+    list->count   = 0;
+}
+
+// ─── Negotiation Helpers ─────────────────────────────────────────────────────
+
 typedef struct {
     int64_t res_err;
     int64_t primary_fps_key;
@@ -248,11 +338,6 @@ static int avf_mode_key_better(AvfModeKey a, AvfModeKey b)
     return a.neg_fps_milli < b.neg_fps_milli;
 }
 
-/// Pick the best frame-rate range on `fmt` for `target_fps` (or highest
-/// supported FPS when `target_fps <= 0.0`), returning the exact `CMTime`
-/// duration accepted by AVFoundation (handles discrete UVC intervals such as
-/// `30.000030` or `60.000240` without exact-float mismatch or
-/// `NSInvalidArgumentException`).
 static AVFrameRateRange *pick_best_fps_range(AVCaptureDeviceFormat *fmt,
                                              double target_fps,
                                              double *out_clamped_fps,
@@ -262,8 +347,6 @@ static AVFrameRateRange *pick_best_fps_range(AVCaptureDeviceFormat *fmt,
     double bestClamped = 30.0;
 
     if (target_fps <= 0.0) {
-        // Max-FPS mode: choose the range with the highest maxFrameRate and use
-        // its shortest frame duration (minFrameDuration).
         double highestMax = -1.0;
         for (AVFrameRateRange *range in fmt.videoSupportedFrameRateRanges) {
             if (range.maxFrameRate > highestMax) {
@@ -272,9 +355,7 @@ static AVFrameRateRange *pick_best_fps_range(AVCaptureDeviceFormat *fmt,
                 bestRange   = range;
             }
         }
-        if (!bestRange) {
-            return nil;
-        }
+        if (!bestRange) return nil;
         if (out_clamped_fps) *out_clamped_fps = bestClamped;
         if (out_duration)    *out_duration    = bestRange.minFrameDuration;
         return bestRange;
@@ -296,14 +377,10 @@ static AVFrameRateRange *pick_best_fps_range(AVCaptureDeviceFormat *fmt,
         }
     }
 
-    if (!bestRange) {
-        return nil;
-    }
+    if (!bestRange) return nil;
 
     CMTime chosen;
     if (bestRange.maxFrameRate - bestRange.minFrameRate < 0.01) {
-        // Discrete UVC range (e.g. [30.000030..30.000030] or [60.000240..60.000240]):
-        // pass the driver-advertised minFrameDuration directly.
         chosen = bestRange.minFrameDuration;
     } else {
         int32_t clamped_int = (int32_t)llround(bestClamped);
@@ -323,34 +400,46 @@ static AVFrameRateRange *pick_best_fps_range(AVCaptureDeviceFormat *fmt,
 
 // ─── C API ───────────────────────────────────────────────────────────────────
 
-int avf_camera_open(uint32_t index,
-                    uint32_t width, uint32_t height, uint32_t fps,
-                    uint32_t *actual_width, uint32_t *actual_height,
-                    uint32_t *actual_fps,
-                    struct AvfCameraOpaque **out_cam)
+int avf_camera_open_by_id(const char *device_id,
+                          uint32_t width, uint32_t height, uint32_t fps,
+                          uint32_t *actual_width, uint32_t *actual_height,
+                          uint32_t *actual_fps,
+                          struct AvfCameraOpaque **out_cam)
 {
     uint64_t buf_size64 = (uint64_t)width * (uint64_t)height * 4ULL;
-    if (buf_size64 == 0 || buf_size64 > UINT32_MAX) {
+    if (buf_size64 == 0 || buf_size64 > UINT32_MAX || !device_id) {
         return AVF_ERR_SESSION;
     }
 
-    // 1. Check / request camera permission.
-    if (!request_camera_permission()) {
+    if (avf_request_permission() != AVF_PERM_GRANTED) {
         return AVF_ERR_PERMISSION;
     }
 
-    // 2. Find the requested device.
     NSArray<AVCaptureDevice *> *devices = enumerate_video_devices();
-    if (index >= (uint32_t)devices.count) {
+    AVCaptureDevice *device = nil;
+
+    // First try matching exact `uniqueID`; if not found, parse as numeric index.
+    NSString *reqId = [NSString stringWithUTF8String:device_id];
+    for (AVCaptureDevice *cand in devices) {
+        if ([cand.uniqueID isEqualToString:reqId]) {
+            device = cand;
+            break;
+        }
+    }
+    if (!device) {
+        char *endptr = NULL;
+        unsigned long idx = strtoul(device_id, &endptr, 10);
+        if (endptr != device_id && *endptr == '\0' && idx < (unsigned long)devices.count) {
+            device = devices[(NSUInteger)idx];
+        }
+    }
+    if (!device) {
         return AVF_ERR_DEVICE_NOT_FOUND;
     }
-    AVCaptureDevice *device = devices[index];
 
-    // 3. Create and configure the capture session.
     AVCaptureSession *session = [[AVCaptureSession alloc] init];
     [session beginConfiguration];
 
-    // 4. Add the device as an input.
     NSError *error = nil;
     AVCaptureDeviceInput *inputDev =
         [AVCaptureDeviceInput deviceInputWithDevice:device error:&error];
@@ -360,15 +449,10 @@ int avf_camera_open(uint32_t index,
     }
     [session addInput:inputDev];
 
-    // 5. Create and add the BGRA32 video output.
-    AVCaptureVideoDataOutput *videoOutput =
-        [[AVCaptureVideoDataOutput alloc] init];
+    AVCaptureVideoDataOutput *videoOutput = [[AVCaptureVideoDataOutput alloc] init];
     videoOutput.videoSettings = @{
-        (NSString *)kCVPixelBufferPixelFormatTypeKey:
-            @(kCVPixelFormatType_32BGRA)
+        (NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA)
     };
-    // Drop frames if the consumer (dequeue_blocking) is busy rather than
-    // accumulating a queue of stale frames.
     videoOutput.alwaysDiscardsLateVideoFrames = YES;
 
     if (![session canAddOutput:videoOutput]) {
@@ -377,12 +461,6 @@ int avf_camera_open(uint32_t index,
     }
     [session addOutput:videoOutput];
 
-    // 6. Select the exact matching AVCaptureDeviceFormat & AVFrameRateRange
-    //    directly from `device.formats` so UVC cameras (e.g. 640x480@60fps,
-    //    1280x720@60fps, 848x480@60fps) run at native resolution and exact
-    //    hardware frame rate without AVCaptureSessionPreset overrides or
-    //    unnecessary vImage scaling.
-    //    `fps == 0` selects the highest supported FPS at the closest resolution.
     int max_fps_mode = (fps == 0);
     double target_fps = max_fps_mode ? 0.0 : (double)fps;
     int64_t target_milli = (int64_t)llround(target_fps * 1000.0);
@@ -412,10 +490,10 @@ int avf_camera_open(uint32_t index,
         int fmt_pen = 2;
         if (sub == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
             sub == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
-            fmt_pen = 0; // NV12 ('420v'/'420f'): low USB bandwidth + native CoreVideo conversion
+            fmt_pen = 0;
         } else if (sub == kCVPixelFormatType_422YpCbCr8_yuvs ||
                    sub == kCVPixelFormatType_422YpCbCr8) {
-            fmt_pen = 1; // YUY2/UYVY
+            fmt_pen = 1;
         }
 
         AvfModeKey key;
@@ -451,16 +529,11 @@ int avf_camera_open(uint32_t index,
     uint32_t negotiated_fps = max_fps_mode ? 30 : fps;
 
     if (bestFormat && [device lockForConfiguration:&error]) {
-        // Assign activeFormat BEFORE frame durations (setting activeFormat
-        // resets frame duration to the format's default). Hold the device lock
-        // across [session startRunning] so AVFoundation does not override our
-        // activeFormat/FPS with the session's default preset.
         device.activeFormat = bestFormat;
         if (CMTIME_IS_VALID(bestDuration)) {
             device.activeVideoMinFrameDuration = bestDuration;
             device.activeVideoMaxFrameDuration = bestDuration;
         }
-        // Read back the actual applied frame duration from AVFoundation.
         CMTime appliedMin = device.activeVideoMinFrameDuration;
         if (CMTIME_IS_VALID(appliedMin) && appliedMin.value > 0 && appliedMin.timescale > 0) {
             double appliedFps = (double)appliedMin.timescale / (double)appliedMin.value;
@@ -474,17 +547,14 @@ int avf_camera_open(uint32_t index,
         }
         config_lock_held = 1;
     } else {
-        // Fallback for virtual cameras with empty `device.formats`: use presets.
         struct { NSString * __unsafe_unretained preset; uint32_t w; uint32_t h; } kPresets[] = {
             { AVCaptureSessionPreset352x288,  352,  288 },
             { AVCaptureSessionPreset640x480,  640,  480 },
-            { AVCaptureSessionPreset1280x720,  1280,  720 },
+            { AVCaptureSessionPreset1280x720,  1280, 720 },
             { AVCaptureSessionPreset1920x1080, 1920, 1080 },
         };
-
         NSString *chosenPreset = AVCaptureSessionPreset640x480;
         int32_t bestPresetScore = INT32_MAX;
-
         for (size_t i = 0; i < sizeof(kPresets)/sizeof(kPresets[0]); i++) {
             if (![session canSetSessionPreset:kPresets[i].preset]) continue;
             int32_t dw = abs((int32_t)kPresets[i].w - (int32_t)width);
@@ -499,7 +569,6 @@ int avf_camera_open(uint32_t index,
 
     [session commitConfiguration];
 
-    // 7. Allocate the internal camera struct.
     struct AvfCameraOpaque *cam =
         (struct AvfCameraOpaque *)calloc(1, sizeof(struct AvfCameraOpaque));
     if (!cam) {
@@ -510,16 +579,13 @@ int avf_camera_open(uint32_t index,
     pthread_mutex_init(&cam->mutex, NULL);
     pthread_cond_init(&cam->cond, NULL);
 
-    // Store the user-requested target dimensions.  The delegate will scale
-    // only if the hardware format differs from target dimensions.
     cam->target_w = width;
     cam->target_h = height;
     cam->width    = width;
     cam->height   = height;
 
-    // Pre-allocate the frame buffer for the TARGET resolution (post-scale).
-    uint32_t buf_size   = (uint32_t)buf_size64;
-    cam->frame_data     = (uint8_t *)malloc(buf_size);
+    uint32_t buf_size = (uint32_t)buf_size64;
+    cam->frame_data   = (uint8_t *)malloc(buf_size);
     if (!cam->frame_data) {
         pthread_mutex_destroy(&cam->mutex);
         pthread_cond_destroy(&cam->cond);
@@ -529,7 +595,6 @@ int avf_camera_open(uint32_t index,
     }
     cam->frame_data_cap = buf_size;
 
-    // 8. Create the delegate and connect it to the output.
     AvfDelegate *delegate  = [[AvfDelegate alloc] init];
     delegate.cam           = cam;
 
@@ -537,14 +602,11 @@ int avf_camera_open(uint32_t index,
         dispatch_queue_create("com.rustcv.camera.capture", DISPATCH_QUEUE_SERIAL);
     [videoOutput setSampleBufferDelegate:delegate queue:queue];
 
-    // Retain ObjC objects so ARC doesn't release them when the local variables
-    // go out of scope; we take manual ownership via CFBridgingRetain.
     cam->session          = CFBridgingRetain(session);
     cam->delegate_obj     = CFBridgingRetain(delegate);
     cam->device           = CFBridgingRetain(device);
     cam->config_lock_held = config_lock_held;
 
-    // Report the output dimensions & negotiated hardware FPS.
     *actual_width  = width;
     *actual_height = height;
     if (actual_fps) *actual_fps = negotiated_fps;
@@ -554,6 +616,12 @@ int avf_camera_open(uint32_t index,
 
 void avf_camera_start(struct AvfCameraOpaque *cam)
 {
+    if (!cam) return;
+    pthread_mutex_lock(&cam->mutex);
+    cam->stopped   = 0;
+    cam->cancelled = 0;
+    pthread_mutex_unlock(&cam->mutex);
+
     AVCaptureSession *session = (__bridge AVCaptureSession *)cam->session;
     [session startRunning];
     if (cam->config_lock_held && cam->device) {
@@ -565,35 +633,79 @@ void avf_camera_start(struct AvfCameraOpaque *cam)
 
 void avf_camera_stop(struct AvfCameraOpaque *cam)
 {
+    if (!cam) return;
     AVCaptureSession *session = (__bridge AVCaptureSession *)cam->session;
     [session stopRunning];
 
-    // Wake any thread blocked in avf_camera_dequeue_blocking.
     pthread_mutex_lock(&cam->mutex);
     cam->stopped = 1;
     pthread_cond_broadcast(&cam->cond);
     pthread_mutex_unlock(&cam->mutex);
 }
 
-int avf_camera_dequeue_blocking(struct AvfCameraOpaque *cam,
-                                uint8_t *buf, uint32_t buf_cap,
-                                uint32_t *out_len,
-                                uint32_t *out_width, uint32_t *out_height,
-                                uint64_t *out_seq, uint64_t *out_ts_us)
+void avf_camera_cancel(struct AvfCameraOpaque *cam)
 {
+    if (!cam) return;
     pthread_mutex_lock(&cam->mutex);
+    cam->cancelled = 1;
+    pthread_cond_broadcast(&cam->cond);
+    pthread_mutex_unlock(&cam->mutex);
+}
 
-    // Wait until a frame arrives or the session is stopped.
-    while (!cam->has_frame && !cam->stopped) {
-        pthread_cond_wait(&cam->cond, &cam->mutex);
+void avf_camera_reset_cancel(struct AvfCameraOpaque *cam)
+{
+    if (!cam) return;
+    pthread_mutex_lock(&cam->mutex);
+    cam->cancelled = 0;
+    pthread_mutex_unlock(&cam->mutex);
+}
+
+int avf_camera_dequeue_timeout(struct AvfCameraOpaque *cam,
+                               int64_t timeout_ms,
+                               uint8_t *buf, uint32_t buf_cap,
+                               uint32_t *out_len,
+                               uint32_t *out_width, uint32_t *out_height,
+                               uint64_t *out_seq, uint64_t *out_ts_us,
+                               uint64_t *out_exposure_us)
+{
+    if (!cam) return AVF_ERR_STOPPED;
+
+    struct timespec deadline;
+    int use_timeout = (timeout_ms >= 0);
+    if (use_timeout) {
+        struct timeval now;
+        gettimeofday(&now, NULL);
+        int64_t total_ns = (int64_t)now.tv_usec * 1000LL + (timeout_ms % 1000LL) * 1000000LL;
+        deadline.tv_sec  = now.tv_sec + (time_t)(timeout_ms / 1000LL) + (time_t)(total_ns / 1000000000LL);
+        deadline.tv_nsec = (long)(total_ns % 1000000000LL);
     }
 
+    pthread_mutex_lock(&cam->mutex);
+
+    while (!cam->has_frame && !cam->stopped && !cam->cancelled) {
+        if (use_timeout) {
+            int rc = pthread_cond_timedwait(&cam->cond, &cam->mutex, &deadline);
+            if (rc == ETIMEDOUT) {
+                break;
+            }
+        } else {
+            pthread_cond_wait(&cam->cond, &cam->mutex);
+        }
+    }
+
+    if (cam->cancelled) {
+        pthread_mutex_unlock(&cam->mutex);
+        return AVF_ERR_CANCELLED;
+    }
     if (cam->stopped && !cam->has_frame) {
         pthread_mutex_unlock(&cam->mutex);
         return AVF_ERR_STOPPED;
     }
+    if (!cam->has_frame) {
+        pthread_mutex_unlock(&cam->mutex);
+        return AVF_ERR_TIMEOUT;
+    }
 
-    // Copy frame data into the caller's buffer.
     uint32_t copy_len =
         cam->frame_data_len < buf_cap ? cam->frame_data_len : buf_cap;
     memcpy(buf, cam->frame_data, copy_len);
@@ -603,9 +715,95 @@ int avf_camera_dequeue_blocking(struct AvfCameraOpaque *cam,
     *out_height = cam->height;
     *out_seq    = cam->sequence;
     *out_ts_us  = cam->timestamp_us;
-    cam->has_frame = 0;  // consumed
+    if (out_exposure_us) *out_exposure_us = cam->exposure_us;
+    cam->has_frame = 0;
 
     pthread_mutex_unlock(&cam->mutex);
+    return AVF_OK;
+}
+
+// ─── Hardware Controls ───────────────────────────────────────────────────────
+
+int avf_set_auto_exposure(struct AvfCameraOpaque *cam, int enabled)
+{
+    if (!cam || !cam->device) return AVF_ERR_CONTROL_UNSUPPORTED;
+    AVCaptureDevice *dev = (__bridge AVCaptureDevice *)cam->device;
+    AVCaptureExposureMode mode = enabled
+        ? AVCaptureExposureModeContinuousAutoExposure
+        : AVCaptureExposureModeLocked;
+    if (![dev isExposureModeSupported:mode]) {
+        return AVF_ERR_CONTROL_UNSUPPORTED;
+    }
+    NSError *err = nil;
+    if (![dev lockForConfiguration:&err]) {
+        return AVF_ERR_SESSION;
+    }
+    dev.exposureMode = mode;
+    [dev unlockForConfiguration];
+    return AVF_OK;
+}
+
+int avf_get_auto_exposure(struct AvfCameraOpaque *cam, int *out_enabled)
+{
+    if (!cam || !cam->device || !out_enabled) return AVF_ERR_CONTROL_UNSUPPORTED;
+    AVCaptureDevice *dev = (__bridge AVCaptureDevice *)cam->device;
+    *out_enabled = (dev.exposureMode == AVCaptureExposureModeContinuousAutoExposure ||
+                    dev.exposureMode == AVCaptureExposureModeAutoExpose) ? 1 : 0;
+    return AVF_OK;
+}
+
+int avf_set_exposure_us(struct AvfCameraOpaque *cam, uint32_t exposure_us)
+{
+    // Note: macOS AVCaptureDevice does not expose `setExposureModeCustomWithDuration`
+    // (that API is iOS-only); lock exposure mode if supported when requested.
+    (void)cam;
+    (void)exposure_us;
+    return AVF_ERR_CONTROL_UNSUPPORTED;
+}
+
+int avf_get_exposure_us(struct AvfCameraOpaque *cam, uint32_t *out_exposure_us)
+{
+    // AVCaptureDevice.exposureDuration is unavailable on macOS.
+    (void)cam;
+    (void)out_exposure_us;
+    return AVF_ERR_CONTROL_UNSUPPORTED;
+}
+
+int avf_set_auto_focus(struct AvfCameraOpaque *cam, int enabled)
+{
+    if (!cam || !cam->device) return AVF_ERR_CONTROL_UNSUPPORTED;
+    AVCaptureDevice *dev = (__bridge AVCaptureDevice *)cam->device;
+    AVCaptureFocusMode mode = enabled
+        ? AVCaptureFocusModeContinuousAutoFocus
+        : AVCaptureFocusModeLocked;
+    if (![dev isFocusModeSupported:mode]) {
+        return AVF_ERR_CONTROL_UNSUPPORTED;
+    }
+    NSError *err = nil;
+    if (![dev lockForConfiguration:&err]) {
+        return AVF_ERR_SESSION;
+    }
+    dev.focusMode = mode;
+    [dev unlockForConfiguration];
+    return AVF_OK;
+}
+
+int avf_set_auto_white_balance(struct AvfCameraOpaque *cam, int enabled)
+{
+    if (!cam || !cam->device) return AVF_ERR_CONTROL_UNSUPPORTED;
+    AVCaptureDevice *dev = (__bridge AVCaptureDevice *)cam->device;
+    AVCaptureWhiteBalanceMode mode = enabled
+        ? AVCaptureWhiteBalanceModeContinuousAutoWhiteBalance
+        : AVCaptureWhiteBalanceModeLocked;
+    if (![dev isWhiteBalanceModeSupported:mode]) {
+        return AVF_ERR_CONTROL_UNSUPPORTED;
+    }
+    NSError *err = nil;
+    if (![dev lockForConfiguration:&err]) {
+        return AVF_ERR_SESSION;
+    }
+    dev.whiteBalanceMode = mode;
+    [dev unlockForConfiguration];
     return AVF_OK;
 }
 
@@ -619,7 +817,6 @@ void avf_camera_free(struct AvfCameraOpaque *cam)
         cam->config_lock_held = 0;
     }
 
-    // Release the retained ObjC objects.
     if (cam->session)      CFRelease(cam->session);
     if (cam->delegate_obj) CFRelease(cam->delegate_obj);
     if (cam->device)       CFRelease(cam->device);
