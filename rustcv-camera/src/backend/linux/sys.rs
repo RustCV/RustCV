@@ -66,10 +66,19 @@ pub const V4L2_CID_FOCUS_ABSOLUTE: u32 = 0x009a_090a;
 /// Camera-class continuous auto-focus toggle (`V4L2_CID_FOCUS_AUTO`).
 pub const V4L2_CID_FOCUS_AUTO: u32 = 0x009a_090c;
 
+/// `V4L2_EXPOSURE_AUTO` menu value (fallback for drivers without aperture-priority mode).
+pub const V4L2_EXPOSURE_AUTO: i32 = 0;
 /// `V4L2_EXPOSURE_MANUAL` menu value.
 pub const V4L2_EXPOSURE_MANUAL: i32 = 1;
 /// `V4L2_EXPOSURE_APERTURE_PRIORITY` (auto exposure) menu value.
 pub const V4L2_EXPOSURE_APERTURE_PRIORITY: i32 = 3;
+
+/// Buffer flag indicating a driver/hardware capture error on this frame (`V4L2_BUF_FLAG_ERROR`).
+pub const V4L2_BUF_FLAG_ERROR: u32 = 0x0000_0040;
+/// Bitmask extracting timestamp type from `v4l2_buffer.flags` (`V4L2_BUF_FLAG_TIMESTAMP_MASK`).
+pub const V4L2_BUF_FLAG_TIMESTAMP_MASK: u32 = 0x0000_e000;
+/// Timestamp type indicating `CLOCK_MONOTONIC` (`V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC`).
+pub const V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC: u32 = 0x0000_2000;
 
 // ─── ioctl helper ───────────────────────────────────────────────────────────
 

@@ -91,15 +91,23 @@ fn map_v4l2_colorspace(cs: u32) -> ColorSpace {
     }
 }
 
-fn map_v4l2_quantization(quant: u32, colorspace: u32) -> ColorRange {
+fn map_v4l2_quantization(quant: u32, colorspace: u32, is_rgb: bool) -> ColorRange {
     match quant {
         // V4L2_QUANTIZATION_FULL_RANGE = 1
         1 => ColorRange::Full,
         // V4L2_QUANTIZATION_LIM_RANGE = 2
         2 => ColorRange::Limited,
-        // V4L2_QUANTIZATION_DEFAULT = 0: JPEG colorspace (7) & sRGB (8) default to Full.
-        _ if colorspace == 7 || colorspace == 8 => ColorRange::Full,
-        _ => ColorRange::Unknown,
+        // V4L2_QUANTIZATION_DEFAULT = 0: follows kernel `V4L2_MAP_QUANTIZATION_DEFAULT`:
+        // RGB defaults to Full (except BT.2020 = Limited); YUV defaults to Limited (except JPEG = Full).
+        _ if is_rgb => {
+            if colorspace == 10 {
+                ColorRange::Limited
+            } else {
+                ColorRange::Full
+            }
+        }
+        _ if colorspace == 7 => ColorRange::Full,
+        _ => ColorRange::Limited,
     }
 }
 
@@ -254,6 +262,7 @@ pub struct V4l2Backend {
     color_range: ColorRange,
     timeout: Option<Duration>,
     streaming: bool,
+    ts_anchor: Option<(u64, u64)>,
 }
 
 impl Default for V4l2Backend {
@@ -293,6 +302,7 @@ impl V4l2Backend {
             color_range: ColorRange::Unknown,
             timeout: None,
             streaming: false,
+            ts_anchor: None,
         }
     }
 
@@ -442,8 +452,13 @@ impl V4l2Backend {
         self.height = actual_pix.height;
         self.bytes_per_line = actual_pix.bytesperline as usize;
         self.pixel_format = PixelFormat::from_fourcc(actual_pix.pixelformat);
+        let is_rgb = matches!(
+            self.pixel_format,
+            PixelFormat::Bgr24 | PixelFormat::Rgb24 | PixelFormat::Bgra32
+        );
         self.color_space = map_v4l2_colorspace(actual_pix.colorspace);
-        self.color_range = map_v4l2_quantization(actual_pix.quantization, actual_pix.colorspace);
+        self.color_range =
+            map_v4l2_quantization(actual_pix.quantization, actual_pix.colorspace, is_rgb);
 
         let exact_rate = if self.width == selected.width
             && self.height == selected.height
@@ -543,6 +558,7 @@ impl CameraBackend for V4l2Backend {
             self.release_device();
             return Err(e);
         }
+        resolved.buffer_count = self.buffers.len() as u32;
 
         Ok(resolved)
     }
@@ -555,12 +571,19 @@ impl CameraBackend for V4l2Backend {
             return Err(CameraError::StreamNotStarted);
         }
         self.cancel.reset();
+        self.ts_anchor = None;
         v4l2_sys::drain_eventfd(self.cancel_efd);
 
         for i in 0..self.buffers.len() {
-            v4l2_sys::queue_buffer(self.fd, i as u32)?;
+            if let Err(e) = v4l2_sys::queue_buffer(self.fd, i as u32) {
+                let _ = v4l2_sys::stream_off(self.fd);
+                return Err(e.into());
+            }
         }
-        v4l2_sys::stream_on(self.fd)?;
+        if let Err(e) = v4l2_sys::stream_on(self.fd) {
+            let _ = v4l2_sys::stream_off(self.fd);
+            return Err(e.into());
+        }
         self.streaming = true;
         Ok(())
     }
@@ -623,6 +646,13 @@ impl CameraBackend for V4l2Backend {
         }
 
         let buf = &self.buffers[index];
+        if (v4l2_buf.flags & v4l2_sys::V4L2_BUF_FLAG_ERROR) != 0 || bytesused == 0 {
+            let _ = v4l2_sys::queue_buffer(self.fd, index as u32);
+            return Err(CameraError::DecodeError(format!(
+                "V4L2 driver flagged corrupt/empty frame (flags=0x{:x}, bytesused={bytesused})",
+                v4l2_buf.flags
+            )));
+        }
         if bytesused > buf.length {
             let _ = v4l2_sys::queue_buffer(self.fd, index as u32);
             return Err(CameraError::DecodeError(format!(
@@ -637,9 +667,20 @@ impl CameraBackend for V4l2Backend {
         // remains mapped and exclusively owned by userspace until re-queued on next `dequeue()`.
         let data = unsafe { std::slice::from_raw_parts(buf.ptr, bytesused) };
 
-        let sensor_ts_us = (v4l2_buf.timestamp.tv_sec.max(0) as u64)
+        let raw_ts_us = (v4l2_buf.timestamp.tv_sec.max(0) as u64)
             .saturating_mul(1_000_000)
             .saturating_add(v4l2_buf.timestamp.tv_usec.max(0) as u64);
+        let ts_type = v4l2_buf.flags & v4l2_sys::V4L2_BUF_FLAG_TIMESTAMP_MASK;
+        let (sensor_ts_us, clock_domain) =
+            if ts_type == v4l2_sys::V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC && raw_ts_us > 0 {
+                let (raw0, host0) = *self.ts_anchor.get_or_insert((raw_ts_us, host_arrival));
+                (
+                    host0.saturating_add(raw_ts_us.saturating_sub(raw0)),
+                    ClockDomain::StreamRelative,
+                )
+            } else {
+                (host_arrival, ClockDomain::Unknown)
+            };
 
         Ok(RawFrame {
             index,
@@ -651,7 +692,7 @@ impl CameraBackend for V4l2Backend {
             sequence: u64::from(v4l2_buf.sequence),
             sensor_timestamp_us: sensor_ts_us,
             host_arrival_timestamp_us: host_arrival,
-            clock_domain: ClockDomain::Monotonic,
+            clock_domain,
             color_space: self.color_space,
             color_range: self.color_range,
             metadata: None,
@@ -682,13 +723,28 @@ fn map_ctrl_err(name: &str, err: io::Error) -> CameraError {
 
 impl CameraControls for V4l2Backend {
     fn set_auto_exposure(&mut self, enabled: bool) -> Result<()> {
-        let mode = if enabled {
-            v4l2_sys::V4L2_EXPOSURE_APERTURE_PRIORITY
-        } else {
-            v4l2_sys::V4L2_EXPOSURE_MANUAL
-        };
-        v4l2_sys::set_control(self.fd, v4l2_sys::V4L2_CID_EXPOSURE_AUTO, mode)
+        if enabled {
+            v4l2_sys::set_control(
+                self.fd,
+                v4l2_sys::V4L2_CID_EXPOSURE_AUTO,
+                v4l2_sys::V4L2_EXPOSURE_APERTURE_PRIORITY,
+            )
+            .or_else(|_| {
+                v4l2_sys::set_control(
+                    self.fd,
+                    v4l2_sys::V4L2_CID_EXPOSURE_AUTO,
+                    v4l2_sys::V4L2_EXPOSURE_AUTO,
+                )
+            })
             .map_err(|e| map_ctrl_err("auto_exposure", e))
+        } else {
+            v4l2_sys::set_control(
+                self.fd,
+                v4l2_sys::V4L2_CID_EXPOSURE_AUTO,
+                v4l2_sys::V4L2_EXPOSURE_MANUAL,
+            )
+            .map_err(|e| map_ctrl_err("auto_exposure", e))
+        }
     }
 
     fn auto_exposure(&self) -> Result<bool> {
@@ -704,7 +760,7 @@ impl CameraControls for V4l2Backend {
             v4l2_sys::V4L2_EXPOSURE_MANUAL,
         );
         // V4L2_CID_EXPOSURE_ABSOLUTE uses 100-microsecond units.
-        let units = (exposure_us / 100).max(1) as i32;
+        let units = (exposure_us / 100).clamp(1, i32::MAX as u32) as i32;
         v4l2_sys::set_control(self.fd, v4l2_sys::V4L2_CID_EXPOSURE_ABSOLUTE, units)
             .map_err(|e| map_ctrl_err("exposure_us", e))
     }
@@ -718,8 +774,10 @@ impl CameraControls for V4l2Backend {
     fn set_gain(&mut self, gain: f32) -> Result<()> {
         let qc = v4l2_sys::query_control(self.fd, v4l2_sys::V4L2_CID_GAIN)
             .map_err(|e| map_ctrl_err("gain", e))?;
-        let norm = gain.clamp(0.0, 1.0);
-        let raw = qc.minimum + ((qc.maximum - qc.minimum) as f32 * norm).round() as i32;
+        let norm = f64::from(gain.clamp(0.0, 1.0));
+        let span = i64::from(qc.maximum) - i64::from(qc.minimum);
+        let raw = (i64::from(qc.minimum) + (span as f64 * norm).round() as i64)
+            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
         v4l2_sys::set_control(self.fd, v4l2_sys::V4L2_CID_GAIN, raw)
             .map_err(|e| map_ctrl_err("gain", e))
     }
@@ -729,8 +787,9 @@ impl CameraControls for V4l2Backend {
             .map_err(|e| map_ctrl_err("gain", e))?;
         let raw = v4l2_sys::get_control(self.fd, v4l2_sys::V4L2_CID_GAIN)
             .map_err(|e| map_ctrl_err("gain", e))?;
-        let span = (qc.maximum - qc.minimum).max(1) as f32;
-        Ok(((raw - qc.minimum) as f32 / span).clamp(0.0, 1.0))
+        let span = (i64::from(qc.maximum) - i64::from(qc.minimum)).max(1) as f64;
+        let offset = (i64::from(raw) - i64::from(qc.minimum)) as f64;
+        Ok((offset / span).clamp(0.0, 1.0) as f32)
     }
 
     fn set_auto_focus(&mut self, enabled: bool) -> Result<()> {
@@ -742,8 +801,10 @@ impl CameraControls for V4l2Backend {
         let _ = v4l2_sys::set_control(self.fd, v4l2_sys::V4L2_CID_FOCUS_AUTO, 0);
         let qc = v4l2_sys::query_control(self.fd, v4l2_sys::V4L2_CID_FOCUS_ABSOLUTE)
             .map_err(|e| map_ctrl_err("focus", e))?;
-        let norm = focus.clamp(0.0, 1.0);
-        let raw = qc.minimum + ((qc.maximum - qc.minimum) as f32 * norm).round() as i32;
+        let norm = f64::from(focus.clamp(0.0, 1.0));
+        let span = i64::from(qc.maximum) - i64::from(qc.minimum);
+        let raw = (i64::from(qc.minimum) + (span as f64 * norm).round() as i64)
+            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
         v4l2_sys::set_control(self.fd, v4l2_sys::V4L2_CID_FOCUS_ABSOLUTE, raw)
             .map_err(|e| map_ctrl_err("focus", e))
     }
@@ -762,7 +823,7 @@ impl CameraControls for V4l2Backend {
         v4l2_sys::set_control(
             self.fd,
             v4l2_sys::V4L2_CID_WHITE_BALANCE_TEMPERATURE,
-            kelvin as i32,
+            kelvin.min(i32::MAX as u32) as i32,
         )
         .map_err(|e| map_ctrl_err("white_balance_kelvin", e))
     }
