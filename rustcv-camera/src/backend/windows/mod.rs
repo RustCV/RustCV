@@ -13,8 +13,8 @@
 
 use std::cell::Cell;
 use std::mem::MaybeUninit;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 use std::time::Duration;
 
 use windows::Win32::Foundation::{E_ACCESSDENIED, RPC_E_CHANGED_MODE};
@@ -158,13 +158,37 @@ fn from_mf_guid(guid: &GUID) -> PixelFormat {
 
 // ─── Windows Device Discovery & Permissions ─────────────────────────────────
 
-/// Query Windows camera permission status by probing device enumeration.
+/// Query Windows camera permission status by probing device enumeration and activation.
 pub(crate) fn permission_status() -> PermissionStatus {
-    match list_devices() {
-        Ok(_) => PermissionStatus::Granted,
-        Err(CameraError::PermissionDenied(_)) => PermissionStatus::Denied,
-        Err(_) => PermissionStatus::NotDetermined,
+    let Ok(_com) = ScopedCom::acquire() else {
+        return PermissionStatus::NotDetermined;
+    };
+    if acquire_mf().is_err() {
+        return PermissionStatus::NotDetermined;
     }
+    // SAFETY: Both COM and Media Foundation are active on this thread.
+    let status = unsafe {
+        match enumerate_device_entries() {
+            Ok(entries) => {
+                if let Some((_, sym_link)) = entries.first() {
+                    match create_media_source(sym_link) {
+                        Ok(source) => {
+                            let _guard = SendableMediaSource(source);
+                            PermissionStatus::Granted
+                        }
+                        Err(CameraError::PermissionDenied(_)) => PermissionStatus::Denied,
+                        Err(_) => PermissionStatus::NotDetermined,
+                    }
+                } else {
+                    PermissionStatus::NotDetermined
+                }
+            }
+            Err(CameraError::PermissionDenied(_)) => PermissionStatus::Denied,
+            Err(_) => PermissionStatus::NotDetermined,
+        }
+    };
+    release_mf();
+    status
 }
 
 /// Enumerate all Media Foundation video capture devices with names, symbolic links, and modes.
@@ -183,7 +207,10 @@ unsafe fn enumerate_device_infos() -> Result<Vec<DeviceInfo>> {
 
     for (idx, (name, sym_link)) in entries.into_iter().enumerate() {
         let supported_modes = match create_media_source(&sym_link) {
-            Ok(source) => enumerate_modes_for_source(&source).unwrap_or_default(),
+            Ok(source) => {
+                let guard = SendableMediaSource(source);
+                enumerate_modes_for_source(&guard.0).unwrap_or_default()
+            }
             Err(_) => Vec::new(),
         };
         out.push(DeviceInfo {
@@ -254,13 +281,22 @@ struct SendableSourceReader(IMFSourceReader);
 unsafe impl Send for SendableSourceReader {}
 unsafe impl Sync for SendableSourceReader {}
 
-#[derive(Clone)]
 struct SendableMediaSource(IMFMediaSource);
 // SAFETY: `IMFMediaSource` is MTA-owned exclusively by `MsmfBackend`.
 unsafe impl Send for SendableMediaSource {}
 
+impl Drop for SendableMediaSource {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is a valid `IMFMediaSource`; `Shutdown` releases kernel handles cleanly.
+        unsafe {
+            let _ = self.0.Shutdown();
+        }
+    }
+}
+
 struct SampleEnvelope {
     sample: SendableSample,
+    sequence: u64,
     timestamp_100ns: i64,
     host_arrival_us: u64,
 }
@@ -268,6 +304,9 @@ struct SampleEnvelope {
 struct SharedState {
     slot: FrameSlot<SampleEnvelope>,
     is_running: AtomicBool,
+    sequence: AtomicU64,
+    media_type_changed: AtomicBool,
+    flushed: (Mutex<bool>, Condvar),
     reader: RwLock<Weak<SendableSourceReader>>,
 }
 
@@ -287,7 +326,7 @@ impl IMFSourceReaderCallback_Impl for MsmfCallback_Impl {
         &self,
         hrstatus: windows_core::HRESULT,
         _dwstreamindex: u32,
-        _dwstreamflags: u32,
+        dwstreamflags: u32,
         lltimestamp: i64,
         psample: windows_core::Ref<'_, IMFSample>,
     ) -> windows_core::Result<()> {
@@ -305,10 +344,34 @@ impl IMFSourceReaderCallback_Impl for MsmfCallback_Impl {
             return Ok(());
         }
 
+        if (dwstreamflags & (MF_SOURCE_READERF_ERROR.0 as u32)) != 0 {
+            self.shared.is_running.store(false, Ordering::Release);
+            self.shared
+                .slot
+                .set_disconnected("MSMF stream reported MF_SOURCE_READERF_ERROR");
+            return Ok(());
+        }
+
+        if (dwstreamflags & (MF_SOURCE_READERF_ENDOFSTREAM.0 as u32)) != 0 {
+            self.shared.is_running.store(false, Ordering::Release);
+            self.shared
+                .slot
+                .set_disconnected("MSMF stream ended unexpectedly (ENDOFSTREAM)");
+            return Ok(());
+        }
+
+        if (dwstreamflags & (MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32)) != 0 {
+            self.shared
+                .media_type_changed
+                .store(true, Ordering::Release);
+        }
+
         if let Some(psample) = psample.as_ref() {
             let arrival = monotonic_now_us();
+            let seq = self.shared.sequence.fetch_add(1, Ordering::Relaxed) + 1;
             let _ = self.shared.slot.push_latest(SampleEnvelope {
                 sample: SendableSample(psample.clone()),
+                sequence: seq,
                 timestamp_100ns: lltimestamp,
                 host_arrival_us: arrival,
             });
@@ -317,15 +380,21 @@ impl IMFSourceReaderCallback_Impl for MsmfCallback_Impl {
         if let Ok(reader_guard) = self.shared.reader.read() {
             if let Some(reader) = reader_guard.upgrade() {
                 // SAFETY: `reader` is alive via upgraded `Arc`; requests the next async sample.
-                unsafe {
-                    let _ = reader.0.ReadSample(
+                let next_res = unsafe {
+                    reader.0.ReadSample(
                         MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
                         0,
                         None,
                         None,
                         None,
                         None,
-                    );
+                    )
+                };
+                if let Err(err) = next_res {
+                    self.shared.is_running.store(false, Ordering::Release);
+                    self.shared.slot.set_disconnected(format!(
+                        "MSMF ReadSample re-issue failed: {err}"
+                    ));
                 }
             }
         }
@@ -333,6 +402,13 @@ impl IMFSourceReaderCallback_Impl for MsmfCallback_Impl {
     }
 
     fn OnFlush(&self, _: u32) -> windows_core::Result<()> {
+        let (lock, cvar) = &self.shared.flushed;
+        let mut done = match lock.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        *done = true;
+        cvar.notify_all();
         Ok(())
     }
 
@@ -432,33 +508,67 @@ impl MsmfBackend {
         }
     }
 
-    /// Copy from an `IMF2DBuffer2` while respecting both positive (top-down) and negative
-    /// (bottom-up) `pitch`.
+    /// Copy from an `IMF2DBuffer2` while enforcing locked buffer bounds and respecting both
+    /// positive (top-down) and negative (bottom-up) `pitch`.
     ///
-    /// In Media Foundation `Lock2D`, `scanline0` ALWAYS points to top row 0; row `r` resides at
-    /// `scanline0 + r * pitch` (stepping backwards by `src_pitch` when `pitch < 0`).
+    /// In Media Foundation `Lock2DSize`, `scanline0` points to top row 0 and every row `r`
+    /// resides at `scanline0 + r * pitch`. Every source row span is checked against
+    /// `[buf_start, buf_start + buf_len)` before copying.
     unsafe fn copy_from_2d_buffer(&mut self, buffer: &IMF2DBuffer2) -> Result<()> {
-        let (mut scanline0, mut pitch) = (std::ptr::null_mut(), 0i32);
-        buffer.Lock2D(&mut scanline0, &mut pitch).map_err(win_err)?;
+        let (mut scanline0, mut pitch, mut buf_start, mut buf_len) =
+            (std::ptr::null_mut(), 0i32, std::ptr::null_mut(), 0u32);
+        buffer
+            .Lock2DSize(
+                MF2DBuffer_LockFlags_Read,
+                &mut scanline0,
+                &mut pitch,
+                &mut buf_start,
+                &mut buf_len,
+            )
+            .map_err(win_err)?;
 
         let src_pitch = pitch.unsigned_abs() as usize;
         let row_bytes = self.stride.min(src_pitch);
         let h = self.height as usize;
+        let base_addr = buf_start as usize;
+        let end_addr = base_addr.saturating_add(buf_len as usize);
+        let scan0_addr = scanline0 as usize;
+
+        let checked_src_row = |row_idx: usize| -> Result<*const u8> {
+            let offset = row_idx.checked_mul(src_pitch).ok_or_else(|| {
+                CameraError::DecodeError("MSMF 2D buffer row offset overflow".to_string())
+            })?;
+            let row_addr = if pitch >= 0 {
+                scan0_addr.checked_add(offset)
+            } else {
+                scan0_addr.checked_sub(offset)
+            }
+            .ok_or_else(|| {
+                CameraError::DecodeError("MSMF 2D buffer row address overflow".to_string())
+            })?;
+            let row_end = row_addr.checked_add(row_bytes).ok_or_else(|| {
+                CameraError::DecodeError("MSMF 2D buffer row end overflow".to_string())
+            })?;
+            if row_addr < base_addr || row_end > end_addr {
+                return Err(CameraError::DecodeError(format!(
+                    "MSMF 2D buffer row {row_idx} out of bounds (buf_len={buf_len})"
+                )));
+            }
+            Ok(row_addr as *const u8)
+        };
 
         let copy_result = (|| -> Result<()> {
-            if self.pixel_format == PixelFormat::Nv12 {
+            if matches!(self.pixel_format, PixelFormat::Nv12 | PixelFormat::P010) {
                 let uv_h = h.div_ceil(2);
                 let total_h = h + uv_h;
-                let needed = self.stride * total_h;
+                let needed = self.stride.checked_mul(total_h).ok_or_else(|| {
+                    CameraError::DecodeError("MSMF planar buffer size overflow".to_string())
+                })?;
                 if self.frame_buf.len() < needed {
                     self.frame_buf.resize(needed, 0);
                 }
                 for row in 0..h {
-                    let src_row = if pitch >= 0 {
-                        scanline0.add(row * src_pitch)
-                    } else {
-                        scanline0.sub(row * src_pitch)
-                    };
+                    let src_row = checked_src_row(row)?;
                     std::ptr::copy_nonoverlapping(
                         src_row,
                         self.frame_buf.as_mut_ptr().add(row * self.stride),
@@ -467,11 +577,7 @@ impl MsmfBackend {
                 }
                 let y_size = self.stride * h;
                 for row in 0..uv_h {
-                    let src_row = if pitch >= 0 {
-                        scanline0.add((h + row) * src_pitch)
-                    } else {
-                        scanline0.sub((h + row) * src_pitch)
-                    };
+                    let src_row = checked_src_row(h + row)?;
                     std::ptr::copy_nonoverlapping(
                         src_row,
                         self.frame_buf.as_mut_ptr().add(y_size + row * self.stride),
@@ -480,25 +586,19 @@ impl MsmfBackend {
                 }
                 self.frame_len = needed;
             } else {
-                let needed = self.stride * h;
+                let needed = self.stride.checked_mul(h).ok_or_else(|| {
+                    CameraError::DecodeError("MSMF packed buffer size overflow".to_string())
+                })?;
                 if self.frame_buf.len() < needed {
                     self.frame_buf.resize(needed, 0);
                 }
-                if pitch >= 0 && src_pitch == self.stride {
-                    std::ptr::copy_nonoverlapping(scanline0, self.frame_buf.as_mut_ptr(), needed);
-                } else {
-                    for row in 0..h {
-                        let src_row = if pitch >= 0 {
-                            scanline0.add(row * src_pitch)
-                        } else {
-                            scanline0.sub(row * src_pitch)
-                        };
-                        std::ptr::copy_nonoverlapping(
-                            src_row,
-                            self.frame_buf.as_mut_ptr().add(row * self.stride),
-                            row_bytes,
-                        );
-                    }
+                for row in 0..h {
+                    let src_row = checked_src_row(row)?;
+                    std::ptr::copy_nonoverlapping(
+                        src_row,
+                        self.frame_buf.as_mut_ptr().add(row * self.stride),
+                        row_bytes,
+                    );
                 }
                 self.frame_len = needed;
             }
@@ -507,6 +607,44 @@ impl MsmfBackend {
 
         let _ = buffer.Unlock2D();
         copy_result
+    }
+
+    /// Refresh active dimensions/stride/format when MSMF signals `CURRENTMEDIATYPECHANGED`.
+    fn refresh_current_media_type(&mut self) {
+        let Some(reader) = &self.reader else {
+            return;
+        };
+        // SAFETY: `reader.0` is a valid live `IMFSourceReader`.
+        let Ok(mt) = (unsafe {
+            reader
+                .0
+                .GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32)
+        }) else {
+            return;
+        };
+        // SAFETY: `mt` is a valid `IMFMediaType`.
+        unsafe {
+            if let Ok(frame_size) = mt.GetUINT64(&MF_MT_FRAME_SIZE) {
+                let w = ((frame_size >> 32) & 0xFFFF_FFFF) as u32;
+                let h = (frame_size & 0xFFFF_FFFF) as u32;
+                if w > 0 && h > 0 {
+                    self.width = w;
+                    self.height = h;
+                }
+            }
+            if let Ok(subtype) = mt.GetGUID(&MF_MT_SUBTYPE) {
+                let fmt = from_mf_guid(&subtype);
+                if !matches!(fmt, PixelFormat::Other(_)) {
+                    self.pixel_format = fmt;
+                }
+            }
+            let (stride, total_size) =
+                calculate_buffer_size(self.width, self.height, self.pixel_format);
+            self.stride = stride;
+            if self.frame_buf.len() < total_size {
+                self.frame_buf.resize(total_size, 0);
+            }
+        }
     }
 }
 
@@ -543,12 +681,15 @@ impl CameraBackend for MsmfBackend {
             })?;
 
         // SAFETY: `sym_link` is a valid symbolic link returned by `MFEnumDeviceSources`.
-        let media_source = unsafe { create_media_source(&sym_link)? };
-        let negotiated = negotiate_format(&media_source, config)?;
+        let media_source = SendableMediaSource(unsafe { create_media_source(&sym_link)? });
+        let negotiated = negotiate_format(&media_source.0, config)?;
 
         let shared = Arc::new(SharedState {
             slot: FrameSlot::with_cancel_handle(self.cancel.clone()),
             is_running: AtomicBool::new(false),
+            sequence: AtomicU64::new(0),
+            media_type_changed: AtomicBool::new(false),
+            flushed: (Mutex::new(false), Condvar::new()),
             reader: RwLock::new(Weak::new()),
         });
 
@@ -573,8 +714,8 @@ impl CameraBackend for MsmfBackend {
             )
             .map_err(win_err)?;
 
-            let reader =
-                MFCreateSourceReaderFromMediaSource(&media_source, Some(&attr)).map_err(win_err)?;
+            let reader = MFCreateSourceReaderFromMediaSource(&media_source.0, Some(&attr))
+                .map_err(win_err)?;
             reader
                 .SetCurrentMediaType(
                     MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
@@ -609,6 +750,7 @@ impl CameraBackend for MsmfBackend {
                     color_space = match matrix {
                         1 => ColorSpace::Bt709,
                         2 => ColorSpace::Bt601,
+                        4 | 5 => ColorSpace::Bt2020,
                         _ => ColorSpace::Unknown,
                     };
                 }
@@ -631,7 +773,7 @@ impl CameraBackend for MsmfBackend {
 
         let (stride, total_size) = calculate_buffer_size(actual_w, actual_h, actual_fmt);
 
-        self.media_source = Some(SendableMediaSource(media_source));
+        self.media_source = Some(media_source);
         self.reader = Some(reader_arc);
         self.shared = Some(shared);
         self.frame_buf = vec![0u8; total_size.max(1)];
@@ -658,6 +800,7 @@ impl CameraBackend for MsmfBackend {
         let reader = self.reader.as_ref().ok_or(CameraError::StreamNotStarted)?;
         let shared = self.shared.as_ref().ok_or(CameraError::StreamNotStarted)?;
 
+        self.ts_anchor = None;
         shared.slot.reset();
         shared.is_running.store(true, Ordering::Release);
 
@@ -682,11 +825,25 @@ impl CameraBackend for MsmfBackend {
         if let Some(shared) = &self.shared {
             shared.is_running.store(false, Ordering::Release);
             shared.slot.close();
+            let (lock, _) = &shared.flushed;
+            let mut done = match lock.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            *done = false;
         }
         if let Some(reader) = &self.reader {
             // SAFETY: Flushing cancels pending async ReadSample callbacks cleanly.
-            unsafe {
-                let _ = reader.0.Flush(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32);
+            let flush_res = unsafe { reader.0.Flush(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32) };
+            if flush_res.is_ok() {
+                if let Some(shared) = &self.shared {
+                    let (lock, cvar) = &shared.flushed;
+                    let guard = match lock.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    let _ = cvar.wait_timeout_while(guard, Duration::from_millis(500), |done| !*done);
+                }
             }
         }
         Ok(())
@@ -700,8 +857,11 @@ impl CameraBackend for MsmfBackend {
             .clone();
 
         let env = shared.slot.take_timeout(self.timeout)?;
+        if shared.media_type_changed.swap(false, Ordering::AcqRel) {
+            self.refresh_current_media_type();
+        }
         self.copy_sample(&env.sample.0)?;
-        self.sequence += 1;
+        self.sequence = env.sequence;
 
         let raw_stream_us = (env.timestamp_100ns.max(0) as u64) / 10;
         let (anchor_stream, anchor_host) = *self
@@ -848,7 +1008,9 @@ impl CameraControls for MsmfBackend {
                 &mut _caps,
             )
             .map_err(|e| CameraError::ControlNotSupported(format!("gain: {e}")))?;
-            let raw = lo + ((hi - lo) as f32 * gain.clamp(0.0, 1.0)).round() as i32;
+            let span = i64::from(hi) - i64::from(lo);
+            let raw = (i64::from(lo) + (span as f64 * f64::from(gain.clamp(0.0, 1.0))).round() as i64)
+                .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
             amp.Set(VideoProcAmp_Gain.0, raw, VideoProcAmp_Flags_Manual.0)
                 .map_err(|e| CameraError::ControlNotSupported(format!("gain: {e}")))
         }
@@ -872,8 +1034,9 @@ impl CameraControls for MsmfBackend {
             amp.Get(VideoProcAmp_Gain.0, &mut cur, &mut _flags)
                 .map_err(|e| CameraError::ControlNotSupported(format!("gain: {e}")))?;
         }
-        let span = (hi - lo).max(1) as f32;
-        Ok(((cur - lo) as f32 / span).clamp(0.0, 1.0))
+        let span = (i64::from(hi) - i64::from(lo)).max(1) as f64;
+        let offset = (i64::from(cur) - i64::from(lo)) as f64;
+        Ok((offset / span).clamp(0.0, 1.0) as f32)
     }
 
     fn set_auto_focus(&mut self, enabled: bool) -> Result<()> {
@@ -906,7 +1069,9 @@ impl CameraControls for MsmfBackend {
                 &mut _caps,
             )
             .map_err(|e| CameraError::ControlNotSupported(format!("focus: {e}")))?;
-            let raw = lo + ((hi - lo) as f32 * focus.clamp(0.0, 1.0)).round() as i32;
+            let span = i64::from(hi) - i64::from(lo);
+            let raw = (i64::from(lo) + (span as f64 * f64::from(focus.clamp(0.0, 1.0))).round() as i64)
+                .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
             ctrl.Set(CameraControl_Focus.0, raw, CameraControl_Flags_Manual.0)
                 .map_err(|e| CameraError::ControlNotSupported(format!("focus: {e}")))
         }
