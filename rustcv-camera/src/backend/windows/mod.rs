@@ -485,7 +485,12 @@ impl MsmfBackend {
         unsafe {
             let buffer = sample.GetBufferByIndex(0).map_err(win_err)?;
 
-            if self.pixel_format != PixelFormat::Mjpeg {
+            if self.stride > 0
+                && !matches!(
+                    self.pixel_format,
+                    PixelFormat::Mjpeg | PixelFormat::Other(_)
+                )
+            {
                 if let Ok(buffer2d) = buffer.cast::<IMF2DBuffer2>() {
                     return self.copy_from_2d_buffer(&buffer2d);
                 }
@@ -527,37 +532,50 @@ impl MsmfBackend {
             )
             .map_err(win_err)?;
 
-        let src_pitch = pitch.unsigned_abs() as usize;
-        let row_bytes = self.stride.min(src_pitch);
-        let h = self.height as usize;
-        let base_addr = buf_start as usize;
-        let end_addr = base_addr.saturating_add(buf_len as usize);
-        let scan0_addr = scanline0 as usize;
-
-        let checked_src_row = |row_idx: usize| -> Result<*const u8> {
-            let offset = row_idx.checked_mul(src_pitch).ok_or_else(|| {
-                CameraError::DecodeError("MSMF 2D buffer row offset overflow".to_string())
-            })?;
-            let row_addr = if pitch >= 0 {
-                scan0_addr.checked_add(offset)
-            } else {
-                scan0_addr.checked_sub(offset)
+        let copy_result = (|| -> Result<()> {
+            if scanline0.is_null() || buf_start.is_null() || buf_len == 0 {
+                return Err(CameraError::DecodeError(
+                    "MSMF 2D buffer returned null pointer or empty buffer".to_string(),
+                ));
             }
-            .ok_or_else(|| {
-                CameraError::DecodeError("MSMF 2D buffer row address overflow".to_string())
-            })?;
-            let row_end = row_addr.checked_add(row_bytes).ok_or_else(|| {
-                CameraError::DecodeError("MSMF 2D buffer row end overflow".to_string())
-            })?;
-            if row_addr < base_addr || row_end > end_addr {
+            let src_pitch = pitch.unsigned_abs() as usize;
+            if self.stride == 0 || src_pitch < self.stride {
                 return Err(CameraError::DecodeError(format!(
-                    "MSMF 2D buffer row {row_idx} out of bounds (buf_len={buf_len})"
+                    "MSMF 2D buffer pitch ({src_pitch}) smaller than expected stride ({})",
+                    self.stride
                 )));
             }
-            Ok(row_addr as *const u8)
-        };
+            let row_bytes = self.stride;
+            let h = self.height as usize;
+            let base_addr = buf_start as usize;
+            let end_addr = base_addr.checked_add(buf_len as usize).ok_or_else(|| {
+                CameraError::DecodeError("MSMF 2D buffer end address overflow".to_string())
+            })?;
+            let scan0_addr = scanline0 as usize;
 
-        let copy_result = (|| -> Result<()> {
+            let checked_src_row = |row_idx: usize| -> Result<*const u8> {
+                let offset = row_idx.checked_mul(src_pitch).ok_or_else(|| {
+                    CameraError::DecodeError("MSMF 2D buffer row offset overflow".to_string())
+                })?;
+                let row_addr = if pitch >= 0 {
+                    scan0_addr.checked_add(offset)
+                } else {
+                    scan0_addr.checked_sub(offset)
+                }
+                .ok_or_else(|| {
+                    CameraError::DecodeError("MSMF 2D buffer row address overflow".to_string())
+                })?;
+                let row_end = row_addr.checked_add(row_bytes).ok_or_else(|| {
+                    CameraError::DecodeError("MSMF 2D buffer row end overflow".to_string())
+                })?;
+                if row_addr < base_addr || row_end > end_addr {
+                    return Err(CameraError::DecodeError(format!(
+                        "MSMF 2D buffer row {row_idx} out of bounds (buf_len={buf_len})"
+                    )));
+                }
+                Ok(row_addr as *const u8)
+            };
+
             if matches!(self.pixel_format, PixelFormat::Nv12 | PixelFormat::P010) {
                 let uv_h = h.div_ceil(2);
                 let total_h = h + uv_h;
@@ -637,6 +655,21 @@ impl MsmfBackend {
                 if !matches!(fmt, PixelFormat::Other(_)) {
                     self.pixel_format = fmt;
                 }
+            }
+            if let Ok(matrix) = mt.GetUINT32(&MF_MT_YUV_MATRIX) {
+                self.color_space = match matrix {
+                    1 => ColorSpace::Bt709,
+                    2 => ColorSpace::Bt601,
+                    4 | 5 => ColorSpace::Bt2020,
+                    _ => ColorSpace::Unknown,
+                };
+            }
+            if let Ok(nom_range) = mt.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE) {
+                self.color_range = match nom_range {
+                    1 => ColorRange::Full,
+                    2 => ColorRange::Limited,
+                    _ => ColorRange::Unknown,
+                };
             }
             let (stride, total_size) =
                 calculate_buffer_size(self.width, self.height, self.pixel_format);
@@ -805,18 +838,19 @@ impl CameraBackend for MsmfBackend {
         shared.is_running.store(true, Ordering::Release);
 
         // SAFETY: `reader` is valid and async callback is attached.
-        unsafe {
-            reader
-                .0
-                .ReadSample(
-                    MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
-                    0,
-                    None,
-                    None,
-                    None,
-                    None,
-                )
-                .map_err(win_err)?;
+        let read_res = unsafe {
+            reader.0.ReadSample(
+                MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
+                0,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        if let Err(err) = read_res {
+            shared.is_running.store(false, Ordering::Release);
+            return Err(win_err(err));
         }
         Ok(())
     }
@@ -1102,7 +1136,7 @@ impl CameraControls for MsmfBackend {
         unsafe {
             amp.Set(
                 VideoProcAmp_WhiteBalance.0,
-                kelvin as i32,
+                kelvin.min(i32::MAX as u32) as i32,
                 VideoProcAmp_Flags_Manual.0,
             )
             .map_err(|e| CameraError::ControlNotSupported(format!("white_balance_kelvin: {e}")))
