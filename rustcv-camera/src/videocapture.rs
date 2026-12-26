@@ -29,6 +29,11 @@ impl VideoCapture<PlatformBackend> {
         Camera::permission_status()
     }
 
+    /// Request camera privacy permission from the OS if undetermined.
+    pub fn request_permission() -> PermissionStatus {
+        Camera::request_permission()
+    }
+
     /// Open a native camera by device index with default settings (`640x480 @ 30fps`).
     pub fn open(index: u32) -> Result<Self> {
         let camera = Camera::open(index)?;
@@ -60,9 +65,9 @@ impl<B: CameraBackend> VideoCapture<B> {
         self.camera.read_decoded(mat)
     }
 
-    /// Check if the camera is successfully opened.
+    /// Check if the camera stream is currently active.
     pub fn is_opened(&self) -> bool {
-        true
+        self.camera.is_streaming()
     }
 
     /// Get the negotiated image width in pixels.

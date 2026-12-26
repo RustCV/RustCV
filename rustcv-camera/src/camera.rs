@@ -49,6 +49,9 @@ pub struct Camera<B: CameraBackend = PlatformBackend> {
     /// Cumulative stream health statistics.
     stats: StreamStats,
 
+    /// Whether the backend stream is currently open and running.
+    streaming: bool,
+
     /// Reusable TurboJPEG decompressor (avoids per-frame initialization overhead).
     #[cfg(feature = "turbojpeg")]
     decompressor: Option<turbojpeg::Decompressor>,
@@ -134,15 +137,23 @@ impl<B: CameraBackend> Camera<B> {
             backend,
             config: resolved,
             stats: StreamStats::default(),
+            streaming: true,
             #[cfg(feature = "turbojpeg")]
             decompressor: None,
         })
+    }
+
+    /// Returns `true` if the underlying backend stream is currently active.
+    pub fn is_streaming(&self) -> bool {
+        self.streaming
     }
 
     /// Dynamically change the capture resolution (hot-reloading) with **atomic rollback**.
     ///
     /// If opening or starting the stream at `(width, height)` fails, `Camera` automatically
     /// attempts to restore the previous working configuration so the camera handle remains usable.
+    /// If the rollback itself fails, [`Self::is_streaming`] becomes `false` and a
+    /// [`crate::error::CameraError::Disconnected`] error describing both failures is returned.
     pub fn set_resolution(&mut self, width: u32, height: u32) -> Result<()> {
         let prev_config = self.requested_config.clone();
         let new_config = prev_config.clone().resolution(width, height);
@@ -156,6 +167,7 @@ impl<B: CameraBackend> Camera<B> {
         );
 
         let _ = self.backend.stop();
+        self.streaming = false;
 
         match self.backend.open(&self.device_id, &new_config) {
             Ok(resolved) => match self.backend.start() {
@@ -163,27 +175,59 @@ impl<B: CameraBackend> Camera<B> {
                     self.requested_config = new_config;
                     self.config = resolved;
                     self.stats.last_sequence = None;
+                    self.streaming = true;
                     Ok(())
                 }
                 Err(start_err) => {
                     let _ = self.backend.stop();
-                    self.rollback_to(&prev_config);
-                    Err(start_err)
+                    self.handle_rollback(&prev_config, start_err)
                 }
             },
-            Err(open_err) => {
-                self.rollback_to(&prev_config);
-                Err(open_err)
-            }
+            Err(open_err) => self.handle_rollback(&prev_config, open_err),
         }
     }
 
-    /// Best-effort rollback helper restoring `prev_config` after a failed `set_resolution`.
-    fn rollback_to(&mut self, prev_config: &CameraConfig) {
-        if let Ok(restored) = self.backend.open(&self.device_id, prev_config) {
-            if self.backend.start().is_ok() {
-                self.config = restored;
-                self.stats.last_sequence = None;
+    /// Restore `prev_config` after a failed `set_resolution`; surfaces rollback failures explicitly.
+    fn handle_rollback(
+        &mut self,
+        prev_config: &CameraConfig,
+        orig_err: crate::error::CameraError,
+    ) -> Result<()> {
+        match self.backend.open(&self.device_id, prev_config) {
+            Ok(restored) => match self.backend.start() {
+                Ok(()) => {
+                    self.config = restored;
+                    self.stats.last_sequence = None;
+                    self.streaming = true;
+                    Err(orig_err)
+                }
+                Err(rb_start_err) => {
+                    let _ = self.backend.stop();
+                    self.streaming = false;
+                    #[cfg(feature = "tracing")]
+                    tracing::warn!(
+                        device = %self.device_id,
+                        %orig_err,
+                        %rb_start_err,
+                        "camera rollback start failed"
+                    );
+                    Err(crate::error::CameraError::Disconnected(format!(
+                        "resolution change failed ({orig_err}) and rollback start failed ({rb_start_err})"
+                    )))
+                }
+            },
+            Err(rb_open_err) => {
+                self.streaming = false;
+                #[cfg(feature = "tracing")]
+                tracing::warn!(
+                    device = %self.device_id,
+                    %orig_err,
+                    %rb_open_err,
+                    "camera rollback open failed"
+                );
+                Err(crate::error::CameraError::Disconnected(format!(
+                    "resolution change failed ({orig_err}) and rollback open failed ({rb_open_err})"
+                )))
             }
         }
     }
@@ -200,6 +244,7 @@ impl<B: CameraBackend> Camera<B> {
             &mut self.stats,
             frame.sequence(),
             frame.host_arrival_timestamp_us(),
+            true,
         );
         Ok(frame)
     }
@@ -207,22 +252,32 @@ impl<B: CameraBackend> Camera<B> {
     /// Capture and decode the next frame into a reusable BGR24 [`Mat`].
     ///
     /// Enforces [`CameraConfig::decode_limits`] and reuses `mat`'s allocation across calls.
+    /// Returns `Ok(false)` when the backend signals [`crate::error::CameraError::EndOfStream`].
     pub fn read_decoded(&mut self, mat: &mut Mat) -> Result<bool> {
         let limits = self.requested_config.decode_limits_config();
-        let raw = self.backend.dequeue()?;
+        let raw = match self.backend.dequeue() {
+            Ok(raw) => raw,
+            Err(crate::error::CameraError::EndOfStream) => return Ok(false),
+            Err(err) => return Err(err),
+        };
         let frame = Frame::from_raw(raw);
-        record_frame_stats(
-            &mut self.stats,
-            frame.sequence(),
-            frame.host_arrival_timestamp_us(),
-        );
+        let seq = frame.sequence();
+        let arrival_us = frame.host_arrival_timestamp_us();
 
         #[cfg(feature = "turbojpeg")]
         let decode_res = {
             if frame.pixel_format() == PixelFormat::Mjpeg && self.decompressor.is_none() {
-                self.decompressor = Some(turbojpeg::Decompressor::new().map_err(|e| {
-                    crate::error::CameraError::DecodeError(format!("turbojpeg init: {}", e))
-                })?);
+                match turbojpeg::Decompressor::new() {
+                    Ok(dec) => self.decompressor = Some(dec),
+                    Err(e) => {
+                        record_frame_stats(&mut self.stats, seq, arrival_us, false);
+                        self.stats.decode_errors = self.stats.decode_errors.saturating_add(1);
+                        return Err(crate::error::CameraError::DecodeError(format!(
+                            "turbojpeg init: {}",
+                            e
+                        )));
+                    }
+                }
             }
             crate::decode::decode_frame_with_limits(&frame, mat, limits, self.decompressor.as_mut())
         };
@@ -231,10 +286,14 @@ impl<B: CameraBackend> Camera<B> {
         let decode_res = crate::decode::decode_frame_with_limits(&frame, mat, limits, None);
 
         if let Err(err) = decode_res {
+            record_frame_stats(&mut self.stats, seq, arrival_us, false);
             self.stats.decode_errors = self.stats.decode_errors.saturating_add(1);
+            #[cfg(feature = "tracing")]
+            tracing::warn!(device = %self.device_id, %err, "frame decode failed");
             return Err(err);
         }
 
+        record_frame_stats(&mut self.stats, seq, arrival_us, true);
         Ok(true)
     }
 
@@ -286,13 +345,22 @@ impl<B: CameraBackend> Camera<B> {
 }
 
 /// Update cumulative delivery/drop counters from a newly dequeued frame.
-fn record_frame_stats(stats: &mut StreamStats, sequence: u64, host_arrival_us: u64) {
+fn record_frame_stats(
+    stats: &mut StreamStats,
+    sequence: u64,
+    host_arrival_us: u64,
+    delivered: bool,
+) {
     if let Some(prev_seq) = stats.last_sequence {
-        if sequence > prev_seq + 1 {
-            stats.frames_dropped = stats.frames_dropped.saturating_add(sequence - prev_seq - 1);
+        if let Some(gap) = sequence.checked_sub(prev_seq.saturating_add(1)) {
+            if gap > 0 {
+                stats.frames_dropped = stats.frames_dropped.saturating_add(gap);
+            }
         }
     }
-    stats.frames_delivered = stats.frames_delivered.saturating_add(1);
+    if delivered {
+        stats.frames_delivered = stats.frames_delivered.saturating_add(1);
+    }
     stats.last_sequence = Some(sequence);
     stats.last_host_arrival_us = host_arrival_us;
 }
