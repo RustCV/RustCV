@@ -8,11 +8,11 @@ description: 在 Cargo 项目中引入 rustcv 或 rustcv-camera，配置精细 F
 
 ## 引入 `rustcv`
 
-在 `Cargo.toml` 中添加 `rustcv` `0.3`（默认开启 `camera`、`highgui`、`imgcodecs`）：
+在 `Cargo.toml` 中添加 `rustcv` `0.4`（默认开启 `camera`、`highgui`、`imgcodecs`）：
 
 ```toml
 [dependencies]
-rustcv = "0.3"
+rustcv = "0.4"
 ```
 
 ### Cargo 特性开关（Feature Flags）
@@ -31,21 +31,21 @@ rustcv = "0.3"
 
 ```toml
 [dependencies]
-rustcv = { version = "0.3", features = ["turbojpeg"] }
+rustcv = { version = "0.4", features = ["turbojpeg"] }
 ```
 
 **桌面端开启自定义 TrueType 字体渲染（`put_text_with_font`）：**
 
 ```toml
 [dependencies]
-rustcv = { version = "0.3", features = ["ttf-font"] }
+rustcv = { version = "0.4", features = ["ttf-font"] }
 ```
 
 **无头边缘设备 / 机器人部署（仅采集 + `Mat` + `imgproc`，不引入 GUI 与图像编解码）：**
 
 ```toml
 [dependencies]
-rustcv = { version = "0.3", default-features = false, features = ["camera"] }
+rustcv = { version = "0.4", default-features = false, features = ["camera"] }
 ```
 
 **极简 WebAssembly（`wasm32-unknown-unknown`）（仅 `core` + `imgproc`）：**
@@ -54,16 +54,23 @@ rustcv = { version = "0.3", default-features = false, features = ["camera"] }
 
 ```toml
 [dependencies]
-rustcv = { version = "0.3", default-features = false }
+rustcv = { version = "0.4", default-features = false }
 ```
 
-## 单独使用 `rustcv-camera`
+## 单独使用 `rustcv-camera` 与 `rustcv-doctor` 诊断工具
 
-如果只需要底层零拷贝摄像头采集（无需 `Mat`、`imgproc`、窗口显示或图像编解码）：
+如果只需要底层零拷贝摄像头采集与可插拔 `CameraBackend` HAL（无需 `Mat`、`imgproc`、窗口显示或图像编解码）：
 
 ```toml
 [dependencies]
-rustcv-camera = "0.3"
+rustcv-camera = "0.4"
+# 可选：rustcv-camera = { version = "0.4", features = ["turbojpeg", "tracing"] }
+```
+
+运行一键硬件体检工具（查看权限、USB 拓扑、原生支持模式并进行 3 秒实采抖动与丢帧检测）：
+
+```bash
+cargo run -p rustcv-doctor --release
 ```
 
 ## 平台环境说明

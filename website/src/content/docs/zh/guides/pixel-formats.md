@@ -9,16 +9,19 @@ description: 支持的像素格式、硬件 Stride 行填充处理，以及 Turb
 
 | 格式 | 说明 | 支持 Stride Padding |
 | :--- | :--- | :--- |
-| `PixelFormat::Yuyv` | YUV 4:2:2 打包格式（BT.601 整数运算） | 是 |
-| `PixelFormat::Nv12` | YUV 4:2:0 半平面格式 | 是 |
+| `PixelFormat::Yuyv` | YUV 4:2:2 打包格式（BT.601 / BT.709，Limited & Full 量化范围） | 是 |
+| `PixelFormat::Nv12` | YUV 4:2:0 半平面格式（BT.601 / BT.709，Limited & Full 量化范围） | 是 |
 | `PixelFormat::Bgra32` | 32 位 BGRA（macOS 原生格式） | 是 |
 | `PixelFormat::Rgb24` | 24 位 RGB（交换 R/B 通道） | 是 |
 | `PixelFormat::Bgr24` | 24 位 BGR（按行直拷） | 是 |
-| `PixelFormat::Mjpeg` | Motion JPEG 压缩流 | N/A |
+| `PixelFormat::Mjpeg` | Motion JPEG 压缩流（内置 ISO/IEC 10918-1 Annex K 缺失 DHT 自动修补与 `FrameDecodeLimits`） | N/A |
+| `PixelFormat::Y16` / `P010` | 16 位深度/灰度与 10 位 HDR 半平面格式（原始帧采集就绪，需显式请求） | 是 |
 
-## 硬件 Stride（行步长）处理
+## 硬件 Stride、色彩元数据与防畸形流保护
 
-操作系统和硬件 DMA 经常按 16 / 32 / 64 字节对齐每行像素（`stride > width * bpp`）。每个 `Frame` 都会携带准确的 `frame.stride()`，所有解码器都会自动跳过行尾 padding，彻底避免画面斜切或越界。
+- **硬件 Stride（行步长）处理**：操作系统和硬件 DMA 经常按 16 / 32 / 64 字节对齐每行像素（`stride > width * bpp`）。每个 `Frame` 都会携带准确的 `frame.stride()`，所有解码器都会自动跳过行尾 padding，彻底避免画面斜切或越界。
+- **色彩空间与量化范围感知**：每个 `Frame` 携带 `color_space()`（`Bt601` / `Bt709` / `Srgb` / `Unknown`）与 `color_range()`（`Limited` / `Full` / `Unknown`），从驱动读回（如 V4L2 `colorspace`/`quantization`）并在 YUV → BGR24 解码时自动选用对应矩阵。
+- **异常 MJPEG 鲁棒性**：`FrameDecodeLimits` 防护超高分辨率/异常压缩帧导致的内存暴涨，`ensure_mjpeg_huffman_tables` 会自动为缺少标准 DHT 段的廉价 UVC MJPEG 摄像头注入 Annex K 哈夫曼表。
 
 ## 自动格式协商策略
 

@@ -4,34 +4,35 @@
 
 - Website: https://rustcv.org
 - Repository: https://github.com/RustCV/RustCV
-- Crates.io: https://crates.io/crates/rustcv (v0.3.1)
+- Crates.io: https://crates.io/crates/rustcv (v0.4.0)
 - MSRV: Rust 1.88
 - License: MIT
 - Full single-file documentation for LLMs: https://rustcv.org/llms-full.txt
 
 ## Workspace Crates
 
-- `rustcv` (`0.3.1`, ~152 KiB packaged crate): OpenCV-compatible facade (`VideoCapture`, multi-type `Mat` + `MatView` ROI + `ScratchBuf`, `#[non_exhaustive]` `RustCvError`, 15+ pure-Rust `imgproc` operators with zero-allocation `*_into` variants, hardened `imgcodecs` on `image 0.25.4+`, hardened `highgui` on `minifb 0.28` with blocking `wait_key(0)`, fine-grained Cargo feature gates: default `camera`, `highgui`, `imgcodecs`; optional `ttf-font`, `turbojpeg`). Compiles cleanly to `wasm32-unknown-unknown` (~42.5 KiB real `rustcv::imgproc` live 7-mode demo with `default-features = false`).
-- `rustcv-camera` (`0.3.1`): Cross-platform synchronous zero-copy camera capture engine (Linux V4L2 direct `ioctl`+`mmap`, macOS AVFoundation native `activeFormat` + discrete UVC FPS negotiation + Accelerate `vImage`, Windows pure-synchronous Media Foundation) with explicit `CameraConfig::max_fps()` support.
-- `rustcv-simulation`: Hardware-free synthetic frame generator (`BGR24`, `RGB24`, `BGRA32`, `YUYV`, `NV12` with configurable row stride padding) for deterministic CI testing.
+- `rustcv` (`0.4.0`, ~152 KiB packaged crate): OpenCV-compatible facade (`VideoCapture` backed by `CameraBackend` HAL, multi-type `Mat` + `MatView` ROI + `ScratchBuf`, `#[non_exhaustive]` `RustCvError`, 15+ pure-Rust `imgproc` operators with zero-allocation `*_into` variants, hardened `imgcodecs` on `image 0.25.4+`, hardened `highgui` on `minifb 0.28` with blocking `wait_key(0)`, fine-grained Cargo feature gates: default `camera`, `highgui`, `imgcodecs`; optional `ttf-font`, `turbojpeg`). Compiles cleanly to `wasm32-unknown-unknown` (~42.5 KiB real `rustcv::imgproc` live 7-mode demo with `default-features = false`).
+- `rustcv-camera` (`0.4.0`): Cross-platform synchronous zero-copy camera capture engine and public `CameraBackend` HAL (Linux V4L2 direct `ioctl`+`mmap`+`poll/eventfd`, macOS AVFoundation `AVCaptureDeviceDiscoverySession` + `pthread_cond_timedwait` + `vImage`, Windows pure-synchronous Media Foundation + `FrameSlot`), with `list_devices()`, `open_by_id()`, pre-flight permissions, `timeout()`/`CancelHandle`, synchronous `CameraControls`, dual timestamps + `StreamStats`, atomic `set_resolution` rollback, colorimetry-aware decoders, MJPEG missing-DHT repair, and optional `tracing`.
+- `rustcv-doctor` (`0.4.0`): Standalone one-command hardware diagnostic CLI reporting OS backend, permissions, USB topology, native modes, control availability, and a 3-second real capture jitter/drop soak probe.
+- `rustcv-simulation`: Hardware-free synthetic `CameraBackend` frame generator (`BGR24`, `RGB24`, `BGRA32`, `YUYV`, `NV12` with configurable row stride padding) for deterministic CI testing.
 
 ## Documentation (English)
 
 - [Introduction](https://rustcv.org/guides/introduction/): Project overview and comparison with `opencv-rust`.
-- [Installation](https://rustcv.org/guides/installation/): Cargo dependencies (`0.3`), fine-grained feature flags (`camera`, `highgui`, `imgcodecs`, `ttf-font`, `turbojpeg`), MSRV `1.88`, headless edge & `wasm32` profiles.
+- [Installation](https://rustcv.org/guides/installation/): Cargo dependencies (`0.4`), fine-grained feature flags (`camera`, `highgui`, `imgcodecs`, `ttf-font`, `turbojpeg`, `tracing`), `rustcv-doctor` CLI, MSRV `1.88`, headless edge & `wasm32` profiles.
 - [Quick Start](https://rustcv.org/guides/quick-start/): Complete live camera capture (`rustcv::Result`, `max_fps()`, hot-reload) plus all 8 hardware-free examples (`mat_roi_demo`, `imgcodecs_demo`, `color_transform_demo`, `drawing_demo`, `resize_letterbox_demo`, `warp_remap_demo`, `filter_edges_demo`, `simulation_demo`).
 - [VideoCapture API](https://rustcv.org/guides/videocapture/): OpenCV-style synchronous capture with `CameraConfig::max_fps()` and zero-copy `Mat` buffer reuse.
 - [Zero-Copy Camera API](https://rustcv.org/guides/zero-copy-camera/): Direct `Camera::next_frame() -> Frame<'_>` compile-time lifetime safety and `OwnedFrame`.
 - [Pixel Formats & Decoding](https://rustcv.org/guides/pixel-formats/): Stride-aware `YUYV`, `NV12`, `BGRA32`, `RGB24`, `BGR24`, and `MJPEG` decoding (`turbojpeg` + pure-Rust `jpeg-decoder` fallback).
 - [Mat, Imgproc, Codecs & HighGUI](https://rustcv.org/guides/mat-drawing-highgui/): Multi-type `Mat` (`U8`/`U16`/`F32`), zero-copy `MatView`/`MatViewMut` ROI, `ScratchBuf`, 15+ zero-alloc `imgproc::*_into` operators, default 5×7 bitmap vs opt-in `ttf-font`, hardened `imgcodecs` (EXIF + `ImageDecodeLimits`), and `highgui` (`minifb 0.28`, `is_window_open`, expanded key mapping).
-- [Architecture Overview](https://rustcv.org/architecture/overview/): 3-crate workspace architecture and design decisions.
+- [Architecture Overview](https://rustcv.org/architecture/overview/): 4-crate workspace architecture (`rustcv`, `rustcv-camera`, `rustcv-doctor`, `rustcv-simulation`) and pluggable `CameraBackend` HAL design decisions.
 - [Linux (V4L2)](https://rustcv.org/platforms/linux-v4l2/): Direct kernel `ioctl` + `mmap`, zero `libv4l` C dependency, `VIDIOC_ENUM_FRAMEINTERVALS` `max_fps()`, and low-light FPS lock.
 - [macOS (AVFoundation)](https://rustcv.org/platforms/macos-avf/): Objective-C ARC bridge, native `activeFormat` & discrete UVC FPS negotiation, `32BGRA`, `vImage` fallback, and stride-safe copying.
 - [Windows (MSMF)](https://rustcv.org/platforms/windows-msmf/): Pure-synchronous Media Foundation (`IMFSourceReaderCallback` + `Mutex`/`Condvar`), `max_fps()`, and 2D stride handling.
 - [Web (WebAssembly)](https://rustcv.org/platforms/web-wasm/): Pure-Rust `Mat`, `ScratchBuf`, and 15+ zero-allocation `imgproc` operators on `wasm32-unknown-unknown` (~42.5 KiB live demo, optional `imgcodecs`/`ttf-font`).
-- [Simulation & Testing](https://rustcv.org/testing/simulation/): Hardware-free end-to-end testing with `rustcv-simulation`, `FrameSource` (`rustcv::Result`), `CountingAllocator` zero-alloc tests, and Criterion benchmarks.
-- [Roadmap & Architecture Vision](https://rustcv.org/reference/roadmap/): `v0.3.0` shipped, `v0.4.0` → `v1.0.0` LTS plan, dual pluggable HALs (`CameraBackend` + `AccelBackend`), Embodied AI robotics, and heterogeneous/domestic edge compute.
-- [Changelog](https://rustcv.org/reference/changelog/): Release history including `v0.3.0` (+ `v0.2 → v0.3` Migration Guide), `v0.2.1`, and `v0.2.0`.
+- [Simulation & Testing](https://rustcv.org/testing/simulation/): Hardware-free end-to-end testing with `rustcv-simulation` (`CameraBackend` + `VideoCapture::from_backend`), Linux `vivid` V4L2 tests, `rustcv-doctor`, `CountingAllocator` zero-alloc tests, and Criterion benchmarks.
+- [Roadmap & Architecture Vision](https://rustcv.org/reference/roadmap/): `v0.4.0` shipped (`CameraBackend` HAL, `CameraControls`, `rustcv-doctor`), `v0.5.0` → `v1.0.0` LTS plan, dual pluggable HALs (`CameraBackend` + `AccelBackend`), Embodied AI robotics, and heterogeneous/domestic edge compute.
+- [Changelog](https://rustcv.org/reference/changelog/): Release history including `v0.4.0`, `v0.3.1`, `v0.3.0` (+ `v0.2 → v0.3` Migration Guide), `v0.2.1`, and `v0.2.0`.
 - [Contributing](https://rustcv.org/reference/contributing/): MSRV `1.88`, local verification commands, Criterion benchmarks, `SECURITY.md`, and `deny.toml`.
 
 ## Documentation (简体中文)
@@ -44,12 +45,12 @@
 - [零拷贝 Camera API](https://rustcv.org/zh/guides/zero-copy-camera/): `Camera::next_frame() -> Frame<'_>` 编译期生命周期安全与 `OwnedFrame`。
 - [像素格式与解码](https://rustcv.org/zh/guides/pixel-formats/): Stride 感知 `YUYV`、`NV12`、`BGRA32`、`RGB24`、`BGR24` 与 `MJPEG` 解码。
 - [Mat、Imgproc、编解码与 HighGUI](https://rustcv.org/zh/guides/mat-drawing-highgui/): 多类型 `Mat`、零拷贝 ROI、15+ 零分配算子、加固版编解码与窗口显示。
-- [架构总览](https://rustcv.org/zh/architecture/overview/): 三 Crate 零拷贝同步架构说明。
+- [架构总览](https://rustcv.org/zh/architecture/overview/): 四 Crate 工作空间、可插拔 `CameraBackend` HAL 与零拷贝同步架构说明。
 - [Linux (V4L2)](https://rustcv.org/zh/platforms/linux-v4l2/): 直接内核 `ioctl` + `mmap` 零拷贝采集、`max_fps()` 与低光防降帧。
 - [macOS (AVFoundation)](https://rustcv.org/zh/platforms/macos-avf/): 薄 Objective-C ARC 桥接、原生 `activeFormat` 与 UVC 离散帧率协商、`vImage` 回退。
 - [Windows (MSMF)](https://rustcv.org/zh/platforms/windows-msmf/): 纯同步 Media Foundation、`max_fps()` 与 2D Stride 拷贝。
 - [Web (WebAssembly)](https://rustcv.org/zh/platforms/web-wasm/): `wasm32-unknown-unknown` 纯 Rust `Mat`、`ScratchBuf` 与 15+ 零分配 `imgproc` 算子（官网 ~42.5 KiB 演示）。
 - [仿真与无硬件测试](https://rustcv.org/zh/testing/simulation/): 使用 `rustcv-simulation` 编写无摄像头 CI 测试与 Criterion 基准。
-- [演进路线图](https://rustcv.org/zh/reference/roadmap/): `v0.3.0` 已发布、双插件化 HAL、具身智能机器人、异构/国产算力与 `v1.0.0` LTS 规划。
-- [更新日志](https://rustcv.org/zh/reference/changelog/): `v0.3.0` 发布说明与 `v0.2 → v0.3` 迁移指南。
+- [演进路线图](https://rustcv.org/zh/reference/roadmap/): `v0.4.0` 已落地（`CameraBackend` HAL、`CameraControls`、`rustcv-doctor`）、双插件化 HAL、具身智能机器人、异构/国产算力与 `v1.0.0` LTS 规划。
+- [更新日志](https://rustcv.org/zh/reference/changelog/): `v0.4.0`、`v0.3.1`、`v0.3.0` 发布说明与迁移指南。
 - [参与贡献](https://rustcv.org/zh/reference/contributing/): MSRV `1.88`、本地校验命令、Criterion 基准、`SECURITY.md` 与 `deny.toml`。

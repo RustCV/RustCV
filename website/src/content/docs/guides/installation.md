@@ -8,11 +8,11 @@ The packaged `rustcv` crate on crates.io is ~152 KiB (`< 200 KiB`) with zero bun
 
 ## Adding `rustcv`
 
-Add `rustcv` `0.3` to your `Cargo.toml` (enables `camera`, `highgui`, and `imgcodecs` by default):
+Add `rustcv` `0.4` to your `Cargo.toml` (enables `camera`, `highgui`, and `imgcodecs` by default):
 
 ```toml
 [dependencies]
-rustcv = "0.3"
+rustcv = "0.4"
 ```
 
 ### Cargo Feature Flags
@@ -31,21 +31,21 @@ rustcv = "0.3"
 
 ```toml
 [dependencies]
-rustcv = { version = "0.3", features = ["turbojpeg"] }
+rustcv = { version = "0.4", features = ["turbojpeg"] }
 ```
 
 **Desktop with custom TrueType font rendering (`put_text_with_font`):**
 
 ```toml
 [dependencies]
-rustcv = { version = "0.3", features = ["ttf-font"] }
+rustcv = { version = "0.4", features = ["ttf-font"] }
 ```
 
 **Headless edge / robotics (capture + `Mat` + `imgproc`, no GUI or image codecs):**
 
 ```toml
 [dependencies]
-rustcv = { version = "0.3", default-features = false, features = ["camera"] }
+rustcv = { version = "0.4", default-features = false, features = ["camera"] }
 ```
 
 **Compact WebAssembly (`wasm32-unknown-unknown`) (`core` + `imgproc` only):**
@@ -54,16 +54,23 @@ Pulls zero `image`, `minifb`, `ab_glyph`, or `rustcv-camera` dependencies (the l
 
 ```toml
 [dependencies]
-rustcv = { version = "0.3", default-features = false }
+rustcv = { version = "0.4", default-features = false }
 ```
 
-## Using `rustcv-camera` Directly
+## Using `rustcv-camera` Directly & `rustcv-doctor` CLI
 
-If you only need low-level, zero-copy camera capture without `Mat` / `imgproc` / GUI / codecs:
+If you only need low-level, zero-copy camera capture and the pluggable `CameraBackend` HAL without `Mat` / `imgproc` / GUI / codecs:
 
 ```toml
 [dependencies]
-rustcv-camera = "0.3"
+rustcv-camera = "0.4"
+# Optional: rustcv-camera = { version = "0.4", features = ["turbojpeg", "tracing"] }
+```
+
+To inspect attached cameras, OS permissions, USB topology, and run a 3-second real capture jitter/drop check:
+
+```bash
+cargo run -p rustcv-doctor --release
 ```
 
 ## Platform Requirements

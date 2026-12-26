@@ -7,8 +7,8 @@ description: Linux 平台基于直接 ioctl 与 mmap 的零拷贝摄像头采集
 
 ## 核心亮点
 
-- **真零拷贝 `mmap`**：`Frame::data()` 直接切片内核 `mmap` 缓冲区，并按 `v4l2_buf.bytesused` 精确裁剪（MJPEG 无需拷贝完整缓冲区）。
-- **单次系统调用热路径**：直接阻塞调用 `VIDIOC_DQBUF`，省去多余的 `poll()`/`select()` 系统调用。
+- **真零拷贝 `mmap` 与边界防护**：`Frame::data()` 按 `v4l2_buf.bytesused` 直接切片内核 `mmap` 缓冲区，并严格校验 `index` 与 `bytesused <= buf.len`（MJPEG 无需拷贝完整缓冲区）。
+- **`poll()` + `eventfd` 超时与即时取消**：使用 `O_RDWR | O_CLOEXEC`、`EINTR` 安全 `ioctl` 重试、`EACCES` 映射为 `CameraError::PermissionDenied`，并借助 `poll()` + `eventfd` 实现精确的 `.timeout(...)` 与跨线程 `CancelHandle::cancel()`。
+- **设备枚举、USB 拓扑与控制接口**：扫描 `/dev/video*` 采集节点并提取稳定 `bus_info`（`list_devices()` / `open_by_id()`），读回 V4L2 色彩元数据（`colorspace` / `quantization`），并提供同步 `CameraControls`（曝光、增益、亮度、对比度、白平衡、对焦）。
 - **自动修复低光照掉帧与 `max_fps()`**：打开设备后自动关闭 `V4L2_CID_EXPOSURE_AUTO_PRIORITY` 防止暗光降帧；开启 `CameraConfig::max_fps()` 时通过 `VIDIOC_ENUM_FRAMEINTERVALS` 自动协商目标分辨率下的最高硬件帧率。
-- **Stride 透传**：从 `VIDIOC_S_FMT` 读取真实 `fmt.pix.bytesperline` 并传入 `Frame::stride()`。
-- **设备映射**：索引 `N` 直接对应 `/dev/videoN`。
+- **真实内核 `vivid` 驱动 CI 门禁**：Linux CI 每次 PR 都会加载内核 `vivid` 虚拟 V4L2 驱动并跑通真实 `ioctl`/`mmap` 采集、取消、控制与热重载端到端测试。

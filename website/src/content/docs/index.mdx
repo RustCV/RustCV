@@ -105,9 +105,9 @@ fn main() -> rustcv::Result<()> {
 
 | Platform | Backend | Status | Key Capabilities |
 | :--- | :--- | :--- | :--- |
-| [**Linux**](/platforms/linux-v4l2/) | **V4L2** | Stable | Direct `ioctl` + `mmap` zero-copy, YUYV/NV12/MJPEG, low-light FPS lock, `max_fps()`, dynamic hot-reload |
-| [**macOS**](/platforms/macos-avf/) | **AVFoundation** | Stable | Thin ObjC bridge, native `activeFormat` & UVC discrete FPS negotiation, `max_fps()`, `vImage` fallback |
-| [**Windows**](/platforms/windows-msmf/) | **MSMF** | Stable | Pure synchronous Media Foundation, 2D stride copy, YUYV/NV12/BGRA32/MJPEG, `max_fps()`, hot-reload |
+| [**Linux**](/platforms/linux-v4l2/) | **V4L2** | Stable | Direct `ioctl` + `mmap` + `poll`/`eventfd` cancel, `list_devices()`, V4L2 controls, colorimetry, `max_fps()`, atomic hot-reload |
+| [**macOS**](/platforms/macos-avf/) | **AVFoundation** | Stable | Thin ObjC bridge, `AVCaptureDeviceDiscoverySession`, `pthread_cond_timedwait` cancel, native `activeFormat` & controls, `vImage` fallback |
+| [**Windows**](/platforms/windows-msmf/) | **MSMF** | Stable | Pure synchronous Media Foundation + `FrameSlot` disconnect/timeout, bottom-up & 2D stride copy, DirectShow controls, atomic hot-reload |
 | [**Web**](/platforms/web-wasm/) | **WASM (`wasm32`)** | Supported | `Mat`, `ScratchBuf`, `imgproc`, and optional `imgcodecs` compile cleanly to `wasm32-unknown-unknown` (~42.5 KiB live demo) |
 
 ## Live Desktop Pipeline
@@ -124,5 +124,5 @@ fn main() -> rustcv::Result<()> {
 </div>
 
 - **In-place drawing** (`imgproc::rectangle`, `imgproc::put_text`) with zero extra frame copies
-- **Dynamic hot-reloading** (`cap.set_resolution(1280, 720)`) on the fly while preserving your FPS policy
-- **Cross-platform windowing** (`highgui::imshow` / `wait_key` / `is_window_open`) · Explore our [v0.3–v1.0 Roadmap](/reference/roadmap/) & [v0.3.0 Release Notes](/reference/changelog/)
+- **Atomic hot-reloading** (`cap.set_resolution(1280, 720)`) with automatic rollback, plus `list_devices()`, `open_by_id()`, `CameraControls`, `CancelHandle`, and `rustcv-doctor`
+- **Cross-platform windowing** (`highgui::imshow` / `wait_key` / `is_window_open`) · Explore our [v0.4–v1.0 Roadmap](/reference/roadmap/) & [v0.4.0 Release Notes](/reference/changelog/)

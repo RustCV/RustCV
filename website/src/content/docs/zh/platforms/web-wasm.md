@@ -17,10 +17,10 @@ description: 纯 Rust Mat、ScratchBuf 与零分配 imgproc 算子编译至 wasm
 ```toml
 [dependencies]
 # 仅核心 Mat + MatView + ScratchBuf + 15+ 纯 Rust imgproc 算子
-rustcv = { version = "0.3", default-features = false }
+rustcv = { version = "0.4", default-features = false }
 
 # 可选：按需追加内存 PNG/JPEG/BMP 编解码或自定义 TrueType 字体字节加载
-# rustcv = { version = "0.3", default-features = false, features = ["imgcodecs", "ttf-font"] }
+# rustcv = { version = "0.4", default-features = false, features = ["imgcodecs", "ttf-font"] }
 ```
 
 ## 本地编译与验证

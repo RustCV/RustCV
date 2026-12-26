@@ -1,32 +1,17 @@
 ---
 title: 仿真与无硬件测试
-description: 使用 rustcv-simulation 在无物理摄像头的 CI 环境中跑通完整端到端测试。
+description: 使用 rustcv-simulation、Linux vivid 内核虚拟驱动与 rustcv-doctor 在无物理摄像头环境中跑通完整端到端测试。
 ---
 
-`rustcv-simulation` 提供纯 Rust 编写的虚拟帧源 `SimulatedCamera`，支持生成 `BGR24`、`RGB24`、`BGRA32`、`YUYV`、`NV12` 五种像素格式，并可注入任意行尾填充字节（`row_padding`）以测试 `stride` 处理正确性。
+`rustcv-simulation` 提供纯 Rust 编写的虚拟 `CameraBackend` 帧源 `SimulatedCamera`，支持生成 `BGR24`、`RGB24`、`BGRA32`、`YUYV`、`NV12` 五种像素格式，并可注入任意行尾填充字节（`row_padding`）以测试 `stride` 处理正确性。
 
 ## 结合 `VideoCapture` 做端到端测试
 
-实现 `rustcv::videoio::FrameSource` 后传入 `VideoCapture::from_source`：
+在 `v0.4.0+` 中，`SimulatedCamera` 已直接实现 `rustcv_camera::CameraBackend`，无需任何样板包装即可直接传入 `VideoCapture::from_backend(...)`（或 `Camera::from_backend(...)`）：
 
 ```rust
-use rustcv::{Mat, PixelFormat, videoio::{FrameSource, VideoCapture}};
-use rustcv_camera::OwnedFrame;
+use rustcv::{Mat, PixelFormat, VideoCapture};
 use rustcv_simulation::{Pattern, SimulatedCamera};
-
-struct SimSource(SimulatedCamera);
-
-impl FrameSource for SimSource {
-    fn next_frame(&mut self) -> rustcv::Result<Option<OwnedFrame>> {
-        Ok(self.0.next_frame())
-    }
-    fn set_resolution(&mut self, w: u32, h: u32) -> rustcv::Result<()> {
-        self.0.set_resolution(w, h);
-        Ok(())
-    }
-    fn width(&self) -> u32 { self.0.width() }
-    fn height(&self) -> u32 { self.0.height() }
-}
 
 let sim = SimulatedCamera::new(64, 48)
     .with_pixel_format(PixelFormat::Yuyv)
@@ -34,18 +19,24 @@ let sim = SimulatedCamera::new(64, 48)
     .with_pattern(Pattern::ColorBars)
     .with_max_frames(5);
 
-let mut cap = VideoCapture::from_source(Box::new(SimSource(sim)));
+let mut cap = VideoCapture::from_backend(sim);
 let mut mat = Mat::empty();
 while cap.read(&mut mat)? {
     assert_eq!((mat.cols, mat.rows), (64, 48));
 }
 ```
 
-## 运行全量测试与性能基准
+## 硬件诊断、Linux `vivid` CI 与性能基准
 
 ```bash
 # 单元测试、集成测试与 CountingAllocator 零分配门禁测试
 cargo test --workspace
+
+# 一键体检：输出 OS 后端、权限、USB 拓扑、原生模式、控制能力与 3 秒真实采帧压测
+cargo run -p rustcv-doctor
+
+# Linux 加载内核虚拟 V4L2 驱动 (`sudo modprobe vivid n_devs=1`) 后执行真实 ioctl 端到端测试：
+cargo test -p rustcv-camera --test vivid_v4l2 -- --ignored --nocapture
 
 # 运行 Criterion imgproc 性能基准
 cargo bench -p rustcv --bench imgproc

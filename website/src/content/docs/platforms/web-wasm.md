@@ -17,10 +17,10 @@ With `default-features = false`, `rustcv` compiles `Mat`, zero-copy `MatView` RO
 ```toml
 [dependencies]
 # Core Mat + MatView + ScratchBuf + 15+ pure-Rust imgproc operators
-rustcv = { version = "0.3", default-features = false }
+rustcv = { version = "0.4", default-features = false }
 
 # Optional: add in-memory PNG/JPEG/BMP codecs or TrueType font bytes
-# rustcv = { version = "0.3", default-features = false, features = ["imgcodecs", "ttf-font"] }
+# rustcv = { version = "0.4", default-features = false, features = ["imgcodecs", "ttf-font"] }
 ```
 
 ## Building & Verifying Locally

@@ -3,6 +3,28 @@ title: Changelog
 description: Release notes, architecture milestones, and migration guides for RustCV.
 ---
 
+## 0.4.0 (2026-12-27)
+
+Lockstep release of `rustcv` (`0.4.0`), `rustcv-camera` (`0.4.0`), and the new `rustcv-doctor` diagnostic CLI (`0.4.0`).
+
+### Added
+- **Pluggable Camera HAL (`rustcv_camera::hal`)**:
+  - Public zero-cost `CameraBackend` trait (`open`, `start`, `stop`, `dequeue`, `cancel_handle`, `controls`) and `impl CameraBackend for Box<dyn CameraBackend>`, powering generic `Camera<B = PlatformBackend>` and `VideoCapture::from_backend(...)`.
+  - Dual timestamps (`sensor_timestamp_us` + `host_arrival_timestamp_us`), `ClockDomain`, `ColorSpace`/`ColorRange`, and optional `FrameMetadata` on `RawFrame`/`Frame`/`OwnedFrame`.
+  - `DeviceInfo` (with `id`, USB `bus_info`, and native `supported_modes`), `CameraMode`, `PermissionStatus`, `StreamStats`, cross-thread `CancelHandle`, reusable Always-Latest `FrameSlot`, `FrameDecodeLimits`, reserved `PixelFormat::{Y16, P010}`, and structured `CameraError::{Timeout, Disconnected, PermissionDenied, Cancelled, ControlNotSupported}`.
+  - Implemented `CameraBackend` directly for `rustcv-simulation::SimulatedCamera` and deprecated legacy `videoio::FrameSource`.
+- **Device Discovery, Pre-Flight Permissions & Synchronous `CameraControls`**:
+  - Added `Camera::list_devices()`, `Camera::open_by_id()`, `Camera::permission_status()`, and `Camera::request_permission()` (mirrored on `VideoCapture`).
+  - Added `CameraControls` (exposure, gain, focus, white balance) across Linux V4L2, Windows MSMF (`IAMCameraControl`/`IAMVideoProcAmp`), and macOS AVFoundation.
+  - Added optional `tracing` feature in `rustcv-camera`.
+- **Diagnostics CLI, Examples & CI Hardening**:
+  - Added standalone workspace CLI `rustcv-doctor`, `rustcv/examples/list_cameras.rs`, Hardware Compatibility List (`docs/HCL.md`), ARM64 (`aarch64`) cross-compile CI, real Linux `vivid` V4L2 driver CI, and `cargo-semver-checks`.
+
+### Changed & Hardened
+- **Atomic `set_resolution` Rollback**: Automatically restores the previous working capture configuration if hot-reloading fails.
+- **Colorimetry-Aware Decoding & MJPEG DHT Repair**: Supports `BT.601`/`BT.709` + `Limited`/`Full` YUV decoding with end-to-end colorimetry propagation onto `rustcv::Mat`, enforces `FrameDecodeLimits`, and auto-injects Annex K Huffman tables (`DHT`) for non-compliant UVC MJPEG cameras.
+- **Cross-Platform Driver Hardening**: Linux `EINTR`/`O_CLOEXEC`/`poll + eventfd` cancellation & strict bounds checks; macOS `pthread_cond_timedwait`, `AVCaptureDeviceDiscoverySession` sorted by `uniqueID`, & `32BGRA` verification; Windows negative-pitch (`pitch < 0`) row copy fix, race-free `MFStartup`/`MFShutdown` + per-thread COM lifecycle, `FrameSlot` disconnect wakeup, & monotonic clock normalization.
+
 ## 0.3.1 (2026-12-26)
 
 Patch release for `rustcv` (`0.3.1`) and `rustcv-camera` (`0.3.1`) with zero breaking API changes.

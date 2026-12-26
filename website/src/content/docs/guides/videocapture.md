@@ -37,10 +37,32 @@ while cap.read(&mut mat)? {
 }
 ```
 
-## Dynamic Resolution Hot-Reload
+## Dynamic Resolution Hot-Reload (With Atomic Rollback)
 
 ```rust
 cap.set_resolution(1280, 720)?;
 ```
 
-`set_resolution` cleanly stops the stream, releases the OS device handle, re-opens at the requested resolution, and restarts streaming.
+`set_resolution` cleanly stops the stream, re-opens at the requested resolution, and restarts streaming. If re-opening fails, `v0.4.0` automatically rolls back to the previous working configuration so the camera handle stays usable.
+
+## Device Discovery, Pluggable Backends & Controls (`v0.4.0`)
+
+```rust
+use std::time::Duration;
+use rustcv::{prelude::*, CameraConfig};
+
+let devices = VideoCapture::list_devices()?;
+let cfg = CameraConfig::new()
+    .resolution(1280, 720)
+    .max_fps()
+    .timeout(Duration::from_secs(2));
+let mut cap = VideoCapture::open_by_id(&devices[0].id, cfg)?;
+
+let cancel = cap.cancel_handle(); // unblock `cap.read()` from another thread
+if let Some(ctrl) = cap.controls() {
+    let _ = ctrl.set_auto_white_balance(true);
+}
+println!("Stream stats: {:?}", cap.stats());
+```
+
+Custom or simulated capture engines implementing `CameraBackend` attach directly via `VideoCapture::from_backend(backend, "id", config)`.

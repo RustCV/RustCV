@@ -34,8 +34,8 @@ const structuredData = {
       '@type': 'SoftwareSourceCode',
       '@id': 'https://rustcv.org/#software',
       name: 'RustCV',
-      alternateName: ['rustcv', 'rustcv-camera'],
-      version: '0.3.1',
+      alternateName: ['rustcv', 'rustcv-camera', 'rustcv-doctor'],
+      version: '0.4.0',
       description:
         'Pure-Rust, zero-copy, cross-platform computer vision library with zero-allocation imgproc operators and native camera capture compatible with OpenCV workflows.',
       codeRepository: 'https://github.com/RustCV/RustCV',

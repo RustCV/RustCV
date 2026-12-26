@@ -9,16 +9,19 @@ description: Supported pixel formats, stride/padding handling, and TurboJPEG vs 
 
 | Format | Description | Stride-Aware |
 | :--- | :--- | :--- |
-| `PixelFormat::Yuyv` | YUV 4:2:2 packed (BT.601 integer math) | Yes |
-| `PixelFormat::Nv12` | YUV 4:2:0 semi-planar | Yes |
+| `PixelFormat::Yuyv` | YUV 4:2:2 packed (BT.601 / BT.709, Limited & Full range) | Yes |
+| `PixelFormat::Nv12` | YUV 4:2:0 semi-planar (BT.601 / BT.709, Limited & Full range) | Yes |
 | `PixelFormat::Bgra32` | 32-bit BGRA (macOS native) | Yes |
 | `PixelFormat::Rgb24` | 24-bit RGB (channel swap) | Yes |
 | `PixelFormat::Bgr24` | 24-bit BGR (direct copy) | Yes |
-| `PixelFormat::Mjpeg` | Motion JPEG | N/A (compressed) |
+| `PixelFormat::Mjpeg` | Motion JPEG (with automatic ISO/IEC 10918-1 Annex K missing-DHT repair & `FrameDecodeLimits`) | N/A (compressed) |
+| `PixelFormat::Y16` / `P010` | 16-bit depth / grayscale & 10-bit HDR semi-planar (raw capture ready; explicit selection) | Yes |
 
-## Hardware Stride & Padding
+## Hardware Stride, Colorimetry & Decode Safety
 
-Cameras and OS APIs frequently pad rows to 16-, 32-, or 64-byte alignment (`stride > width * bpp`). Every `Frame` carries its exact `frame.stride()`, and all decoders skip trailing row padding automatically.
+- **Stride & Padding**: Cameras and OS APIs frequently pad rows to 16-, 32-, or 64-byte alignment (`stride > width * bpp`). Every `Frame` carries its exact `frame.stride()`, and all decoders skip trailing row padding automatically.
+- **Colorimetry Metadata**: Each `Frame` reports `color_space()` (`ColorSpace::{Bt601, Bt709, Srgb, Unknown}`) and `color_range()` (`ColorRange::{Limited, Full, Unknown}`), read back from driver metadata (such as V4L2 `colorspace`/`quantization`) and honored during YUV → BGR24 conversion.
+- **Corrupted Stream Protection**: `FrameDecodeLimits` enforces bounded resolution/pixel budgets on MJPEG decompression, and `ensure_mjpeg_huffman_tables` automatically injects standard Annex K Huffman tables into cheap UVC MJPEG frames that omit DHT markers.
 
 ## Automatic Format Negotiation
 

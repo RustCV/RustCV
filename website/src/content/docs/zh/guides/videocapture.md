@@ -37,10 +37,32 @@ while cap.read(&mut mat)? {
 }
 ```
 
-## 动态分辨率热重载
+## 动态分辨率热重载（失败自动回滚）
 
 ```rust
 cap.set_resolution(1280, 720)?;
 ```
 
-`set_resolution` 会优雅停止当前流、释放底层硬件句柄，按新分辨率重新打开并恢复采集。
+`set_resolution` 会优雅停止当前流并按新分辨率重启；自 `v0.4.0` 起，若新分辨率打开失败，会自动**原子回滚**到先前的可用配置，不会导致句柄报废。
+
+## 设备发现、可插拔后端与硬件控制（`v0.4.0`）
+
+```rust
+use std::time::Duration;
+use rustcv::{prelude::*, CameraConfig};
+
+let devices = VideoCapture::list_devices()?;
+let cfg = CameraConfig::new()
+    .resolution(1280, 720)
+    .max_fps()
+    .timeout(Duration::from_secs(2));
+let mut cap = VideoCapture::open_by_id(&devices[0].id, cfg)?;
+
+let cancel = cap.cancel_handle(); // 可在其他线程随时唤醒阻塞中的 cap.read()
+if let Some(ctrl) = cap.controls() {
+    let _ = ctrl.set_auto_white_balance(true);
+}
+println!("流统计信息: {:?}", cap.stats());
+```
+
+任何实现了 `CameraBackend` 的模拟帧源或外部厂商驱动均可通过 `VideoCapture::from_backend(backend, "id", config)` 直接接入。

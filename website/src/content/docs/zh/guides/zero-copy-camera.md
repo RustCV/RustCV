@@ -32,3 +32,50 @@ let frame2 = cam.next_frame()?;
 let owned = cam.next_frame()?.to_owned();
 let bgr_mat = owned.as_frame().decode_bgr()?;
 ```
+
+## 设备发现、权限预检与稳定 `open_by_id`（`v0.4.0`）
+
+通过枚举设备与稳定平台 ID 绑定，彻底避免多摄 USB 重启串号：
+
+```rust
+use std::time::Duration;
+use rustcv::{Camera, CameraConfig};
+
+println!("权限状态: {:?}", Camera::permission_status());
+let devices = Camera::list_devices()?;
+for dev in &devices {
+    println!("[{}] {} (id={}, bus={:?})", dev.index, dev.name, dev.id, dev.bus_info);
+}
+
+let cfg = CameraConfig::new()
+    .resolution(1280, 720)
+    .max_fps()
+    .timeout(Duration::from_secs(2));
+let mut cam = Camera::open_by_id(&devices[0].id, cfg)?;
+```
+
+## 超时控制、`CancelHandle`、硬件控制与双时间戳统计
+
+```rust
+// 克隆线程安全 CancelHandle，在退出或切换时从其他线程毫秒级唤醒阻塞的 next_frame()
+let cancel = cam.cancel_handle();
+
+// 支持同步硬件控制（不支持的设备干净返回 CameraError::ControlNotSupported）
+if let Some(ctrl) = cam.controls() {
+    let _ = ctrl.set_auto_exposure(false);
+    let _ = ctrl.set_exposure_us(8_000);
+}
+
+let frame = cam.next_frame()?;
+println!(
+    "sensor={}us host={}us domain={:?} stats={:?}",
+    frame.sensor_timestamp_us(),
+    frame.host_arrival_timestamp_us(),
+    frame.clock_domain(),
+    cam.stats(),
+);
+```
+
+## 可插拔 `CameraBackend` HAL
+
+`Camera<B: CameraBackend = PlatformBackend>` 默认对原生 OS 驱动保持零开销静态分发，同时通过 `Camera::from_backend(...)` 无缝支持自定义后端（如 `rustcv-simulation::SimulatedCamera`、外部厂商 SDK 或异构多摄 `Box<dyn CameraBackend>` 容器）。

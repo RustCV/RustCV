@@ -1,32 +1,17 @@
 ---
 title: Simulation & Testing
-description: Test your entire RustCV pipeline in headless CI without physical camera hardware.
+description: Test your entire RustCV pipeline in headless CI without physical camera hardware, and validate real V4L2 drivers with vivid and rustcv-doctor.
 ---
 
-`rustcv-simulation` provides `SimulatedCamera`, a pure-Rust synthetic frame generator supporting `BGR24`, `RGB24`, `BGRA32`, `YUYV`, and `NV12`—including configurable trailing row padding (`row_padding`) to verify stride handling.
+`rustcv-simulation` provides `SimulatedCamera`, a pure-Rust synthetic `CameraBackend` supporting `BGR24`, `RGB24`, `BGRA32`, `YUYV`, and `NV12`—including configurable trailing row padding (`row_padding`) to verify stride handling.
 
 ## Using `SimulatedCamera` with `VideoCapture`
 
-Implement `rustcv::videoio::FrameSource` and pass it to `VideoCapture::from_source`:
+In `v0.4.0+`, `SimulatedCamera` implements `rustcv_camera::CameraBackend` directly—pass it straight into `VideoCapture::from_backend(...)` (or `Camera::from_backend(...)`) with zero wrapper boilerplate:
 
 ```rust
-use rustcv::{Mat, PixelFormat, videoio::{FrameSource, VideoCapture}};
-use rustcv_camera::OwnedFrame;
+use rustcv::{Mat, PixelFormat, VideoCapture};
 use rustcv_simulation::{Pattern, SimulatedCamera};
-
-struct SimSource(SimulatedCamera);
-
-impl FrameSource for SimSource {
-    fn next_frame(&mut self) -> rustcv::Result<Option<OwnedFrame>> {
-        Ok(self.0.next_frame())
-    }
-    fn set_resolution(&mut self, w: u32, h: u32) -> rustcv::Result<()> {
-        self.0.set_resolution(w, h);
-        Ok(())
-    }
-    fn width(&self) -> u32 { self.0.width() }
-    fn height(&self) -> u32 { self.0.height() }
-}
 
 let sim = SimulatedCamera::new(64, 48)
     .with_pixel_format(PixelFormat::Yuyv)
@@ -34,18 +19,24 @@ let sim = SimulatedCamera::new(64, 48)
     .with_pattern(Pattern::ColorBars)
     .with_max_frames(5);
 
-let mut cap = VideoCapture::from_source(Box::new(SimSource(sim)));
+let mut cap = VideoCapture::from_backend(sim);
 let mut mat = Mat::empty();
 while cap.read(&mut mat)? {
     assert_eq!((mat.cols, mat.rows), (64, 48));
 }
 ```
 
-## Running Workspace Tests & Benchmarks
+## Hardware Diagnostics & Linux `vivid` CI
 
 ```bash
 # Unit, integration, and zero-allocation CountingAllocator CI tests
 cargo test --workspace
+
+# Inspect OS backend, permissions, USB topology, native modes, controls & 3s capture soak
+cargo run -p rustcv-doctor
+
+# On Linux with the kernel `vivid` virtual V4L2 driver (`sudo modprobe vivid n_devs=1`):
+cargo test -p rustcv-camera --test vivid_v4l2 -- --ignored --nocapture
 
 # Run Criterion imgproc benchmarks
 cargo bench -p rustcv --bench imgproc

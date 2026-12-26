@@ -7,8 +7,8 @@ The Linux backend in `rustcv-camera` talks directly to the Linux kernel V4L2 sub
 
 ## Highlights
 
-- **True Zero-Copy `mmap`**: `Frame::data()` slices directly into the kernel's `mmap` buffer using `v4l2_buf.bytesused` (no full-buffer copies for MJPEG).
-- **Single-Syscall Hot Path**: Blocking `VIDIOC_DQBUF` without redundant `poll()`/`select()` syscalls.
+- **True Zero-Copy `mmap` & Bounds Validation**: `Frame::data()` slices directly into the kernel's `mmap` buffer using `v4l2_buf.bytesused` with strict `index` and `bytesused <= buf.len` guards (no full-buffer copies for MJPEG).
+- **`poll()` + `eventfd` Timeout & Cancellation**: `O_RDWR | O_CLOEXEC` descriptors, `EINTR`-safe `ioctl` retries, `EACCES` → `CameraError::PermissionDenied`, and interruptible `poll()` + `eventfd` wakeup for deterministic `.timeout(...)` and `CancelHandle::cancel()`.
+- **Device Discovery, USB Topology & Controls**: Enumerates `/dev/video*` capture nodes with stable `bus_info` IDs (`list_devices()` / `open_by_id()`), reads back V4L2 colorimetry (`colorspace` / `quantization`), and exposes synchronous `CameraControls` (exposure, gain, brightness, contrast, white balance, focus).
 - **Automatic Low-Light FPS Fix & `max_fps()`**: Disables `V4L2_CID_EXPOSURE_AUTO_PRIORITY` (`exposure_dynamic_framerate`) on open so webcams don't silently drop to 10fps in dim lighting, and uses `VIDIOC_ENUM_FRAMEINTERVALS` to negotiate the highest hardware FPS when `CameraConfig::max_fps()` is enabled.
-- **Stride Propagation**: Captures `fmt.pix.bytesperline` from `VIDIOC_S_FMT` and passes it through `Frame::stride()`.
-- **Device Mapping**: Index `N` maps directly to `/dev/videoN`.
+- **Verified in CI on Real Kernel `vivid`**: Linux CI loads the kernel `vivid` virtual V4L2 driver (`n_devs=1`) and exercises real `ioctl`/`mmap` capture, cancellation, controls, and atomic resolution hot-reload on every PR.

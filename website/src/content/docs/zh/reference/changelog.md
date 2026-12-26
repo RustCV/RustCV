@@ -3,6 +3,28 @@ title: 更新日志
 description: RustCV 版本演进、架构里程碑与升级迁移指南。
 ---
 
+## 0.4.0 (2026-12-27)
+
+`rustcv`（`0.4.0`）、`rustcv-camera`（`0.4.0`）与全新硬件诊断工具 `rustcv-doctor`（`0.4.0`）同步发布。
+
+### 新增功能
+- **可插拔相机采集 HAL（`rustcv_camera::hal`）**：
+  - 公开零开销 `CameraBackend` trait（`open` / `start` / `stop` / `dequeue` / `cancel_handle` / `controls`）与 `impl CameraBackend for Box<dyn CameraBackend>`，支持泛型 `Camera<B = PlatformBackend>` 与 `VideoCapture::from_backend(...)`。
+  - `RawFrame`/`Frame`/`OwnedFrame` 新增双时间戳（`sensor_timestamp_us` + `host_arrival_timestamp_us`）、`ClockDomain`、`ColorSpace`/`ColorRange` 与可选 `FrameMetadata`。
+  - 新增 `DeviceInfo`（含稳定 `id`、USB `bus_info` 拓扑与原生 `supported_modes`）、`CameraMode`、`PermissionStatus`、`StreamStats`、跨线程 `CancelHandle`、Always-Latest `FrameSlot`、`FrameDecodeLimits`，预留 `PixelFormat::{Y16, P010}`，补齐 `CameraError::{Timeout, Disconnected, PermissionDenied, Cancelled, ControlNotSupported}`。
+  - 为 `rustcv-simulation::SimulatedCamera` 实现 `CameraBackend`，旧 `videoio::FrameSource` 标注 `#[deprecated]` 并保留兼容适配层。
+- **设备发现、权限预检与同步硬件控制（`CameraControls`）**：
+  - 新增 `Camera::list_devices()`、`Camera::open_by_id()`、`Camera::permission_status()` 与 `Camera::request_permission()`（`VideoCapture` 同步提供）。
+  - 跨平台实现 `CameraControls`（曝光、增益、对焦、白平衡）：Linux V4L2、Windows MSMF（`IAMCameraControl`/`IAMVideoProcAmp`）与 macOS AVFoundation。
+  - `rustcv-camera` 新增可选 `tracing` 日志埋点特性。
+- **诊断工具、示例与 CI 门禁升级**：
+  - 新增独立工作区 CLI 工具 `rustcv-doctor`、`rustcv/examples/list_cameras.rs` 与硬件兼容表（`docs/HCL.md`）；CI 新增 `aarch64` 交叉编译检查、Linux `vivid` 真实 V4L2 内核驱动测试与 `cargo-semver-checks`。
+
+### 加固与修复
+- **`set_resolution` 原子回滚**：热切换分辨率失败时自动恢复到旧可用配置，避免相机句柄报废。
+- **色彩空间感知解码与 MJPEG 缺 DHT 自动修复**：支持 `BT.601`/`BT.709` + `Limited`/`Full` 解码并全链路透传到 `rustcv::Mat`，强制 `FrameDecodeLimits` 上限，并为缺失标准霍夫曼表的廉价 UVC MJPEG 流自动注入 Annex K DHT。
+- **三端原生后端生产加固**：Linux `EINTR`/`O_CLOEXEC`/`poll + eventfd` 取消唤醒与严格边界检查；macOS `pthread_cond_timedwait`、`AVCaptureDeviceDiscoverySession` 按 `uniqueID` 排序及 `32BGRA` 校验；Windows 修复负步长（`pitch < 0`）倒置拷贝 bug、序列化 `MFStartup`/`MFShutdown` 与每线程 COM 生命周期、`FrameSlot` USB 拔线断连唤醒与单调时钟归一化。
+
 ## 0.3.1 (2026-12-26)
 
 `rustcv`（`0.3.1`）与 `rustcv-camera`（`0.3.1`）零破坏性补丁版本。
