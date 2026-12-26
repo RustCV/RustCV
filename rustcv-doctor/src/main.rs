@@ -6,10 +6,14 @@
 
 #![warn(missing_docs)]
 
+use std::num::NonZeroU32;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use rustcv_camera::{Camera, CameraConfig, Mat};
+use rustcv_camera::{Camera, CameraConfig, CameraError, Mat, PermissionStatus};
+
+/// Maximum allowed capture soak duration in seconds (1 hour).
+const MAX_DURATION_SECS: u64 = 3600;
 
 /// Parsed command-line options for `rustcv-doctor`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,7 +24,7 @@ struct CliArgs {
     width: u32,
     /// Requested capture height.
     height: u32,
-    /// Explicit target FPS (`None` when `max_fps` is set).
+    /// Explicit target FPS (ignored when `max_fps` is set).
     fps: u32,
     /// Request maximum hardware FPS via `CameraConfig::max_fps()`.
     max_fps: bool,
@@ -75,8 +79,9 @@ where
                     .ok_or_else(|| "--width requires a positive integer".to_string())?;
                 args.width = val
                     .as_ref()
-                    .parse()
-                    .map_err(|_| format!("invalid --width: {}", val.as_ref()))?;
+                    .parse::<NonZeroU32>()
+                    .map(NonZeroU32::get)
+                    .map_err(|_| format!("invalid --width (must be > 0): {}", val.as_ref()))?;
             }
             "--height" => {
                 let val = it
@@ -84,8 +89,9 @@ where
                     .ok_or_else(|| "--height requires a positive integer".to_string())?;
                 args.height = val
                     .as_ref()
-                    .parse()
-                    .map_err(|_| format!("invalid --height: {}", val.as_ref()))?;
+                    .parse::<NonZeroU32>()
+                    .map(NonZeroU32::get)
+                    .map_err(|_| format!("invalid --height (must be > 0): {}", val.as_ref()))?;
             }
             "--fps" => {
                 let val = it
@@ -93,17 +99,24 @@ where
                     .ok_or_else(|| "--fps requires a positive integer".to_string())?;
                 args.fps = val
                     .as_ref()
-                    .parse()
-                    .map_err(|_| format!("invalid --fps: {}", val.as_ref()))?;
+                    .parse::<NonZeroU32>()
+                    .map(NonZeroU32::get)
+                    .map_err(|_| format!("invalid --fps (must be > 0): {}", val.as_ref()))?;
             }
             "--duration" => {
                 let val = it
                     .next()
                     .ok_or_else(|| "--duration requires a non-negative integer".to_string())?;
-                args.duration_secs = val
+                let secs: u64 = val
                     .as_ref()
                     .parse()
                     .map_err(|_| format!("invalid --duration: {}", val.as_ref()))?;
+                if secs > MAX_DURATION_SECS {
+                    return Err(format!(
+                        "--duration exceeds maximum of {MAX_DURATION_SECS} seconds"
+                    ));
+                }
+                args.duration_secs = secs;
             }
             other => {
                 return Err(format!("unknown argument: {other}"));
@@ -150,8 +163,8 @@ fn compute_jitter(samples_ms: &[f64]) -> Option<JitterSummary> {
     sorted.sort_by(|a, b| a.total_cmp(b));
     let n = sorted.len();
     let sum: f64 = sorted.iter().sum();
-    let p95_idx = ((n - 1) * 95) / 100;
-    let p99_idx = ((n - 1) * 99) / 100;
+    let p95_idx = (n * 95).div_ceil(100).saturating_sub(1).min(n - 1);
+    let p99_idx = (n * 99).div_ceil(100).saturating_sub(1).min(n - 1);
 
     Some(JitterSummary {
         min_ms: sorted[0],
@@ -174,6 +187,10 @@ fn backend_name() -> &'static str {
     #[cfg(target_os = "windows")]
     {
         "Windows Media Foundation (MSMF)"
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        "Unsupported OS"
     }
 }
 
@@ -208,7 +225,8 @@ fn main() -> ExitCode {
             "disabled (pure-Rust jpeg-decoder)"
         }
     );
-    println!("Permission Status: {:?}", Camera::permission_status());
+    let perm = Camera::permission_status();
+    println!("Permission Status: {perm:?}");
     println!();
 
     let devices = match Camera::list_devices() {
@@ -221,26 +239,35 @@ fn main() -> ExitCode {
 
     if devices.is_empty() {
         println!("Detected Cameras:  0");
-        println!("No capture-capable cameras detected.");
-        return ExitCode::SUCCESS;
-    }
-
-    println!("Detected Cameras:  {}", devices.len());
-    for dev in &devices {
-        println!("  [{}] {}", dev.index, dev.name);
-        println!("      ID:       {}", dev.id);
-        if let Some(ref bus) = dev.bus_info {
-            println!("      Bus Info: {bus}");
+        if args.device.is_none() {
+            if perm == PermissionStatus::Denied {
+                eprintln!(
+                    "Camera permission is denied. Grant OS camera access (or add user to 'video' group on Linux)."
+                );
+                return ExitCode::FAILURE;
+            }
+            println!("No capture-capable cameras detected.");
+            return ExitCode::SUCCESS;
         }
-        println!("      Modes:    {} advertised", dev.supported_modes.len());
-        for mode in dev.supported_modes.iter().take(8) {
-            println!(
-                "        - {:>4}x{:<4} {:>4} ({}..={} fps)",
-                mode.width, mode.height, mode.pixel_format, mode.min_fps, mode.max_fps
-            );
-        }
-        if dev.supported_modes.len() > 8 {
-            println!("        ... ({} more)", dev.supported_modes.len() - 8);
+        println!("No cameras listed during discovery; probing explicit --device target anyway.");
+    } else {
+        println!("Detected Cameras:  {}", devices.len());
+        for dev in &devices {
+            println!("  [{}] {}", dev.index, dev.name);
+            println!("      ID:       {}", dev.id);
+            if let Some(ref bus) = dev.bus_info {
+                println!("      Bus Info: {bus}");
+            }
+            println!("      Modes:    {} advertised", dev.supported_modes.len());
+            for mode in dev.supported_modes.iter().take(8) {
+                println!(
+                    "        - {:>4}x{:<4} {:>4} ({}..={} fps)",
+                    mode.width, mode.height, mode.pixel_format, mode.min_fps, mode.max_fps
+                );
+            }
+            if dev.supported_modes.len() > 8 {
+                println!("        ... ({} more)", dev.supported_modes.len() - 8);
+            }
         }
     }
     println!();
@@ -258,7 +285,7 @@ fn main() -> ExitCode {
     if args.max_fps {
         cfg = cfg.max_fps();
     } else {
-        cfg = cfg.fps(args.fps.max(1));
+        cfg = cfg.fps(args.fps);
     }
 
     println!(
@@ -293,7 +320,10 @@ fn main() -> ExitCode {
     let probe_dur = Duration::from_secs(args.duration_secs);
     let start = Instant::now();
     let mut prev_frame_at: Option<Instant> = None;
-    let mut intervals_ms = Vec::with_capacity((args.duration_secs * 60) as usize);
+    let init_cap = args.duration_secs.saturating_mul(60).min(65_536) as usize;
+    let mut intervals_ms = Vec::with_capacity(init_cap);
+    let mut timeouts: u64 = 0;
+    let mut fatal_error = false;
 
     while start.elapsed() < probe_dur {
         match cam.read_decoded(&mut mat) {
@@ -305,8 +335,16 @@ fn main() -> ExitCode {
                 prev_frame_at = Some(now);
             }
             Ok(false) => break,
+            Err(CameraError::Timeout) => {
+                timeouts = timeouts.saturating_add(1);
+                eprintln!("Transient frame timeout during probe (total timeouts={timeouts})");
+            }
+            Err(CameraError::DecodeError(msg)) => {
+                eprintln!("Transient decode error during probe: {msg}");
+            }
             Err(e) => {
-                eprintln!("Capture error during probe: {e}");
+                eprintln!("Fatal capture error during probe: {e}");
+                fatal_error = true;
                 break;
             }
         }
@@ -321,6 +359,7 @@ fn main() -> ExitCode {
     println!("  Frames Delivered:{}", stats.frames_delivered);
     println!("  Frames Dropped:  {}", stats.frames_dropped);
     println!("  Decode Errors:   {}", stats.decode_errors);
+    println!("  Timeouts:        {timeouts}");
     println!("  Effective FPS:   {eff_fps:.2}");
     if let Some(j) = compute_jitter(&intervals_ms) {
         println!(
@@ -329,7 +368,11 @@ fn main() -> ExitCode {
         );
     }
 
-    ExitCode::SUCCESS
+    if fatal_error || stats.frames_delivered == 0 {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 #[cfg(test)]
