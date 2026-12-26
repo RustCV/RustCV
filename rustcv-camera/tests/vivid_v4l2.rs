@@ -55,6 +55,17 @@ fn vivid_real_v4l2_capture_controls_cancel_and_rollback() {
     assert_eq!(cam.stats().frames_delivered, 3);
     assert_eq!(cam.stats().decode_errors, 0);
 
+    // Exercise dynamic resolution hot-reload on the live vivid stream.
+    cam.set_resolution(320, 240)
+        .expect("hot-reload vivid resolution to 320x240");
+    let reloaded_frame = cam
+        .next_frame()
+        .expect("dequeue frame after vivid hot-reload");
+    assert!(reloaded_frame.width() > 0 && reloaded_frame.height() > 0);
+    reloaded_frame
+        .decode_into(&mut mat)
+        .expect("decode vivid frame after hot-reload");
+
     // Probe controls without failing if vivid disables specific CIDs.
     if let Some(ctrl) = cam.controls() {
         let _ = ctrl.auto_exposure();
