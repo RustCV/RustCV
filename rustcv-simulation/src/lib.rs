@@ -475,10 +475,7 @@ mod tests {
 
         let mut bad_fmt = SimulatedCamera::new(32, 24);
         assert!(matches!(
-            bad_fmt.open(
-                "sim",
-                &CameraConfig::new().pixel_format(PixelFormat::Mjpeg)
-            ),
+            bad_fmt.open("sim", &CameraConfig::new().pixel_format(PixelFormat::Mjpeg)),
             Err(CameraError::FormatNotSupported)
         ));
 

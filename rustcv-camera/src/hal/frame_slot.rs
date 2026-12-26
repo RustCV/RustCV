@@ -83,7 +83,6 @@ impl<T: Send + 'static> FrameSlot<T> {
 }
 
 impl<T> FrameSlot<T> {
-
     /// Return a cloneable [`CancelHandle`] that unblocks any thread waiting in [`Self::take_timeout`].
     pub fn cancel_handle(&self) -> CancelHandle {
         self.cancel.clone()

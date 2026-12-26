@@ -392,9 +392,9 @@ impl IMFSourceReaderCallback_Impl for MsmfCallback_Impl {
                 };
                 if let Err(err) = next_res {
                     self.shared.is_running.store(false, Ordering::Release);
-                    self.shared.slot.set_disconnected(format!(
-                        "MSMF ReadSample re-issue failed: {err}"
-                    ));
+                    self.shared
+                        .slot
+                        .set_disconnected(format!("MSMF ReadSample re-issue failed: {err}"));
                 }
             }
         }
@@ -842,7 +842,8 @@ impl CameraBackend for MsmfBackend {
                         Ok(g) => g,
                         Err(p) => p.into_inner(),
                     };
-                    let _ = cvar.wait_timeout_while(guard, Duration::from_millis(500), |done| !*done);
+                    let _ =
+                        cvar.wait_timeout_while(guard, Duration::from_millis(500), |done| !*done);
                 }
             }
         }
@@ -1009,7 +1010,8 @@ impl CameraControls for MsmfBackend {
             )
             .map_err(|e| CameraError::ControlNotSupported(format!("gain: {e}")))?;
             let span = i64::from(hi) - i64::from(lo);
-            let raw = (i64::from(lo) + (span as f64 * f64::from(gain.clamp(0.0, 1.0))).round() as i64)
+            let raw = (i64::from(lo)
+                + (span as f64 * f64::from(gain.clamp(0.0, 1.0))).round() as i64)
                 .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
             amp.Set(VideoProcAmp_Gain.0, raw, VideoProcAmp_Flags_Manual.0)
                 .map_err(|e| CameraError::ControlNotSupported(format!("gain: {e}")))
@@ -1070,7 +1072,8 @@ impl CameraControls for MsmfBackend {
             )
             .map_err(|e| CameraError::ControlNotSupported(format!("focus: {e}")))?;
             let span = i64::from(hi) - i64::from(lo);
-            let raw = (i64::from(lo) + (span as f64 * f64::from(focus.clamp(0.0, 1.0))).round() as i64)
+            let raw = (i64::from(lo)
+                + (span as f64 * f64::from(focus.clamp(0.0, 1.0))).round() as i64)
                 .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
             ctrl.Set(CameraControl_Focus.0, raw, CameraControl_Flags_Manual.0)
                 .map_err(|e| CameraError::ControlNotSupported(format!("focus: {e}")))
