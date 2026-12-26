@@ -36,13 +36,13 @@ impl<T> Clone for FrameSlot<T> {
     }
 }
 
-impl<T> Default for FrameSlot<T> {
+impl<T: Send + 'static> Default for FrameSlot<T> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<T> FrameSlot<T> {
+impl<T: Send + 'static> FrameSlot<T> {
     /// Create a new [`FrameSlot`] with its own [`CancelHandle`].
     pub fn new() -> Self {
         Self::with_cancel_handle(CancelHandle::new())
@@ -58,9 +58,20 @@ impl<T> FrameSlot<T> {
         }));
         let cvar = Arc::new(Condvar::new());
 
-        let wake_cvar = Arc::clone(&cvar);
-        cancel.register_waker(move || {
-            wake_cvar.notify_all();
+        let weak_state = Arc::downgrade(&state);
+        let weak_cvar = Arc::downgrade(&cvar);
+        cancel.register_prunable_waker(move || {
+            let (Some(st), Some(cv)) = (weak_state.upgrade(), weak_cvar.upgrade()) else {
+                return false;
+            };
+            // Acquire `state` before `notify_all()` so a consumer checking `is_cancelled()`
+            // inside `take_timeout` can never miss a cancellation wakeup before entering `wait`.
+            let _guard = match st.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            cv.notify_all();
+            true
         });
 
         Self {
@@ -69,6 +80,9 @@ impl<T> FrameSlot<T> {
             cancel,
         }
     }
+}
+
+impl<T> FrameSlot<T> {
 
     /// Return a cloneable [`CancelHandle`] that unblocks any thread waiting in [`Self::take_timeout`].
     pub fn cancel_handle(&self) -> CancelHandle {
@@ -146,7 +160,7 @@ impl<T> FrameSlot<T> {
     /// - [`CameraError::StreamNotStarted`] if [`Self::close`] was called.
     /// - [`CameraError::Timeout`] if `timeout` elapsed before a frame arrived.
     pub fn take_timeout(&self, timeout: Option<Duration>) -> Result<T> {
-        let deadline = timeout.map(|d| Instant::now() + d);
+        let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
         let mut guard = match self.state.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
@@ -245,6 +259,34 @@ mod tests {
 
         let err = slot.take_timeout(Some(Duration::from_secs(5))).unwrap_err();
         assert!(matches!(err, CameraError::Disconnected(_)));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn cancel_handle_never_misses_wakeup_under_concurrent_stress() {
+        for _ in 0..200 {
+            let slot: FrameSlot<u32> = FrameSlot::new();
+            let cancel = slot.cancel_handle();
+            let handle = thread::spawn(move || {
+                thread::yield_now();
+                cancel.cancel();
+            });
+            let err = slot.take_timeout(None).unwrap_err();
+            assert!(matches!(err, CameraError::Cancelled));
+            handle.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn take_timeout_handles_duration_max_without_panicking() {
+        let slot: FrameSlot<u32> = FrameSlot::new();
+        let cancel = slot.cancel_handle();
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(5));
+            cancel.cancel();
+        });
+        let err = slot.take_timeout(Some(Duration::MAX)).unwrap_err();
+        assert!(matches!(err, CameraError::Cancelled));
         handle.join().unwrap();
     }
 }

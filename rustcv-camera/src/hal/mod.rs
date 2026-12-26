@@ -31,10 +31,12 @@ pub use frame_slot::FrameSlot;
 static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
 
 /// Return the elapsed microseconds since this process's monotonic camera epoch.
+///
+/// Values are strictly positive (`>= 1`) and monotonically non-decreasing.
 #[inline]
 pub fn monotonic_now_us() -> u64 {
     let epoch = MONOTONIC_EPOCH.get_or_init(Instant::now);
-    epoch.elapsed().as_micros() as u64
+    (epoch.elapsed().as_micros() as u64).saturating_add(1)
 }
 
 /// Color space metadata describing the transfer/matrix primaries of raw or decoded pixels.
@@ -130,9 +132,9 @@ pub struct RawFrame<'a> {
 /// Cumulative capture health and throughput statistics tracked by [`crate::Camera`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct StreamStats {
-    /// Total frames successfully delivered to the caller.
+    /// Total frames successfully delivered (and decoded, when using `read_decoded`) to the caller.
     pub frames_delivered: u64,
-    /// Estimated dropped frames detected from gaps in driver sequence numbers (or slot overwrites).
+    /// Estimated dropped frames detected from gaps in driver sequence numbers.
     pub frames_dropped: u64,
     /// Total pixel decoding failures observed during [`crate::Camera::read_decoded`].
     pub decode_errors: u64,
@@ -142,7 +144,7 @@ pub struct StreamStats {
     pub last_host_arrival_us: u64,
 }
 
-type WakerFn = Box<dyn Fn() + Send + Sync>;
+type WakerFn = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// Internal shared state for [`CancelHandle`].
 struct CancelInner {
@@ -152,6 +154,9 @@ struct CancelInner {
 
 /// Thread-safe, cloneable cancellation token that unblocks blocking [`CameraBackend::dequeue`]
 /// calls from another thread (for example during application shutdown or UI stop actions).
+///
+/// Cancellation is sticky until the next [`Self::reset`] (called automatically when a backend
+/// opens or starts a new stream).
 #[derive(Clone)]
 pub struct CancelHandle {
     inner: Arc<CancelInner>,
@@ -183,12 +188,32 @@ impl CancelHandle {
     }
 
     /// Signal cancellation and invoke all registered backend wakeup callbacks immediately.
+    ///
+    /// Callbacks are invoked **outside** the internal waker mutex to prevent re-entrant deadlocks,
+    /// and any prunable wakers whose target has been dropped are automatically removed.
     pub fn cancel(&self) {
         self.inner.cancelled.store(true, Ordering::Release);
-        if let Ok(wakers) = self.inner.wakers.lock() {
-            for wake in wakers.iter() {
-                wake();
+        let snapshot: Vec<WakerFn> = {
+            let guard = match self.inner.wakers.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            guard.clone()
+        };
+
+        let mut any_dead = false;
+        for wake in &snapshot {
+            if !wake() {
+                any_dead = true;
             }
+        }
+
+        if any_dead {
+            let mut guard = match self.inner.wakers.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            guard.retain(|w| w());
         }
     }
 
@@ -205,19 +230,38 @@ impl CancelHandle {
 
     /// Register a wakeup callback invoked synchronously whenever [`Self::cancel`] is triggered.
     ///
-    /// If the handle is already cancelled at registration time, `waker` is invoked immediately.
+    /// If the handle is already cancelled at registration time, `waker` is invoked immediately
+    /// (outside the internal waker lock).
     pub fn register_waker<F>(&self, waker: F)
     where
         F: Fn() + Send + Sync + 'static,
     {
-        let already_cancelled = self.is_cancelled();
-        if let Ok(mut wakers) = self.inner.wakers.lock() {
-            if already_cancelled {
-                waker();
-            }
-            wakers.push(Box::new(waker));
-        } else if already_cancelled {
+        self.register_prunable_waker(move || {
             waker();
+            true
+        });
+    }
+
+    /// Register a prunable wakeup callback that returns `false` once its target has been dropped.
+    pub(crate) fn register_prunable_waker<F>(&self, waker: F)
+    where
+        F: Fn() -> bool + Send + Sync + 'static,
+    {
+        let arc_waker: WakerFn = Arc::new(waker);
+        let fire_now = {
+            let mut guard = match self.inner.wakers.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            guard.push(Arc::clone(&arc_waker));
+            self.is_cancelled()
+        };
+        if fire_now && !arc_waker() {
+            let mut guard = match self.inner.wakers.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            guard.retain(|w| !Arc::ptr_eq(w, &arc_waker));
         }
     }
 }
@@ -227,6 +271,14 @@ impl CancelHandle {
 /// Implementing this trait allows built-in OS drivers, simulators, and external vendor crates
 /// to power [`crate::Camera`] and `rustcv::VideoCapture` with zero overhead via static dispatch
 /// (`Camera<MyBackend>`) or dynamic dispatch (`Camera<Box<dyn CameraBackend>>`).
+///
+/// # Re-open & Cancellation Contract
+/// - [`Self::open`] may be called repeatedly on a stopped backend (for example during
+///   [`crate::Camera::set_resolution`] or rollback) and MUST cleanly release any previously
+///   opened device handle before opening the new target.
+/// - [`Self::cancel_handle`], when supported, SHOULD return clones of the same underlying
+///   [`CancelHandle`] across repeated `open()`/`start()` cycles so handles handed to UI or
+///   shutdown threads remain valid across hot-reloads.
 pub trait CameraBackend: Send {
     /// Open the camera identified by `device` (numeric index string, OS device path such as
     /// `/dev/video0`, or stable platform device ID) and apply `config`.

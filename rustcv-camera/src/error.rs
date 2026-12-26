@@ -29,6 +29,10 @@ pub enum CameraError {
     #[error("stream not started")]
     StreamNotStarted,
 
+    /// The frame source reached a clean end-of-stream (for example a finite simulated or file source).
+    #[error("end of stream")]
+    EndOfStream,
+
     /// Failed to allocate kernel mmap or staging buffers.
     #[error("buffer allocation failed")]
     BufferAllocationFailed,
