@@ -36,7 +36,7 @@ let bgr_mat = owned.as_frame().decode_bgr()?;
 
 ## Device Discovery, Pre-Flight Permissions & `open_by_id` (`v0.4.0`)
 
-Avoid fragile numeric indices across USB reboots by enumerating devices and opening by stable platform ID:
+Enumerate attached cameras and open by platform ID (reboot-stable `uniqueID` on macOS and symbolic link on Windows; on Linux `DeviceInfo::id` is `/dev/videoN`, so pass persistent `/dev/v4l/by-id/*` or `/dev/v4l/by-path/*` symlinks — or match `dev.bus_info` — for reboot stability):
 
 ```rust
 use std::time::Duration;

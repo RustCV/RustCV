@@ -11,7 +11,7 @@ description: RustCV 版本演进、架构里程碑与升级迁移指南。
 - **可插拔相机采集 HAL（`rustcv_camera::hal`）**：
   - 公开零开销 `CameraBackend` trait（`open` / `start` / `stop` / `dequeue` / `cancel_handle` / `controls`）与 `impl CameraBackend for Box<dyn CameraBackend>`，支持泛型 `Camera<B = PlatformBackend>` 与 `VideoCapture::from_backend(...)`。
   - `RawFrame`/`Frame`/`OwnedFrame` 新增双时间戳（`sensor_timestamp_us` + `host_arrival_timestamp_us`）、`ClockDomain`、`ColorSpace`/`ColorRange` 与可选 `FrameMetadata`。
-  - 新增 `DeviceInfo`（含稳定 `id`、USB `bus_info` 拓扑与原生 `supported_modes`）、`CameraMode`、`PermissionStatus`、`StreamStats`、跨线程 `CancelHandle`、Always-Latest `FrameSlot`、`FrameDecodeLimits`，预留 `PixelFormat::{Y16, P010}`，补齐 `CameraError::{Timeout, Disconnected, PermissionDenied, Cancelled, ControlNotSupported}`。
+  - 新增 `DeviceInfo`（含 `id`、USB `bus_info` 拓扑与原生 `supported_modes`）、`CameraMode`、`PermissionStatus`、`StreamStats`、跨线程 `CancelHandle`、Always-Latest `FrameSlot`、`FrameDecodeLimits`，预留 `PixelFormat::{Y16, P010}`，补齐 `CameraError::{Timeout, Disconnected, PermissionDenied, Cancelled, ControlNotSupported}`。
   - 为 `rustcv-simulation::SimulatedCamera` 实现 `CameraBackend`，旧 `videoio::FrameSource` 标注 `#[deprecated]` 并保留兼容适配层。
 - **设备发现、权限预检与同步硬件控制（`CameraControls`）**：
   - 新增 `Camera::list_devices()`、`Camera::open_by_id()`、`Camera::permission_status()` 与 `Camera::request_permission()`（`VideoCapture` 同步提供）。

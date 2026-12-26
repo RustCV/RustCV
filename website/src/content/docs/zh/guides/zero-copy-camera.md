@@ -33,9 +33,9 @@ let owned = cam.next_frame()?.to_owned();
 let bgr_mat = owned.as_frame().decode_bgr()?;
 ```
 
-## 设备发现、权限预检与稳定 `open_by_id`（`v0.4.0`）
+## 设备发现、权限预检与 `open_by_id`（`v0.4.0`）
 
-通过枚举设备与稳定平台 ID 绑定，彻底避免多摄 USB 重启串号：
+通过枚举设备并按平台 ID 打开相机（macOS 为跨重启稳定的 `uniqueID`，Windows 为设备符号链接；Linux 下 `DeviceInfo::id` 为 `/dev/videoN`，如需跨重启稳定绑定可传入持久化的 `/dev/v4l/by-id/*`、`/dev/v4l/by-path/*` 符号链接或按 `dev.bus_info` 匹配）：
 
 ```rust
 use std::time::Duration;
