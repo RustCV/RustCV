@@ -20,6 +20,44 @@
 #include <time.h>
 #include "bridge.h"
 
+// ─── AvfCameraSync (ARC-managed mutex/cond/flags) ───────────────────────────
+
+/// Reference-counted synchronization state owned by ARC so `NSNotificationCenter`
+/// observer blocks can safely signal disconnect even if they fire concurrently with
+/// `avf_camera_free` after `removeObserver:` returns.
+@interface AvfCameraSync : NSObject {
+@public
+    pthread_mutex_t mutex;
+    pthread_cond_t  cond;
+    int has_frame;
+    int stopped;
+    int cancelled;
+    int disconnected;
+}
+@end
+
+@implementation AvfCameraSync
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        pthread_mutex_init(&mutex, NULL);
+        pthread_cond_init(&cond, NULL);
+        has_frame    = 0;
+        stopped      = 0;
+        cancelled    = 0;
+        disconnected = 0;
+    }
+    return self;
+}
+
+- (void)dealloc {
+    pthread_mutex_destroy(&mutex);
+    pthread_cond_destroy(&cond);
+}
+
+@end
+
 // ─── AvfCameraOpaque ─────────────────────────────────────────────────────────
 
 struct AvfCameraOpaque {
@@ -28,6 +66,7 @@ struct AvfCameraOpaque {
     CFTypeRef capture_queue;         // dispatch_queue_t (bridged as OS object)
     CFTypeRef delegate_obj;          // AvfDelegate *
     CFTypeRef device;                // AVCaptureDevice *
+    CFTypeRef sync_obj;              // AvfCameraSync * (ARC-managed mutex/cond/flags)
     CFTypeRef disconnect_observer;   // id<NSObject>
     CFTypeRef runtime_err_observer;  // id<NSObject>
     int config_lock_held;            // 1 if [device lockForConfiguration] is held until startRunning
@@ -44,13 +83,6 @@ struct AvfCameraOpaque {
     uint64_t  sequence;
     uint64_t  timestamp_us;
     uint64_t  exposure_us;
-
-    pthread_mutex_t mutex;
-    pthread_cond_t  cond;
-    int has_frame;
-    int stopped;
-    int cancelled;
-    int disconnected;
 };
 
 // ─── AvfDelegate ─────────────────────────────────────────────────────────────
@@ -68,7 +100,8 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     (void)output;
     (void)connection;
     struct AvfCameraOpaque *cam = self.cam;
-    if (!cam) return;
+    if (!cam || !cam->sync_obj) return;
+    AvfCameraSync *sync = (__bridge AvfCameraSync *)cam->sync_obj;
 
     CVImageBufferRef imgBuf = CMSampleBufferGetImageBuffer(sampleBuffer);
     if (!imgBuf) return;
@@ -102,9 +135,9 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     uint32_t hw_h      = (uint32_t)CVPixelBufferGetHeight(imgBuf);
     size_t   row_bytes = CVPixelBufferGetBytesPerRow(imgBuf);
 
-    pthread_mutex_lock(&cam->mutex);
-    if (cam->stopped || cam->disconnected) {
-        pthread_mutex_unlock(&cam->mutex);
+    pthread_mutex_lock(&sync->mutex);
+    if (sync->stopped || sync->disconnected) {
+        pthread_mutex_unlock(&sync->mutex);
         CVPixelBufferUnlockBaseAddress(imgBuf, kCVPixelBufferLock_ReadOnly);
         return;
     }
@@ -113,7 +146,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     uint32_t out_h   = cam->target_h;
     uint64_t out_cap64 = (uint64_t)out_w * (uint64_t)out_h * 4ULL;
     if (out_cap64 == 0 || out_cap64 > UINT32_MAX) {
-        pthread_mutex_unlock(&cam->mutex);
+        pthread_mutex_unlock(&sync->mutex);
         CVPixelBufferUnlockBaseAddress(imgBuf, kCVPixelBufferLock_ReadOnly);
         return;
     }
@@ -122,7 +155,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     if (out_cap > cam->frame_data_cap) {
         uint8_t *grown = (uint8_t *)realloc(cam->frame_data, out_cap);
         if (!grown) {
-            pthread_mutex_unlock(&cam->mutex);
+            pthread_mutex_unlock(&sync->mutex);
             CVPixelBufferUnlockBaseAddress(imgBuf, kCVPixelBufferLock_ReadOnly);
             return;
         }
@@ -145,7 +178,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         };
         vImage_Error vErr = vImageScale_ARGB8888(&src, &dst, NULL, kvImageNoFlags);
         if (vErr != kvImageNoError) {
-            pthread_mutex_unlock(&cam->mutex);
+            pthread_mutex_unlock(&sync->mutex);
             CVPixelBufferUnlockBaseAddress(imgBuf, kCVPixelBufferLock_ReadOnly);
             return;
         }
@@ -170,10 +203,10 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     cam->sequence      += 1;
     cam->timestamp_us   = ts;
     cam->exposure_us    = exp_us;
-    cam->has_frame      = 1;
+    sync->has_frame     = 1;
 
-    pthread_cond_signal(&cam->cond);
-    pthread_mutex_unlock(&cam->mutex);
+    pthread_cond_signal(&sync->cond);
+    pthread_mutex_unlock(&sync->mutex);
 
     CVPixelBufferUnlockBaseAddress(imgBuf, kCVPixelBufferLock_ReadOnly);
 }
@@ -597,8 +630,12 @@ int avf_camera_open_by_id(const char *device_id,
         return AVF_ERR_SESSION;
     }
 
-    pthread_mutex_init(&cam->mutex, NULL);
-    pthread_cond_init(&cam->cond, NULL);
+    AvfCameraSync *syncObj = [[AvfCameraSync alloc] init];
+    if (!syncObj) {
+        free(cam);
+        if (config_lock_held) [device unlockForConfiguration];
+        return AVF_ERR_SESSION;
+    }
 
     cam->target_w = width;
     cam->target_h = height;
@@ -608,13 +645,14 @@ int avf_camera_open_by_id(const char *device_id,
     uint32_t buf_size = (uint32_t)buf_size64;
     cam->frame_data   = (uint8_t *)malloc(buf_size);
     if (!cam->frame_data) {
-        pthread_mutex_destroy(&cam->mutex);
-        pthread_cond_destroy(&cam->cond);
         free(cam);
         if (config_lock_held) [device unlockForConfiguration];
         return AVF_ERR_SESSION;
     }
     cam->frame_data_cap = buf_size;
+
+    // Retain `syncObj` onto `cam` before wiring delegate and notification observers.
+    cam->sync_obj = CFBridgingRetain(syncObj);
 
     AvfDelegate *delegate  = [[AvfDelegate alloc] init];
     delegate.cam           = cam;
@@ -623,26 +661,29 @@ int avf_camera_open_by_id(const char *device_id,
         dispatch_queue_create("com.rustcv.camera.capture", DISPATCH_QUEUE_SERIAL);
     [videoOutput setSampleBufferDelegate:delegate queue:queue];
 
+    // Notification blocks strongly capture ARC-managed `syncObj` (never raw `cam`),
+    // eliminating any UAF if Foundation delivers a snapshotted notification concurrently
+    // with `avf_camera_free`.
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
     id disconnectObs = [nc addObserverForName:AVCaptureDeviceWasDisconnectedNotification
                                        object:device
                                         queue:nil
                                    usingBlock:^(NSNotification *note) {
         (void)note;
-        pthread_mutex_lock(&cam->mutex);
-        cam->disconnected = 1;
-        pthread_cond_broadcast(&cam->cond);
-        pthread_mutex_unlock(&cam->mutex);
+        pthread_mutex_lock(&syncObj->mutex);
+        syncObj->disconnected = 1;
+        pthread_cond_broadcast(&syncObj->cond);
+        pthread_mutex_unlock(&syncObj->mutex);
     }];
     id runtimeErrObs = [nc addObserverForName:AVCaptureSessionRuntimeErrorNotification
                                        object:session
                                         queue:nil
                                    usingBlock:^(NSNotification *note) {
         (void)note;
-        pthread_mutex_lock(&cam->mutex);
-        cam->disconnected = 1;
-        pthread_cond_broadcast(&cam->cond);
-        pthread_mutex_unlock(&cam->mutex);
+        pthread_mutex_lock(&syncObj->mutex);
+        syncObj->disconnected = 1;
+        pthread_cond_broadcast(&syncObj->cond);
+        pthread_mutex_unlock(&syncObj->mutex);
     }];
 
     cam->session              = CFBridgingRetain(session);
@@ -664,13 +705,14 @@ int avf_camera_open_by_id(const char *device_id,
 
 void avf_camera_start(struct AvfCameraOpaque *cam)
 {
-    if (!cam) return;
-    pthread_mutex_lock(&cam->mutex);
-    cam->has_frame    = 0;
-    cam->stopped      = 0;
-    cam->cancelled    = 0;
-    cam->disconnected = 0;
-    pthread_mutex_unlock(&cam->mutex);
+    if (!cam || !cam->sync_obj) return;
+    AvfCameraSync *sync = (__bridge AvfCameraSync *)cam->sync_obj;
+    pthread_mutex_lock(&sync->mutex);
+    sync->has_frame    = 0;
+    sync->stopped      = 0;
+    sync->cancelled    = 0;
+    sync->disconnected = 0;
+    pthread_mutex_unlock(&sync->mutex);
 
     AVCaptureSession *session = (__bridge AVCaptureSession *)cam->session;
     [session startRunning];
@@ -683,11 +725,12 @@ void avf_camera_start(struct AvfCameraOpaque *cam)
 
 void avf_camera_stop(struct AvfCameraOpaque *cam)
 {
-    if (!cam) return;
-    pthread_mutex_lock(&cam->mutex);
-    cam->stopped = 1;
-    pthread_cond_broadcast(&cam->cond);
-    pthread_mutex_unlock(&cam->mutex);
+    if (!cam || !cam->sync_obj) return;
+    AvfCameraSync *sync = (__bridge AvfCameraSync *)cam->sync_obj;
+    pthread_mutex_lock(&sync->mutex);
+    sync->stopped = 1;
+    pthread_cond_broadcast(&sync->cond);
+    pthread_mutex_unlock(&sync->mutex);
 
     AVCaptureSession *session = (__bridge AVCaptureSession *)cam->session;
     [session stopRunning];
@@ -695,19 +738,21 @@ void avf_camera_stop(struct AvfCameraOpaque *cam)
 
 void avf_camera_cancel(struct AvfCameraOpaque *cam)
 {
-    if (!cam) return;
-    pthread_mutex_lock(&cam->mutex);
-    cam->cancelled = 1;
-    pthread_cond_broadcast(&cam->cond);
-    pthread_mutex_unlock(&cam->mutex);
+    if (!cam || !cam->sync_obj) return;
+    AvfCameraSync *sync = (__bridge AvfCameraSync *)cam->sync_obj;
+    pthread_mutex_lock(&sync->mutex);
+    sync->cancelled = 1;
+    pthread_cond_broadcast(&sync->cond);
+    pthread_mutex_unlock(&sync->mutex);
 }
 
 void avf_camera_reset_cancel(struct AvfCameraOpaque *cam)
 {
-    if (!cam) return;
-    pthread_mutex_lock(&cam->mutex);
-    cam->cancelled = 0;
-    pthread_mutex_unlock(&cam->mutex);
+    if (!cam || !cam->sync_obj) return;
+    AvfCameraSync *sync = (__bridge AvfCameraSync *)cam->sync_obj;
+    pthread_mutex_lock(&sync->mutex);
+    sync->cancelled = 0;
+    pthread_mutex_unlock(&sync->mutex);
 }
 
 int avf_camera_dequeue_timeout(struct AvfCameraOpaque *cam,
@@ -718,7 +763,8 @@ int avf_camera_dequeue_timeout(struct AvfCameraOpaque *cam,
                                uint64_t *out_seq, uint64_t *out_ts_us,
                                uint64_t *out_exposure_us)
 {
-    if (!cam) return AVF_ERR_STOPPED;
+    if (!cam || !cam->sync_obj) return AVF_ERR_STOPPED;
+    AvfCameraSync *sync = (__bridge AvfCameraSync *)cam->sync_obj;
 
     // Track deadline using monotonic CLOCK_UPTIME_RAW (immune to wall-clock jumps) and
     // wait with `pthread_cond_timedwait_relative_np` to handle spurious wakeups safely.
@@ -733,9 +779,9 @@ int avf_camera_dequeue_timeout(struct AvfCameraOpaque *cam,
         deadline_ns = now_ns + (uint64_t)clamped_ms * 1000000ULL;
     }
 
-    pthread_mutex_lock(&cam->mutex);
+    pthread_mutex_lock(&sync->mutex);
 
-    while (!cam->has_frame && !cam->stopped && !cam->cancelled && !cam->disconnected) {
+    while (!sync->has_frame && !sync->stopped && !sync->cancelled && !sync->disconnected) {
         if (use_timeout) {
             struct timespec now_ts;
             clock_gettime(CLOCK_UPTIME_RAW, &now_ts);
@@ -747,29 +793,29 @@ int avf_camera_dequeue_timeout(struct AvfCameraOpaque *cam,
             struct timespec rel;
             rel.tv_sec  = (time_t)(rem_ns / 1000000000ULL);
             rel.tv_nsec = (long)(rem_ns % 1000000000ULL);
-            int rc = pthread_cond_timedwait_relative_np(&cam->cond, &cam->mutex, &rel);
+            int rc = pthread_cond_timedwait_relative_np(&sync->cond, &sync->mutex, &rel);
             if (rc == ETIMEDOUT) {
                 break;
             }
         } else {
-            pthread_cond_wait(&cam->cond, &cam->mutex);
+            pthread_cond_wait(&sync->cond, &sync->mutex);
         }
     }
 
-    if (cam->cancelled) {
-        pthread_mutex_unlock(&cam->mutex);
+    if (sync->cancelled) {
+        pthread_mutex_unlock(&sync->mutex);
         return AVF_ERR_CANCELLED;
     }
-    if (cam->disconnected && !cam->has_frame) {
-        pthread_mutex_unlock(&cam->mutex);
+    if (sync->disconnected && !sync->has_frame) {
+        pthread_mutex_unlock(&sync->mutex);
         return AVF_ERR_DISCONNECTED;
     }
-    if (cam->stopped && !cam->has_frame) {
-        pthread_mutex_unlock(&cam->mutex);
+    if (sync->stopped && !sync->has_frame) {
+        pthread_mutex_unlock(&sync->mutex);
         return AVF_ERR_STOPPED;
     }
-    if (!cam->has_frame) {
-        pthread_mutex_unlock(&cam->mutex);
+    if (!sync->has_frame) {
+        pthread_mutex_unlock(&sync->mutex);
         return AVF_ERR_TIMEOUT;
     }
 
@@ -783,9 +829,9 @@ int avf_camera_dequeue_timeout(struct AvfCameraOpaque *cam,
     *out_seq    = cam->sequence;
     *out_ts_us  = cam->timestamp_us;
     if (out_exposure_us) *out_exposure_us = cam->exposure_us;
-    cam->has_frame = 0;
+    sync->has_frame = 0;
 
-    pthread_mutex_unlock(&cam->mutex);
+    pthread_mutex_unlock(&sync->mutex);
     return AVF_OK;
 }
 
@@ -880,18 +926,22 @@ void avf_camera_free(struct AvfCameraOpaque *cam)
 
     @autoreleasepool {
         // 1. Mark stopped and stop the session.
-        pthread_mutex_lock(&cam->mutex);
-        cam->stopped = 1;
-        pthread_cond_broadcast(&cam->cond);
-        pthread_mutex_unlock(&cam->mutex);
+        if (cam->sync_obj) {
+            AvfCameraSync *sync = (__bridge AvfCameraSync *)cam->sync_obj;
+            pthread_mutex_lock(&sync->mutex);
+            sync->stopped = 1;
+            pthread_cond_broadcast(&sync->cond);
+            pthread_mutex_unlock(&sync->mutex);
+        }
 
         if (cam->session) {
             AVCaptureSession *session = (__bridge AVCaptureSession *)cam->session;
             [session stopRunning];
         }
 
-        // 2. Remove notification observers before freeing `cam` so no notification block
-        //    can access `cam->mutex` after deallocation.
+        // 2. Remove notification observers. Any observer block already snapshotted by
+        //    NSNotificationCenter holds its own ARC reference to `AvfCameraSync`, so
+        //    releasing `cam->sync_obj` and freeing `cam` below is 100% UAF-free.
         NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
         if (cam->disconnect_observer) {
             [nc removeObserver:(__bridge id)cam->disconnect_observer];
@@ -931,10 +981,9 @@ void avf_camera_free(struct AvfCameraOpaque *cam)
         if (cam->session)       CFRelease(cam->session);
         if (cam->delegate_obj)  CFRelease(cam->delegate_obj);
         if (cam->device)        CFRelease(cam->device);
+        if (cam->sync_obj)      CFRelease(cam->sync_obj);
     }
 
     free(cam->frame_data);
-    pthread_mutex_destroy(&cam->mutex);
-    pthread_cond_destroy(&cam->cond);
     free(cam);
 }
