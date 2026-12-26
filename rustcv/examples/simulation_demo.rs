@@ -12,7 +12,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use rustcv::{imgcodecs, imgproc, prelude::*, videoio::FrameSource, OwnedFrame, PixelFormat};
+use rustcv::{imgcodecs, imgproc, prelude::*, CameraConfig, PixelFormat};
 use rustcv_simulation::{Pattern, SimulatedCamera};
 
 fn example_output_dir(demo_name: &str) -> PathBuf {
@@ -23,38 +23,22 @@ fn example_output_dir(demo_name: &str) -> PathBuf {
     target_dir.join("example_outputs").join(demo_name)
 }
 
-struct SimSource(SimulatedCamera);
-
-impl FrameSource for SimSource {
-    fn next_frame(&mut self) -> rustcv::Result<Option<OwnedFrame>> {
-        Ok(self.0.next_frame())
-    }
-
-    fn set_resolution(&mut self, width: u32, height: u32) -> rustcv::Result<()> {
-        self.0.set_resolution(width, height);
-        Ok(())
-    }
-
-    fn width(&self) -> u32 {
-        self.0.width()
-    }
-
-    fn height(&self) -> u32 {
-        self.0.height()
-    }
-}
-
 fn main() -> Result<()> {
     println!("=== RustCV: Hardware-Free Simulation Demo ===");
 
-    // 1. Create a simulated camera: YUYV format + 16-byte row alignment padding + color bars.
+    // 1. Create a simulated camera implementing `CameraBackend`:
+    //    YUYV format + 16-byte row alignment padding + color bars.
     let sim = SimulatedCamera::new(320, 240)
         .with_pixel_format(PixelFormat::Yuyv)
         .with_row_padding(16)
         .with_pattern(Pattern::ColorBars)
         .with_max_frames(5);
 
-    let mut cap = VideoCapture::from_source(Box::new(SimSource(sim)));
+    let cfg = CameraConfig::new()
+        .resolution(320, 240)
+        .fps(30)
+        .pixel_format(PixelFormat::Yuyv);
+    let mut cap = VideoCapture::from_backend(sim, "sim0", cfg)?;
     let mut frame = Mat::empty();
 
     // 2. Read the first 2 frames and verify Mat buffer reuse (zero extra heap allocations).

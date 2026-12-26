@@ -43,7 +43,11 @@ pub use core::mat::{ColorRange, ColorSpace, ElementType, Mat, MatView, MatViewMu
 pub use core::types::{Point, Rect, Scalar};
 pub use error::{Result, RustCvError};
 #[cfg(all(feature = "camera", not(target_arch = "wasm32")))]
-pub use rustcv_camera::{Camera, CameraConfig, Frame, OwnedFrame, PixelFormat};
+pub use rustcv_camera::{
+    Camera, CameraBackend, CameraConfig, CameraControls, CameraMode, CancelHandle, ClockDomain,
+    DeviceInfo, Frame, FrameDecodeLimits, FrameMetadata, FrameSlot, OwnedFrame, PermissionStatus,
+    PixelFormat, PlatformBackend, RawFrame, StreamStats,
+};
 #[cfg(all(feature = "camera", not(target_arch = "wasm32")))]
 pub use videoio::VideoCapture;
 
