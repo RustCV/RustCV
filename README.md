@@ -1,5 +1,5 @@
 <div align="center">
- <img src="https://raw.githubusercontent.com/RustCV/RustCV/main/assets/images/logo.png" alt="RustCV Logo" width="200" height="auto" />
+ <img src="https://github.com/user-attachments/assets/3d32eabf-e259-41d3-9d36-e046442087f4" alt="RustCV Logo" width="200" height="200" />
 
 # 📷 RustCV
 
@@ -167,7 +167,7 @@ fn main() -> rustcv::Result<()> {
 
 | 640×480 Live Pipeline | 1280×720 Hot-Reloaded (`max_fps`) |
 | :---: | :---: |
-| ![RustCV Camera 640x480](https://raw.githubusercontent.com/RustCV/RustCV/main/assets/images/demo.png) | ![RustCV Camera 1280x720](https://raw.githubusercontent.com/RustCV/RustCV/main/assets/images/1280x720.png) |
+| ![RustCV Camera 640x480](https://github.com/user-attachments/assets/3c999cd3-44ba-41ed-9c1e-c501f77954ac) | ![RustCV Camera 1280x720](https://github.com/user-attachments/assets/30f6151d-8e45-4b15-bae9-2da174dcf877) |
 
 ### Zero-Copy Native Rust API
 
