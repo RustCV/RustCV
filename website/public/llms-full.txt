@@ -160,7 +160,7 @@ All decoders in `rustcv_camera::decode` convert into tightly packed BGR24, respe
   - Hardware discovery & desktop capture: `list_cameras`, `camera_demo`.
 - **`rustcv-camera` Examples**: `raw_camera_demo`, `zero_copy_demo`, `resolution_bench`.
 - **`rustcv-doctor` CLI**: Standalone hardware diagnostics binary (`cargo run -p rustcv-doctor`, or `--no-capture` for CI) reporting OS backend, permissions, USB topology, native modes, controls, and a 3-second real-capture jitter/drop soak probe (see `docs/HCL.md`).
-- **Testing & Benchmarks**: `SimulatedCamera` (`rustcv-simulation`) implements `CameraBackend` directly and plugs into `VideoCapture::from_backend` / `Camera::from_backend` (legacy `FrameSource` is deprecated with a compatibility adapter). Run `cargo test --workspace` (includes `CountingAllocator` zero-alloc CI verification), `cargo test -p rustcv-camera --test vivid_v4l2 -- --ignored` on Linux with `vivid`, and `cargo bench -p rustcv --bench imgproc` (Criterion). Security & supply-chain policies live in `SECURITY.md` and `deny.toml`.
+- **Testing & Benchmarks**: `SimulatedCamera` (`rustcv-simulation`) implements `CameraBackend` directly and plugs into `VideoCapture::from_backend` / `Camera::from_backend` (legacy `FrameSource` is deprecated with a compatibility adapter). Run `cargo test --workspace` (includes `CountingAllocator` zero-alloc CI verification), `RUSTCV_REQUIRE_VIVID=1 cargo test -p rustcv-camera --test vivid_v4l2 -- --nocapture` on Linux with `vivid`, and `cargo bench -p rustcv --bench imgproc` (Criterion). Security & supply-chain policies live in `SECURITY.md` and `deny.toml`.
 
 ## 7. `v0.2 → v0.3` Migration Summary
 

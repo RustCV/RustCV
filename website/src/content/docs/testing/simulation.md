@@ -10,7 +10,7 @@ description: Test your entire RustCV pipeline in headless CI without physical ca
 In `v0.4.0+`, `SimulatedCamera` implements `rustcv_camera::CameraBackend` directly—pass it straight into `VideoCapture::from_backend(...)` (or `Camera::from_backend(...)`) with zero wrapper boilerplate:
 
 ```rust
-use rustcv::{Mat, PixelFormat, VideoCapture};
+use rustcv::{CameraConfig, Mat, PixelFormat, VideoCapture};
 use rustcv_simulation::{Pattern, SimulatedCamera};
 
 let sim = SimulatedCamera::new(64, 48)
@@ -19,7 +19,7 @@ let sim = SimulatedCamera::new(64, 48)
     .with_pattern(Pattern::ColorBars)
     .with_max_frames(5);
 
-let mut cap = VideoCapture::from_backend(sim);
+let mut cap = VideoCapture::from_backend(sim, "sim0", CameraConfig::new())?;
 let mut mat = Mat::empty();
 while cap.read(&mut mat)? {
     assert_eq!((mat.cols, mat.rows), (64, 48));
@@ -35,8 +35,9 @@ cargo test --workspace
 # Inspect OS backend, permissions, USB topology, native modes, controls & 3s capture soak
 cargo run -p rustcv-doctor
 
-# On Linux with the kernel `vivid` virtual V4L2 driver (`sudo modprobe vivid n_devs=1`):
-cargo test -p rustcv-camera --test vivid_v4l2 -- --ignored --nocapture
+# On Linux with the kernel `vivid` virtual V4L2 driver:
+sudo modprobe vivid n_devs=1 node_types=0x1
+RUSTCV_REQUIRE_VIVID=1 cargo test -p rustcv-camera --test vivid_v4l2 -- --nocapture
 
 # Run Criterion imgproc benchmarks
 cargo bench -p rustcv --bench imgproc

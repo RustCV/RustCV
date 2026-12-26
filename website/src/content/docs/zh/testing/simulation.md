@@ -10,7 +10,7 @@ description: 使用 rustcv-simulation、Linux vivid 内核虚拟驱动与 rustcv
 在 `v0.4.0+` 中，`SimulatedCamera` 已直接实现 `rustcv_camera::CameraBackend`，无需任何样板包装即可直接传入 `VideoCapture::from_backend(...)`（或 `Camera::from_backend(...)`）：
 
 ```rust
-use rustcv::{Mat, PixelFormat, VideoCapture};
+use rustcv::{CameraConfig, Mat, PixelFormat, VideoCapture};
 use rustcv_simulation::{Pattern, SimulatedCamera};
 
 let sim = SimulatedCamera::new(64, 48)
@@ -19,7 +19,7 @@ let sim = SimulatedCamera::new(64, 48)
     .with_pattern(Pattern::ColorBars)
     .with_max_frames(5);
 
-let mut cap = VideoCapture::from_backend(sim);
+let mut cap = VideoCapture::from_backend(sim, "sim0", CameraConfig::new())?;
 let mut mat = Mat::empty();
 while cap.read(&mut mat)? {
     assert_eq!((mat.cols, mat.rows), (64, 48));
@@ -35,8 +35,9 @@ cargo test --workspace
 # 一键体检：输出 OS 后端、权限、USB 拓扑、原生模式、控制能力与 3 秒真实采帧压测
 cargo run -p rustcv-doctor
 
-# Linux 加载内核虚拟 V4L2 驱动 (`sudo modprobe vivid n_devs=1`) 后执行真实 ioctl 端到端测试：
-cargo test -p rustcv-camera --test vivid_v4l2 -- --ignored --nocapture
+# Linux 加载内核虚拟 V4L2 驱动后执行真实 ioctl 端到端测试：
+sudo modprobe vivid n_devs=1 node_types=0x1
+RUSTCV_REQUIRE_VIVID=1 cargo test -p rustcv-camera --test vivid_v4l2 -- --nocapture
 
 # 运行 Criterion imgproc 性能基准
 cargo bench -p rustcv --bench imgproc
