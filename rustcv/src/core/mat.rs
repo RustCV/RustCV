@@ -55,6 +55,8 @@ pub enum ColorSpace {
     Bt601,
     /// ITU-R BT.709 color matrix (high-definition video streams, 720p/1080p).
     Bt709,
+    /// ITU-R BT.2020 wide-gamut color matrix (UHD / HDR video streams).
+    Bt2020,
 }
 
 /// Dynamic range metadata for pixel values.

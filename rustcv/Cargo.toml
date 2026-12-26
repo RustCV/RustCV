@@ -32,6 +32,7 @@ highgui = ["dep:minifb"]
 imgcodecs = ["dep:image"]
 ttf-font = ["dep:ab_glyph"]
 turbojpeg = ["camera", "rustcv-camera/turbojpeg"]
+tracing = ["camera", "rustcv-camera/tracing"]
 
 [dependencies]
 thiserror = "2"

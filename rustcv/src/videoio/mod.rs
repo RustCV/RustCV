@@ -49,7 +49,8 @@ enum CaptureSource {
 fn map_color_space(cs: CamColorSpace) -> ColorSpace {
     match cs {
         CamColorSpace::Bt601 => ColorSpace::Bt601,
-        CamColorSpace::Bt709 | CamColorSpace::Bt2020 => ColorSpace::Bt709,
+        CamColorSpace::Bt709 => ColorSpace::Bt709,
+        CamColorSpace::Bt2020 => ColorSpace::Bt2020,
         _ => ColorSpace::Srgb,
     }
 }

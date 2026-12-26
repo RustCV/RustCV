@@ -13,17 +13,18 @@
 //! | `imgcodecs` | Yes | Image file and memory codecs (`imread`, `imwrite`, `imdecode`, `imencode`) with EXIF orientation and decode limits. |
 //! | `ttf-font` | No | Optional TrueType/OpenType font loading (`Font::from_file` / `Font::from_bytes`) via `ab_glyph`. |
 //! | `turbojpeg` | No | Optional SIMD-accelerated MJPEG decoding via `libjpeg-turbo` (enables `camera`). |
+//! | `tracing` | No | Optional structured `tracing` diagnostics forwarded to `rustcv-camera` (enables `camera`). |
 //!
 //! For minimal headless edge builds, disable defaults and pick only what you need:
 //!
 //! ```toml
-//! rustcv = { version = "0.3", default-features = false, features = ["camera"] }
+//! rustcv = { version = "0.4", default-features = false, features = ["camera"] }
 //! ```
 //!
 //! For compact WebAssembly (`wasm32-unknown-unknown`) builds (`core` + `imgproc` only):
 //!
 //! ```toml
-//! rustcv = { version = "0.3", default-features = false }
+//! rustcv = { version = "0.4", default-features = false }
 //! ```
 
 #![warn(missing_docs)]
@@ -44,9 +45,9 @@ pub use core::types::{Point, Rect, Scalar};
 pub use error::{Result, RustCvError};
 #[cfg(all(feature = "camera", not(target_arch = "wasm32")))]
 pub use rustcv_camera::{
-    Camera, CameraBackend, CameraConfig, CameraControls, CameraMode, CancelHandle, ClockDomain,
-    DeviceInfo, Frame, FrameDecodeLimits, FrameMetadata, FrameSlot, OwnedFrame, PermissionStatus,
-    PixelFormat, PlatformBackend, RawFrame, StreamStats,
+    Camera, CameraBackend, CameraConfig, CameraControls, CameraError, CameraMode, CancelHandle,
+    ClockDomain, DeviceInfo, Frame, FrameDecodeLimits, FrameMetadata, FrameSlot, OwnedFrame,
+    PermissionStatus, PixelFormat, PlatformBackend, RawFrame, ResolvedConfig, StreamStats,
 };
 #[cfg(all(feature = "camera", not(target_arch = "wasm32")))]
 pub use videoio::VideoCapture;
