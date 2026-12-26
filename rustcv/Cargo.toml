@@ -46,7 +46,7 @@ ab_glyph = { version = "0.2", optional = true }
 
 # --- Desktop native camera capture & windowing ---
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-rustcv-camera = { version = "0.3.0", path = "../rustcv-camera", optional = true }
+rustcv-camera = { version = "0.3.1", path = "../rustcv-camera", optional = true }
 minifb = { version = "0.28", optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]

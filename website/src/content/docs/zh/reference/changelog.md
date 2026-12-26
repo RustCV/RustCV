@@ -3,6 +3,16 @@ title: 更新日志
 description: RustCV 版本演进、架构里程碑与升级迁移指南。
 ---
 
+## 0.3.1 (2026-12-26)
+
+`rustcv`（`0.3.1`）与 `rustcv-camera`（`0.3.1`）零破坏性补丁版本。
+
+### 修复与改进
+- **统一跨平台字典序摄像头格式协商（[#11](https://github.com/RustCV/RustCV/issues/11)、[#12](https://github.com/RustCV/RustCV/pull/12)）**：
+  - 修复 Linux（V4L2）与 Windows（MSMF）在未开启 `turbojpeg` 且显式请求 `.fps(30)` 时，于 720p / 1080p 下错选被带宽限帧的 `YUYV`（`10 fps` / `5 fps`）而非 `MJPEG @ 30 fps` 的问题。
+  - 新增平台无关公共协商引擎（`rustcv-camera/src/negotiate.rs`），严格按字典序（`显式格式 → 分辨率 → 可达/最高帧率 → 格式决胜`）选择模式，支持 `±0.5 fps` NTSC 分数帧率容差，并配套 13 组无硬件单元测试。
+  - 完善 Linux 全量帧间隔枚举（`DISCRETE`/`CONTINUOUS`/`STEPWISE` 及虚拟驱动 `Unknown` 回退）、自动模式跳过不可解码的 `PixelFormat::Other(_)`、精确分数 `VIDIOC_S_PARM` + `VIDIOC_G_PARM` 读回、Windows `GetCurrentMediaType` 读回，以及 macOS `AvfModeKey` 严格字典序与显式 `pixel_format` 校验。
+
 ## 0.3.0 (2026-12-25)
 
 `rustcv`（`0.3.0`）与 `rustcv-camera`（`0.3.0`）同步发布，**MSRV 提升至 `1.88`**，`rustcv` 打包体积缩减至 **约 152 KiB（`< 200 KiB`）**。

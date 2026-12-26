@@ -3,6 +3,16 @@ title: Changelog
 description: Release notes, architecture milestones, and migration guides for RustCV.
 ---
 
+## 0.3.1 (2026-12-26)
+
+Patch release for `rustcv` (`0.3.1`) and `rustcv-camera` (`0.3.1`) with zero breaking API changes.
+
+### Fixed
+- **Unified cross-platform lexicographic camera format negotiation ([#11](https://github.com/RustCV/RustCV/issues/11), [#12](https://github.com/RustCV/RustCV/pull/12))**:
+  - Fixed Linux (V4L2) and Windows (MSMF) preferring low-FPS uncompressed `YUYV` (`10 fps` at 720p / `5 fps` at 1080p) over `MJPEG @ 30 fps` when requesting explicit frame rates without `turbojpeg`.
+  - Introduced a shared platform-independent negotiation engine (`rustcv-camera/src/negotiate.rs`) enforcing strict lexicographic ordering (`explicit pixel_format → resolution → achievable/max FPS → format tie-breaker`) with `±0.5 fps` NTSC fractional tolerance and 13 unit tests.
+  - Added full V4L2 interval enumeration (`DISCRETE`/`CONTINUOUS`/`STEPWISE` + `Unknown` fallback), Linux `PixelFormat::Other(_)` auto-selection filtering, exact rational `VIDIOC_S_PARM` + `VIDIOC_G_PARM` read-back, Windows `GetCurrentMediaType` read-back, and macOS `AvfModeKey` lexicographic alignment + strict explicit `pixel_format` validation.
+
 ## 0.3.0 (2026-12-25)
 
 Both `rustcv` (`0.3.0`) and `rustcv-camera` (`0.3.0`) are released together with **MSRV `1.88`** and a packaged `rustcv` crate size of **~152 KiB (`< 200 KiB`)**.

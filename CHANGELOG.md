@@ -2,6 +2,17 @@
 
 All notable changes to RustCV are documented in this file.
 
+## [0.3.1] - 2026-12-26
+
+### Fixed
+- **Unified cross-platform lexicographic camera format negotiation ([#11](https://github.com/RustCV/RustCV/issues/11), [#12](https://github.com/RustCV/RustCV/pull/12))**:
+  - Fixed Linux (V4L2) and Windows (MSMF) format negotiation selecting bandwidth-throttled uncompressed `YUYV` (`10 fps` at 720p, `5 fps` at 1080p) over `MJPEG` (`30 fps`) when requesting explicit frame rates such as `.resolution(1280, 720).fps(30)` with default features (`turbojpeg` disabled).
+  - Extracted a shared, platform-independent negotiation engine (`rustcv-camera/src/negotiate.rs`) enforcing strict lexicographic priority (`explicit pixel_format` → `resolution_distance` → `achievable/max FPS` with `±0.5 fps` NTSC fractional tolerance → `format_penalty` tie-breaker), backed by 13 hardware-free unit tests.
+  - **Linux (V4L2)**: Always enumerates frame intervals (`DISCRETE`, `CONTINUOUS`/`STEPWISE`, with graceful `Unknown` fallback for virtual/ISP drivers), supports `CONTINUOUS`/`STEPWISE` frame sizes, skips undecodable `PixelFormat::Other(_)` during auto-selection, applies exact rational `timeperframe` via `VIDIOC_S_PARM`, and reads back rounded FPS (`VIDIOC_G_PARM` fallback).
+  - **Windows (MSMF)**: Uses exact rational `MF_MT_FRAME_RATE` values (avoiding integer truncation of `30000/1001 ≈ 29.97 fps`) and reads back the driver's actual applied `IMFMediaType` via `GetCurrentMediaType`.
+  - **macOS (AVFoundation)**: Aligned `bridge.m` to strict lexicographic tuple comparison (`AvfModeKey`), added active frame-duration read-back, and strictly enforces explicit `pixel_format` requests (`Bgra32` only; other raw formats return `CameraError::FormatNotSupported`).
+  - Thanks to `@onenewcode` for the detailed real-hardware report and Debian 13 verification!
+
 ## [0.3.0] - 2026-12-25
 
 ### Breaking Changes

@@ -2,8 +2,8 @@
 
 > Canonical URL: https://rustcv.org
 > Repository: https://github.com/RustCV/RustCV
-> Crates.io: https://crates.io/crates/rustcv (v0.3.0)
-> Release Date: 2026-12-25
+> Crates.io: https://crates.io/crates/rustcv (v0.3.1)
+> Release Date: 2026-12-26
 > MSRV: Rust 1.88 (Edition 2021)
 > License: MIT
 
@@ -12,8 +12,8 @@
 RustCV is a pure-Rust, zero-copy computer vision framework designed as the spiritual successor to OpenCV in the Rust ecosystem—focused on general high-performance computer vision, WebAssembly, embodied AI robotics, and heterogeneous edge compute. Unlike C++ FFI bindings such as `opencv-rust`, RustCV requires no system OpenCV installation, no CMake/Clang C++ header setup, and no hidden async Tokio runtime.
 
 ### Workspace Structure (3 Crates)
-1. `rustcv` (`0.3.0`, ~152 KiB packaged crate, `< 200 KiB`) — OpenCV-compatible facade (`VideoCapture` also re-exported at `rustcv::VideoCapture`, multi-type `Mat` + zero-copy `MatView`/`MatViewMut` ROI + `ScratchBuf`, `#[non_exhaustive]` `RustCvError`/`rustcv::Result<T>`, 15+ pure-Rust `imgproc` operators with zero-allocation `*_into` variants, hardened `imgcodecs` on `image 0.25.4+`, and hardened `highgui` on `minifb 0.28`). Supports Linux, macOS, Windows, and `wasm32-unknown-unknown`.
-2. `rustcv-camera` (`0.3.0`) — Standalone synchronous, zero-copy cross-platform camera capture engine.
+1. `rustcv` (`0.3.1`, ~152 KiB packaged crate, `< 200 KiB`) — OpenCV-compatible facade (`VideoCapture` also re-exported at `rustcv::VideoCapture`, multi-type `Mat` + zero-copy `MatView`/`MatViewMut` ROI + `ScratchBuf`, `#[non_exhaustive]` `RustCvError`/`rustcv::Result<T>`, 15+ pure-Rust `imgproc` operators with zero-allocation `*_into` variants, hardened `imgcodecs` on `image 0.25.4+`, and hardened `highgui` on `minifb 0.28`). Supports Linux, macOS, Windows, and `wasm32-unknown-unknown`.
+2. `rustcv-camera` (`0.3.1`) — Standalone synchronous, zero-copy cross-platform camera capture engine.
 3. `rustcv-simulation` — Pure-Rust synthetic camera frame generator (`BGR24`, `RGB24`, `BGRA32`, `YUYV`, `NV12` with configurable `row_padding`) for hardware-free CI testing (`publish = false`).
 
 ## 2. Installation & Feature Flags (MSRV 1.88)
