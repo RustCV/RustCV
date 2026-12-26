@@ -238,7 +238,20 @@ impl<B: CameraBackend> Camera<B> {
     /// dual timestamps (`sensor_timestamp_us`, `host_arrival_timestamp_us`), `ClockDomain`,
     /// colorimetry, and optional [`crate::hal::FrameMetadata`].
     pub fn next_frame(&mut self) -> Result<Frame<'_>> {
-        let raw = self.backend.dequeue()?;
+        let raw = match self.backend.dequeue() {
+            Ok(raw) => raw,
+            Err(err) => {
+                if matches!(
+                    err,
+                    crate::error::CameraError::Disconnected(_)
+                        | crate::error::CameraError::StreamNotStarted
+                        | crate::error::CameraError::EndOfStream
+                ) {
+                    self.streaming = false;
+                }
+                return Err(err);
+            }
+        };
         let frame = Frame::from_raw(raw);
         record_frame_stats(
             &mut self.stats,
@@ -257,8 +270,20 @@ impl<B: CameraBackend> Camera<B> {
         let limits = self.requested_config.decode_limits_config();
         let raw = match self.backend.dequeue() {
             Ok(raw) => raw,
-            Err(crate::error::CameraError::EndOfStream) => return Ok(false),
-            Err(err) => return Err(err),
+            Err(crate::error::CameraError::EndOfStream) => {
+                self.streaming = false;
+                return Ok(false);
+            }
+            Err(err) => {
+                if matches!(
+                    err,
+                    crate::error::CameraError::Disconnected(_)
+                        | crate::error::CameraError::StreamNotStarted
+                ) {
+                    self.streaming = false;
+                }
+                return Err(err);
+            }
         };
         let frame = Frame::from_raw(raw);
         let seq = frame.sequence();
