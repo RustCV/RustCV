@@ -104,10 +104,11 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: cargo test --doc --workspace
 
-      - name: Smoke-Test Hardware-Free Examples
+      - name: Smoke-Test Hardware-Free Examples & CLI
         if: matrix.os == 'ubuntu-latest'
         shell: bash
         run: |
+          cargo check -p rustcv-camera --features tracing
           cargo run -p rustcv --example mat_roi_demo
           cargo run -p rustcv --example imgcodecs_demo
           cargo run -p rustcv --example color_transform_demo
@@ -116,6 +117,8 @@ jobs:
           cargo run -p rustcv --example warp_remap_demo
           cargo run -p rustcv --example filter_edges_demo
           cargo run -p rustcv --example simulation_demo
+          cargo run -p rustcv --example list_cameras
+          cargo run -p rustcv-doctor -- --no-capture
 
   check-features-wasm:
     name: Feature Gates, WASM & Artifact Size Gates
@@ -209,6 +212,77 @@ jobs:
           cargo check --workspace --lib
           cargo check -p rustcv --no-default-features --lib
           cargo check -p rustcv --no-default-features --features ttf-font --lib
+
+  aarch64-cross:
+    name: ARM64 Linux Cross-Compile Check (aarch64)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (with aarch64-unknown-linux-gnu target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check ARM64 Linux Targets
+        run: |
+          cargo check -p rustcv-camera --target aarch64-unknown-linux-gnu
+          cargo check -p rustcv-camera --features tracing --target aarch64-unknown-linux-gnu
+          cargo check -p rustcv-doctor --target aarch64-unknown-linux-gnu
+          cargo check -p rustcv --no-default-features --features camera,imgcodecs,ttf-font --target aarch64-unknown-linux-gnu
+
+  linux-vivid-v4l2:
+    name: Linux V4L2 Real Kernel Driver Test (vivid)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Load V4L2 vivid virtual kernel driver (best-effort on runner kernel)
+        shell: bash
+        run: |
+          if sudo modprobe vivid n_devs=1 node_types=0x1 2>/dev/null; then
+            echo "RUSTCV_REQUIRE_VIVID=1" >> "$GITHUB_ENV"
+            ls -la /dev/video*
+          else
+            sudo apt-get update -qq
+            if sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)" 2>/dev/null && sudo modprobe vivid n_devs=1 node_types=0x1 2>/dev/null; then
+              echo "RUSTCV_REQUIRE_VIVID=1" >> "$GITHUB_ENV"
+              ls -la /dev/video*
+            else
+              echo "Notice: vivid module unavailable on runner kernel $(uname -r); running test in auto-detect mode."
+            fi
+          fi
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run V4L2 vivid integration test
+        run: cargo test -p rustcv-camera --test vivid_v4l2 -- --nocapture
+
+  semver-checks:
+    name: SemVer API Compatibility Check
+    runs-on: ubuntu-latest
+    continue-on-error: true
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run cargo-semver-checks
+        uses: obi1kenobi/cargo-semver-checks-action@v2
 
   supply-chain:
     name: Supply-Chain & License Audit (cargo-deny)
