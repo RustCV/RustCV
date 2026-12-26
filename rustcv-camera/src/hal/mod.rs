@@ -144,12 +144,18 @@ pub struct StreamStats {
     pub last_host_arrival_us: u64,
 }
 
-type WakerFn = Arc<dyn Fn() -> bool + Send + Sync>;
+type AliveFn = Arc<dyn Fn() -> bool + Send + Sync>;
+type WakeFn = Arc<dyn Fn() + Send + Sync>;
+
+struct WakerEntry {
+    is_alive: AliveFn,
+    wake: WakeFn,
+}
 
 /// Internal shared state for [`CancelHandle`].
 struct CancelInner {
     cancelled: AtomicBool,
-    wakers: Mutex<Vec<WakerFn>>,
+    wakers: Mutex<Vec<WakerEntry>>,
 }
 
 /// Thread-safe, cloneable cancellation token that unblocks blocking [`CameraBackend::dequeue`]
@@ -187,33 +193,24 @@ impl CancelHandle {
         }
     }
 
-    /// Signal cancellation and invoke all registered backend wakeup callbacks immediately.
+    /// Signal cancellation and invoke all live registered backend wakeup callbacks once.
     ///
-    /// Callbacks are invoked **outside** the internal waker mutex to prevent re-entrant deadlocks,
-    /// and any prunable wakers whose target has been dropped are automatically removed.
+    /// Dead prunable wakers are removed via their lock-free `is_alive` check under the internal
+    /// mutex, and live `wake` callbacks are always invoked **outside** the mutex to prevent
+    /// re-entrant deadlocks and lock-order inversions.
     pub fn cancel(&self) {
         self.inner.cancelled.store(true, Ordering::Release);
-        let snapshot: Vec<WakerFn> = {
-            let guard = match self.inner.wakers.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
-            guard.clone()
-        };
-
-        let mut any_dead = false;
-        for wake in &snapshot {
-            if !wake() {
-                any_dead = true;
-            }
-        }
-
-        if any_dead {
+        let snapshot: Vec<WakeFn> = {
             let mut guard = match self.inner.wakers.lock() {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
             };
-            guard.retain(|w| w());
+            guard.retain(|entry| (entry.is_alive)());
+            guard.iter().map(|entry| Arc::clone(&entry.wake)).collect()
+        };
+
+        for wake in snapshot {
+            wake();
         }
     }
 
@@ -236,32 +233,32 @@ impl CancelHandle {
     where
         F: Fn() + Send + Sync + 'static,
     {
-        self.register_prunable_waker(move || {
-            waker();
-            true
-        });
+        self.register_prunable_waker(|| true, waker);
     }
 
-    /// Register a prunable wakeup callback that returns `false` once its target has been dropped.
-    pub(crate) fn register_prunable_waker<F>(&self, waker: F)
+    /// Register a prunable wakeup callback paired with a lock-free, side-effect-free `is_alive`
+    /// predicate. Dead entries are pruned automatically on both registration and cancellation.
+    pub(crate) fn register_prunable_waker<A, F>(&self, is_alive: A, wake: F)
     where
-        F: Fn() -> bool + Send + Sync + 'static,
+        A: Fn() -> bool + Send + Sync + 'static,
+        F: Fn() + Send + Sync + 'static,
     {
-        let arc_waker: WakerFn = Arc::new(waker);
+        let arc_wake: WakeFn = Arc::new(wake);
+        let entry = WakerEntry {
+            is_alive: Arc::new(is_alive),
+            wake: Arc::clone(&arc_wake),
+        };
         let fire_now = {
             let mut guard = match self.inner.wakers.lock() {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
             };
-            guard.push(Arc::clone(&arc_waker));
+            guard.retain(|e| (e.is_alive)());
+            guard.push(entry);
             self.is_cancelled()
         };
-        if fire_now && !arc_waker() {
-            let mut guard = match self.inner.wakers.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
-            guard.retain(|w| !Arc::ptr_eq(w, &arc_waker));
+        if fire_now {
+            arc_wake();
         }
     }
 }
@@ -366,6 +363,38 @@ mod tests {
     fn monotonic_clock_is_non_decreasing() {
         let t0 = monotonic_now_us();
         let t1 = monotonic_now_us();
+        assert!(t0 >= 1);
         assert!(t1 >= t0);
+    }
+
+    #[test]
+    fn prunable_wakers_never_leak_or_double_fire() {
+        let handle = CancelHandle::new();
+        let live_hits = Arc::new(AtomicUsize::new(0));
+        let live_hits_c = Arc::clone(&live_hits);
+        handle.register_waker(move || {
+            live_hits_c.fetch_add(1, Ordering::SeqCst);
+        });
+
+        // Simulate repeated slot creation/drop without calling `cancel()`.
+        for _ in 0..32 {
+            let ephemeral = Arc::new(());
+            let alive_weak = Arc::downgrade(&ephemeral);
+            handle.register_prunable_waker(move || alive_weak.strong_count() > 0, || {});
+            drop(ephemeral);
+        }
+
+        // One more registration prunes all 32 dead entries immediately.
+        let keep = Arc::new(());
+        let keep_weak = Arc::downgrade(&keep);
+        handle.register_prunable_waker(move || keep_weak.strong_count() > 0, || {});
+        assert_eq!(handle.inner.wakers.lock().unwrap().len(), 2);
+
+        // Drop `keep` so `cancel()` encounters a dead entry alongside the live waker:
+        // live waker must fire strictly ONCE (no double invocation, no re-entrant lock).
+        drop(keep);
+        handle.cancel();
+        assert_eq!(live_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(handle.inner.wakers.lock().unwrap().len(), 1);
     }
 }

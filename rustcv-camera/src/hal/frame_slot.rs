@@ -58,21 +58,25 @@ impl<T: Send + 'static> FrameSlot<T> {
         }));
         let cvar = Arc::new(Condvar::new());
 
+        let alive_state = Arc::downgrade(&state);
+        let alive_cvar = Arc::downgrade(&cvar);
         let weak_state = Arc::downgrade(&state);
         let weak_cvar = Arc::downgrade(&cvar);
-        cancel.register_prunable_waker(move || {
-            let (Some(st), Some(cv)) = (weak_state.upgrade(), weak_cvar.upgrade()) else {
-                return false;
-            };
-            // Acquire `state` before `notify_all()` so a consumer checking `is_cancelled()`
-            // inside `take_timeout` can never miss a cancellation wakeup before entering `wait`.
-            let _guard = match st.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
-            cv.notify_all();
-            true
-        });
+        cancel.register_prunable_waker(
+            move || alive_state.strong_count() > 0 && alive_cvar.strong_count() > 0,
+            move || {
+                let (Some(st), Some(cv)) = (weak_state.upgrade(), weak_cvar.upgrade()) else {
+                    return;
+                };
+                // Acquire `state` before `notify_all()` so a consumer checking `is_cancelled()`
+                // inside `take_timeout` can never miss a cancellation wakeup before entering `wait`.
+                let _guard = match st.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                cv.notify_all();
+            },
+        );
 
         Self {
             state,
