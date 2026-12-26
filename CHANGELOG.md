@@ -6,7 +6,7 @@ All notable changes to RustCV are documented in this file.
 
 ### Added
 - **Pluggable Camera HAL (`rustcv_camera::hal`)**:
-  - Introduced the public zero-cost [`CameraBackend`] trait (`open`, `start`, `stop`, `dequeue`, `cancel_handle`, `controls`) and `impl CameraBackend for Box<dyn CameraBackend>`, powering generic `Camera<B: CameraBackend = PlatformBackend>` and `VideoCapture::from_backend(...)` with zero overhead on default native backends.
+  - Introduced the public zero-cost `CameraBackend` trait (`open`, `start`, `stop`, `dequeue`, `cancel_handle`, `controls`) and `impl CameraBackend for Box<dyn CameraBackend>`, powering generic `Camera<B: CameraBackend = PlatformBackend>` and `VideoCapture::from_backend(...)` with zero overhead on default native backends.
   - Added dual timestamps (`sensor_timestamp_us` + `host_arrival_timestamp_us`), `ClockDomain`, `ColorSpace`/`ColorRange`, and optional physical `FrameMetadata` on `RawFrame`, `Frame`, and `OwnedFrame`.
   - Added `DeviceInfo` (with `id`, USB `bus_info`, and `supported_modes`), `CameraMode`, `PermissionStatus`, `StreamStats` (delivered/dropped/decode error telemetry), thread-safe `CancelHandle`, reusable Always-Latest `FrameSlot`, and `FrameDecodeLimits`.
   - Reserved high-bit-depth `PixelFormat::{Y16, P010}` and added structured `CameraError::{Timeout, Disconnected, PermissionDenied, Cancelled, ControlNotSupported}`.

@@ -14,4 +14,4 @@ This living list tracks physical and virtual cameras verified with **RustCV** vi
 | **Apple FaceTime HD Camera** | macOS (AVFoundation) | `640x480`, `1280x720` (`BGRA32`) | 30.0 FPS, 0% drops | Native `activeFormat` + `vImage` scaling |
 | **Chicony USB2.0 HD UVC WebCam** | Linux (Debian 13 V4L2) | `640x480` YUYV, `1280x720` MJPEG (`max_fps`) | 30.0 FPS, 0% drops | Verified via PR #12 (Issue #11) |
 | **WED Camera** (USB UVC) | Linux (Debian 13 V4L2) | `640x480` YUYV, `1920x1080` MJPEG (`max_fps`) | 30.0 FPS, 0% drops | Verified via PR #12 (Issue #11) |
-| **Linux `vivid` Virtual Video Driver** | Linux (GitHub Actions CI, V4L2) | `640x480` YUYV/BGR24/RGB24 | Automated CI gate | Real kernel `ioctl` + `mmap` + `poll` + `CameraControls` |
+| **Linux `vivid` Virtual Video Driver** | Linux (GitHub Actions CI, V4L2) | `640x480` → `320x240` hot-reload | Best-effort CI test | Real kernel `ioctl` + `mmap` + `poll` + `CancelHandle` + controls probe |

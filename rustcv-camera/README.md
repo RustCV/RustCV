@@ -1,11 +1,11 @@
 # `rustcv-camera`
 
-Cross-platform, synchronous, zero-copy camera capture engine and pluggable [`CameraBackend`] HAL powering [RustCV](https://github.com/RustCV/RustCV) ([rustcv.org](https://rustcv.org)).
+Cross-platform, synchronous, zero-copy camera capture engine and pluggable `CameraBackend` HAL powering [RustCV](https://github.com/RustCV/RustCV) ([rustcv.org](https://rustcv.org)).
 
 ## Features (`v0.4.0`)
 
 - **Pluggable Zero-Cost Camera HAL (`hal::CameraBackend`)**: `Camera<B: CameraBackend = PlatformBackend>` delivers zero-overhead static dispatch for native OS drivers while `impl CameraBackend for Box<dyn CameraBackend>` enables heterogeneous multi-camera containers and external vendor SDK crates (RealSense, Orbbec, ZED, GigE/GenICam, custom RTOS BSPs).
-- **Device Discovery, Stable IDs & Pre-Flight Permissions**: `Camera::list_devices()` enumerates capture devices with `id`, USB `bus_info` topology, and native `CameraMode` lists; `Camera::open_by_id()` binds deterministically across reboots; `Camera::permission_status()` / `request_permission()` provide non-blocking privacy checks with distinct `CameraError::PermissionDenied`.
+- **Device Discovery, Platform IDs & Pre-Flight Permissions**: `Camera::list_devices()` enumerates capture devices with `id`, USB `bus_info` topology, and native `CameraMode` lists; `Camera::open_by_id()` opens by platform ID (macOS `uniqueID`, Windows symbolic link, or Linux `/dev/videoN` and persistent `/dev/v4l/by-id/*` symlinks); `Camera::permission_status()` / `request_permission()` provide non-blocking privacy checks with distinct `CameraError::PermissionDenied`.
 - **Timeouts, Graceful Cancellation & Disconnect Safety**: `CameraConfig::timeout(Duration)` and cross-thread `CancelHandle` unblock `next_frame()` / `read_decoded()` cleanly via Linux `poll + eventfd`, macOS `pthread_cond_timedwait`, and Windows `FrameSlot` (`hrstatus` USB disconnect detection).
 - **Dual Timestamps, Colorimetry & Stream Telemetry**: Every `Frame` carries `sensor_timestamp_us`, `host_arrival_timestamp_us`, `ClockDomain`, `ColorSpace`/`ColorRange`, and optional `FrameMetadata`; `Camera::stats()` reports delivered frames, sequence-gap drops, and decode errors.
 - **Synchronous Hardware Controls (`CameraControls`)**: Exposure, gain, focus, and white balance across Linux V4L2 (`VIDIOC_G_CTRL`/`S_CTRL`/`QUERYCTRL`), Windows MSMF (`IAMCameraControl`/`IAMVideoProcAmp`), and macOS AVFoundation (`AVCaptureDevice`).
