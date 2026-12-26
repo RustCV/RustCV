@@ -424,7 +424,7 @@ pub fn poll_readable(
     cancel_efd: RawFd,
     timeout: Option<Duration>,
 ) -> io::Result<PollOutcome> {
-    let deadline = timeout.map(|d| Instant::now() + d);
+    let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
 
     loop {
         let timeout_ms: libc::c_int = match deadline {
