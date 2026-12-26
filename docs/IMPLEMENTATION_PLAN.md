@@ -1,6 +1,6 @@
 # RustCV Implementation Plan (`v0.3.0` & `v0.4.0`)
 
-This document details the near-term engineering execution for **`v0.3.0`** (completed) and **`v0.4.0`** (next) from [ROADMAP.md](./ROADMAP.md) and [PRODUCTION_STANDARDS.md](./PRODUCTION_STANDARDS.md).
+This document details the near-term engineering execution for **`v0.3.0`** (completed) and **`v0.4.0`** (completed) from [ROADMAP.md](./ROADMAP.md) and [PRODUCTION_STANDARDS.md](./PRODUCTION_STANDARDS.md).
 
 ---
 
@@ -55,55 +55,42 @@ This document details the near-term engineering execution for **`v0.3.0`** (comp
 
 ---
 
-## Release `v0.4.0` — Pluggable Camera HAL, Diagnostics, Production Hardening & Hardware Controls
+## Release `v0.4.0` — Pluggable Camera HAL, Diagnostics, Production Hardening & Hardware Controls (Completed)
 
 > Focused 100% on `rustcv-camera` (and `rustcv::videoio` HAL alignment): zero-cost HAL contract, per-frame metadata & dual timestamps, cross-platform hardware hardening (timeouts, cancellation, disconnect safety, MJPEG DHT repair, pre-flight permissions), `rustcv-doctor` CLI, real V4L2 CI, and `cargo-semver-checks`.
 
 ### Sprint 4.1: Public `CameraBackend` HAL, Frame Metadata, Safety Hardening & Device Topology
-- [ ] **Public HAL Layer (`rustcv-camera/src/hal/`)**
-  - `mod.rs`: Define `CameraBackend` trait, `RawFrame<'a>` (with `ColorSpace`/`ColorRange`, `ClockDomain`, dual `sensor_timestamp_us` + `host_arrival_timestamp_us`, and optional `FrameMetadata { exposure_time_us, gain, rolling_shutter_readout_us }`), `StreamStats`, `CancelHandle`, and `impl CameraBackend for Box<dyn CameraBackend>`.
-  - `device.rs`: Define `DeviceInfo { index, name, id, bus_info: Option<String>, supported_modes: Vec<CameraMode> }`, `CameraMode`, and `PermissionStatus { Granted, Denied, NotDetermined, Restricted }`.
-  - `frame_slot.rs`: Shared push-to-pull buffer slot supporting `Always-Latest` policy and external cancellation wakeups.
-  - Reserve high-bit-depth `PixelFormat` variants (`Y16`, `P010`) for upcoming thermal/HDR/depth pipelines.
-- [ ] **Generic `Camera<B>`, Timeouts, Permissions, Rollback, Strict Decoders & Facade Convergence (`camera.rs`, `decode.rs`, `rustcv/src/videoio/`)**
-  - `pub struct Camera<B: CameraBackend = PlatformBackend>` with `open`, `open_by_id`, `from_backend`, `list_devices`, `permission_status`, `request_permission`, `cancel_handle`, and `stats() -> StreamStats`.
-  - Add `CameraConfig::timeout(Duration)`, `CameraConfig::decode_limits(FrameDecodeLimits)`, and distinct `CameraError::{Timeout, Disconnected, PermissionDenied, ControlNotSupported}`.
-  - Roll back `Camera::set_resolution` to the previous working configuration on failure instead of leaving `Camera` broken.
-  - Make all pixel decoders (`yuyv`, `nv12`, `bgra32`, `rgb24`, `bgr24`, `mjpeg`) respect `ColorSpace`/`ColorRange`, propagate colorimetry onto `rustcv_camera::Mat` → `rustcv::Mat`, enforce `FrameDecodeLimits`, auto-inject standard Annex K Huffman (DHT) tables for non-compliant UVC MJPEG streams, and return `Err(CameraError::DecodeError)` on truncated buffers instead of silently leaving stale pixels.
-  - Implement `CameraBackend` for `rustcv-simulation::SimulatedCamera`, add `rustcv::videoio::VideoCapture::from_backend(...)`, and converge/deprecate `FrameSource` via a thin adapter.
-- [ ] **Platform Backend Production Hardening (`rustcv-camera/src/backend/`)**
-  - Clean up outdated Windows "stub" doc-comment in `backend/mod.rs`.
-  - **Linux (`linux/`)**:
-    - Retry `libc::ioctl` on `EINTR`; open with `O_RDWR | O_CLOEXEC`; map `EACCES` → `CameraError::PermissionDenied`.
-    - Add `poll()` with timeout + `eventfd` cancellation before `VIDIOC_DQBUF`; validate `index < buffers.len()` and `bytesused <= buf.length`.
-    - Support `V4L2_FRMSIZE_TYPE_STEPWISE` and `CONTINUOUS` (Jetson / Raspberry Pi / ISP cameras) in addition to `DISCRETE`.
-    - Enumerate `/dev/video*` with `caps.bus_info`, formats, sizes, and frame intervals; document `// SAFETY:` invariants on every `unsafe` block.
-  - **macOS (`macos/`)**: *(Native `activeFormat` + discrete UVC FPS negotiation + `max_fps()` + buffer overflow/`NULL` guards already landed post-`v0.2.0`.)*
-    - Use `pthread_cond_timedwait` in `avf_camera_dequeue_blocking` to honor timeouts and external cancellation.
-    - Map `AVF_ERR_PERMISSION` to `CameraError::PermissionDenied` (not `DeviceNotFound`) and expose `avf_permission_status()` / `avf_request_permission()`; document `NSCameraUsageDescription` requirement.
-    - Verify `CVPixelBufferGetPixelFormatType == kCVPixelFormatType_32BGRA` in `captureOutput`.
-    - Replace deprecated `devicesWithMediaType:` with `AVCaptureDeviceDiscoverySession` sorted deterministically by `uniqueID`; add `avf_list_devices` FFI.
-  - **Windows (`windows/`)**:
-    - Map `E_ACCESSDENIED` → `CameraError::PermissionDenied`; normalize `OnReadSample` stream-relative `lltimestamp` to a monotonic `ClockDomain` epoch.
-    - Fix negative-pitch (`pitch < 0`) bottom-up row copy order in `copy_from_2d_buffer`.
-    - Fix `initialize_mf` / `MF_REFCNT` race and per-thread COM lifecycle so `CoUninitialize` is never invoked on a different thread than `CoInitializeEx`.
-    - Use `cond.wait_timeout` in `dequeue()` and wake `condvar` with an error state when `OnReadSample` receives `hrstatus.is_err()` (USB disconnect).
-    - Implement `CameraBackend` + `list_devices` returning friendly names, symbolic links (`id`), and `IMFMediaType` modes.
-- [ ] **Examples & Diagnostics (`rustcv/examples/list_cameras.rs`, `rustcv-doctor`)**:
-  - `list_cameras.rs`: Print all detected cameras, `id`/`bus_info`, and supported modes.
-  - `rustcv-doctor`: One-command hardware diagnostic tool printing OS backend, permission status, USB topology, native formats/FPS, and running a 3-second real capture jitter/drop test; publish initial Hardware Compatibility List (HCL) starting with verified hardware (Orbbec Gemini 335, Apple FaceTime, Linux `vivid`).
+- [x] **Public HAL Layer (`rustcv-camera/src/hal/`)**
+  - `mod.rs`: Defined `CameraBackend` trait, `RawFrame<'a>` (with `ColorSpace`/`ColorRange`, `ClockDomain`, dual `sensor_timestamp_us` + `host_arrival_timestamp_us`, and optional `FrameMetadata`), `StreamStats`, `CancelHandle`, and `impl CameraBackend for Box<dyn CameraBackend>`.
+  - `device.rs`: Defined `DeviceInfo { index, name, id, bus_info, supported_modes }`, `CameraMode`, and `PermissionStatus { Granted, Denied, NotDetermined, Restricted }`.
+  - `frame_slot.rs`: Shared push-to-pull `FrameSlot` supporting `Always-Latest` policy, timeouts, disconnect signaling, and external `CancelHandle` wakeups.
+  - Reserved high-bit-depth `PixelFormat` variants (`Y16`, `P010`).
+- [x] **Generic `Camera<B>`, Timeouts, Permissions, Rollback, Strict Decoders & Facade Convergence (`camera.rs`, `decode.rs`, `rustcv/src/videoio/`)**
+  - Implemented `pub struct Camera<B: CameraBackend = PlatformBackend>` with `open`, `open_by_id`, `from_backend`, `list_devices`, `permission_status`, `request_permission`, `cancel_handle`, `controls`, and `stats() -> StreamStats`.
+  - Added `CameraConfig::timeout(Duration)`, `CameraConfig::decode_limits(FrameDecodeLimits)`, and `CameraError::{Timeout, Disconnected, PermissionDenied, Cancelled, ControlNotSupported}`.
+  - Added atomic rollback in `Camera::set_resolution` on open/start failure.
+  - Made `decode.rs` colorimetry-aware (`BT.601`/`BT.709`, `Limited`/`Full`), propagated colorimetry onto `rustcv_camera::Mat` → `rustcv::Mat`, enforced `FrameDecodeLimits`, added automatic Annex K MJPEG DHT repair, and validated all truncated buffers strictly.
+  - Implemented `CameraBackend` for `rustcv-simulation::SimulatedCamera`, added `rustcv::videoio::VideoCapture::from_backend(...)`, and deprecated legacy `FrameSource` cleanly via compatibility adapter.
+- [x] **Platform Backend Production Hardening (`rustcv-camera/src/backend/`)**
+  - Cleaned up outdated Windows stub comment in `backend/mod.rs`.
+  - **Linux (`linux/`)**: `EINTR` `ioctl` retries, `O_RDWR | O_CLOEXEC`, `EACCES` → `PermissionDenied`, `poll()` timeout + `eventfd` cancellation, strict `index`/`bytesused` validation, `STEPWISE`/`CONTINUOUS` sizes, `/dev/video*` capture enumeration with `bus_info`, and `// SAFETY:` invariants on all `unsafe` blocks.
+  - **macOS (`macos/`)**: `pthread_cond_timedwait` timeouts & `avf_camera_cancel` wakeups, `AVF_ERR_PERMISSION` → `PermissionDenied`, `avf_permission_status()`/`avf_request_permission()`, `kCVPixelFormatType_32BGRA` format verification, deterministic `AVCaptureDeviceDiscoverySession`, and `avf_list_devices` FFI.
+  - **Windows (`windows/`)**: `E_ACCESSDENIED` → `PermissionDenied`, monotonic timestamp normalization, negative-pitch (`pitch < 0`) row copy fix, race-free `MFStartup`/`MFShutdown` + per-thread COM lifecycle, `FrameSlot` timeout/cancel/disconnect propagation, and `list_devices` returning friendly names, symbolic links, and `IMFMediaType` modes.
+- [x] **Examples & Diagnostics (`rustcv/examples/list_cameras.rs`, `rustcv-doctor`)**:
+  - Added `rustcv/examples/list_cameras.rs`.
+  - Added standalone workspace CLI crate `rustcv-doctor` and initial Hardware Compatibility List ([HCL.md](./HCL.md)).
 
 ### Sprint 4.2: Hardware Controls, Real V4L2 CI & SemVer/ARM64 Gates
-- [ ] **Hardware Controls (`rustcv-camera/src/hal/controls.rs`)**
-  - Define `CameraControls` trait (`set_exposure_us`, `set_auto_exposure`, `set_gain`, `set_focus`, `set_white_balance`), returning `CameraError::ControlNotSupported` cleanly when unsupported.
-  - Port V4L2 and MSMF control implementations from Git tag `archive/legacy-async-backends` and add macOS AVFoundation equivalents.
-- [ ] **Observability & Production CI Hardening**
-  - Wire optional `tracing` instrumentation in `rustcv-camera`.
-  - Add Linux `vivid` / `v4l2loopback` virtual-driver V4L2 integration tests to CI.
-  - Add `cargo-semver-checks` and `aarch64-unknown-linux-gnu` cross-compile checks to `.github/workflows/ci.yml` (`deny.toml` / `cargo-deny` already shipped in `v0.3.0`).
-- [ ] **Docs & `v0.4.0` Release**
-  - Update `rustcv.org` (EN + ZH docs, `llms.txt`, `llms-full.txt`) with HAL extension guide, device discovery, hardware controls, `rustcv-doctor`/HCL, and production troubleshooting.
-  - Publish `rustcv-camera 0.4.0` → `rustcv 0.4.0`, tag `v0.4.0`, and create GitHub Release.
+- [x] **Hardware Controls (`rustcv-camera/src/hal/controls.rs`)**
+  - Defined `CameraControls` trait (`set_auto_exposure`, `auto_exposure`, `set_exposure_us`, `exposure_us`, `set_gain`, `gain`, `set_auto_focus`, `set_focus`, `set_auto_white_balance`, `set_white_balance_kelvin`) returning `CameraError::ControlNotSupported` cleanly when unsupported.
+  - Implemented native controls on Linux V4L2 (`VIDIOC_G_CTRL`/`S_CTRL`/`QUERYCTRL`), Windows MSMF (`IAMCameraControl`/`IAMVideoProcAmp`), and macOS AVFoundation (`AVCaptureDevice`).
+- [x] **Observability & Production CI Hardening**
+  - Wired optional `tracing` feature in `rustcv-camera` and enabled `#![warn(missing_docs)]` on `rustcv-camera` and `rustcv-doctor`.
+  - Added Linux `vivid` virtual kernel driver V4L2 integration test (`rustcv-camera/tests/vivid_v4l2.rs`) to CI.
+  - Added `cargo-semver-checks` and `aarch64-unknown-linux-gnu` cross-compile checks to `.github/workflows/ci.yml`.
+- [x] **Docs & `v0.4.0` Release Prep**
+  - Synced `CHANGELOG.md`, `docs/ROADMAP.md`, `docs/IMPLEMENTATION_PLAN.md`, `docs/PRODUCTION_STANDARDS.md`, and `docs/HCL.md`.
+  - Bumped workspace version to `0.4.0` (`rustcv`, `rustcv-camera`, `rustcv-doctor`).
 
 ---
 
