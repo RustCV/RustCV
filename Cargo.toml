@@ -2,6 +2,7 @@
 members = [
     "rustcv",
     "rustcv-camera",
+    "rustcv-doctor",
     "rustcv-simulation",
 ]
 exclude = ["website/wasm"]

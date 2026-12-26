@@ -1,0 +1,20 @@
+[package]
+name = "rustcv-doctor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors = ["Leon <leon@leonrust.com>"]
+description = "One-command hardware diagnostic and capture jitter/drop profiler for RustCV."
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords = ["camera", "diagnostics", "v4l2", "computer-vision", "rustcv"]
+categories = ["command-line-utilities", "multimedia::video", "hardware-support"]
+readme = "README.md"
+
+[features]
+default = []
+turbojpeg = ["rustcv-camera/turbojpeg"]
+
+[dependencies]
+rustcv-camera = { version = "0.3.1", path = "../rustcv-camera" }
