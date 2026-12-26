@@ -1,8 +1,46 @@
-/// Camera configuration builder.
-///
-/// Uses the Builder pattern for ergonomic, chainable configuration.
-/// All fields are optional — the backend will negotiate sensible defaults.
+//! Camera configuration builder, frame decoding limits, and resolved negotiation result.
+
+use std::time::Duration;
+
 use crate::pixel_format::PixelFormat;
+
+/// Resource limits enforced while decoding raw or compressed camera frames into BGR24.
+///
+/// Guards against corrupt driver headers or malicious MJPEG payloads claiming extreme dimensions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameDecodeLimits {
+    /// Maximum allowed decoded width in pixels (default: `16_384`).
+    pub max_width: u32,
+    /// Maximum allowed decoded height in pixels (default: `16_384`).
+    pub max_height: u32,
+    /// Maximum allowed decoded BGR24 output allocation in bytes (default: `256 MiB`).
+    pub max_output_bytes: usize,
+}
+
+impl Default for FrameDecodeLimits {
+    fn default() -> Self {
+        Self {
+            max_width: 16_384,
+            max_height: 16_384,
+            max_output_bytes: 256 * 1024 * 1024,
+        }
+    }
+}
+
+impl FrameDecodeLimits {
+    /// Return a copy with updated maximum decoded dimensions.
+    pub const fn with_max_dimensions(mut self, max_width: u32, max_height: u32) -> Self {
+        self.max_width = max_width;
+        self.max_height = max_height;
+        self
+    }
+
+    /// Return a copy with updated maximum decoded output bytes.
+    pub const fn with_max_output_bytes(mut self, max_output_bytes: usize) -> Self {
+        self.max_output_bytes = max_output_bytes;
+        self
+    }
+}
 
 /// Frame rate selection mode inside [`CameraConfig`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,11 +56,13 @@ pub(crate) enum FpsPreference {
 /// # Examples
 ///
 /// ```no_run
+/// use std::time::Duration;
 /// use rustcv_camera::CameraConfig;
 ///
 /// let config = CameraConfig::new()
 ///     .resolution(640, 480)
-///     .fps(30);
+///     .fps(30)
+///     .timeout(Duration::from_secs(2));
 ///
 /// // Or request the highest hardware FPS supported at 640x480:
 /// let fast = CameraConfig::new()
@@ -31,34 +71,26 @@ pub(crate) enum FpsPreference {
 /// ```
 #[derive(Debug, Clone)]
 pub struct CameraConfig {
-    /// Requested width in pixels. `None` = let the driver choose.
+    /// Requested width in pixels. `None` lets the backend choose a default.
     pub(crate) width: Option<u32>,
 
-    /// Requested height in pixels. `None` = let the driver choose.
+    /// Requested height in pixels. `None` lets the backend choose a default.
     pub(crate) height: Option<u32>,
 
-    /// Requested frame rate preference. `None` = safe default (30fps).
+    /// Requested frame rate preference. `None` selects the safe 30fps default.
     pub(crate) fps: Option<FpsPreference>,
 
-    /// Requested pixel format. `None` = auto-select using the unified cross-platform
-    /// lexicographic negotiation policy:
-    ///
-    /// 1. Closest resolution match
-    /// 2. Closest achievable FPS (or highest FPS when [`max_fps()`](Self::max_fps) is set)
-    /// 3. Format preference tie-breaker (uncompressed `YUYV`/`NV12` when `turbojpeg` is
-    ///    disabled or at `>= 60fps`; `MJPEG` below `60fps` when `turbojpeg` is enabled)
-    ///
-    /// When explicitly set, only that exact format is accepted (returns
-    /// [`CameraError::FormatNotSupported`](crate::CameraError::FormatNotSupported) if
-    /// unavailable; on macOS AVFoundation, only [`PixelFormat::Bgra32`] is delivered).
+    /// Requested pixel format. `None` auto-selects via the cross-platform negotiation policy.
     pub(crate) pixel_format: Option<PixelFormat>,
 
-    /// Number of kernel mmap buffers to allocate.
-    ///
-    /// More buffers = more tolerance for processing jitter,
-    /// but uses more kernel memory.
-    /// Default is 5, which provides ~166ms of buffer at 30fps.
+    /// Number of kernel mmap buffers to allocate (default: 5).
     pub(crate) buffer_count: u32,
+
+    /// Optional per-frame dequeue timeout (`None` = block until frame or cancellation).
+    pub(crate) timeout: Option<Duration>,
+
+    /// Resource ceiling enforced during frame decoding.
+    pub(crate) decode_limits: FrameDecodeLimits,
 }
 
 impl Default for CameraConfig {
@@ -76,6 +108,8 @@ impl CameraConfig {
             fps: None,
             pixel_format: None,
             buffer_count: 5,
+            timeout: None,
+            decode_limits: FrameDecodeLimits::default(),
         }
     }
 
@@ -93,56 +127,84 @@ impl CameraConfig {
     }
 
     /// Request the highest hardware frame rate supported at the negotiated resolution.
-    ///
-    /// Note that higher frame rates shorten maximum exposure time in low light
-    /// and consume more USB bandwidth on multi-camera setups; [`Camera::open`](crate::Camera::open)
-    /// therefore keeps a safe 30fps default unless `max_fps()` is explicitly selected.
     pub fn max_fps(mut self) -> Self {
         self.fps = Some(FpsPreference::Max);
         self
     }
 
-    /// Returns `true` if [`max_fps()`](Self::max_fps) was selected.
-    pub(crate) fn is_max_fps(&self) -> bool {
-        matches!(self.fps, Some(FpsPreference::Max))
-    }
-
-    /// Returns the explicit target FPS if [`fps()`](Self::fps) was set.
-    pub(crate) fn target_fps(&self) -> Option<u32> {
-        match self.fps {
-            Some(FpsPreference::Exact(v)) => Some(v),
-            _ => None,
-        }
-    }
-
     /// Set the desired pixel format.
-    ///
-    /// If not set, the backend auto-selects the format that best achieves the requested
-    /// resolution and frame rate, using decoding/bandwidth preference only as a tie-breaker.
-    /// If explicitly set to a format the backend cannot deliver, opening returns
-    /// [`CameraError::FormatNotSupported`](crate::CameraError::FormatNotSupported).
     pub fn pixel_format(mut self, format: PixelFormat) -> Self {
         self.pixel_format = Some(format);
         self
     }
 
     /// Set the number of mmap buffers to allocate.
-    ///
-    /// Recommended values by target fps:
-    /// - 30 fps: 5 buffers (default)
-    /// - 60 fps: 8 buffers
-    /// - 120 fps: 12 buffers
     pub fn buffer_count(mut self, count: u32) -> Self {
         self.buffer_count = count;
         self
     }
+
+    /// Set a per-frame capture timeout.
+    ///
+    /// When set, blocking `next_frame()` / `read_decoded()` calls return
+    /// [`crate::CameraError::Timeout`] if no frame arrives within `duration`.
+    pub fn timeout(mut self, duration: Duration) -> Self {
+        self.timeout = Some(duration);
+        self
+    }
+
+    /// Configure decoding dimension and memory ceilings enforced by [`crate::Camera::read_decoded`].
+    pub fn decode_limits(mut self, limits: FrameDecodeLimits) -> Self {
+        self.decode_limits = limits;
+        self
+    }
+
+    /// Returns the requested width in pixels, if set.
+    pub const fn requested_width(&self) -> Option<u32> {
+        self.width
+    }
+
+    /// Returns the requested height in pixels, if set.
+    pub const fn requested_height(&self) -> Option<u32> {
+        self.height
+    }
+
+    /// Returns `true` if [`max_fps()`](Self::max_fps) was selected.
+    pub const fn is_max_fps(&self) -> bool {
+        matches!(self.fps, Some(FpsPreference::Max))
+    }
+
+    /// Returns the explicit target FPS if [`fps()`](Self::fps) was set.
+    pub const fn target_fps(&self) -> Option<u32> {
+        match self.fps {
+            Some(FpsPreference::Exact(v)) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// Returns the explicitly requested pixel format, if any.
+    pub const fn requested_pixel_format(&self) -> Option<PixelFormat> {
+        self.pixel_format
+    }
+
+    /// Returns the requested mmap buffer count.
+    pub const fn requested_buffer_count(&self) -> u32 {
+        self.buffer_count
+    }
+
+    /// Returns the configured per-frame dequeue timeout, if set.
+    pub const fn timeout_duration(&self) -> Option<Duration> {
+        self.timeout
+    }
+
+    /// Returns the configured frame decode limits.
+    pub const fn decode_limits_config(&self) -> FrameDecodeLimits {
+        self.decode_limits
+    }
 }
 
 /// The actual configuration negotiated with the device driver.
-///
-/// The driver may adjust the requested values to the closest supported ones.
-/// This struct holds what was actually applied.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedConfig {
     /// Actual width the driver applied.
     pub width: u32,
@@ -165,14 +227,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fps_preference_builder_semantics() {
+    fn fps_preference_and_timeout_builder_semantics() {
         let default_cfg = CameraConfig::new();
         assert!(!default_cfg.is_max_fps());
         assert_eq!(default_cfg.target_fps(), None);
+        assert_eq!(default_cfg.timeout_duration(), None);
 
-        let exact_cfg = CameraConfig::new().fps(60);
+        let exact_cfg = CameraConfig::new()
+            .resolution(1280, 720)
+            .fps(60)
+            .timeout(Duration::from_millis(500));
         assert!(!exact_cfg.is_max_fps());
         assert_eq!(exact_cfg.target_fps(), Some(60));
+        assert_eq!(exact_cfg.requested_width(), Some(1280));
+        assert_eq!(exact_cfg.requested_height(), Some(720));
+        assert_eq!(
+            exact_cfg.timeout_duration(),
+            Some(Duration::from_millis(500))
+        );
 
         let max_cfg = CameraConfig::new().fps(30).max_fps();
         assert!(max_cfg.is_max_fps());

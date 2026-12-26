@@ -1,0 +1,319 @@
+//! Pluggable Camera Hardware Abstraction Layer (HAL) contract.
+//!
+//! This module defines the zero-cost [`CameraBackend`] trait and shared types
+//! ([`RawFrame`], [`ClockDomain`], [`ColorSpace`], [`ColorRange`], [`FrameMetadata`],
+//! [`StreamStats`], [`CancelHandle`], [`FrameSlot`], [`CameraControls`], [`DeviceInfo`],
+//! [`CameraMode`], and [`PermissionStatus`]).
+//!
+//! Built-in OS backends (Linux V4L2, macOS AVFoundation, Windows MSMF), test generators
+//! (`rustcv-simulation`), and external third-party vendor crates (RealSense, Orbbec, ZED,
+//! GigE/GenICam, custom RTOS BSPs) all implement [`CameraBackend`] to plug seamlessly
+//! into [`crate::Camera`] and `rustcv::VideoCapture`.
+
+pub mod controls;
+pub mod device;
+pub mod frame_slot;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
+
+use crate::config::{CameraConfig, ResolvedConfig};
+use crate::error::Result;
+use crate::pixel_format::PixelFormat;
+
+pub use controls::CameraControls;
+pub use device::{CameraMode, DeviceInfo, PermissionStatus};
+pub use frame_slot::FrameSlot;
+
+/// Process-wide monotonic clock epoch used to generate consistent `host_arrival_timestamp_us`
+/// values across all platforms and backends.
+static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+/// Return the elapsed microseconds since this process's monotonic camera epoch.
+#[inline]
+pub fn monotonic_now_us() -> u64 {
+    let epoch = MONOTONIC_EPOCH.get_or_init(Instant::now);
+    epoch.elapsed().as_micros() as u64
+}
+
+/// Color space metadata describing the transfer/matrix primaries of raw or decoded pixels.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColorSpace {
+    /// Driver did not report an explicit color space (decoders assume BT.601 for YUV and sRGB for RGB).
+    #[default]
+    Unknown,
+    /// Standard sRGB / Rec. 709 RGB primaries.
+    Srgb,
+    /// ITU-R BT.601 (SDTV / legacy UVC YUV default).
+    Bt601,
+    /// ITU-R BT.709 (HDTV / modern 720p+ YUV standard).
+    Bt709,
+    /// ITU-R BT.2020 (UHD / HDR wide color gamut).
+    Bt2020,
+}
+
+/// Quantization range metadata describing nominal pixel value bounds.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColorRange {
+    /// Driver did not report an explicit quantization range.
+    #[default]
+    Unknown,
+    /// Full-range quantization (`[0, 255]` for 8-bit luma and chroma).
+    Full,
+    /// Studio / broadcast limited range (`Y ∈ [16, 235]`, `Cb/Cr ∈ [16, 240]`).
+    Limited,
+}
+
+/// Timebase semantics of [`RawFrame::sensor_timestamp_us`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClockDomain {
+    /// Timestamp is referenced to an OS monotonic clock (`CLOCK_MONOTONIC` / `mach_absolute_time` / QPC).
+    #[default]
+    Monotonic,
+    /// Timestamp originated from a stream-relative counter normalized onto the host monotonic epoch.
+    StreamRelative,
+    /// Timestamp originated from an external hardware sync / PTP (IEEE 1588) clock.
+    HardwareSync,
+    /// Timestamp domain is unknown or uncalibrated.
+    Unknown,
+}
+
+/// Optional per-frame physical capture parameters useful for VIO/SLAM and exposure diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct FrameMetadata {
+    /// Actual sensor exposure time in microseconds, if reported by the driver.
+    pub exposure_time_us: Option<u64>,
+    /// Actual analog/digital sensor gain multiplier (or normalized value), if reported.
+    pub gain: Option<f32>,
+    /// Rolling-shutter sensor readout duration in microseconds, if known.
+    pub rolling_shutter_readout_us: Option<u32>,
+}
+
+/// Zero-copy raw frame view returned by [`CameraBackend::dequeue`].
+///
+/// The lifetime `'a` is tied to the backend that owns the backing memory (for example,
+/// a V4L2 kernel `mmap` ring buffer or a backend-owned staging buffer).
+#[derive(Debug)]
+pub struct RawFrame<'a> {
+    /// Backend-defined buffer index (e.g., V4L2 `mmap` index; `0` when unused).
+    pub index: usize,
+    /// Borrowed raw pixel payload (`bytesused` valid bytes).
+    pub data: &'a [u8],
+    /// Frame width in pixels.
+    pub width: u32,
+    /// Frame height in pixels.
+    pub height: u32,
+    /// Row stride in bytes (`0` indicates tightly packed rows with no padding).
+    pub stride: usize,
+    /// Pixel encoding of [`Self::data`].
+    pub pixel_format: PixelFormat,
+    /// Monotonically increasing frame sequence number (gaps indicate dropped frames).
+    pub sequence: u64,
+    /// Sensor / driver capture timestamp in microseconds (semantics given by [`Self::clock_domain`]).
+    pub sensor_timestamp_us: u64,
+    /// Host monotonic arrival timestamp in microseconds measured when the frame reached userspace.
+    pub host_arrival_timestamp_us: u64,
+    /// Clock domain of [`Self::sensor_timestamp_us`].
+    pub clock_domain: ClockDomain,
+    /// Color space reported by the capture driver (or [`ColorSpace::Unknown`]).
+    pub color_space: ColorSpace,
+    /// Quantization range reported by the capture driver (or [`ColorRange::Unknown`]).
+    pub color_range: ColorRange,
+    /// Optional physical capture metadata (exposure, gain, rolling shutter readout).
+    pub metadata: Option<FrameMetadata>,
+}
+
+/// Cumulative capture health and throughput statistics tracked by [`crate::Camera`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StreamStats {
+    /// Total frames successfully delivered to the caller.
+    pub frames_delivered: u64,
+    /// Estimated dropped frames detected from gaps in driver sequence numbers (or slot overwrites).
+    pub frames_dropped: u64,
+    /// Total pixel decoding failures observed during [`crate::Camera::read_decoded`].
+    pub decode_errors: u64,
+    /// Sequence number of the most recently delivered frame, if any.
+    pub last_sequence: Option<u64>,
+    /// Host monotonic arrival timestamp (microseconds) of the most recently delivered frame.
+    pub last_host_arrival_us: u64,
+}
+
+type WakerFn = Box<dyn Fn() + Send + Sync>;
+
+/// Internal shared state for [`CancelHandle`].
+struct CancelInner {
+    cancelled: AtomicBool,
+    wakers: Mutex<Vec<WakerFn>>,
+}
+
+/// Thread-safe, cloneable cancellation token that unblocks blocking [`CameraBackend::dequeue`]
+/// calls from another thread (for example during application shutdown or UI stop actions).
+#[derive(Clone)]
+pub struct CancelHandle {
+    inner: Arc<CancelInner>,
+}
+
+impl std::fmt::Debug for CancelHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CancelHandle")
+            .field("cancelled", &self.is_cancelled())
+            .finish()
+    }
+}
+
+impl Default for CancelHandle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CancelHandle {
+    /// Create a fresh, non-cancelled handle.
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(CancelInner {
+                cancelled: AtomicBool::new(false),
+                wakers: Mutex::new(Vec::new()),
+            }),
+        }
+    }
+
+    /// Signal cancellation and invoke all registered backend wakeup callbacks immediately.
+    pub fn cancel(&self) {
+        self.inner.cancelled.store(true, Ordering::Release);
+        if let Ok(wakers) = self.inner.wakers.lock() {
+            for wake in wakers.iter() {
+                wake();
+            }
+        }
+    }
+
+    /// Returns `true` if [`Self::cancel`] has been called and not subsequently [`Self::reset`].
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Clear the cancelled flag so the handle can be reused across stream restarts.
+    pub fn reset(&self) {
+        self.inner.cancelled.store(false, Ordering::Release);
+    }
+
+    /// Register a wakeup callback invoked synchronously whenever [`Self::cancel`] is triggered.
+    ///
+    /// If the handle is already cancelled at registration time, `waker` is invoked immediately.
+    pub fn register_waker<F>(&self, waker: F)
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        let already_cancelled = self.is_cancelled();
+        if let Ok(mut wakers) = self.inner.wakers.lock() {
+            if already_cancelled {
+                waker();
+            }
+            wakers.push(Box::new(waker));
+        } else if already_cancelled {
+            waker();
+        }
+    }
+}
+
+/// Pluggable Hardware Abstraction Layer (HAL) trait for synchronous zero-copy camera backends.
+///
+/// Implementing this trait allows built-in OS drivers, simulators, and external vendor crates
+/// to power [`crate::Camera`] and `rustcv::VideoCapture` with zero overhead via static dispatch
+/// (`Camera<MyBackend>`) or dynamic dispatch (`Camera<Box<dyn CameraBackend>>`).
+pub trait CameraBackend: Send {
+    /// Open the camera identified by `device` (numeric index string, OS device path such as
+    /// `/dev/video0`, or stable platform device ID) and apply `config`.
+    fn open(&mut self, device: &str, config: &CameraConfig) -> Result<ResolvedConfig>;
+
+    /// Start video streaming on the opened device.
+    fn start(&mut self) -> Result<()>;
+
+    /// Stop video streaming and release any active stream state.
+    fn stop(&mut self) -> Result<()>;
+
+    /// Dequeue the next raw frame (blocking up to the configured timeout or until cancelled).
+    fn dequeue(&mut self) -> Result<RawFrame<'_>>;
+
+    /// Return a cloneable [`CancelHandle`] capable of unblocking [`Self::dequeue`] from another
+    /// thread, if supported by this backend.
+    fn cancel_handle(&self) -> Option<CancelHandle> {
+        None
+    }
+
+    /// Return a mutable handle to synchronous hardware controls, if supported by this backend.
+    fn controls(&mut self) -> Option<&mut dyn CameraControls> {
+        None
+    }
+}
+
+impl CameraBackend for Box<dyn CameraBackend> {
+    fn open(&mut self, device: &str, config: &CameraConfig) -> Result<ResolvedConfig> {
+        (**self).open(device, config)
+    }
+
+    fn start(&mut self) -> Result<()> {
+        (**self).start()
+    }
+
+    fn stop(&mut self) -> Result<()> {
+        (**self).stop()
+    }
+
+    fn dequeue(&mut self) -> Result<RawFrame<'_>> {
+        (**self).dequeue()
+    }
+
+    fn cancel_handle(&self) -> Option<CancelHandle> {
+        (**self).cancel_handle()
+    }
+
+    fn controls(&mut self) -> Option<&mut dyn CameraControls> {
+        (**self).controls()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn cancel_handle_invokes_registered_wakers_and_resets() {
+        let handle = CancelHandle::new();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        handle.register_waker(move || {
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+        });
+
+        assert!(!handle.is_cancelled());
+        handle.cancel();
+        assert!(handle.is_cancelled());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Registering a waker on an already-cancelled handle fires immediately.
+        let late_hits = Arc::new(AtomicUsize::new(0));
+        let late_clone = Arc::clone(&late_hits);
+        handle.register_waker(move || {
+            late_clone.fetch_add(1, Ordering::SeqCst);
+        });
+        assert_eq!(late_hits.load(Ordering::SeqCst), 1);
+
+        handle.reset();
+        assert!(!handle.is_cancelled());
+    }
+
+    #[test]
+    fn monotonic_clock_is_non_decreasing() {
+        let t0 = monotonic_now_us();
+        let t1 = monotonic_now_us();
+        assert!(t1 >= t0);
+    }
+}

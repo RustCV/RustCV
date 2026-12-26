@@ -1,49 +1,42 @@
-/// Pixel format representation using V4L2 FourCC conventions.
-///
-/// FourCC is a 4-byte code packed into a `u32`, where each byte is an ASCII character.
-/// For example, MJPG = `b'M' | (b'J' << 8) | (b'P' << 16) | (b'G' << 24)`.
-///
+//! Pixel format representation using V4L2 FourCC conventions.
+
 /// Common pixel formats for camera capture.
 ///
-/// Using an enum (instead of raw `u32`) provides:
-/// - Exhaustive match checking at compile time
-/// - Type safety (cannot accidentally pass a width as a format)
-/// - `Other(u32)` preserves extensibility for unknown formats
+/// Using an enum (instead of raw `u32`) provides compile-time exhaustiveness and type safety
+/// while `Other(u32)` preserves extensibility for vendor-specific FourCCs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PixelFormat {
-    /// Motion JPEG compressed format.
-    /// Most common compressed format for USB cameras.
-    /// Low bandwidth, requires CPU decoding.
+    /// Motion JPEG compressed format (low USB bandwidth, requires CPU/hardware decoding).
     Mjpeg,
 
-    /// YUYV 4:2:2 uncompressed format.
-    /// Most common uncompressed format for USB cameras.
-    /// 2 bytes per pixel, simple CPU conversion to BGR.
+    /// YUYV 4:2:2 packed uncompressed format (2 bytes per pixel).
     Yuyv,
 
-    /// NV12 (YUV 4:2:0 semi-planar) format.
-    /// Common on mobile/embedded devices.
-    /// 1.5 bytes per pixel.
+    /// NV12 (YUV 4:2:0 semi-planar) uncompressed format (1.5 bytes per pixel).
     Nv12,
 
-    /// BGR 24-bit format (Blue-Green-Red).
-    /// OpenCV's default channel order. Already decoded, no conversion needed.
+    /// BGR 24-bit interleaved format (Blue-Green-Red, OpenCV default).
     Bgr24,
 
-    /// RGB 24-bit format (Red-Green-Blue).
-    /// Standard display order. Needs channel swap for OpenCV compatibility.
+    /// RGB 24-bit interleaved format (Red-Green-Blue).
     Rgb24,
 
-    /// BGRA 32-bit format (Blue-Green-Red-Alpha, 4 bytes per pixel).
-    /// Native output from macOS AVFoundation (kCVPixelFormatType_32BGRA).
-    /// The Alpha channel is ignored during decode; only BGR is used.
+    /// BGRA 32-bit interleaved format (native output of macOS AVFoundation `kCVPixelFormatType_32BGRA`).
     Bgra32,
 
-    /// Unknown or unsupported format, stored as raw FourCC value.
+    /// 16-bit single-channel monochrome / depth / thermal luminance (`Y16 `).
+    /// Reserved for high-bit-depth thermal, infrared, and depth pipelines.
+    Y16,
+
+    /// 10-bit 4:2:0 semi-planar YUV stored in 16-bit words (`P010`).
+    /// Reserved for 10-bit HDR capture pipelines.
+    P010,
+
+    /// Unknown or vendor-specific format stored as raw FourCC value.
     Other(u32),
 }
 
-/// Helper function to build a FourCC u32 from 4 ASCII bytes.
+/// Helper function to build a little-endian FourCC `u32` from 4 ASCII bytes.
 const fn fourcc(a: u8, b: u8, c: u8, d: u8) -> u32 {
     (a as u32) | ((b as u32) << 8) | ((c as u32) << 16) | ((d as u32) << 24)
 }
@@ -51,13 +44,22 @@ const fn fourcc(a: u8, b: u8, c: u8, d: u8) -> u32 {
 /// Well-known FourCC constants matching V4L2 / kernel definitions.
 pub mod fcc {
     use super::fourcc;
+    /// Motion JPEG (`MJPG`).
     pub const MJPEG: u32 = fourcc(b'M', b'J', b'P', b'G');
+    /// Packed YUV 4:2:2 (`YUYV`).
     pub const YUYV: u32 = fourcc(b'Y', b'U', b'Y', b'V');
+    /// Semi-planar YUV 4:2:0 (`NV12`).
     pub const NV12: u32 = fourcc(b'N', b'V', b'1', b'2');
+    /// 24-bit BGR (`BGR3`).
     pub const BGR24: u32 = fourcc(b'B', b'G', b'R', b'3');
+    /// 24-bit RGB (`RGB3`).
     pub const RGB24: u32 = fourcc(b'R', b'G', b'B', b'3');
-    /// BGRA32 FourCC — matches V4L2 BGR4 / macOS kCVPixelFormatType_32BGRA.
+    /// 32-bit BGRA (`BGR4`, matches macOS `kCVPixelFormatType_32BGRA`).
     pub const BGRA32: u32 = fourcc(b'B', b'G', b'R', b'4');
+    /// 16-bit grayscale / depth (`Y16 `).
+    pub const Y16: u32 = fourcc(b'Y', b'1', b'6', b' ');
+    /// 10-bit semi-planar YUV 4:2:0 (`P010`).
+    pub const P010: u32 = fourcc(b'P', b'0', b'1', b'0');
 }
 
 impl PixelFormat {
@@ -70,6 +72,8 @@ impl PixelFormat {
             fcc::BGR24 => Self::Bgr24,
             fcc::RGB24 => Self::Rgb24,
             fcc::BGRA32 => Self::Bgra32,
+            fcc::Y16 => Self::Y16,
+            fcc::P010 => Self::P010,
             other => Self::Other(other),
         }
     }
@@ -83,11 +87,13 @@ impl PixelFormat {
             Self::Bgr24 => fcc::BGR24,
             Self::Rgb24 => fcc::RGB24,
             Self::Bgra32 => fcc::BGRA32,
+            Self::Y16 => fcc::Y16,
+            Self::P010 => fcc::P010,
             Self::Other(v) => v,
         }
     }
 
-    /// Returns a human-readable FourCC string (e.g., "MJPG").
+    /// Return a human-readable FourCC string (e.g., `"MJPG"`).
     pub fn fourcc_str(self) -> String {
         let v = self.to_fourcc();
         let bytes = [
@@ -112,11 +118,12 @@ mod tests {
 
     #[test]
     fn fourcc_roundtrip() {
-        // Verify that from_fourcc and to_fourcc are inverse operations.
         let formats = [
             (PixelFormat::Mjpeg, fcc::MJPEG, "MJPG"),
             (PixelFormat::Yuyv, fcc::YUYV, "YUYV"),
             (PixelFormat::Nv12, fcc::NV12, "NV12"),
+            (PixelFormat::Y16, fcc::Y16, "Y16 "),
+            (PixelFormat::P010, fcc::P010, "P010"),
         ];
         for (fmt, expected_fcc, expected_str) in formats {
             assert_eq!(fmt.to_fourcc(), expected_fcc);
@@ -127,7 +134,6 @@ mod tests {
 
     #[test]
     fn unknown_fourcc_preserved() {
-        // Unknown FourCC values should round-trip through Other(u32).
         let unknown = 0xDEADBEEF;
         let fmt = PixelFormat::from_fourcc(unknown);
         assert_eq!(fmt, PixelFormat::Other(unknown));

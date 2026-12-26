@@ -1,10 +1,8 @@
-/// Error types for the rustcv-camera crate.
-///
-/// Uses `thiserror` for ergonomic error definitions.
-/// Library crates should use `thiserror` (not `anyhow`) so callers can match on specific errors.
+//! Structured error types for `rustcv-camera`.
+
 use std::io;
 
-/// All possible errors returned by this crate.
+/// All possible errors returned by `rustcv-camera`.
 #[derive(Debug, thiserror::Error)]
 pub enum CameraError {
     /// The specified camera device was not found.
@@ -15,6 +13,10 @@ pub enum CameraError {
     #[error("device busy")]
     DeviceBusy,
 
+    /// Camera access was denied by OS privacy settings or filesystem permissions.
+    #[error("permission denied: {0}")]
+    PermissionDenied(String),
+
     /// The requested pixel format is not supported by the device.
     #[error("format not supported")]
     FormatNotSupported,
@@ -23,28 +25,38 @@ pub enum CameraError {
     #[error("resolution not supported: {0}x{1}")]
     ResolutionNotSupported(u32, u32),
 
-    /// Attempted to capture frames without starting the stream first.
+    /// Attempted to capture frames without starting the stream first (or after stop).
     #[error("stream not started")]
     StreamNotStarted,
 
-    /// Failed to allocate kernel mmap buffers.
+    /// Failed to allocate kernel mmap or staging buffers.
     #[error("buffer allocation failed")]
     BufferAllocationFailed,
 
-    /// Error during pixel format decoding (MJPEG, YUYV, etc.).
+    /// Waiting for the next frame exceeded the configured timeout duration.
+    #[error("frame capture timed out")]
+    Timeout,
+
+    /// The camera device was disconnected or encountered a fatal stream error.
+    #[error("device disconnected: {0}")]
+    Disconnected(String),
+
+    /// A blocking capture call was aborted via [`crate::hal::CancelHandle`].
+    #[error("capture cancelled")]
+    Cancelled,
+
+    /// The requested hardware control is not supported by this device or backend.
+    #[error("control not supported: {0}")]
+    ControlNotSupported(String),
+
+    /// Error during pixel format decoding (MJPEG, YUYV, NV12, limits, etc.).
     #[error("decode error: {0}")]
     DecodeError(String),
 
     /// Underlying OS I/O error.
-    ///
-    /// The `#[from]` attribute auto-implements `From<io::Error>`,
-    /// so the `?` operator converts `io::Error` automatically.
     #[error("io error: {0}")]
     Io(#[from] io::Error),
 }
 
-/// A type alias for `Result<T, CameraError>`.
-///
-/// Every fallible function in this crate returns this type,
-/// avoiding repetitive `Result<T, CameraError>` signatures.
+/// Convenience result alias for `rustcv-camera`.
 pub type Result<T> = std::result::Result<T, CameraError>;

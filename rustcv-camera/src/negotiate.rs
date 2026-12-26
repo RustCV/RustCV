@@ -233,7 +233,7 @@ fn format_penalty(pf: PixelFormat, effective_milli_fps: u64, turbojpeg_enabled: 
             PixelFormat::Bgr24 | PixelFormat::Rgb24 => 10,
             PixelFormat::Bgra32 => 20,
             PixelFormat::Mjpeg => 50,
-            PixelFormat::Other(_) => 200,
+            PixelFormat::Y16 | PixelFormat::P010 | PixelFormat::Other(_) => 200,
         }
     } else {
         match pf {
@@ -241,7 +241,7 @@ fn format_penalty(pf: PixelFormat, effective_milli_fps: u64, turbojpeg_enabled: 
             PixelFormat::Yuyv | PixelFormat::Nv12 => 50,
             PixelFormat::Bgr24 | PixelFormat::Rgb24 => 60,
             PixelFormat::Bgra32 => 70,
-            PixelFormat::Other(_) => 200,
+            PixelFormat::Y16 | PixelFormat::P010 | PixelFormat::Other(_) => 200,
         }
     }
 }
@@ -264,12 +264,15 @@ pub(crate) fn select_best_mode(
     let mut best: Option<(ModeRankKey, &ModeCandidate, ResolvedFps)> = None;
 
     for cand in candidates {
-        // Hard filter 1: respect explicit pixel_format, or skip undecodable Other(_) in auto mode.
+        // Hard filter 1: respect explicit pixel_format, or skip undecodable / reserved formats in auto mode.
         if let Some(req_pf) = config.pixel_format {
             if cand.pixel_format != req_pf {
                 continue;
             }
-        } else if matches!(cand.pixel_format, PixelFormat::Other(_)) {
+        } else if matches!(
+            cand.pixel_format,
+            PixelFormat::Y16 | PixelFormat::P010 | PixelFormat::Other(_)
+        ) {
             continue;
         }
 

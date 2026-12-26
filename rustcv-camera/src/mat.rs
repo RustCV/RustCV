@@ -1,6 +1,7 @@
 //! OpenCV-compatible BGR image container ([`Mat`]) used by `rustcv-camera`.
 
 use crate::error::{CameraError, Result};
+use crate::hal::{ColorRange, ColorSpace};
 
 /// BGR image container compatible with OpenCV `Mat` semantics.
 ///
@@ -27,6 +28,12 @@ pub struct Mat {
 
     /// Row step in bytes (`cols * channels`).
     pub(crate) step: usize,
+
+    /// Color space metadata propagated from the decoded capture frame.
+    pub(crate) color_space: ColorSpace,
+
+    /// Quantization range metadata propagated from the decoded capture frame.
+    pub(crate) color_range: ColorRange,
 }
 
 impl Mat {
@@ -38,6 +45,8 @@ impl Mat {
             cols: 0,
             channels: 3,
             step: 0,
+            color_space: ColorSpace::Srgb,
+            color_range: ColorRange::Full,
         }
     }
 
@@ -49,6 +58,8 @@ impl Mat {
             cols: 0,
             channels: 3,
             step: 0,
+            color_space: ColorSpace::Srgb,
+            color_range: ColorRange::Full,
         }
     }
 
@@ -110,6 +121,22 @@ impl Mat {
         self.cols = 0;
         self.channels = 0;
         self.step = 0;
+    }
+
+    /// Update the colorimetry metadata carried by this decoded matrix.
+    pub fn set_colorimetry(&mut self, color_space: ColorSpace, color_range: ColorRange) {
+        self.color_space = color_space;
+        self.color_range = color_range;
+    }
+
+    /// Color space metadata of this decoded image.
+    pub fn color_space(&self) -> ColorSpace {
+        self.color_space
+    }
+
+    /// Quantization range metadata of this decoded image.
+    pub fn color_range(&self) -> ColorRange {
+        self.color_range
     }
 
     /// Returns `true` if this `Mat` contains no pixels.
