@@ -216,10 +216,16 @@ jobs:
   aarch64-cross:
     name: ARM64 Linux Cross-Compile Check (aarch64)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+
+      - name: Install ARM64 Linux cross-compilation headers for bindgen (v4l2-sys-mit)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-aarch64-linux-gnu libc6-dev-arm64-cross linux-libc-dev-arm64-cross
 
       - name: Install Rust toolchain (with aarch64-unknown-linux-gnu target)
         uses: dtolnay/rust-toolchain@stable
@@ -230,6 +236,8 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Check ARM64 Linux Targets
+        env:
+          BINDGEN_EXTRA_CLANG_ARGS_aarch64_unknown_linux_gnu: "--sysroot=/usr/aarch64-linux-gnu"
         run: |
           cargo check -p rustcv-camera --target aarch64-unknown-linux-gnu
           cargo check -p rustcv-camera --features tracing --target aarch64-unknown-linux-gnu
@@ -239,6 +247,7 @@ jobs:
   linux-vivid-v4l2:
     name: Linux V4L2 Real Kernel Driver Test (vivid)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - name: Checkout code
@@ -248,15 +257,19 @@ jobs:
         shell: bash
         run: |
           if sudo modprobe vivid n_devs=1 node_types=0x1 2>/dev/null; then
+            sudo udevadm settle || true
+            sudo chmod a+rw /dev/video* || true
             echo "RUSTCV_REQUIRE_VIVID=1" >> "$GITHUB_ENV"
             ls -la /dev/video*
           else
             sudo apt-get update -qq
             if sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)" 2>/dev/null && sudo modprobe vivid n_devs=1 node_types=0x1 2>/dev/null; then
+              sudo udevadm settle || true
+              sudo chmod a+rw /dev/video* || true
               echo "RUSTCV_REQUIRE_VIVID=1" >> "$GITHUB_ENV"
               ls -la /dev/video*
             else
-              echo "Notice: vivid module unavailable on runner kernel $(uname -r); running test in auto-detect mode."
+              echo "::warning::vivid module unavailable on runner kernel $(uname -r); running vivid_v4l2 in auto-detect mode."
             fi
           fi
 
@@ -270,8 +283,9 @@ jobs:
         run: cargo test -p rustcv-camera --test vivid_v4l2 -- --nocapture
 
   semver-checks:
-    name: SemVer API Compatibility Check
+    name: SemVer API Compatibility Check (Advisory)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     continue-on-error: true
 
     steps:
@@ -283,6 +297,8 @@ jobs:
 
       - name: Run cargo-semver-checks
         uses: obi1kenobi/cargo-semver-checks-action@v2
+        with:
+          package: rustcv,rustcv-camera
 
   supply-chain:
     name: Supply-Chain & License Audit (cargo-deny)
