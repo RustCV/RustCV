@@ -1,45 +1,45 @@
-/// V4L2 backend — direct ioctl implementation for Linux.
-///
-/// This backend talks to the kernel V4L2 driver via raw ioctls,
-/// without any intermediate crate (no `v4l` crate dependency).
-///
-/// Key design decisions from performance testing:
-///
-/// 1. **Direct DQBUF without poll/select** — saves one syscall per frame.
-/// 2. **Return only `bytesused` bytes** — MJPEG is ~88KB vs 614KB full buffer.
-/// 3. **Disable `exposure_dynamic_framerate`** after every open — prevents
-///    the camera from dropping to 10fps in low light.
+//! Linux V4L2 camera backend implementing [`CameraBackend`] and [`CameraControls`].
+//!
+//! Talks directly to the kernel V4L2 driver via raw `ioctl` + zero-copy `mmap`, hardened with:
+//! - `EINTR`-safe `ioctl` retries and `O_CLOEXEC` descriptors,
+//! - `poll()` timeouts + `eventfd` external [`CancelHandle`] wakeups before `VIDIOC_DQBUF`,
+//! - strict `index` and `bytesused` bounds validation,
+//! - colorimetry (`V4L2_COLORSPACE_*`, `V4L2_QUANTIZATION_*`) propagation, and
+//! - `/dev/video*` capture-node discovery with USB `bus_info` topology.
+
+use std::fs;
+use std::io;
 use std::os::fd::RawFd;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 mod sys;
 use sys as v4l2_sys;
 
-use super::RawFrame;
 use crate::config::{CameraConfig, ResolvedConfig};
 use crate::error::{CameraError, Result};
+use crate::hal::{
+    monotonic_now_us, CameraBackend, CameraControls, CameraMode, CancelHandle, ClockDomain,
+    ColorRange, ColorSpace, DeviceInfo, PermissionStatus, RawFrame,
+};
 use crate::negotiate::{
     clamp_stepwise_dim, select_best_mode, FpsCapability, FrameRate, ModeCandidate, DEFAULT_HEIGHT,
     DEFAULT_WIDTH,
 };
 use crate::pixel_format::PixelFormat;
 
+/// V4L2 `V4L2_CAP_DEVICE_CAPS` capability flag.
+const V4L2_CAP_DEVICE_CAPS: u32 = 0x8000_0000;
+
 // ─── MmapBuffer ─────────────────────────────────────────────────────────────
 
-/// A single memory-mapped kernel buffer.
-///
-/// Wraps a raw pointer returned by `mmap()`.
-/// Implements `Drop` to ensure `munmap()` is called — preventing resource leaks.
+/// A single memory-mapped kernel buffer released via `munmap()` on drop.
 struct MmapBuffer {
-    /// Pointer to the mapped memory region.
     ptr: *mut u8,
-
-    /// Total size of this buffer in bytes.
     length: usize,
 }
 
-/// # Safety
-/// mmap buffers are backed by kernel memory with well-defined access semantics.
-/// Only one thread (the capture thread) accesses these buffers at a time.
+// SAFETY: Kernel mmap buffers are accessed exclusively by the owning `V4l2Backend` thread.
 unsafe impl Send for MmapBuffer {}
 
 impl Drop for MmapBuffer {
@@ -48,220 +48,282 @@ impl Drop for MmapBuffer {
     }
 }
 
+// ─── Linux Device Discovery & Permissions ───────────────────────────────────
+
+fn c_bytes_to_string(bytes: &[u8]) -> String {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).trim().to_owned()
+}
+
+fn is_capture_device(caps: &v4l2_sys_mit::v4l2_capability) -> bool {
+    let flags = if (caps.capabilities & V4L2_CAP_DEVICE_CAPS) != 0 {
+        caps.device_caps
+    } else {
+        caps.capabilities
+    };
+    (flags & v4l2_sys_mit::V4L2_CAP_VIDEO_CAPTURE) != 0
+}
+
+fn map_open_error(device: &str, err: io::Error) -> CameraError {
+    match err.raw_os_error() {
+        Some(libc::EACCES | libc::EPERM) => CameraError::PermissionDenied(format!(
+            "permission denied opening {device} (add user to the 'video' group or check udev rules)"
+        )),
+        Some(libc::ENOENT | libc::ENODEV) => {
+            CameraError::DeviceNotFound(format!("camera device not found: {device}"))
+        }
+        Some(libc::EBUSY) => CameraError::DeviceBusy,
+        _ => CameraError::Io(err),
+    }
+}
+
+fn map_v4l2_colorspace(cs: u32) -> ColorSpace {
+    match cs {
+        // V4L2_COLORSPACE_SMPTE170M (1), V4L2_COLORSPACE_470_SYSTEM_M (5), BG (6), JPEG (7)
+        1 | 5 | 6 | 7 => ColorSpace::Bt601,
+        // V4L2_COLORSPACE_REC709 (3)
+        3 => ColorSpace::Bt709,
+        // V4L2_COLORSPACE_SRGB (8)
+        8 => ColorSpace::Srgb,
+        // V4L2_COLORSPACE_BT2020 (10)
+        10 => ColorSpace::Bt2020,
+        _ => ColorSpace::Unknown,
+    }
+}
+
+fn map_v4l2_quantization(quant: u32, colorspace: u32) -> ColorRange {
+    match quant {
+        // V4L2_QUANTIZATION_FULL_RANGE = 1
+        1 => ColorRange::Full,
+        // V4L2_QUANTIZATION_LIM_RANGE = 2
+        2 => ColorRange::Limited,
+        // V4L2_QUANTIZATION_DEFAULT = 0: JPEG colorspace (7) & sRGB (8) default to Full.
+        _ if colorspace == 7 || colorspace == 8 => ColorRange::Full,
+        _ => ColorRange::Unknown,
+    }
+}
+
+/// Enumerate all V4L2 video capture devices under `/dev/video*`.
+pub(crate) fn list_devices() -> Result<Vec<DeviceInfo>> {
+    let mut nodes: Vec<(u32, String)> = Vec::new();
+    if let Ok(entries) = fs::read_dir("/dev") {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if let Some(suffix) = name_str.strip_prefix("video") {
+                if let Ok(num) = suffix.parse::<u32>() {
+                    nodes.push((num, format!("/dev/{name_str}")));
+                }
+            }
+        }
+    }
+    nodes.sort_by_key(|(num, _)| *num);
+
+    let mut devices = Vec::new();
+    for (dev_num, path) in nodes {
+        let Ok(fd) = v4l2_sys::open_device(&path) else {
+            continue;
+        };
+        let caps = match v4l2_sys::query_capabilities(fd) {
+            Ok(c) if is_capture_device(&c) => c,
+            _ => {
+                v4l2_sys::close_fd(fd);
+                continue;
+            }
+        };
+
+        let name = c_bytes_to_string(&caps.card);
+        let bus = c_bytes_to_string(&caps.bus_info);
+        let bus_info = if bus.is_empty() { None } else { Some(bus) };
+        let supported_modes = enumerate_modes_for_fd(fd);
+        v4l2_sys::close_fd(fd);
+
+        devices.push(DeviceInfo {
+            index: dev_num,
+            name,
+            id: path,
+            bus_info,
+            supported_modes,
+        });
+    }
+
+    Ok(devices)
+}
+
+/// Check Linux `/dev/video*` access permissions without modifying device state.
+pub(crate) fn permission_status() -> PermissionStatus {
+    let mut saw_any = false;
+    let mut saw_denied = false;
+    if let Ok(entries) = fs::read_dir("/dev") {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str
+                .strip_prefix("video")
+                .is_some_and(|s| s.parse::<u32>().is_ok())
+            {
+                saw_any = true;
+                let path = format!("/dev/{name_str}");
+                match v4l2_sys::open_device(&path) {
+                    Ok(fd) => {
+                        v4l2_sys::close_fd(fd);
+                        return PermissionStatus::Granted;
+                    }
+                    Err(e) if matches!(e.raw_os_error(), Some(libc::EACCES | libc::EPERM)) => {
+                        saw_denied = true;
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+    if saw_any && saw_denied {
+        PermissionStatus::Denied
+    } else {
+        PermissionStatus::Granted
+    }
+}
+
+fn enumerate_modes_for_fd(fd: RawFd) -> Vec<CameraMode> {
+    let mut modes = Vec::new();
+    let mut fmt_idx = 0;
+    while let Ok(desc) = v4l2_sys::enum_formats(fd, fmt_idx) {
+        let pf = PixelFormat::from_fourcc(desc.pixelformat);
+        fmt_idx += 1;
+
+        let mut size_idx = 0;
+        while let Ok(size) = v4l2_sys::enum_frame_sizes(fd, desc.pixelformat, size_idx) {
+            if size.type_ == 1 {
+                // SAFETY: `size.type_ == 1` selects `V4L2_FRMSIZE_TYPE_DISCRETE`.
+                let d = unsafe { &size.__bindgen_anon_1.discrete };
+                if d.width > 0 && d.height > 0 {
+                    let fps_cap = V4l2Backend::enumerate_fps_for_mode(
+                        fd,
+                        desc.pixelformat,
+                        d.width,
+                        d.height,
+                    );
+                    let (min_fps, max_fps) = match fps_cap {
+                        FpsCapability::Discrete(ref rates) if !rates.is_empty() => {
+                            let lo = rates.iter().map(|r| r.rounded_fps()).min().unwrap_or(0);
+                            let hi = rates.iter().map(|r| r.rounded_fps()).max().unwrap_or(0);
+                            (lo, hi)
+                        }
+                        FpsCapability::Range {
+                            min_milli_fps,
+                            max_milli_fps,
+                        } => (
+                            ((min_milli_fps + 500) / 1000) as u32,
+                            ((max_milli_fps + 500) / 1000) as u32,
+                        ),
+                        _ => (0, 0),
+                    };
+                    modes.push(CameraMode {
+                        width: d.width,
+                        height: d.height,
+                        min_fps,
+                        max_fps,
+                        pixel_format: pf,
+                    });
+                }
+            } else {
+                break;
+            }
+            size_idx += 1;
+        }
+    }
+    modes
+}
+
 // ─── V4l2Backend ────────────────────────────────────────────────────────────
 
-/// V4L2 capture backend using direct ioctl calls and mmap buffers.
-pub(crate) struct V4l2Backend {
-    /// File descriptor for the opened /dev/videoN device.
+/// Linux V4L2 synchronous zero-copy capture backend.
+pub struct V4l2Backend {
     fd: RawFd,
-
-    /// Memory-mapped buffers. Index matches V4L2 buffer index.
+    /// Shared `eventfd` slot cleared before closing so cross-thread `CancelHandle` wakers stay safe.
+    cancel_efd_slot: Arc<Mutex<Option<RawFd>>>,
+    cancel_efd: RawFd,
+    cancel: CancelHandle,
     buffers: Vec<MmapBuffer>,
-
-    /// Index of the currently dequeued buffer (held by user via Frame<'a>).
-    /// `None` if no buffer is currently held.
     pending_queue: Option<usize>,
-
-    /// Negotiated image width in pixels.
     width: u32,
-
-    /// Negotiated image height in pixels.
     height: u32,
-
-    /// Bytes per line reported by V4L2 (`fmt.pix.bytesperline`).
     bytes_per_line: usize,
-
-    /// Negotiated pixel format.
     pixel_format: PixelFormat,
-
-    /// Whether streaming is currently active.
+    color_space: ColorSpace,
+    color_range: ColorRange,
+    timeout: Option<Duration>,
     streaming: bool,
 }
 
+impl Default for V4l2Backend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl V4l2Backend {
-    /// Create a new (uninitialized) V4L2 backend.
+    /// Create a new uninitialized V4L2 backend.
     pub fn new() -> Self {
+        let cancel_efd = v4l2_sys::create_eventfd().unwrap_or(-1);
+        let cancel_efd_slot = Arc::new(Mutex::new((cancel_efd >= 0).then_some(cancel_efd)));
+        let cancel = CancelHandle::new();
+
+        let wake_slot = Arc::clone(&cancel_efd_slot);
+        cancel.register_waker(move || {
+            if let Ok(guard) = wake_slot.lock() {
+                if let Some(efd) = *guard {
+                    v4l2_sys::signal_eventfd(efd);
+                }
+            }
+        });
+
         Self {
             fd: -1,
+            cancel_efd_slot,
+            cancel_efd,
+            cancel,
             buffers: Vec::new(),
             pending_queue: None,
             width: 0,
             height: 0,
             bytes_per_line: 0,
             pixel_format: PixelFormat::Mjpeg,
+            color_space: ColorSpace::Unknown,
+            color_range: ColorRange::Unknown,
+            timeout: None,
             streaming: false,
         }
     }
 
-    /// Open a device, negotiate format, allocate mmap buffers.
-    pub fn open(&mut self, device: &str, config: &CameraConfig) -> Result<ResolvedConfig> {
-        // 1. Open device file descriptor.
-        let fd = v4l2_sys::open_device(device)?;
-        self.fd = fd;
-
-        // 2. Check device capabilities.
-        let caps = v4l2_sys::query_capabilities(fd)?;
-        let cap_flags = caps.capabilities;
-        if cap_flags & v4l2_sys_mit::V4L2_CAP_VIDEO_CAPTURE == 0 {
-            return Err(CameraError::DeviceNotFound(format!(
-                "{} does not support video capture",
-                device
-            )));
-        }
-
-        // 3. Negotiate format (resolution + pixel format + achievable/max fps).
-        let (mut resolved, negotiated_rate) = self.negotiate_format(config)?;
-
-        // 4. Apply frame interval and read back the driver's actual applied interval
-        //    (falling back to VIDIOC_G_PARM if VIDIOC_S_PARM is unsupported).
-        let parm_result = if let Some(rate) = negotiated_rate {
-            let (sec_num, sec_den) = rate.to_v4l2_interval();
-            v4l2_sys::set_frame_interval(fd, sec_num, sec_den)
-        } else {
-            v4l2_sys::set_fps(fd, resolved.fps)
-        };
-        let applied_parm = parm_result.or_else(|_| v4l2_sys::get_fps_parm(fd));
-        if let Ok(parm) = applied_parm {
-            let tpf = unsafe { parm.parm.capture.timeperframe };
-            if let Some(rate) = FrameRate::from_v4l2_interval(tpf.numerator, tpf.denominator) {
-                resolved.fps = rate.rounded_fps();
-            }
-        }
-
-        // 5. Disable exposure_dynamic_framerate.
-        //
-        // Many laptop cameras default this to ON, causing the firmware to reduce FPS
-        // in low light. We learned this the hard way during RustCV debugging:
-        // the camera would drop from 30fps to 10fps without any software-side cause.
-        let _ = v4l2_sys::set_control(fd, v4l2_sys::V4L2_CID_EXPOSURE_AUTO_PRIORITY, 0);
-
-        // 6. Allocate mmap buffers.
-        self.allocate_buffers(config.buffer_count)?;
-
-        Ok(resolved)
-    }
-
-    /// Start video streaming.
-    pub fn start(&mut self) -> Result<()> {
+    fn release_device(&mut self) {
         if self.streaming {
-            return Ok(());
+            let _ = self.stop();
         }
-
-        // Queue all buffers before starting the stream.
-        for i in 0..self.buffers.len() {
-            v4l2_sys::queue_buffer(self.fd, i as u32)?;
-        }
-
-        v4l2_sys::stream_on(self.fd)?;
-        self.streaming = true;
-        Ok(())
-    }
-
-    /// Stop video streaming.
-    pub fn stop(&mut self) -> Result<()> {
-        if !self.streaming {
-            return Ok(());
-        }
-        v4l2_sys::stream_off(self.fd)?;
-        self.streaming = false;
+        self.buffers.clear();
         self.pending_queue = None;
-        Ok(())
-    }
-
-    /// Dequeue a frame from the driver (blocking).
-    ///
-    /// This is the **hot path** — called once per frame.
-    /// No heap allocations, no poll(), single ioctl syscall.
-    pub fn dequeue(&mut self) -> Result<RawFrame<'_>> {
-        if !self.streaming {
-            return Err(CameraError::StreamNotStarted);
+        if self.fd >= 0 {
+            let _ = v4l2_sys::request_buffers(self.fd, 0);
+            v4l2_sys::close_fd(self.fd);
+            self.fd = -1;
         }
-
-        // If the previous frame's buffer hasn't been returned, queue it now.
-        // This happens automatically when the user calls next_frame() again.
-        if let Some(prev_idx) = self.pending_queue.take() {
-            v4l2_sys::queue_buffer(self.fd, prev_idx as u32)?;
-        }
-
-        // Blocking DQBUF — the kernel wakes us when a frame is ready.
-        let v4l2_buf = v4l2_sys::dequeue_buffer(self.fd)?;
-
-        let index = v4l2_buf.index as usize;
-        let bytesused = v4l2_buf.bytesused as usize;
-
-        // Record this buffer as pending-queue (will be returned on next dequeue).
-        self.pending_queue = Some(index);
-
-        // Create a slice of only the valid data portion.
-        // For MJPEG: bytesused ≈ 88KB, buffer length ≈ 614KB.
-        let data = unsafe {
-            let buf = &self.buffers[index];
-            std::slice::from_raw_parts(buf.ptr, bytesused)
-        };
-
-        Ok(RawFrame {
-            index,
-            data,
-            width: self.width,
-            height: self.height,
-            stride: self.bytes_per_line,
-            pixel_format: self.pixel_format,
-            sequence: v4l2_buf.sequence as u64,
-            timestamp_us: v4l2_buf.timestamp.tv_sec as u64 * 1_000_000
-                + v4l2_buf.timestamp.tv_usec as u64,
-        })
     }
 
-    /// Explicitly re-queue a buffer (return it to the driver).
-    ///
-    /// Normally called automatically by [`dequeue`] for the previous buffer.
-    /// This is exposed for the Pipeline mode which manages buffers differently.
-    #[allow(dead_code)]
-    pub fn queue(&mut self, index: usize) -> Result<()> {
-        v4l2_sys::queue_buffer(self.fd, index as u32)?;
-        Ok(())
-    }
-
-    /// Get the negotiated configuration.
-    #[allow(dead_code)]
-    pub fn width(&self) -> u32 {
-        self.width
-    }
-    #[allow(dead_code)]
-    pub fn height(&self) -> u32 {
-        self.height
-    }
-    #[allow(dead_code)]
-    pub fn pixel_format(&self) -> PixelFormat {
-        self.pixel_format
-    }
-}
-
-// ─── Private implementation ─────────────────────────────────────────────────
-
-impl V4l2Backend {
-    /// Enumerate supported frame intervals for `(fourcc, width, height)` via
-    /// `VIDIOC_ENUM_FRAMEINTERVALS`.
-    ///
-    /// Returns [`FpsCapability::Unknown`] when the driver does not implement interval
-    /// enumeration (e.g., virtual devices such as `v4l2loopback`).
     fn enumerate_fps_for_mode(fd: RawFd, fourcc: u32, width: u32, height: u32) -> FpsCapability {
         let mut discrete_rates = Vec::new();
         let mut idx = 0u32;
         while let Ok(ival) = v4l2_sys::enum_frame_intervals(fd, fourcc, width, height, idx) {
             match ival.type_ {
-                // V4L2_FRMIVAL_TYPE_DISCRETE = 1
                 1 => {
+                    // SAFETY: `ival.type_ == 1` selects `V4L2_FRMIVAL_TYPE_DISCRETE`.
                     let d = unsafe { ival.__bindgen_anon_1.discrete };
                     if let Some(rate) = FrameRate::from_v4l2_interval(d.numerator, d.denominator) {
                         discrete_rates.push(rate);
                     }
                 }
-                // V4L2_FRMIVAL_TYPE_CONTINUOUS = 2, V4L2_FRMIVAL_TYPE_STEPWISE = 3
                 2 | 3 => {
+                    // SAFETY: `ival.type_ == 2 | 3` selects `CONTINUOUS`/`STEPWISE`.
                     let sw = unsafe { ival.__bindgen_anon_1.stepwise };
-                    // Shorter interval (`min`) yields the highest FPS; longer interval (`max`)
-                    // yields the lowest FPS.
                     let max_fps =
                         FrameRate::from_v4l2_interval(sw.min.numerator, sw.min.denominator)
                             .map(FrameRate::milli_fps);
@@ -293,18 +355,13 @@ impl V4l2Backend {
         }
     }
 
-    /// Negotiate the best format based on user config and device capabilities.
-    ///
-    /// Uses the unified cross-platform lexicographic policy in [`crate::negotiate`]:
-    /// explicit pixel format -> closest resolution -> closest achievable (or max) FPS
-    /// -> format preference tie-breaker -> driver read-back.
     fn negotiate_format(
         &mut self,
         config: &CameraConfig,
     ) -> Result<(ResolvedConfig, Option<FrameRate>)> {
         let fd = self.fd;
-        let target_w = config.width.unwrap_or(DEFAULT_WIDTH);
-        let target_h = config.height.unwrap_or(DEFAULT_HEIGHT);
+        let target_w = config.requested_width().unwrap_or(DEFAULT_WIDTH);
+        let target_h = config.requested_height().unwrap_or(DEFAULT_HEIGHT);
 
         let mut candidates = Vec::new();
         let mut fmt_idx = 0;
@@ -312,8 +369,7 @@ impl V4l2Backend {
             let pf = PixelFormat::from_fourcc(desc.pixelformat);
             fmt_idx += 1;
 
-            // Avoid enumerating sizes/intervals for formats that will be filtered out.
-            if let Some(req_pf) = config.pixel_format {
+            if let Some(req_pf) = config.requested_pixel_format() {
                 if pf != req_pf {
                     continue;
                 }
@@ -324,8 +380,8 @@ impl V4l2Backend {
             let mut size_idx = 0;
             while let Ok(size) = v4l2_sys::enum_frame_sizes(fd, desc.pixelformat, size_idx) {
                 match size.type_ {
-                    // V4L2_FRMSIZE_TYPE_DISCRETE = 1
                     1 => {
+                        // SAFETY: `size.type_ == 1` selects `discrete`.
                         let discrete = unsafe { &size.__bindgen_anon_1.discrete };
                         if discrete.width > 0 && discrete.height > 0 {
                             let fps_caps = Self::enumerate_fps_for_mode(
@@ -343,8 +399,8 @@ impl V4l2Backend {
                             });
                         }
                     }
-                    // V4L2_FRMSIZE_TYPE_CONTINUOUS = 2, V4L2_FRMSIZE_TYPE_STEPWISE = 3
                     2 | 3 => {
+                        // SAFETY: `size.type_ == 2 | 3` selects `stepwise`.
                         let sw = unsafe { &size.__bindgen_anon_1.stepwise };
                         let w =
                             clamp_stepwise_dim(target_w, sw.min_width, sw.max_width, sw.step_width);
@@ -374,20 +430,21 @@ impl V4l2Backend {
 
         let selected = select_best_mode(&candidates, config, cfg!(feature = "turbojpeg"))?;
 
-        // Apply the selected format via VIDIOC_S_FMT and read back driver-adjusted values.
         let applied = v4l2_sys::set_format(
             fd,
             selected.width,
             selected.height,
             selected.pixel_format.to_fourcc(),
         )?;
+        // SAFETY: `applied.type_` is `V4L2_BUF_TYPE_VIDEO_CAPTURE`, selecting `fmt.pix`.
         let actual_pix = unsafe { &applied.fmt.pix };
         self.width = actual_pix.width;
         self.height = actual_pix.height;
         self.bytes_per_line = actual_pix.bytesperline as usize;
         self.pixel_format = PixelFormat::from_fourcc(actual_pix.pixelformat);
+        self.color_space = map_v4l2_colorspace(actual_pix.colorspace);
+        self.color_range = map_v4l2_quantization(actual_pix.quantization, actual_pix.colorspace);
 
-        // Only reuse the exact discrete interval if the driver kept the selected mode intact.
         let exact_rate = if self.width == selected.width
             && self.height == selected.height
             && self.pixel_format == selected.pixel_format
@@ -403,17 +460,12 @@ impl V4l2Backend {
                 height: self.height,
                 fps: selected.target_fps,
                 pixel_format: self.pixel_format,
-                buffer_count: config.buffer_count,
+                buffer_count: config.requested_buffer_count(),
             },
             exact_rate,
         ))
     }
 
-    /// Allocate mmap buffers from the kernel.
-    ///
-    /// Steps:
-    /// 1. VIDIOC_REQBUFS — ask kernel for N buffers
-    /// 2. For each buffer: VIDIOC_QUERYBUF → mmap()
     fn allocate_buffers(&mut self, count: u32) -> Result<()> {
         let req = v4l2_sys::request_buffers(self.fd, count)?;
         let actual_count = req.count;
@@ -423,14 +475,12 @@ impl V4l2Backend {
         }
 
         let mut buffers = Vec::with_capacity(actual_count as usize);
-
         for i in 0..actual_count {
             let buf = v4l2_sys::query_buffer(self.fd, i)?;
             let length = buf.length as usize;
+            // SAFETY: `buf.memory == V4L2_MEMORY_MMAP`, selecting `buf.m.offset`.
             let offset = unsafe { buf.m.offset };
-
             let ptr = v4l2_sys::mmap_buffer(self.fd, length, offset)?;
-
             buffers.push(MmapBuffer { ptr, length });
         }
 
@@ -439,20 +489,292 @@ impl V4l2Backend {
     }
 }
 
+impl CameraBackend for V4l2Backend {
+    fn open(&mut self, device: &str, config: &CameraConfig) -> Result<ResolvedConfig> {
+        self.release_device();
+        self.cancel.reset();
+        v4l2_sys::drain_eventfd(self.cancel_efd);
+        self.timeout = config.timeout_duration();
+
+        let path = if device.starts_with('/') {
+            device.to_owned()
+        } else {
+            format!("/dev/video{device}")
+        };
+
+        let fd = v4l2_sys::open_device(&path).map_err(|e| map_open_error(&path, e))?;
+        self.fd = fd;
+
+        let caps = v4l2_sys::query_capabilities(fd)?;
+        if !is_capture_device(&caps) {
+            self.release_device();
+            return Err(CameraError::DeviceNotFound(format!(
+                "{path} does not support video capture"
+            )));
+        }
+
+        let (mut resolved, negotiated_rate) = match self.negotiate_format(config) {
+            Ok(v) => v,
+            Err(e) => {
+                self.release_device();
+                return Err(e);
+            }
+        };
+
+        let parm_result = if let Some(rate) = negotiated_rate {
+            let (sec_num, sec_den) = rate.to_v4l2_interval();
+            v4l2_sys::set_frame_interval(fd, sec_num, sec_den)
+        } else {
+            v4l2_sys::set_fps(fd, resolved.fps)
+        };
+        let applied_parm = parm_result.or_else(|_| v4l2_sys::get_fps_parm(fd));
+        if let Ok(parm) = applied_parm {
+            // SAFETY: `parm.type_` is `V4L2_BUF_TYPE_VIDEO_CAPTURE`, selecting `parm.capture`.
+            let tpf = unsafe { parm.parm.capture.timeperframe };
+            if let Some(rate) = FrameRate::from_v4l2_interval(tpf.numerator, tpf.denominator) {
+                resolved.fps = rate.rounded_fps();
+            }
+        }
+
+        // Disable dynamic framerate in low light so frame pacing stays deterministic.
+        let _ = v4l2_sys::set_control(fd, v4l2_sys::V4L2_CID_EXPOSURE_AUTO_PRIORITY, 0);
+
+        if let Err(e) = self.allocate_buffers(config.requested_buffer_count()) {
+            self.release_device();
+            return Err(e);
+        }
+
+        Ok(resolved)
+    }
+
+    fn start(&mut self) -> Result<()> {
+        if self.streaming {
+            return Ok(());
+        }
+        if self.fd < 0 || self.buffers.is_empty() {
+            return Err(CameraError::StreamNotStarted);
+        }
+        self.cancel.reset();
+        v4l2_sys::drain_eventfd(self.cancel_efd);
+
+        for i in 0..self.buffers.len() {
+            v4l2_sys::queue_buffer(self.fd, i as u32)?;
+        }
+        v4l2_sys::stream_on(self.fd)?;
+        self.streaming = true;
+        Ok(())
+    }
+
+    fn stop(&mut self) -> Result<()> {
+        if !self.streaming {
+            return Ok(());
+        }
+        let _ = v4l2_sys::stream_off(self.fd);
+        self.streaming = false;
+        self.pending_queue = None;
+        Ok(())
+    }
+
+    fn dequeue(&mut self) -> Result<RawFrame<'_>> {
+        if !self.streaming || self.fd < 0 {
+            return Err(CameraError::StreamNotStarted);
+        }
+        if self.cancel.is_cancelled() {
+            return Err(CameraError::Cancelled);
+        }
+
+        if let Some(prev_idx) = self.pending_queue.take() {
+            v4l2_sys::queue_buffer(self.fd, prev_idx as u32)?;
+        }
+
+        // Poll device readability alongside cancellation eventfd and configured timeout.
+        match v4l2_sys::poll_readable(self.fd, self.cancel_efd, self.timeout)? {
+            v4l2_sys::PollOutcome::Ready => {}
+            v4l2_sys::PollOutcome::Timeout => return Err(CameraError::Timeout),
+            v4l2_sys::PollOutcome::Cancelled => return Err(CameraError::Cancelled),
+            v4l2_sys::PollOutcome::Disconnected => {
+                self.streaming = false;
+                return Err(CameraError::Disconnected(
+                    "V4L2 device hung up or disconnected".to_string(),
+                ));
+            }
+        }
+
+        let v4l2_buf = v4l2_sys::dequeue_buffer(self.fd).map_err(|e| {
+            if e.raw_os_error() == Some(libc::ENODEV) {
+                self.streaming = false;
+                CameraError::Disconnected("V4L2 device disconnected".to_string())
+            } else {
+                CameraError::Io(e)
+            }
+        })?;
+        let host_arrival = monotonic_now_us();
+
+        let index = v4l2_buf.index as usize;
+        let bytesused = v4l2_buf.bytesused as usize;
+        if index >= self.buffers.len() {
+            return Err(CameraError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "V4L2 driver returned out-of-range buffer index {index} (allocated {})",
+                    self.buffers.len()
+                ),
+            )));
+        }
+
+        let buf = &self.buffers[index];
+        if bytesused > buf.length {
+            let _ = v4l2_sys::queue_buffer(self.fd, index as u32);
+            return Err(CameraError::DecodeError(format!(
+                "V4L2 bytesused ({bytesused}) exceeds mapped buffer length ({})",
+                buf.length
+            )));
+        }
+
+        self.pending_queue = Some(index);
+
+        // SAFETY: `index < self.buffers.len()`, `bytesused <= buf.length`, and `buf.ptr`
+        // remains mapped and exclusively owned by userspace until re-queued on next `dequeue()`.
+        let data = unsafe { std::slice::from_raw_parts(buf.ptr, bytesused) };
+
+        let sensor_ts_us = (v4l2_buf.timestamp.tv_sec.max(0) as u64)
+            .saturating_mul(1_000_000)
+            .saturating_add(v4l2_buf.timestamp.tv_usec.max(0) as u64);
+
+        Ok(RawFrame {
+            index,
+            data,
+            width: self.width,
+            height: self.height,
+            stride: self.bytes_per_line,
+            pixel_format: self.pixel_format,
+            sequence: u64::from(v4l2_buf.sequence),
+            sensor_timestamp_us: sensor_ts_us,
+            host_arrival_timestamp_us: host_arrival,
+            clock_domain: ClockDomain::Monotonic,
+            color_space: self.color_space,
+            color_range: self.color_range,
+            metadata: None,
+        })
+    }
+
+    fn cancel_handle(&self) -> Option<CancelHandle> {
+        Some(self.cancel.clone())
+    }
+
+    fn controls(&mut self) -> Option<&mut dyn CameraControls> {
+        if self.fd >= 0 {
+            Some(self)
+        } else {
+            None
+        }
+    }
+}
+
+fn map_ctrl_err(name: &str, err: io::Error) -> CameraError {
+    match err.raw_os_error() {
+        Some(libc::EINVAL | libc::ENOTTY | libc::EOPNOTSUPP | libc::EACCES) => {
+            CameraError::ControlNotSupported(format!("V4L2 control '{name}' unsupported: {err}"))
+        }
+        _ => CameraError::Io(err),
+    }
+}
+
+impl CameraControls for V4l2Backend {
+    fn set_auto_exposure(&mut self, enabled: bool) -> Result<()> {
+        let mode = if enabled {
+            v4l2_sys::V4L2_EXPOSURE_APERTURE_PRIORITY
+        } else {
+            v4l2_sys::V4L2_EXPOSURE_MANUAL
+        };
+        v4l2_sys::set_control(self.fd, v4l2_sys::V4L2_CID_EXPOSURE_AUTO, mode)
+            .map_err(|e| map_ctrl_err("auto_exposure", e))
+    }
+
+    fn auto_exposure(&self) -> Result<bool> {
+        let val = v4l2_sys::get_control(self.fd, v4l2_sys::V4L2_CID_EXPOSURE_AUTO)
+            .map_err(|e| map_ctrl_err("auto_exposure", e))?;
+        Ok(val != v4l2_sys::V4L2_EXPOSURE_MANUAL)
+    }
+
+    fn set_exposure_us(&mut self, exposure_us: u32) -> Result<()> {
+        let _ = v4l2_sys::set_control(
+            self.fd,
+            v4l2_sys::V4L2_CID_EXPOSURE_AUTO,
+            v4l2_sys::V4L2_EXPOSURE_MANUAL,
+        );
+        // V4L2_CID_EXPOSURE_ABSOLUTE uses 100-microsecond units.
+        let units = (exposure_us / 100).max(1) as i32;
+        v4l2_sys::set_control(self.fd, v4l2_sys::V4L2_CID_EXPOSURE_ABSOLUTE, units)
+            .map_err(|e| map_ctrl_err("exposure_us", e))
+    }
+
+    fn exposure_us(&self) -> Result<u32> {
+        let units = v4l2_sys::get_control(self.fd, v4l2_sys::V4L2_CID_EXPOSURE_ABSOLUTE)
+            .map_err(|e| map_ctrl_err("exposure_us", e))?;
+        Ok((units.max(0) as u32).saturating_mul(100))
+    }
+
+    fn set_gain(&mut self, gain: f32) -> Result<()> {
+        let qc = v4l2_sys::query_control(self.fd, v4l2_sys::V4L2_CID_GAIN)
+            .map_err(|e| map_ctrl_err("gain", e))?;
+        let norm = gain.clamp(0.0, 1.0);
+        let raw = qc.minimum + ((qc.maximum - qc.minimum) as f32 * norm).round() as i32;
+        v4l2_sys::set_control(self.fd, v4l2_sys::V4L2_CID_GAIN, raw)
+            .map_err(|e| map_ctrl_err("gain", e))
+    }
+
+    fn gain(&self) -> Result<f32> {
+        let qc = v4l2_sys::query_control(self.fd, v4l2_sys::V4L2_CID_GAIN)
+            .map_err(|e| map_ctrl_err("gain", e))?;
+        let raw = v4l2_sys::get_control(self.fd, v4l2_sys::V4L2_CID_GAIN)
+            .map_err(|e| map_ctrl_err("gain", e))?;
+        let span = (qc.maximum - qc.minimum).max(1) as f32;
+        Ok(((raw - qc.minimum) as f32 / span).clamp(0.0, 1.0))
+    }
+
+    fn set_auto_focus(&mut self, enabled: bool) -> Result<()> {
+        v4l2_sys::set_control(self.fd, v4l2_sys::V4L2_CID_FOCUS_AUTO, i32::from(enabled))
+            .map_err(|e| map_ctrl_err("auto_focus", e))
+    }
+
+    fn set_focus(&mut self, focus: f32) -> Result<()> {
+        let _ = v4l2_sys::set_control(self.fd, v4l2_sys::V4L2_CID_FOCUS_AUTO, 0);
+        let qc = v4l2_sys::query_control(self.fd, v4l2_sys::V4L2_CID_FOCUS_ABSOLUTE)
+            .map_err(|e| map_ctrl_err("focus", e))?;
+        let norm = focus.clamp(0.0, 1.0);
+        let raw = qc.minimum + ((qc.maximum - qc.minimum) as f32 * norm).round() as i32;
+        v4l2_sys::set_control(self.fd, v4l2_sys::V4L2_CID_FOCUS_ABSOLUTE, raw)
+            .map_err(|e| map_ctrl_err("focus", e))
+    }
+
+    fn set_auto_white_balance(&mut self, enabled: bool) -> Result<()> {
+        v4l2_sys::set_control(
+            self.fd,
+            v4l2_sys::V4L2_CID_AUTO_WHITE_BALANCE,
+            i32::from(enabled),
+        )
+        .map_err(|e| map_ctrl_err("auto_white_balance", e))
+    }
+
+    fn set_white_balance_kelvin(&mut self, kelvin: u32) -> Result<()> {
+        let _ = v4l2_sys::set_control(self.fd, v4l2_sys::V4L2_CID_AUTO_WHITE_BALANCE, 0);
+        v4l2_sys::set_control(
+            self.fd,
+            v4l2_sys::V4L2_CID_WHITE_BALANCE_TEMPERATURE,
+            kelvin as i32,
+        )
+        .map_err(|e| map_ctrl_err("white_balance_kelvin", e))
+    }
+}
+
 impl Drop for V4l2Backend {
     fn drop(&mut self) {
-        // Stop streaming if active.
-        if self.streaming {
-            let _ = self.stop();
+        self.release_device();
+        if let Ok(mut guard) = self.cancel_efd_slot.lock() {
+            *guard = None;
         }
-
-        // Release mmap buffers (Drop on each MmapBuffer calls munmap).
-        self.buffers.clear();
-
-        // Tell the kernel to release buffer resources.
-        if self.fd >= 0 {
-            let _ = v4l2_sys::request_buffers(self.fd, 0);
-            v4l2_sys::close_device(self.fd);
-        }
+        v4l2_sys::close_fd(self.cancel_efd);
+        self.cancel_efd = -1;
     }
 }
