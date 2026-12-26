@@ -25,7 +25,7 @@ pub enum Pattern {
 
 /// A configurable virtual camera that produces [`OwnedFrame`]s and implements
 /// [`rustcv_camera::CameraBackend`] in any supported [`PixelFormat`], with optional row padding.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct SimulatedCamera {
     width: u32,
     height: u32,
@@ -38,6 +38,25 @@ pub struct SimulatedCamera {
     started: bool,
     buf: Vec<u8>,
     cancel: CancelHandle,
+}
+
+impl Clone for SimulatedCamera {
+    fn clone(&self) -> Self {
+        Self {
+            width: self.width,
+            height: self.height,
+            fps: self.fps,
+            pixel_format: self.pixel_format,
+            row_padding: self.row_padding,
+            pattern: self.pattern,
+            max_frames: self.max_frames,
+            sequence: self.sequence,
+            started: self.started,
+            buf: self.buf.clone(),
+            // Each cloned camera gets an independent cancellation token.
+            cancel: CancelHandle::new(),
+        }
+    }
 }
 
 impl SimulatedCamera {
@@ -221,10 +240,12 @@ impl SimulatedCamera {
                         let (y0, u0, v0) = bgr_to_yuv_bt601(b0, g0, r0);
                         let (y1, u1, v1) = bgr_to_yuv_bt601(b1, g1, r1);
                         let off = y * stride + x * 2;
-                        buf[off] = y0;
-                        buf[off + 1] = ((u0 as u16 + u1 as u16) / 2) as u8;
-                        buf[off + 2] = y1;
-                        buf[off + 3] = ((v0 as u16 + v1 as u16) / 2) as u8;
+                        if off + 3 < buf.len() {
+                            buf[off] = y0;
+                            buf[off + 1] = ((u0 as u16 + u1 as u16) / 2) as u8;
+                            buf[off + 2] = y1;
+                            buf[off + 3] = ((v0 as u16 + v1 as u16) / 2) as u8;
+                        }
                     }
                 }
                 (buf, stride)
@@ -246,8 +267,10 @@ impl SimulatedCamera {
                         let [b, g, r] = self.pixel_bgr(x as u32, y as u32);
                         let (_, u, v) = bgr_to_yuv_bt601(b, g, r);
                         let off = y_plane_size + (y / 2) * stride + x;
-                        buf[off] = u;
-                        buf[off + 1] = v;
+                        if off + 1 < buf.len() {
+                            buf[off] = u;
+                            buf[off + 1] = v;
+                        }
                     }
                 }
                 (buf, stride)
@@ -264,17 +287,32 @@ impl SimulatedCamera {
 impl CameraBackend for SimulatedCamera {
     fn open(&mut self, _device: &str, config: &CameraConfig) -> Result<ResolvedConfig> {
         self.cancel.reset();
-        if let Some(w) = config.requested_width() {
-            self.width = w;
+        let next_w = config.requested_width().unwrap_or(self.width);
+        let next_h = config.requested_height().unwrap_or(self.height);
+        let next_pf = config.requested_pixel_format().unwrap_or(self.pixel_format);
+
+        if next_w == 0 || next_h == 0 {
+            return Err(CameraError::ResolutionNotSupported(next_w, next_h));
         }
-        if let Some(h) = config.requested_height() {
-            self.height = h;
+        if !matches!(
+            next_pf,
+            PixelFormat::Bgr24
+                | PixelFormat::Rgb24
+                | PixelFormat::Bgra32
+                | PixelFormat::Yuyv
+                | PixelFormat::Nv12
+        ) {
+            return Err(CameraError::FormatNotSupported);
         }
+        if matches!(next_pf, PixelFormat::Yuyv | PixelFormat::Nv12) && !next_w.is_multiple_of(2) {
+            return Err(CameraError::ResolutionNotSupported(next_w, next_h));
+        }
+
+        self.width = next_w;
+        self.height = next_h;
+        self.pixel_format = next_pf;
         if let Some(fps) = config.target_fps() {
             self.fps = fps.max(1);
-        }
-        if let Some(pf) = config.requested_pixel_format() {
-            self.pixel_format = pf;
         }
         Ok(ResolvedConfig {
             width: self.width,
@@ -305,13 +343,13 @@ impl CameraBackend for SimulatedCamera {
         }
         if let Some(max) = self.max_frames {
             if self.sequence >= max {
-                return Err(CameraError::StreamNotStarted);
+                return Err(CameraError::EndOfStream);
             }
         }
 
         let seq = self.sequence;
         self.sequence += 1;
-        let ts_us = seq * (1_000_000 / self.fps as u64);
+        let ts_us = seq.saturating_mul(1_000_000) / u64::from(self.fps.max(1));
         let (data, stride) = self.render_raw();
         self.buf = data;
 
@@ -330,7 +368,7 @@ impl CameraBackend for SimulatedCamera {
             sequence: seq,
             sensor_timestamp_us: ts_us,
             host_arrival_timestamp_us: monotonic_now_us(),
-            clock_domain: ClockDomain::Monotonic,
+            clock_domain: ClockDomain::StreamRelative,
             color_space,
             color_range,
             metadata: None,
@@ -423,10 +461,31 @@ mod tests {
         assert_eq!((mat.cols(), mat.rows()), (32, 24));
         assert!(cam.read_decoded(&mut mat).unwrap());
         assert_eq!(cam.stats().frames_delivered, 2);
-        // Third frame hits max_frames -> StreamNotStarted
+        // Third frame hits max_frames -> clean EndOfStream mapped to Ok(false).
+        assert!(!cam.read_decoded(&mut mat).unwrap());
+    }
+
+    #[test]
+    fn simulated_camera_rejects_odd_yuv_width_and_unsupported_formats_and_isolates_clone_cancel() {
+        let mut odd_sim = SimulatedCamera::new(5, 4).with_pixel_format(PixelFormat::Yuyv);
         assert!(matches!(
-            cam.read_decoded(&mut mat),
-            Err(CameraError::StreamNotStarted)
+            odd_sim.open("sim", &CameraConfig::new()),
+            Err(CameraError::ResolutionNotSupported(5, 4))
         ));
+
+        let mut bad_fmt = SimulatedCamera::new(32, 24);
+        assert!(matches!(
+            bad_fmt.open(
+                "sim",
+                &CameraConfig::new().pixel_format(PixelFormat::Mjpeg)
+            ),
+            Err(CameraError::FormatNotSupported)
+        ));
+
+        let sim_a = SimulatedCamera::new(32, 24);
+        let sim_b = sim_a.clone();
+        sim_a.cancel_handle().unwrap().cancel();
+        assert!(sim_a.cancel_handle().unwrap().is_cancelled());
+        assert!(!sim_b.cancel_handle().unwrap().is_cancelled());
     }
 }
