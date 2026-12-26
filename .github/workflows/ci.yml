@@ -23,6 +23,7 @@ on:
       - ".github/ISSUE_TEMPLATE/**"
       - ".github/workflows/website.yml"
       - ".github/workflows/release.yml"
+      - ".github/workflows/macos-ci.yml"
   pull_request:
     branches: ["main"]
     paths-ignore:
@@ -45,6 +46,7 @@ on:
       - ".github/ISSUE_TEMPLATE/**"
       - ".github/workflows/website.yml"
       - ".github/workflows/release.yml"
+      - ".github/workflows/macos-ci.yml"
   workflow_dispatch:
 
 concurrency:
@@ -65,7 +67,6 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-          - os: macos-latest
           - os: windows-latest
 
     steps:

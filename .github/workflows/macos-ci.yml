@@ -1,0 +1,52 @@
+name: macOS CI (On-Demand)
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "rustcv-camera/src/backend/macos/**"
+      - "rustcv-camera/build.rs"
+      - "rustcv/src/highgui/**"
+      - ".github/workflows/macos-ci.yml"
+  pull_request:
+    branches: ["main"]
+    paths:
+      - "rustcv-camera/src/backend/macos/**"
+      - "rustcv-camera/build.rs"
+      - "rustcv/src/highgui/**"
+      - ".github/workflows/macos-ci.yml"
+  schedule:
+    # Weekly clean-environment macOS health check (Sundays 03:00 UTC)
+    - cron: "0 3 * * 0"
+  workflow_dispatch:
+
+concurrency:
+  group: macos-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test-macos:
+    name: Test on macos-latest
+    runs-on: macos-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Clippy (All Targets)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Unit, Integration & Zero-Alloc Tests
+        run: cargo test --workspace --verbose
