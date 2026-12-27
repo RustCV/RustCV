@@ -4,7 +4,9 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use rustcv::core::mat::{ElementType, Mat, ScratchBuf};
+use rustcv::core::aligned::{AlignedBuf, SIMD_ALIGN};
+use rustcv::core::mat::{ElementType, Mat, ScratchBuf, TensorLayout};
+use rustcv::core::pool::MatPool;
 use rustcv::imgproc::{
     apply_color_map_into, box_blur_into, canny_into, circle, clahe_into, cvt_color_into, flip_into,
     gaussian_blur_into, get_rotation_matrix_2d, letterbox_into, line, polylines, put_text,
@@ -300,13 +302,46 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
             Scalar::all(255),
         );
 
-        // Verify `ensure_size` switching element types within capacity also allocates 0 bytes
+        // Verify `ensure_size` switching element types and layouts within capacity also allocates 0 bytes
         dst.ensure_size(64, 96, 1, ElementType::F32).unwrap();
         dst.ensure_size(64, 96, 1, ElementType::U16).unwrap();
+        dst.ensure_size(64, 96, 1, ElementType::I16).unwrap();
+        dst.ensure_size(64, 96, 1, ElementType::F16).unwrap();
+        dst.ensure_size_with_layout(64, 96, 3, ElementType::F16, TensorLayout::Chw)
+            .unwrap();
+        dst.ensure_size_aligned(64, 96, 3, ElementType::U8, TensorLayout::Hwc, SIMD_ALIGN)
+            .unwrap();
     });
 
     assert_eq!(
         allocs, 0,
         "expected 0 heap allocations in steady-state hot loop, observed {allocs}"
+    );
+
+    // Verify `AlignedBuf` resize-within-capacity and `MatPool` steady-state checkout/return
+    // perform strictly 0 heap allocations.
+    let mut aligned = AlignedBuf::simd_zeroed(4096).unwrap();
+    let pool = MatPool::new(4);
+    pool.prewarm(2, 64, 96, 3, ElementType::F32).unwrap();
+
+    let pool_allocs = measure_allocs(|| {
+        for _ in 0..8 {
+            aligned.try_resize(1024).unwrap();
+            aligned.try_resize(4096).unwrap();
+
+            let mut m1 = pool.acquire(64, 96, 3, ElementType::U8).unwrap();
+            m1.data[0] = 42;
+            let mut m2 = pool
+                .acquire_aligned(64, 96, 3, ElementType::F16, TensorLayout::Chw, SIMD_ALIGN)
+                .unwrap();
+            m2.data[0] = 7;
+            drop(m1);
+            drop(m2);
+        }
+    });
+
+    assert_eq!(
+        pool_allocs, 0,
+        "expected 0 heap allocations in steady-state AlignedBuf + MatPool loop, observed {pool_allocs}"
     );
 }
