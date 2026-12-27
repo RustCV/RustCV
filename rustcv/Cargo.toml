@@ -113,3 +113,12 @@ required-features = ["imgcodecs"]
 [[example]]
 name = "filter_edges_demo"
 required-features = ["imgcodecs"]
+
+[[example]]
+name = "pyramid_hist_demo"
+
+[[example]]
+name = "simd_parallel_demo"
+
+[[example]]
+name = "dlpack_blob_demo"
