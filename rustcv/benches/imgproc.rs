@@ -18,7 +18,9 @@
 use std::hint::black_box;
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
-use rustcv::imgproc::{self, BlurKernel, BorderMode, ColorConversionCode, Interpolation};
+use rustcv::imgproc::{
+    self, BlobConfig, BlurKernel, BorderMode, ColorConversionCode, Interpolation,
+};
 use rustcv::prelude::*;
 
 /// Benchmark input resolutions: VGA (`640x480`) and HD (`1280x720`).
@@ -308,6 +310,95 @@ fn bench_clahe(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_pyramid(c: &mut Criterion) {
+    let mut group = c.benchmark_group("pyramid");
+    for &(label, w, h) in &RESOLUTIONS {
+        let src = make_bench_bgr(w, h);
+        let mut down = Mat::empty();
+        let mut up = Mat::empty();
+        let mut scratch = ScratchBuf::new();
+        imgproc::pyr_down_into(&src, &mut down, &mut scratch).expect("warmup pyr_down");
+        imgproc::pyr_up_into(&down, &mut up, &mut scratch).expect("warmup pyr_up");
+
+        group.throughput(Throughput::Elements((w as u64) * (h as u64)));
+        group.bench_with_input(BenchmarkId::new("pyr_down_bgr", label), &src, |b, input| {
+            b.iter(|| {
+                imgproc::pyr_down_into(black_box(input), &mut down, &mut scratch)
+                    .expect("pyr_down");
+                black_box(down.data.as_slice());
+            });
+        });
+        group.bench_with_input(BenchmarkId::new("pyr_up_bgr", label), &down, |b, input| {
+            b.iter(|| {
+                imgproc::pyr_up_into(black_box(input), &mut up, &mut scratch).expect("pyr_up");
+                black_box(up.data.as_slice());
+            });
+        });
+    }
+    group.finish();
+}
+
+fn bench_histogram(c: &mut Criterion) {
+    let mut group = c.benchmark_group("histogram");
+    for &(label, w, h) in &RESOLUTIONS {
+        let gray = make_bench_gray(&make_bench_bgr(w, h));
+        let mut eq_dst = Mat::empty();
+        imgproc::equalize_hist_into(&gray, &mut eq_dst).expect("warmup equalize_hist");
+
+        group.throughput(Throughput::Elements((w as u64) * (h as u64)));
+        group.bench_with_input(
+            BenchmarkId::new("equalize_hist_gray", label),
+            &gray,
+            |b, input| {
+                b.iter(|| {
+                    imgproc::equalize_hist_into(black_box(input), &mut eq_dst)
+                        .expect("equalize_hist");
+                    black_box(eq_dst.data.as_slice());
+                });
+            },
+        );
+    }
+    group.finish();
+}
+
+fn bench_blob_fused(c: &mut Criterion) {
+    let mut group = c.benchmark_group("blob_fused");
+    let yolov8_f32 = BlobConfig::yolov8(640, 640);
+    let yolov8_f16 = BlobConfig::yolov8(640, 640).with_elem_type(ElementType::F16);
+    for &(label, w, h) in &RESOLUTIONS {
+        let src = make_bench_bgr(w, h);
+        let mut dst_f32 = Mat::empty();
+        let mut dst_f16 = Mat::empty();
+        imgproc::blob_from_image_into(&src, &mut dst_f32, &yolov8_f32).expect("warmup yolov8 f32");
+        imgproc::blob_from_image_into(&src, &mut dst_f16, &yolov8_f16).expect("warmup yolov8 f16");
+
+        group.throughput(Throughput::Elements(640 * 640));
+        group.bench_with_input(
+            BenchmarkId::new("yolov8_640_chw_f32", label),
+            &src,
+            |b, input| {
+                b.iter(|| {
+                    imgproc::blob_from_image_into(black_box(input), &mut dst_f32, &yolov8_f32)
+                        .expect("blob yolov8 f32");
+                    black_box(dst_f32.data.as_slice());
+                });
+            },
+        );
+        group.bench_with_input(
+            BenchmarkId::new("yolov8_640_chw_f16", label),
+            &src,
+            |b, input| {
+                b.iter(|| {
+                    imgproc::blob_from_image_into(black_box(input), &mut dst_f16, &yolov8_f16)
+                        .expect("blob yolov8 f16");
+                    black_box(dst_f16.data.as_slice());
+                });
+            },
+        );
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_cvt_color,
@@ -317,6 +408,9 @@ criterion_group!(
     bench_gaussian_blur,
     bench_sobel,
     bench_canny,
-    bench_clahe
+    bench_clahe,
+    bench_pyramid,
+    bench_histogram,
+    bench_blob_fused
 );
 criterion_main!(benches);
