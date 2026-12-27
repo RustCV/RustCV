@@ -24,6 +24,10 @@ struct CliArgs {
     skip_baseline: bool,
     merge_only: bool,
     help: bool,
+    internal_preview: Option<String>,
+    internal_hotplug_phase1: Option<(String, String)>,
+    internal_hotplug_phase2: Option<String>,
+    result_file: Option<PathBuf>,
 }
 
 impl Default for CliArgs {
@@ -35,6 +39,10 @@ impl Default for CliArgs {
             skip_baseline: false,
             merge_only: false,
             help: false,
+            internal_preview: None,
+            internal_hotplug_phase1: None,
+            internal_hotplug_phase2: None,
+            result_file: None,
         }
     }
 }
@@ -59,6 +67,33 @@ fn parse_args() -> Result<CliArgs, String> {
             "--non-interactive" => args.non_interactive = true,
             "--skip-baseline" => args.skip_baseline = true,
             "--merge" => args.merge_only = true,
+            "--internal-preview" => {
+                let id = it
+                    .next()
+                    .ok_or_else(|| "--internal-preview requires a device id".to_string())?;
+                args.internal_preview = Some(id);
+            }
+            "--internal-hotplug-phase1" => {
+                let id = it
+                    .next()
+                    .ok_or_else(|| "--internal-hotplug-phase1 requires a device id".to_string())?;
+                let name = it
+                    .next()
+                    .ok_or_else(|| "--internal-hotplug-phase1 requires a device name".to_string())?;
+                args.internal_hotplug_phase1 = Some((id, name));
+            }
+            "--internal-hotplug-phase2" => {
+                let id = it
+                    .next()
+                    .ok_or_else(|| "--internal-hotplug-phase2 requires a device id".to_string())?;
+                args.internal_hotplug_phase2 = Some(id);
+            }
+            "--result-file" => {
+                let p = it
+                    .next()
+                    .ok_or_else(|| "--result-file requires a path".to_string())?;
+                args.result_file = Some(PathBuf::from(p));
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
     }
@@ -101,6 +136,30 @@ fn main() -> ExitCode {
     if cli.help {
         print_help();
         return ExitCode::SUCCESS;
+    }
+
+    // Internal GUI subprocess entrypoints: exit immediately after window closes so the OS
+    // reclaims native macOS/X11/Wayland/Win32 windows cleanly before the parent prompts stdin.
+    if let Some(id) = cli.internal_preview {
+        let Some(rf) = cli.result_file else {
+            eprintln!("error: --internal-preview requires --result-file");
+            return ExitCode::FAILURE;
+        };
+        return interactive::child_preview_hotreload(&id, &rf);
+    }
+    if let Some((id, name)) = cli.internal_hotplug_phase1 {
+        let Some(rf) = cli.result_file else {
+            eprintln!("error: --internal-hotplug-phase1 requires --result-file");
+            return ExitCode::FAILURE;
+        };
+        return interactive::child_hotplug_phase1(&id, &name, &rf);
+    }
+    if let Some(id) = cli.internal_hotplug_phase2 {
+        let Some(rf) = cli.result_file else {
+            eprintln!("error: --internal-hotplug-phase2 requires --result-file");
+            return ExitCode::FAILURE;
+        };
+        return interactive::child_hotplug_phase2(&id, &rf);
     }
 
     let repo_root = find_repo_root();
