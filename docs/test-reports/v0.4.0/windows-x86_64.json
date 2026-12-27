@@ -1,0 +1,42 @@
+{
+  "release_version": "v0.4.0",
+  "platform_slug": "windows-x86_64",
+  "os_pretty": "Microsoft Windows 11 (Build 26200.9457)",
+  "arch": "x86_64",
+  "cpu": "Intel64 Family 6 Model 198 Stepping 2, GenuineIntel",
+  "rustc_version": "rustc 1.101.0 (4fe83d837 2026-12-22)",
+  "git_commit": "851895a",
+  "timestamp_utc": "2026-12-27 00:15:05 UTC",
+  "permission_status": "Granted",
+  "verdict": "PASS",
+  "passed": 20,
+  "failed": 0,
+  "skipped": 0,
+  "total_duration_secs": 273.99,
+  "devices": [
+    {"name": "USB2.0 FHD UVC WebCam", "bus_info": "n/a", "modes": 27, "role": "Primary (Built-in / Default)"},
+    {"name": "OsmoPocket4", "bus_info": "n/a", "modes": 36, "role": "Detachable USB (Hot-Plug Target)"}
+  ],
+  "checks": [
+    {"stage": "Stage 1: Automated Baseline", "name": "Workspace unit, Golden Reference & zero-alloc tests", "status": "PASS", "duration_secs": 19.29, "summary": "Exited 0 in 19.3s"},
+    {"stage": "Stage 1: Automated Baseline", "name": "Feature check: --no-default-features", "status": "PASS", "duration_secs": 1.64, "summary": "Exited 0 in 1.6s"},
+    {"stage": "Stage 1: Automated Baseline", "name": "Feature check: headless --features camera", "status": "PASS", "duration_secs": 5.69, "summary": "Exited 0 in 5.7s"},
+    {"stage": "Stage 1: Automated Baseline", "name": "Feature check: --features ttf-font,tracing", "status": "PASS", "duration_secs": 11.03, "summary": "Exited 0 in 11.0s"},
+    {"stage": "Stage 1: Automated Baseline", "name": "Feature test: --features turbojpeg", "status": "PASS", "duration_secs": 21.60, "summary": "Exited 0 in 21.6s"},
+    {"stage": "Stage 1: Automated Baseline", "name": "Example: custom_backend_demo", "status": "PASS", "duration_secs": 1.97, "summary": "Exited 0 in 2.0s"},
+    {"stage": "Stage 1: Automated Baseline", "name": "Example: cancel_timeout_rollback_demo", "status": "PASS", "duration_secs": 0.30, "summary": "Exited 0 in 0.3s"},
+    {"stage": "Stage 1: Automated Baseline", "name": "Example: colorimetry_and_limits_demo", "status": "PASS", "duration_secs": 0.19, "summary": "Exited 0 in 0.2s"},
+    {"stage": "Stage 1: Automated Baseline", "name": "Example: simulation_demo", "status": "PASS", "duration_secs": 0.53, "summary": "Exited 0 in 0.5s"},
+    {"stage": "Stage 1: Automated Baseline", "name": "Rustdoc strict gate (-D warnings)", "status": "PASS", "duration_secs": 1.05, "summary": "Exited 0 in 1.0s"},
+    {"stage": "Stage 2: Hardware Probes", "name": "Camera device enumeration (list_devices)", "status": "PASS", "duration_secs": 0.00, "summary": "Discovered 2 capture-capable camera(s)"},
+    {"stage": "Stage 2: Hardware Probes", "name": "rustcv-doctor (--no-capture)", "status": "PASS", "duration_secs": 11.28, "summary": "Exited 0 in 11.3s"},
+    {"stage": "Stage 2: Hardware Probes", "name": "rustcv-doctor 3s probe (USB2.0 FHD UVC WebCam)", "status": "PASS", "duration_secs": 3.66, "summary": "Negotiated Mode: 640x480 @ 30 fps (NV12) ; Frames Dropped: 0 ; Effective FPS: 29.61 ; Frame Interval: min=27.72ms avg=33.41ms p95=48.20ms p99=49.83ms max=49.83ms"},
+    {"stage": "Stage 2: Hardware Probes", "name": "rustcv-doctor 720p --max-fps 5s soak (USB2.0 FHD UVC WebCam)", "status": "PASS", "duration_secs": 5.55, "summary": "Negotiated Mode: 1280x720 @ 30 fps (NV12) ; Frames Dropped: 0 ; Effective FPS: 28.73 ; Frame Interval: min=30.03ms avg=33.33ms p95=47.74ms p99=48.56ms max=48.60ms"},
+    {"stage": "Stage 2: Hardware Probes", "name": "CameraControls synchronous probe", "status": "PASS", "duration_secs": 0.83, "summary": "Exited 0 in 0.8s"},
+    {"stage": "Stage 3: Interactive Hardware", "name": "Live preview & 480p<->720p hot-reload (USB2.0 FHD UVC WebCam)", "status": "PASS", "duration_secs": 29.76, "summary": "524 frames, ~31.3 fps, hot-reloads ok=20/fail=0"},
+    {"stage": "Stage 3: Interactive Hardware", "name": "Live preview & 480p<->720p hot-reload (OsmoPocket4)", "status": "PASS", "duration_secs": 63.35, "summary": "1459 frames, ~30.1 fps, hot-reloads ok=19/fail=0"},
+    {"stage": "Stage 3: Interactive Hardware", "name": "USB hot-unplug & replug auto-recovery (OsmoPocket4)", "status": "PASS", "duration_secs": 62.80, "summary": "Disconnect detected in 6 ms; replug detected in 15297 ms; resumed 553 frames (29.9 fps)"},
+    {"stage": "Stage 3: Interactive Hardware", "name": "Multi-camera open_by_id switching (built-in + USB)", "status": "PASS", "duration_secs": 2.22, "summary": "2/2 cameras opened and captured 20 frames cleanly"},
+    {"stage": "Stage 3: Interactive Hardware", "name": "OS camera permission pre-flight check", "status": "PASS", "duration_secs": 0.00, "summary": "Pre-flight status verified as Granted (toggle test not requested)"}
+  ]
+}
