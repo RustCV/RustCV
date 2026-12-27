@@ -40,6 +40,7 @@ pub mod imgproc;
 pub mod videoio;
 
 // Re-export core types and structured error API.
+pub use core::f16::F16;
 pub use core::mat::{ColorRange, ColorSpace, ElementType, Mat, MatView, MatViewMut, ScratchBuf};
 pub use core::types::{Point, Rect, Scalar};
 pub use error::{Result, RustCvError};
@@ -54,6 +55,7 @@ pub use videoio::VideoCapture;
 
 /// Convenience prelude (`use rustcv::prelude::*;`).
 pub mod prelude {
+    pub use crate::core::f16::F16;
     pub use crate::core::mat::{
         ColorRange, ColorSpace, ElementType, Mat, MatView, MatViewMut, ScratchBuf,
     };

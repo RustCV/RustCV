@@ -17,6 +17,7 @@
 
 use std::fmt;
 
+use crate::core::f16::F16;
 use crate::core::types::Rect;
 use crate::error::{Result, RustCvError};
 
@@ -29,6 +30,10 @@ pub enum ElementType {
     U8,
     /// 16-bit unsigned integer (e.g., Z16 depth maps, 16-bit grayscale).
     U16,
+    /// 16-bit signed integer (e.g., Sobel/Scharr gradients, disparity maps).
+    I16,
+    /// 16-bit IEEE-754 binary16 half-precision float (e.g., FP16 AI inference tensors).
+    F16,
     /// 32-bit IEEE 754 floating-point (e.g., normalized AI tensors, depth in meters).
     F32,
 }
@@ -38,7 +43,7 @@ impl ElementType {
     pub const fn byte_size(self) -> usize {
         match self {
             Self::U8 => 1,
-            Self::U16 => 2,
+            Self::U16 | Self::I16 | Self::F16 => 2,
             Self::F32 => 4,
         }
     }
@@ -479,6 +484,86 @@ impl Mat {
         Some(u16::from_ne_bytes([bytes[0], bytes[1]]))
     }
 
+    /// Bounds-checked `i16` pixel read for single-channel `I16` images (native endian).
+    pub fn at_i16(&self, row: i32, col: i32) -> Option<i16> {
+        if self.elem_type != ElementType::I16 || self.channels != 1 {
+            return None;
+        }
+        if col < 0 || col >= self.cols {
+            return None;
+        }
+        let r = self.try_row_bytes(row).ok()?;
+        let off = (col as usize).checked_mul(2)?;
+        let bytes = r.get(off..off.checked_add(2)?)?;
+        Some(i16::from_ne_bytes([bytes[0], bytes[1]]))
+    }
+
+    /// Bounds-checked `i16` pixel write for single-channel `I16` images (native endian).
+    ///
+    /// Returns `true` if the pixel was written, or `false` if out of bounds or mismatched type.
+    pub fn set_i16(&mut self, row: i32, col: i32, value: i16) -> bool {
+        if self.elem_type != ElementType::I16 || self.channels != 1 {
+            return false;
+        }
+        if col < 0 || col >= self.cols {
+            return false;
+        }
+        let Some(off) = (col as usize).checked_mul(2) else {
+            return false;
+        };
+        let Some(end) = off.checked_add(2) else {
+            return false;
+        };
+        let Ok(r) = self.try_row_bytes_mut(row) else {
+            return false;
+        };
+        let Some(dst) = r.get_mut(off..end) else {
+            return false;
+        };
+        dst.copy_from_slice(&value.to_ne_bytes());
+        true
+    }
+
+    /// Bounds-checked [`F16`] pixel read for single-channel `F16` images (native endian).
+    pub fn at_f16(&self, row: i32, col: i32) -> Option<F16> {
+        if self.elem_type != ElementType::F16 || self.channels != 1 {
+            return None;
+        }
+        if col < 0 || col >= self.cols {
+            return None;
+        }
+        let r = self.try_row_bytes(row).ok()?;
+        let off = (col as usize).checked_mul(2)?;
+        let bytes = r.get(off..off.checked_add(2)?)?;
+        Some(F16::from_ne_bytes([bytes[0], bytes[1]]))
+    }
+
+    /// Bounds-checked [`F16`] pixel write for single-channel `F16` images (native endian).
+    ///
+    /// Returns `true` if the pixel was written, or `false` if out of bounds or mismatched type.
+    pub fn set_f16(&mut self, row: i32, col: i32, value: F16) -> bool {
+        if self.elem_type != ElementType::F16 || self.channels != 1 {
+            return false;
+        }
+        if col < 0 || col >= self.cols {
+            return false;
+        }
+        let Some(off) = (col as usize).checked_mul(2) else {
+            return false;
+        };
+        let Some(end) = off.checked_add(2) else {
+            return false;
+        };
+        let Ok(r) = self.try_row_bytes_mut(row) else {
+            return false;
+        };
+        let Some(dst) = r.get_mut(off..end) else {
+            return false;
+        };
+        dst.copy_from_slice(&value.to_ne_bytes());
+        true
+    }
+
     /// Bounds-checked `f32` pixel read for single-channel `F32` images (native endian).
     pub fn at_f32(&self, row: i32, col: i32) -> Option<f32> {
         if self.elem_type != ElementType::F32 || self.channels != 1 {
@@ -912,6 +997,21 @@ mod tests {
         let mut depth = Mat::try_new_with_type(2, 2, 1, ElementType::U16).unwrap();
         depth.row_bytes_mut(1)[2..4].copy_from_slice(&1500u16.to_ne_bytes());
         assert_eq!(depth.at_u16(1, 1), Some(1500));
+
+        let mut grad = Mat::try_new_with_type(2, 3, 1, ElementType::I16).unwrap();
+        assert_eq!(grad.step, 6);
+        assert!(grad.set_i16(1, 2, -1024));
+        assert_eq!(grad.at_i16(1, 2), Some(-1024));
+        assert_eq!(grad.at_i16(2, 0), None);
+        assert!(!grad.set_i16(0, 3, 42));
+
+        let mut fp16 = Mat::try_new_with_type(2, 2, 1, ElementType::F16).unwrap();
+        assert_eq!(fp16.step, 4);
+        let half_val = F16::from_f32(-3.5);
+        assert!(fp16.set_f16(0, 1, half_val));
+        assert_eq!(fp16.at_f16(0, 1), Some(half_val));
+        assert_eq!(fp16.at_f16(0, 1).unwrap().to_f32(), -3.5);
+        assert_eq!(fp16.at_i16(0, 1), None);
 
         let mut tensor = Mat::try_new_with_type(2, 2, 1, ElementType::F32).unwrap();
         tensor.row_bytes_mut(0)[0..4].copy_from_slice(&0.75f32.to_ne_bytes());
