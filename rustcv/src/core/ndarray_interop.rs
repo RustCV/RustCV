@@ -180,6 +180,17 @@ fn validate_ndarray_layout<T: MatElement>(
         }
     };
 
+    // `ndarray` interprets element strides as signed `isize` values (e.g., `(stride as isize).abs()`
+    // inside `ArrayViewMut::from_shape`), so every element stride must fit in `0..=isize::MAX`.
+    if row_elems > isize::MAX as usize
+        || plane_elems > isize::MAX as usize
+        || batch_stride > isize::MAX as usize
+    {
+        return Err(RustCvError::InvalidDimensions(
+            "ndarray element stride exceeds isize::MAX".to_string(),
+        ));
+    }
+
     if data_len < required_bytes {
         return Err(RustCvError::InvalidDimensions(format!(
             "matrix buffer too small for ndarray view (got {data_len} bytes, need at least {required_bytes})"
@@ -531,6 +542,51 @@ mod tests {
             MatView::from_validated_slice(&aligned_bytes.0[1..], 2, 2, 4, 1, ElementType::U16);
         assert!(matches!(
             unaligned_view.as_array_view3::<u16>(),
+            Err(RustCvError::InvalidDimensions(_))
+        ));
+
+        // Strides exceeding `isize::MAX` (reachable on 1-row `Mat::from_raw_parts`!) must return
+        // `Err` cleanly rather than panicking inside `ndarray`'s signed stride handling.
+        let mut huge_step = Mat::from_raw_parts(
+            vec![0u8; 4],
+            1,
+            1,
+            (isize::MAX as usize) + 1,
+            1,
+            ElementType::U8,
+        )
+        .unwrap();
+        assert!(matches!(
+            huge_step.as_array_view3::<u8>(),
+            Err(RustCvError::InvalidDimensions(_))
+        ));
+        assert!(matches!(
+            huge_step.as_array_view_mut3::<u8>(),
+            Err(RustCvError::InvalidDimensions(_))
+        ));
+        assert!(matches!(
+            huge_step.as_array_view4::<u8>(),
+            Err(RustCvError::InvalidDimensions(_))
+        ));
+        assert!(matches!(
+            huge_step.as_array_view_mut4::<u8>(),
+            Err(RustCvError::InvalidDimensions(_))
+        ));
+
+        // Multi-row CHW where `batch_stride = c * h * row_elems > isize::MAX` also rejected cleanly
+        let huge_chw_batch = Mat {
+            data: vec![0u8; 4],
+            rows: 1,
+            cols: 1,
+            step: (isize::MAX as usize) / 2 + 1,
+            channels: 3,
+            elem_type: ElementType::U8,
+            color_space: crate::core::mat::ColorSpace::Srgb,
+            color_range: crate::core::mat::ColorRange::Full,
+            layout: TensorLayout::Chw,
+        };
+        assert!(matches!(
+            huge_chw_batch.as_array_view4::<u8>(),
             Err(RustCvError::InvalidDimensions(_))
         ));
     }
