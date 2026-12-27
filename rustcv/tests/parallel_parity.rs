@@ -5,8 +5,8 @@ use rustcv::core::mat::{ElementType, Mat, ScratchBuf};
 use rustcv::core::parallel::{ParallelConfig, ParallelPool};
 use rustcv::core::types::Scalar;
 use rustcv::imgproc::{
-    cvt_color_into, gaussian_blur_into, get_rotation_matrix_2d, letterbox_into, resize_into,
-    sobel_into, warp_affine_into, warp_perspective_into, BlurKernel, BorderMode,
+    canny_into, cvt_color_into, gaussian_blur_into, get_rotation_matrix_2d, letterbox_into,
+    resize_into, sobel_into, warp_affine_into, warp_perspective_into, BlurKernel, BorderMode,
     ColorConversionCode, Interpolation,
 };
 
@@ -74,44 +74,64 @@ fn multi_thread_matches_single_thread_bit_exact_across_all_parallel_operators() 
                 );
             }
         }
-        let info_seq = seq_pool.install(|| {
-            letterbox_into(&bgr, &mut d_seq, 224, 224, Scalar::all(114), interp).unwrap()
-        });
-        let info_par = par_pool.install(|| {
-            letterbox_into(&bgr, &mut d_par, 224, 224, Scalar::all(114), interp).unwrap()
-        });
-        assert_eq!(info_par, info_seq);
-        assert_eq!(d_par.data, d_seq.data, "letterbox {interp:?} mismatch");
+        for src in [&gray, &bgr, &bgra] {
+            // Vertical padding (`pad_y > 0`) AND horizontal padding (`pad_x > 0`, non-zero `dst_x0`)
+            for &(dst_w, dst_h) in &[(224, 224), (320, 120)] {
+                let fill = Scalar::new(17, 114, 203);
+                let info_seq = seq_pool.install(|| {
+                    letterbox_into(src, &mut d_seq, dst_w, dst_h, fill, interp).unwrap()
+                });
+                let info_par = par_pool.install(|| {
+                    letterbox_into(src, &mut d_par, dst_w, dst_h, fill, interp).unwrap()
+                });
+                assert_eq!(info_par, info_seq);
+                if dst_w == 320 {
+                    assert!(info_par.pad_x > 0, "expected horizontal padding case");
+                }
+                assert_eq!(
+                    d_par.data, d_seq.data,
+                    "letterbox {interp:?} {}ch -> {dst_w}x{dst_h} mismatch",
+                    src.channels
+                );
+            }
+        }
     }
 
-    // 3. warp_affine_into & warp_perspective_into
+    // 3. warp_affine_into & warp_perspective_into (1/3/4ch + non-uniform constant border)
     let affine = get_rotation_matrix_2d(81.5, 65.5, 23.0, 1.15);
     let homography = [1.02, 0.03, -4.0, -0.02, 0.98, 3.0, 0.0002, -0.0001, 1.0];
     for interp in [Interpolation::Nearest, Interpolation::Bilinear] {
-        for border in [BorderMode::Replicate, BorderMode::Constant(Scalar::all(33))] {
-            seq_pool.install(|| {
-                warp_affine_into(&bgr, &mut d_seq, &affine, 173, 139, interp, border).unwrap()
-            });
-            par_pool.install(|| {
-                warp_affine_into(&bgr, &mut d_par, &affine, 173, 139, interp, border).unwrap()
-            });
-            assert_eq!(
-                d_par.data, d_seq.data,
-                "warp_affine {interp:?} {border:?} mismatch"
-            );
+        for border in [
+            BorderMode::Replicate,
+            BorderMode::Constant(Scalar::new(19, 77, 211)),
+        ] {
+            for src in [&gray, &bgr, &bgra] {
+                seq_pool.install(|| {
+                    warp_affine_into(src, &mut d_seq, &affine, 173, 139, interp, border).unwrap()
+                });
+                par_pool.install(|| {
+                    warp_affine_into(src, &mut d_par, &affine, 173, 139, interp, border).unwrap()
+                });
+                assert_eq!(
+                    d_par.data, d_seq.data,
+                    "warp_affine {}ch {interp:?} {border:?} mismatch",
+                    src.channels
+                );
 
-            seq_pool.install(|| {
-                warp_perspective_into(&bgr, &mut d_seq, &homography, 173, 139, interp, border)
-                    .unwrap()
-            });
-            par_pool.install(|| {
-                warp_perspective_into(&bgr, &mut d_par, &homography, 173, 139, interp, border)
-                    .unwrap()
-            });
-            assert_eq!(
-                d_par.data, d_seq.data,
-                "warp_perspective {interp:?} {border:?} mismatch"
-            );
+                seq_pool.install(|| {
+                    warp_perspective_into(src, &mut d_seq, &homography, 173, 139, interp, border)
+                        .unwrap()
+                });
+                par_pool.install(|| {
+                    warp_perspective_into(src, &mut d_par, &homography, 173, 139, interp, border)
+                        .unwrap()
+                });
+                assert_eq!(
+                    d_par.data, d_seq.data,
+                    "warp_perspective {}ch {interp:?} {border:?} mismatch",
+                    src.channels
+                );
+            }
         }
     }
 
@@ -128,8 +148,67 @@ fn multi_thread_matches_single_thread_bit_exact_across_all_parallel_operators() 
         }
     }
 
-    // 5. sobel_into
+    // 5. sobel_into & canny_into (Stage 1 of Canny invokes parallel Gaussian 5x5)
     seq_pool.install(|| sobel_into(&gray, &mut d_seq).unwrap());
     par_pool.install(|| sobel_into(&gray, &mut d_par).unwrap());
     assert_eq!(d_par.data, d_seq.data, "sobel_into mismatch");
+
+    seq_pool.install(|| canny_into(&gray, &mut d_seq, 35, 95, &mut s_seq).unwrap());
+    par_pool.install(|| canny_into(&gray, &mut d_par, 35, 95, &mut s_par).unwrap());
+    assert_eq!(d_par.data, d_seq.data, "canny_into mismatch");
+
+    // 6. Thin strips & 1x1 edge dimensions with `min_rows_per_chunk = 1`
+    let fine_par_pool = ParallelPool::new(
+        ParallelConfig::new()
+            .with_num_threads(4)
+            .with_min_pixels(1)
+            .with_min_rows_per_chunk(1),
+    )
+    .unwrap();
+    for &(r, c) in &[(65, 1), (1, 65), (1, 1)] {
+        let strip_bgr = make_strided(r, c, 3, 5);
+        let strip_gray = make_strided(r, c, 1, 5);
+
+        seq_pool.install(|| {
+            cvt_color_into(&strip_bgr, &mut d_seq, ColorConversionCode::BgrToGray).unwrap()
+        });
+        fine_par_pool.install(|| {
+            cvt_color_into(&strip_bgr, &mut d_par, ColorConversionCode::BgrToGray).unwrap()
+        });
+        assert_eq!(d_par.data, d_seq.data, "strip {r}x{c} cvt_color mismatch");
+
+        seq_pool.install(|| {
+            resize_into(
+                &strip_bgr,
+                &mut d_seq,
+                c * 2,
+                r * 2,
+                Interpolation::Bilinear,
+            )
+            .unwrap()
+        });
+        fine_par_pool.install(|| {
+            resize_into(
+                &strip_bgr,
+                &mut d_par,
+                c * 2,
+                r * 2,
+                Interpolation::Bilinear,
+            )
+            .unwrap()
+        });
+        assert_eq!(d_par.data, d_seq.data, "strip {r}x{c} resize mismatch");
+
+        seq_pool.install(|| {
+            gaussian_blur_into(&strip_bgr, &mut d_seq, BlurKernel::Size5, &mut s_seq).unwrap()
+        });
+        fine_par_pool.install(|| {
+            gaussian_blur_into(&strip_bgr, &mut d_par, BlurKernel::Size5, &mut s_par).unwrap()
+        });
+        assert_eq!(d_par.data, d_seq.data, "strip {r}x{c} gaussian mismatch");
+
+        seq_pool.install(|| sobel_into(&strip_gray, &mut d_seq).unwrap());
+        fine_par_pool.install(|| sobel_into(&strip_gray, &mut d_par).unwrap());
+        assert_eq!(d_par.data, d_seq.data, "strip {r}x{c} sobel mismatch");
+    }
 }

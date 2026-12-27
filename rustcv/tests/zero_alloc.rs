@@ -398,8 +398,13 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
         )
         .unwrap();
 
-        // Warm up thread pool worker deques once before enabling `CountingAllocator`.
+        // Verify that parallel dispatch is genuinely active inside `par_pool.install`
+        // (and not silently falling back to sequential execution).
         par_pool.install(|| {
+            assert!(
+                rustcv::core::parallel::parallel_config().should_parallelize(64, 96),
+                "parallel zero_alloc test must exercise multi-core dispatch"
+            );
             cvt_color_into(&strided_bgr, &mut dst, ColorConversionCode::BgrToRgb).unwrap();
             cvt_color_into(&strided_bgr, &mut dst, ColorConversionCode::BgrToGray).unwrap();
             resize_into(&strided_bgr, &mut dst, 160, 120, Interpolation::Bilinear).unwrap();
@@ -408,6 +413,16 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
                 &mut dst,
                 160,
                 120,
+                Scalar::all(114),
+                Interpolation::Bilinear,
+            )
+            .unwrap();
+            // Also warm portrait / horizontal-padding (`pad_x > 0`) letterbox path
+            letterbox_into(
+                &strided_bgr,
+                &mut dst,
+                240,
+                96,
                 Scalar::all(114),
                 Interpolation::Bilinear,
             )
@@ -436,6 +451,12 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
             sobel_into(&strided_gray, &mut dst).unwrap();
         });
 
+        // Allow idle Rayon workers to complete their brief spin phase and enter `Sleep::sleep`
+        // once before measuring. On macOS (`pthread`), `std::sync::Mutex` and `Condvar` lazily
+        // box their OS primitives (`OnceBox<pthread_mutex_t>` / `OnceBox<pthread_cond_t>`) on
+        // the very first park; priming that one-time transition keeps steady-state 0-alloc.
+        std::thread::sleep(std::time::Duration::from_millis(25));
+
         let par_allocs = measure_allocs(|| {
             par_pool.install(|| {
                 cvt_color_into(&strided_bgr, &mut dst, ColorConversionCode::BgrToRgb).unwrap();
@@ -447,6 +468,15 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
                     &mut dst,
                     160,
                     120,
+                    Scalar::all(114),
+                    Interpolation::Bilinear,
+                )
+                .unwrap();
+                letterbox_into(
+                    &strided_bgr,
+                    &mut dst,
+                    240,
+                    96,
                     Scalar::all(114),
                     Interpolation::Bilinear,
                 )
