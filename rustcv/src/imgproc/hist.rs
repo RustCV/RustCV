@@ -126,6 +126,17 @@ pub fn calc_hist_channel_into(src: &Mat, channel: u8, hist: &mut [u32; 256]) -> 
         });
     }
     validate_hist_pixel_count(src.rows, src.cols, "calc_hist")?;
+    let expected_row_len = (src.cols as usize)
+        .checked_mul(src.pixel_bytes())
+        .ok_or_else(|| {
+            RustCvError::InvalidDimensions("calc_hist: row byte width overflow".to_string())
+        })?;
+    if src.step < expected_row_len {
+        return Err(RustCvError::InvalidDimensions(format!(
+            "calc_hist: row stride ({}) is smaller than active row width ({expected_row_len})",
+            src.step
+        )));
+    }
     let _ = src.try_row_bytes(src.rows - 1)?;
 
     hist.fill(0);
@@ -150,6 +161,9 @@ pub fn calc_hist_view(view: &MatView<'_>) -> Result<[u32; 256]> {
 
 /// Compute the 256-bin intensity histogram of a single-channel `U8` zero-copy [`MatView`] ROI
 /// into `hist` with zero heap allocations.
+///
+/// Any prior counts in `hist` are overwritten on success; `hist` is left untouched if validation
+/// fails.
 ///
 /// # Errors
 ///
@@ -219,6 +233,12 @@ pub fn calc_hist_view_channel_into(
         .ok_or_else(|| {
             RustCvError::InvalidDimensions("calc_hist_view: row byte width overflow".to_string())
         })?;
+    if view.step() < expected_row_len {
+        return Err(RustCvError::InvalidDimensions(format!(
+            "calc_hist_view: row stride ({}) is smaller than active row width ({expected_row_len})",
+            view.step()
+        )));
+    }
     if view.row_bytes(view.rows() - 1).len() != expected_row_len {
         return Err(RustCvError::InvalidDimensions(
             "calc_hist_view: backing view buffer is truncated".to_string(),
@@ -284,6 +304,12 @@ pub fn equalize_hist_into(src: &Mat, dst: &mut Mat) -> Result<()> {
             expected: "1".to_string(),
             actual: src.channels,
         });
+    }
+    if src.step < src.cols as usize {
+        return Err(RustCvError::InvalidDimensions(format!(
+            "equalize_hist: row stride ({}) is smaller than active row width ({})",
+            src.step, src.cols
+        )));
     }
     let _ = src.try_row_bytes(src.rows - 1)?;
 
@@ -575,13 +601,59 @@ mod tests {
             Err(RustCvError::UnsupportedChannels { actual: 3, .. })
         ));
 
+        // Unsupported channel count (2) on both Mat and MatView channel APIs
+        let mut ch2 = Mat::try_new(4, 4, 1).unwrap();
+        ch2.channels = 2;
+        ch2.step = 8;
+        ch2.data.resize(32, 0);
+        assert!(matches!(
+            calc_hist_channel_into(&ch2, 0, &mut hist),
+            Err(RustCvError::UnsupportedChannels { actual: 2, .. })
+        ));
+        let ch2_view = ch2.roi(Rect::new(0, 0, 2, 2)).unwrap();
+        assert!(matches!(
+            calc_hist_view_channel_into(&ch2_view, 0, &mut hist),
+            Err(RustCvError::UnsupportedChannels { actual: 2, .. })
+        ));
+
+        // Aliased / undersized row stride (`step == 0` and `0 < step < row_byte_width`)
+        for bad_step in [0usize, 3usize] {
+            let mut bad_stride = Mat::try_new(4, 4, 1).unwrap();
+            bad_stride.step = bad_step;
+            assert!(matches!(
+                calc_hist_into(&bad_stride, &mut hist),
+                Err(RustCvError::InvalidDimensions(_))
+            ));
+            assert!(matches!(
+                equalize_hist_into(&bad_stride, &mut dst),
+                Err(RustCvError::InvalidDimensions(_))
+            ));
+            let bad_view = bad_stride.roi(Rect::new(0, 0, 4, 4)).unwrap();
+            assert!(matches!(
+                calc_hist_view_into(&bad_view, &mut hist),
+                Err(RustCvError::InvalidDimensions(_))
+            ));
+        }
+
+        // Truncated backing buffer
+        let mut truncated = Mat::try_new(4, 4, 1).unwrap();
+        truncated.data.truncate(10);
+        assert!(matches!(
+            calc_hist_into(&truncated, &mut hist),
+            Err(RustCvError::InvalidDimensions(_))
+        ));
+        assert!(matches!(
+            equalize_hist_into(&truncated, &mut dst),
+            Err(RustCvError::InvalidDimensions(_))
+        ));
+
         // Pixel count > u32::MAX rejected cleanly before histogram accumulation
         let mut huge = Mat::empty();
-        huge.data = vec![0u8; 65536];
+        huge.data = vec![0u8; 1];
         huge.rows = 65536;
         huge.cols = 65536;
         huge.channels = 1;
-        huge.step = 0; // aliased single row to reach total_pixels check without 4 GiB RAM
+        huge.step = 65536;
         huge.elem_type = ElementType::U8;
         assert!(matches!(
             calc_hist_into(&huge, &mut hist),
