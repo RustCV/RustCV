@@ -9,13 +9,14 @@ use rustcv::core::f16::F16;
 use rustcv::core::mat::{ElementType, Mat, ScratchBuf, TensorLayout};
 use rustcv::core::pool::MatPool;
 use rustcv::imgproc::{
-    apply_color_map_into, box_blur_into, calc_hist_channel_into, calc_hist_into,
-    calc_hist_view_channel_into, calc_hist_view_into, canny_into, circle, clahe_into,
-    cvt_color_into, equalize_hist_into, flip_into, gaussian_blur_into, get_rotation_matrix_2d,
-    letterbox_into, line, polylines, put_text, pyr_down_into, pyr_up_into, rectangle, remap_into,
-    resize_into, rotate_into, sharpen_into, sobel_into, threshold_into, warp_affine_into,
-    warp_perspective_into, BlurKernel, BorderMode, ColorConversionCode, ColorMap, FlipCode,
-    Interpolation, Point, Rect, RotateCode, Scalar, ThresholdType,
+    apply_color_map_into, blob_from_image_into, box_blur_into, calc_hist_channel_into,
+    calc_hist_into, calc_hist_view_channel_into, calc_hist_view_into, canny_into, circle,
+    clahe_into, cvt_color_into, equalize_hist_into, flip_into, gaussian_blur_into,
+    get_rotation_matrix_2d, letterbox_into, line, polylines, put_text, pyr_down_into, pyr_up_into,
+    rectangle, remap_into, resize_into, rotate_into, sharpen_into, sobel_into, threshold_into,
+    warp_affine_into, warp_perspective_into, BlobConfig, BlurKernel, BorderMode,
+    ColorConversionCode, ColorMap, FlipCode, Interpolation, Point, Rect, RotateCode, Scalar,
+    ThresholdType,
 };
 
 struct CountingAllocator;
@@ -199,6 +200,12 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
     pyr_down_into(&strided_bgr, &mut dst, &mut scratch).unwrap();
     pyr_up_into(&strided_bgr, &mut dst, &mut scratch).unwrap();
     equalize_hist_into(&strided_gray, &mut dst).unwrap();
+    // Warm up fused AI blob dst buffer (160x160x3xF32 = 307_200 B)
+    let mut blob_dst = Mat::empty();
+    let yolov8_cfg = BlobConfig::yolov8(160, 160);
+    let clip_f16_cfg = BlobConfig::vla_clip(160, 120).with_elem_type(ElementType::F16);
+    blob_from_image_into(&strided_bgr, &mut blob_dst, &yolov8_cfg).unwrap();
+    blob_from_image_into(&strided_bgr, &mut blob_dst, &clip_f16_cfg).unwrap();
 
     let gray_roi = strided_gray.roi(Rect::new(4, 4, 32, 24)).unwrap();
     let bgr_roi = strided_bgr.roi(Rect::new(4, 4, 32, 24)).unwrap();
@@ -293,6 +300,11 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
         calc_hist_view_channel_into(&bgr_roi, 2, &mut hist).unwrap();
         std::hint::black_box(&hist);
         equalize_hist_into(&strided_gray, &mut dst).unwrap();
+
+        // v0.5.0 Stage 5: Fused AI / VLA blob preprocessing (CHW F32 + F16, Letterbox + Resize)
+        blob_from_image_into(&strided_bgr, &mut blob_dst, &yolov8_cfg).unwrap();
+        blob_from_image_into(&strided_bgr, &mut blob_dst, &clip_f16_cfg).unwrap();
+        blob_from_image_into(&strided_gray, &mut blob_dst, &yolov8_cfg).unwrap();
 
         // In-place drawing primitives + 5x7 bitmap text rendering
         let poly = [Point::new(4, 4), Point::new(40, 4), Point::new(20, 40)];
@@ -449,6 +461,8 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
             .unwrap();
             gaussian_blur_into(&strided_bgr, &mut dst, BlurKernel::Size5, &mut scratch).unwrap();
             sobel_into(&strided_gray, &mut dst).unwrap();
+            blob_from_image_into(&strided_bgr, &mut blob_dst, &yolov8_cfg).unwrap();
+            blob_from_image_into(&strided_bgr, &mut blob_dst, &clip_f16_cfg).unwrap();
         });
 
         // Allow idle Rayon workers to complete their brief spin phase and enter `Sleep::sleep`
@@ -506,6 +520,8 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
                 gaussian_blur_into(&strided_bgr, &mut dst, BlurKernel::Size5, &mut scratch)
                     .unwrap();
                 sobel_into(&strided_gray, &mut dst).unwrap();
+                blob_from_image_into(&strided_bgr, &mut blob_dst, &yolov8_cfg).unwrap();
+                blob_from_image_into(&strided_bgr, &mut blob_dst, &clip_f16_cfg).unwrap();
             });
         });
 

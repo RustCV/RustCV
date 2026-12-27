@@ -1,13 +1,13 @@
 //! Bit-exact parity verification between single-threaded (`num_threads = 1`) and multi-core
 //! row-striped (`num_threads = 4`) execution across all parallelized `rustcv::imgproc` operators.
 
-use rustcv::core::mat::{ElementType, Mat, ScratchBuf};
+use rustcv::core::mat::{ElementType, Mat, ScratchBuf, TensorLayout};
 use rustcv::core::parallel::{ParallelConfig, ParallelPool};
 use rustcv::core::types::Scalar;
 use rustcv::imgproc::{
-    canny_into, cvt_color_into, gaussian_blur_into, get_rotation_matrix_2d, letterbox_into,
-    resize_into, sobel_into, warp_affine_into, warp_perspective_into, BlurKernel, BorderMode,
-    ColorConversionCode, Interpolation,
+    blob_from_image_into, canny_into, cvt_color_into, gaussian_blur_into, get_rotation_matrix_2d,
+    letterbox_into, resize_into, sobel_into, warp_affine_into, warp_perspective_into, BlobConfig,
+    BlobResizeMode, BlurKernel, BorderMode, ColorConversionCode, Interpolation,
 };
 
 fn make_strided(rows: i32, cols: i32, channels: u8, pad: usize) -> Mat {
@@ -210,5 +210,32 @@ fn multi_thread_matches_single_thread_bit_exact_across_all_parallel_operators() 
         seq_pool.install(|| sobel_into(&strip_gray, &mut d_seq).unwrap());
         fine_par_pool.install(|| sobel_into(&strip_gray, &mut d_par).unwrap());
         assert_eq!(d_par.data, d_seq.data, "strip {r}x{c} sobel mismatch");
+    }
+
+    // 7. Fused blob_from_image_into (CHW/HWC, F32/F16, Letterbox/Resize, 1ch/3ch)
+    for cfg in [
+        BlobConfig::yolov8(224, 224),
+        BlobConfig::yolov8(320, 120)
+            .with_resize_mode(BlobResizeMode::Letterbox {
+                pad_color: Scalar::new(13, 114, 219),
+            })
+            .with_elem_type(ElementType::F16),
+        BlobConfig::imagenet(224, 173).with_layout(TensorLayout::Hwc),
+        BlobConfig::vla_clip(197, 163)
+            .with_interpolation(Interpolation::Nearest)
+            .with_elem_type(ElementType::F16),
+    ] {
+        for src in [&bgr, &gray] {
+            let info_seq =
+                seq_pool.install(|| blob_from_image_into(src, &mut d_seq, &cfg).unwrap());
+            let info_par =
+                par_pool.install(|| blob_from_image_into(src, &mut d_par, &cfg).unwrap());
+            assert_eq!(info_par, info_seq);
+            assert_eq!(
+                d_par.data, d_seq.data,
+                "blob_from_image {}ch {cfg:?} mismatch",
+                src.channels
+            );
+        }
     }
 }
