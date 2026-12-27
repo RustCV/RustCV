@@ -305,6 +305,11 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
         blob_from_image_into(&strided_bgr, &mut blob_dst, &yolov8_cfg).unwrap();
         let dl_view = blob_dst.as_dlpack_view(true).unwrap();
         std::hint::black_box(dl_view.as_dl_tensor());
+        #[cfg(feature = "ndarray")]
+        {
+            let arr4 = blob_dst.as_array_view4::<f32>().unwrap();
+            std::hint::black_box(arr4[[0, 0, 0, 0]]);
+        }
         blob_from_image_into(&strided_bgr, &mut blob_dst, &clip_f16_cfg).unwrap();
         blob_from_image_into(&strided_gray, &mut blob_dst, &yolov8_cfg).unwrap();
 
