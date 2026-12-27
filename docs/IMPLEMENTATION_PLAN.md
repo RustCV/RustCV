@@ -155,13 +155,13 @@ This document details the engineering execution for **`v0.3.0`** (completed), **
   - Verify 0 steady-state heap allocations under `--features parallel` in `tests/zero_alloc.rs`.
 
 ### Stage 5: AI / VLA Zero-Copy Inference Bridge
-- [ ] **Single-Pass Fused Preprocessing (`rustcv/src/imgproc/blob.rs`)**
+- [x] **Single-Pass Fused Preprocessing (`rustcv/src/imgproc/blob.rs`)**
   - Add `BlobConfig` (presets: `yolov8(640, 640)`, `imagenet(224, 224)`, `vla_clip(224, 224)`) and `blob_from_image` / `blob_from_image_into`.
   - Fuse `Letterbox / Resize` (returning `Option<LetterboxInfo>`) + `BGR → RGB` + `(px * scale - mean) / std` + `HWC → CHW` (`F32` / `F16`) into a single cache-friendly pass with 0 steady-state allocations.
-- [ ] **Zero-Dependency CPU DLPack v1.0 (`rustcv/src/core/dlpack.rs`)**
+- [x] **Zero-Dependency CPU DLPack v1.0 (`rustcv/src/core/dlpack.rs`)**
   - Pure-Rust `#[repr(C)]` `DLManagedTensor` / `DLTensor` / `DLDevice` (`kDLCPU = 1`, reserving GPU device enums for `v0.7`).
   - Zero-copy export (`[H, W, C]`, `[C, H, W]`, `[1, C, H, W]`) with safe `deleter` lifecycle and safe CPU DLPack import views.
-- [ ] **Optional `ndarray` Interop (`rustcv/src/core/ndarray_interop.rs`)**
+- [x] **Optional `ndarray` Interop (`rustcv/src/core/ndarray_interop.rs`)**
   - Under `features = ["ndarray"]`, add `as_array_view3::<T>()` / `as_array_view_mut3::<T>()` respecting row `step` and `TensorLayout`.
 
 ### Stage 6: RISC-V 64 (`riscv64gc`) CI Cross-Compile, QEMU Runtime Tests & Strict Whitelist Gates
