@@ -155,7 +155,7 @@ jobs:
       - name: Check & Test TTF Font (ttf-font only)
         run: |
           cargo check -p rustcv --no-default-features --features ttf-font
-          cargo test -p rustcv --no-default-features --features ttf-font --lib
+          cargo test -p rustcv --no-default-features --features ttf-font --lib --test drawing_unit
 
       - name: Check & Test Parallel + ndarray (headless core)
         run: |
