@@ -234,6 +234,38 @@ pub fn letterbox(
     Ok((dst, info))
 }
 
+/// Compute isotropic letterbox geometry for fitting `src_w × src_h` inside `dst_w × dst_h`.
+pub(crate) fn compute_letterbox_info(
+    src_w: i32,
+    src_h: i32,
+    dst_w: i32,
+    dst_h: i32,
+) -> LetterboxInfo {
+    let scale_x = f64::from(dst_w) / f64::from(src_w);
+    let scale_y = f64::from(dst_h) / f64::from(src_h);
+    let scale = scale_x.min(scale_y);
+
+    let resized_width = (f64::from(src_w) * scale)
+        .round()
+        .clamp(1.0, f64::from(dst_w)) as i32;
+    let resized_height = (f64::from(src_h) * scale)
+        .round()
+        .clamp(1.0, f64::from(dst_h)) as i32;
+
+    let pad_x = (dst_w - resized_width) / 2;
+    let pad_y = (dst_h - resized_height) / 2;
+
+    LetterboxInfo {
+        scale,
+        pad_x,
+        pad_y,
+        resized_width,
+        resized_height,
+        src_width: src_w,
+        src_height: src_h,
+    }
+}
+
 /// Resize `src` with preserved aspect ratio into `dst` (`dst_width × dst_height`), filling unused
 /// margins with `pad_color` and returning [`LetterboxInfo`] for inverse coordinate mapping.
 ///
@@ -261,19 +293,11 @@ pub fn letterbox_into(
     dst.color_space = src.color_space;
     dst.color_range = src.color_range;
 
-    let scale_x = f64::from(dst_width) / f64::from(src.cols);
-    let scale_y = f64::from(dst_height) / f64::from(src.rows);
-    let scale = scale_x.min(scale_y);
-
-    let resized_width = (f64::from(src.cols) * scale)
-        .round()
-        .clamp(1.0, f64::from(dst_width)) as i32;
-    let resized_height = (f64::from(src.rows) * scale)
-        .round()
-        .clamp(1.0, f64::from(dst_height)) as i32;
-
-    let pad_x = (dst_width - resized_width) / 2;
-    let pad_y = (dst_height - resized_height) / 2;
+    let info = compute_letterbox_info(src.cols, src.rows, dst_width, dst_height);
+    let resized_width = info.resized_width;
+    let resized_height = info.resized_height;
+    let pad_x = info.pad_x;
+    let pad_y = info.pad_y;
     let active_y_end = pad_y + resized_height;
 
     let ch = src.channels;
@@ -316,15 +340,7 @@ pub fn letterbox_into(
         interpolation,
     );
 
-    Ok(LetterboxInfo {
-        scale,
-        pad_x,
-        pad_y,
-        resized_width,
-        resized_height,
-        src_width: src.cols,
-        src_height: src.rows,
-    })
+    Ok(info)
 }
 
 /// Validates source matrix layout, element type, channels, target dimensions, and final-row

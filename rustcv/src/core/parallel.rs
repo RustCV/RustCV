@@ -540,6 +540,96 @@ pub(crate) fn for_each_row_chunk_mut<F>(
     row_fn(0, active);
 }
 
+/// Executes `row_fn(row_start, p0_chunk, p1_chunk, p2_chunk)` across disjoint row stripes
+/// covering `rows` rows of `row_stride` bytes each across three planar (`CHW`) buffers.
+///
+/// Mirrors [`for_each_row_chunk_mut`] with identical [`ParallelConfig`] / [`ParallelPool`]
+/// routing and zero steady-state heap allocations.
+#[inline]
+pub(crate) fn for_each_planar3_row_chunk_mut<F>(
+    p0: &mut [u8],
+    p1: &mut [u8],
+    p2: &mut [u8],
+    rows: usize,
+    cols: usize,
+    row_stride: usize,
+    row_fn: F,
+) where
+    F: Fn(usize, &mut [u8], &mut [u8], &mut [u8]) + Sync,
+{
+    if rows == 0 || row_stride == 0 {
+        return;
+    }
+    let Some(total_bytes) = rows.checked_mul(row_stride) else {
+        return;
+    };
+    let min_len = p0.len().min(p1.len()).min(p2.len()).min(total_bytes);
+    let active_rows = min_len / row_stride;
+    if active_rows == 0 {
+        return;
+    }
+    let active_bytes = active_rows * row_stride;
+    let a0 = &mut p0[..active_bytes];
+    let a1 = &mut p1[..active_bytes];
+    let a2 = &mut p2[..active_bytes];
+
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    {
+        let scoped = SCOPED_CONFIG.with(Cell::get);
+        let worker = WORKER_CONFIG.with(Cell::get);
+        let (cfg, custom_pool) = if let Some(override_cfg) = scoped.or(worker) {
+            (override_cfg, None)
+        } else {
+            let guard = global_state_lock()
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let pool = if guard.config.num_threads >= 2 {
+                guard.pool.as_ref().map(Arc::clone)
+            } else {
+                None
+            };
+            (guard.config, pool)
+        };
+
+        if cfg.should_parallelize(active_rows, cols) {
+            let chunk_rows = cfg.chunk_rows(active_rows).max(1);
+            if let Some(chunk_bytes) = chunk_rows.checked_mul(row_stride) {
+                use rayon::prelude::*;
+
+                let run_par = |s0: &mut [u8], s1: &mut [u8], s2: &mut [u8]| {
+                    s0.par_chunks_mut(chunk_bytes)
+                        .zip(s1.par_chunks_mut(chunk_bytes))
+                        .zip(s2.par_chunks_mut(chunk_bytes))
+                        .enumerate()
+                        .for_each(|(chunk_idx, ((c0, c1), c2))| {
+                            row_fn(chunk_idx * chunk_rows, c0, c1, c2);
+                        });
+                };
+
+                if IN_RUSTCV_POOL.with(Cell::get) {
+                    run_par(a0, a1, a2);
+                    return;
+                }
+
+                if cfg.num_threads >= 2 {
+                    if let Some(pool) = custom_pool {
+                        pool.install(|| run_par(a0, a1, a2));
+                        return;
+                    }
+                    row_fn(0, a0, a1, a2);
+                    return;
+                }
+
+                run_par(a0, a1, a2);
+                return;
+            }
+        }
+    }
+
+    let _ = cols;
+    row_fn(0, a0, a1, a2);
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
