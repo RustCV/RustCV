@@ -126,13 +126,13 @@ This document details the engineering execution for **`v0.3.0`** (completed), **
   - Add bounded reusable `MatPool` for steady-state zero-allocation frame recycling.
 
 ### Stage 2: Image Pyramids & Histograms (`rustcv::imgproc`)
-- [ ] **Image Pyramids (`rustcv/src/imgproc/pyramid.rs`)**
+- [x] **Image Pyramids (`rustcv/src/imgproc/pyramid.rs`)**
   - `pyr_down` / `pyr_down_into` (5×5 separable `[1, 4, 6, 4, 1] / 16` Gaussian filter + 2× decimation with `&mut ScratchBuf`).
   - `pyr_up` / `pyr_up_into` (2× zero-insertion upsampling + 4× Gaussian smoothing with `&mut ScratchBuf`).
-- [ ] **Histograms & Equalization (`rustcv/src/imgproc/hist.rs`)**
+- [x] **Histograms & Equalization (`rustcv/src/imgproc/hist.rs`)**
   - `calc_hist` / `calc_hist_into` (256-bin `[u32; 256]` over `Mat` or `MatView` ROI, zero heap allocations).
   - `equalize_hist` / `equalize_hist_into` (global CDF LUT equalization complementing local `clahe_into`).
-- [ ] **Tests**: Add Golden Reference accuracy tests (`tests/golden_imgproc.rs`) and steady-state 0-allocation gates (`tests/zero_alloc.rs`).
+- [x] **Tests**: Add Golden Reference accuracy tests (`tests/golden_imgproc.rs`) and steady-state 0-allocation gates (`tests/zero_alloc.rs`).
 
 ### Stage 3: Cross-Arch SIMD Engine & RISC-V-Friendly Scalar Kernels
 - [ ] **Unified SIMD Dispatch & Observability (`rustcv/src/simd/`, `rustcv-camera/src/simd/`, `rustcv-doctor`)**
