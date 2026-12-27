@@ -13,6 +13,7 @@ on:
       - "rustcv-doctor/**"
       - "rustcv-simulation/**"
       - "website/wasm/**"
+      - "website/public/wasm/**"
       - ".github/workflows/ci.yml"
   pull_request:
     branches: ["main"]
@@ -26,6 +27,7 @@ on:
       - "rustcv-doctor/**"
       - "rustcv-simulation/**"
       - "website/wasm/**"
+      - "website/public/wasm/**"
       - ".github/workflows/ci.yml"
   workflow_dispatch:
 
@@ -66,6 +68,7 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy (All Targets & Opt-in Features)
+        shell: bash
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
           cargo clippy -p rustcv --features parallel,ndarray --all-targets -- -D warnings
@@ -73,6 +76,7 @@ jobs:
           cargo check -p rustcv --features rustcv-camera/parallel
 
       - name: Run Unit, Integration & Zero-Alloc Tests
+        shell: bash
         run: |
           cargo test --workspace --verbose
           cargo test -p rustcv --features parallel,ndarray --verbose
@@ -249,6 +253,9 @@ jobs:
     name: RISC-V 64 Cross-Compile & QEMU Runtime Tests (riscv64gc)
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      BINDGEN_EXTRA_CLANG_ARGS_riscv64gc_unknown_linux_gnu: "--sysroot=/usr/riscv64-linux-gnu"
+      CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER: "riscv64-linux-gnu-gcc"
 
     steps:
       - name: Checkout code
@@ -268,9 +275,6 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Cross-Check RISC-V 64 Linux Targets (V4L2, Doctor & Headless Core)
-        env:
-          BINDGEN_EXTRA_CLANG_ARGS_riscv64gc_unknown_linux_gnu: "--sysroot=/usr/riscv64-linux-gnu -isystem /usr/riscv64-linux-gnu/include"
-          CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER: "riscv64-linux-gnu-gcc"
         run: |
           cargo check -p rustcv-camera --target riscv64gc-unknown-linux-gnu
           cargo check -p rustcv-camera --features tracing,parallel --target riscv64gc-unknown-linux-gnu
@@ -279,7 +283,6 @@ jobs:
 
       - name: Run RISC-V 64 Unit, Golden, Parity & Zero-Alloc Tests under QEMU
         env:
-          CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER: "riscv64-linux-gnu-gcc"
           CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_RUNNER: "qemu-riscv64 -L /usr/riscv64-linux-gnu"
         run: cargo test -p rustcv --no-default-features --features parallel,ndarray --target riscv64gc-unknown-linux-gnu --lib --tests
 
