@@ -40,7 +40,10 @@ const structuredData = {
         'Pure-Rust, zero-copy, cross-platform computer vision library with zero-allocation imgproc operators and native camera capture compatible with OpenCV workflows.',
       codeRepository: 'https://github.com/RustCV/RustCV',
       programmingLanguage: 'Rust',
-      license: 'https://opensource.org/licenses/MIT',
+      license: [
+        'https://opensource.org/licenses/MIT',
+        'https://www.apache.org/licenses/LICENSE-2.0',
+      ],
       operatingSystem: ['Linux', 'macOS', 'Windows', 'WebAssembly'],
       applicationCategory: 'DeveloperApplication',
       url: 'https://rustcv.org/',

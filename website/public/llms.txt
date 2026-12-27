@@ -6,7 +6,7 @@
 - Repository: https://github.com/RustCV/RustCV
 - Crates.io: https://crates.io/crates/rustcv (v0.4.0)
 - MSRV: Rust 1.88
-- License: MIT
+- License: MIT OR Apache-2.0
 - Full single-file documentation for LLMs: https://rustcv.org/llms-full.txt
 
 ## Workspace Crates
