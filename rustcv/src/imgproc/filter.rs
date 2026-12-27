@@ -204,32 +204,33 @@ fn gaussian_horiz_3<const CH: usize>(src: &Mat, tmp: &mut [u8], row_bytes: usize
         let src_row = src.try_row_bytes(r as i32)?;
         let tmp_row = &mut tmp[r * row_bytes..(r + 1) * row_bytes];
         let (src_px, _) = src_row.as_chunks::<CH>();
-        let (tmp_px, _) = tmp_row.as_chunks_mut::<CH>();
-
-        if cols == 1 {
-            tmp_px[0] = src_px[0];
-            continue;
-        }
-
-        // Left border (c = 0): replicated left neighbor `[0, 0, 1]`.
-        for k in 0..CH {
-            let acc = 3 * u32::from(src_px[0][k]) + u32::from(src_px[1][k]);
-            tmp_px[0][k] = ((acc + 2) >> 2) as u8;
-        }
-
-        // Interior (c in 1..cols-1): sliding 3-pixel window without bounds checks.
-        for (dst_p, win) in tmp_px[1..cols - 1].iter_mut().zip(src_px.windows(3)) {
+        // Left border (c = 0) and right border (c = cols - 1) before running the interior SIMD pass.
+        {
+            let (tmp_px, _) = tmp_row.as_chunks_mut::<CH>();
+            if cols == 1 {
+                tmp_px[0] = src_px[0];
+                continue;
+            }
             for k in 0..CH {
-                let acc = u32::from(win[0][k]) + 2 * u32::from(win[1][k]) + u32::from(win[2][k]);
-                dst_p[k] = ((acc + 2) >> 2) as u8;
+                let acc = 3 * u32::from(src_px[0][k]) + u32::from(src_px[1][k]);
+                tmp_px[0][k] = ((acc + 2) >> 2) as u8;
+            }
+            let last = cols - 1;
+            for k in 0..CH {
+                let acc = u32::from(src_px[last - 1][k]) + 3 * u32::from(src_px[last][k]);
+                tmp_px[last][k] = ((acc + 2) >> 2) as u8;
             }
         }
 
-        // Right border (c = cols - 1): replicated right neighbor `[cols-2, cols-1, cols-1]`.
-        let last = cols - 1;
-        for k in 0..CH {
-            let acc = u32::from(src_px[last - 1][k]) + 3 * u32::from(src_px[last][k]);
-            tmp_px[last][k] = ((acc + 2) >> 2) as u8;
+        // Interior (c in 1..cols-1): channel-agnostic SIMD 3-tap row kernel.
+        if cols > 2 {
+            let n = (cols - 2) * CH;
+            crate::simd::gaussian_3tap_row(
+                &src_row[..n],
+                &src_row[CH..CH + n],
+                &src_row[2 * CH..2 * CH + n],
+                &mut tmp_row[CH..CH + n],
+            );
         }
     }
 
@@ -246,9 +247,8 @@ fn gaussian_horiz_5<const CH: usize>(src: &Mat, tmp: &mut [u8], row_bytes: usize
         let src_row = src.try_row_bytes(r as i32)?;
         let tmp_row = &mut tmp[r * row_bytes..(r + 1) * row_bytes];
         let (src_px, _) = src_row.as_chunks::<CH>();
-        let (tmp_px, _) = tmp_row.as_chunks_mut::<CH>();
-
         if cols < 5 {
+            let (tmp_px, _) = tmp_row.as_chunks_mut::<CH>();
             for c in 0..cols {
                 let p0 = src_px[c.saturating_sub(2)];
                 let p1 = src_px[c.saturating_sub(1)];
@@ -267,50 +267,52 @@ fn gaussian_horiz_5<const CH: usize>(src: &Mat, tmp: &mut [u8], row_bytes: usize
             continue;
         }
 
-        // Left border columns (c = 0, 1).
-        for c in 0..2usize {
-            let p0 = src_px[c.saturating_sub(2)];
-            let p1 = src_px[c.saturating_sub(1)];
-            let p2 = src_px[c];
-            let p3 = src_px[c + 1];
-            let p4 = src_px[c + 2];
-            for k in 0..CH {
-                let acc = u32::from(p0[k])
-                    + 4 * u32::from(p1[k])
-                    + 6 * u32::from(p2[k])
-                    + 4 * u32::from(p3[k])
-                    + u32::from(p4[k]);
-                tmp_px[c][k] = ((acc + 8) >> 4) as u8;
+        // Left border (c = 0, 1) and right border (c = cols - 2, cols - 1) before SIMD interior.
+        {
+            let (tmp_px, _) = tmp_row.as_chunks_mut::<CH>();
+            for c in 0..2usize {
+                let p0 = src_px[c.saturating_sub(2)];
+                let p1 = src_px[c.saturating_sub(1)];
+                let p2 = src_px[c];
+                let p3 = src_px[c + 1];
+                let p4 = src_px[c + 2];
+                for k in 0..CH {
+                    let acc = u32::from(p0[k])
+                        + 4 * u32::from(p1[k])
+                        + 6 * u32::from(p2[k])
+                        + 4 * u32::from(p3[k])
+                        + u32::from(p4[k]);
+                    tmp_px[c][k] = ((acc + 8) >> 4) as u8;
+                }
+            }
+            for c in (cols - 2)..cols {
+                let p0 = src_px[c - 2];
+                let p1 = src_px[c - 1];
+                let p2 = src_px[c];
+                let p3 = src_px[(c + 1).min(last)];
+                let p4 = src_px[(c + 2).min(last)];
+                for k in 0..CH {
+                    let acc = u32::from(p0[k])
+                        + 4 * u32::from(p1[k])
+                        + 6 * u32::from(p2[k])
+                        + 4 * u32::from(p3[k])
+                        + u32::from(p4[k]);
+                    tmp_px[c][k] = ((acc + 8) >> 4) as u8;
+                }
             }
         }
 
-        // Interior columns (c in 2..cols-2): contiguous 5-pixel windows.
-        for (dst_p, win) in tmp_px[2..cols - 2].iter_mut().zip(src_px.windows(5)) {
-            for k in 0..CH {
-                let acc = u32::from(win[0][k])
-                    + 4 * u32::from(win[1][k])
-                    + 6 * u32::from(win[2][k])
-                    + 4 * u32::from(win[3][k])
-                    + u32::from(win[4][k]);
-                dst_p[k] = ((acc + 8) >> 4) as u8;
-            }
-        }
-
-        // Right border columns (c = cols - 2, cols - 1).
-        for c in (cols - 2)..cols {
-            let p0 = src_px[c - 2];
-            let p1 = src_px[c - 1];
-            let p2 = src_px[c];
-            let p3 = src_px[(c + 1).min(last)];
-            let p4 = src_px[(c + 2).min(last)];
-            for k in 0..CH {
-                let acc = u32::from(p0[k])
-                    + 4 * u32::from(p1[k])
-                    + 6 * u32::from(p2[k])
-                    + 4 * u32::from(p3[k])
-                    + u32::from(p4[k]);
-                tmp_px[c][k] = ((acc + 8) >> 4) as u8;
-            }
+        // Interior columns (c in 2..cols-2): channel-agnostic SIMD 5-tap row kernel.
+        if cols > 4 {
+            let n = (cols - 4) * CH;
+            crate::simd::gaussian_5tap_row(
+                &src_row[..n],
+                &src_row[CH..CH + n],
+                &src_row[2 * CH..2 * CH + n],
+                &src_row[3 * CH..3 * CH + n],
+                &src_row[4 * CH..4 * CH + n],
+                &mut tmp_row[2 * CH..2 * CH + n],
+            );
         }
     }
 
@@ -326,10 +328,7 @@ fn gaussian_vert_3(tmp: &[u8], dst: &mut [u8], rows: usize, row_bytes: usize) {
         let r2 = (r + 1).min(last_r);
         let s2 = &tmp[r2 * row_bytes..(r2 + 1) * row_bytes];
         let dst_row = &mut dst[r * row_bytes..(r + 1) * row_bytes];
-
-        for (((d, &a), &b), &c) in dst_row.iter_mut().zip(s0).zip(s1).zip(s2) {
-            *d = ((u32::from(a) + 2 * u32::from(b) + u32::from(c) + 2) >> 2) as u8;
-        }
+        crate::simd::gaussian_3tap_row(s0, s1, s2, dst_row);
     }
 }
 
@@ -348,17 +347,7 @@ fn gaussian_vert_5(tmp: &[u8], dst: &mut [u8], rows: usize, row_bytes: usize) {
         let s3 = &tmp[r3 * row_bytes..(r3 + 1) * row_bytes];
         let s4 = &tmp[r4 * row_bytes..(r4 + 1) * row_bytes];
         let dst_row = &mut dst[r * row_bytes..(r + 1) * row_bytes];
-
-        for (((((d, &v0), &v1), &v2), &v3), &v4) in
-            dst_row.iter_mut().zip(s0).zip(s1).zip(s2).zip(s3).zip(s4)
-        {
-            let acc = u32::from(v0)
-                + 4 * u32::from(v1)
-                + 6 * u32::from(v2)
-                + 4 * u32::from(v3)
-                + u32::from(v4);
-            *d = ((acc + 8) >> 4) as u8;
-        }
+        crate::simd::gaussian_5tap_row(s0, s1, s2, s3, s4, dst_row);
     }
 }
 
@@ -397,9 +386,9 @@ pub fn box_blur(src: &Mat, ksize: i32) -> Result<Mat> {
 /// ## Scratch Layout
 ///
 /// - `[0 .. rows * row_bytes]`: horizontal pass `u8` intermediate plane.
-/// - `[rows * row_bytes .. rows * row_bytes + row_bytes * 8]`: running vertical `u64` column
-///   accumulators (native-endian 8-byte chunks), enabling sequential row-major memory access in
-///   the vertical pass with zero heap allocations.
+/// - `[rows * row_bytes ..]`: running vertical column accumulators (`row_bytes * 4` bytes of
+///   SIMD-accelerated `u32` sums for `ksize <= 255`, or `row_bytes * 8` bytes of `u64` sums for
+///   `ksize > 255`), enabling sequential row-major memory access with zero heap allocations.
 ///
 /// # Errors
 ///
@@ -434,8 +423,10 @@ pub fn box_blur_into(src: &Mat, dst: &mut Mat, ksize: i32, scratch: &mut Scratch
         return Ok(());
     }
 
+    let k = ksize as usize;
+    let col_elem_bytes = if k <= 255 { 4usize } else { 8usize };
     let tmp_bytes = checked_scratch_bytes(rows.checked_mul(row_bytes), "box_blur")?;
-    let col_sum_bytes = checked_scratch_bytes(row_bytes.checked_mul(8), "box_blur")?;
+    let col_sum_bytes = checked_scratch_bytes(row_bytes.checked_mul(col_elem_bytes), "box_blur")?;
     let scratch_len = checked_scratch_bytes(tmp_bytes.checked_add(col_sum_bytes), "box_blur")?;
 
     let (tmp, col_sums_raw) = scratch
@@ -446,8 +437,6 @@ pub fn box_blur_into(src: &Mat, dst: &mut Mat, ksize: i32, scratch: &mut Scratch
     dst.color_space = src.color_space;
     dst.color_range = src.color_range;
 
-    let k = ksize as usize;
-
     // Pass 1: Horizontal O(1) sliding-window average (`src -> tmp`).
     match ch {
         1 => box_blur_horiz::<1>(src, tmp, row_bytes, k)?,
@@ -457,7 +446,11 @@ pub fn box_blur_into(src: &Mat, dst: &mut Mat, ksize: i32, scratch: &mut Scratch
     }
 
     // Pass 2: Vertical O(1) sliding-window average (`tmp -> dst`).
-    box_blur_vert(tmp, col_sums_raw, &mut dst.data, rows, row_bytes, k);
+    if k <= 255 {
+        box_blur_vert_u32(tmp, col_sums_raw, &mut dst.data, rows, row_bytes, k);
+    } else {
+        box_blur_vert_u64(tmp, col_sums_raw, &mut dst.data, rows, row_bytes, k);
+    }
 
     Ok(())
 }
@@ -521,9 +514,61 @@ fn box_blur_horiz<const CH: usize>(
     Ok(())
 }
 
-/// Vertical O(1)-per-pixel sliding-window box blur from packed `tmp` into packed `dst`,
-/// storing running per-column `u64` sums inside `col_sums_raw` (length `row_bytes * 8`).
-fn box_blur_vert(
+/// SIMD-accelerated vertical O(1)-per-pixel sliding-window box blur for odd `3 <= k <= 255`
+/// using 32-bit running column sums (`row_bytes * 4` bytes) and exact Q24 reciprocal division.
+fn box_blur_vert_u32(
+    tmp: &[u8],
+    col_sums_raw: &mut [u8],
+    dst: &mut [u8],
+    rows: usize,
+    row_bytes: usize,
+    k: usize,
+) {
+    let last_r = rows - 1;
+    let rad = k / 2;
+    let k_u32 = k as u32;
+    let top_reps = (rad + 1) as u32;
+    let bot_end = rad.min(last_r);
+    let bot_reps = rad.saturating_sub(last_r) as u32;
+
+    {
+        let (col_sums, _) = col_sums_raw.as_chunks_mut::<4>();
+        let first_row = &tmp[0..row_bytes];
+        for (slot, &v) in col_sums.iter_mut().zip(first_row) {
+            *slot = (top_reps * u32::from(v)).to_ne_bytes();
+        }
+        for sr in 1..=bot_end {
+            let srow = &tmp[sr * row_bytes..(sr + 1) * row_bytes];
+            for (slot, &v) in col_sums.iter_mut().zip(srow) {
+                let sum = u32::from_ne_bytes(*slot) + u32::from(v);
+                *slot = sum.to_ne_bytes();
+            }
+        }
+        if bot_reps > 0 {
+            let last_row = &tmp[last_r * row_bytes..(last_r + 1) * row_bytes];
+            for (slot, &v) in col_sums.iter_mut().zip(last_row) {
+                let sum = u32::from_ne_bytes(*slot) + bot_reps * u32::from(v);
+                *slot = sum.to_ne_bytes();
+            }
+        }
+    }
+
+    for r in 0..rows {
+        let dst_row = &mut dst[r * row_bytes..(r + 1) * row_bytes];
+        crate::simd::box_blur_div_u32_row(col_sums_raw, dst_row, k_u32);
+        if r < last_r {
+            let out_r = r.saturating_sub(rad);
+            let in_r = r.saturating_add(rad).saturating_add(1).min(last_r);
+            let out_row = &tmp[out_r * row_bytes..(out_r + 1) * row_bytes];
+            let in_row = &tmp[in_r * row_bytes..(in_r + 1) * row_bytes];
+            crate::simd::box_blur_slide_u32_row(col_sums_raw, out_row, in_row);
+        }
+    }
+}
+
+/// Vertical O(1)-per-pixel sliding-window box blur fallback for `k > 255`, storing running
+/// per-column `u64` sums inside `col_sums_raw` (length `row_bytes * 8`).
+fn box_blur_vert_u64(
     tmp: &[u8],
     col_sums_raw: &mut [u8],
     dst: &mut [u8],
@@ -749,15 +794,9 @@ pub fn sobel_into(src: &Mat, dst: &mut Mat) -> Result<()> {
             dst_row[0] = (gx.abs() + gy.abs()).min(255) as u8;
         }
 
-        // Interior columns (c in 1..cols-1).
-        for (((d, t), m), b) in dst_row[1..last_c]
-            .iter_mut()
-            .zip(top.windows(3))
-            .zip(mid.windows(3))
-            .zip(bot.windows(3))
-        {
-            let (gx, gy) = sobel_3x3(t[0], t[1], t[2], m[0], m[2], b[0], b[1], b[2]);
-            *d = (gx.abs() + gy.abs()).min(255) as u8;
+        // Interior columns (c in 1..cols-1): SIMD 3x3 Sobel gradient magnitude.
+        if cols > 2 {
+            crate::simd::sobel_3x3_interior_row(top, mid, bot, &mut dst_row[1..last_c]);
         }
 
         // Right border (c = cols - 1): right column replicates c = cols - 1.

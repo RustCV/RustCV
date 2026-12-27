@@ -146,13 +146,7 @@ pub fn cvt_color_into(src: &Mat, dst: &mut Mat, code: ColorConversionCode) -> Re
 /// Viewing the row as fixed 3-byte chunks (`&[[u8; 3]]`) lets the compiler prove every
 /// `[0..3]` access is in-bounds, eliminating per-pixel bounds checks in the inner loop.
 fn swap_rb_row(src_row: &[u8], dst_row: &mut [u8]) {
-    let (src_px, _) = src_row.as_chunks::<3>();
-    let (dst_px, _) = dst_row.as_chunks_mut::<3>();
-    for (s, d) in src_px.iter().zip(dst_px.iter_mut()) {
-        d[0] = s[2];
-        d[1] = s[1];
-        d[2] = s[0];
-    }
+    crate::simd::swap_rb_row(src_row, dst_row);
 }
 
 /// Converts a 3-channel BGR row to 1-channel grayscale using Q8 fixed-point ITU-R BT.601 luma.
@@ -180,13 +174,7 @@ fn swap_rb_row(src_row: &[u8], dst_row: &mut [u8]) {
 ///
 /// `Y = (77 * R + 150 * G + 29 * B + 128) >> 8`
 fn bgr_to_gray_row(src_row: &[u8], dst_row: &mut [u8]) {
-    let (src_px, _) = src_row.as_chunks::<3>();
-    for (s, d) in src_px.iter().zip(dst_row.iter_mut()) {
-        let b = u32::from(s[0]);
-        let g = u32::from(s[1]);
-        let r = u32::from(s[2]);
-        *d = ((29 * b + 150 * g + 77 * r + 128) >> 8) as u8;
-    }
+    crate::simd::bgr_to_gray_row(src_row, dst_row);
 }
 
 /// Expands a 1-channel grayscale row into 3-channel BGR by broadcasting `[Y, Y, Y]`.
@@ -199,25 +187,12 @@ fn gray_to_bgr_row(src_row: &[u8], dst_row: &mut [u8]) {
 
 /// Strips the trailing alpha channel from a 4-channel BGRA row into 3-channel BGR.
 fn bgra_to_bgr_row(src_row: &[u8], dst_row: &mut [u8]) {
-    let (src_px, _) = src_row.as_chunks::<4>();
-    let (dst_px, _) = dst_row.as_chunks_mut::<3>();
-    for (s, d) in src_px.iter().zip(dst_px.iter_mut()) {
-        d[0] = s[0];
-        d[1] = s[1];
-        d[2] = s[2];
-    }
+    crate::simd::bgra_to_bgr_row(src_row, dst_row);
 }
 
 /// Appends an opaque alpha byte (`255`) to each pixel of a 3-channel BGR row to produce BGRA.
 fn bgr_to_bgra_row(src_row: &[u8], dst_row: &mut [u8]) {
-    let (src_px, _) = src_row.as_chunks::<3>();
-    let (dst_px, _) = dst_row.as_chunks_mut::<4>();
-    for (s, d) in src_px.iter().zip(dst_px.iter_mut()) {
-        d[0] = s[0];
-        d[1] = s[1];
-        d[2] = s[2];
-        d[3] = 255;
-    }
+    crate::simd::bgr_to_bgra_row(src_row, dst_row);
 }
 
 /// Converts a 3-channel BGR row into 3-channel HSV following OpenCV's 8-bit integer convention.
