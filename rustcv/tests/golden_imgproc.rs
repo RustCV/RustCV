@@ -9,10 +9,12 @@ use rustcv::core::mat::{ElementType, Mat, ScratchBuf};
 use rustcv::core::types::{Rect, Scalar};
 use rustcv::error::RustCvError;
 use rustcv::imgproc::{
-    apply_color_map, apply_color_map_into, box_blur, box_blur_into, canny, canny_into, clahe,
-    clahe_into, gaussian_blur, gaussian_blur_into, get_rotation_matrix_2d, letterbox, remap,
-    resize, sharpen, sobel, threshold, warp_affine, warp_perspective, BlurKernel, BorderMode,
-    ColorMap, Interpolation, ThresholdType,
+    apply_color_map, apply_color_map_into, box_blur, box_blur_into, calc_hist,
+    calc_hist_channel_into, calc_hist_into, calc_hist_view, canny, canny_into, clahe, clahe_into,
+    equalize_hist, equalize_hist_into, gaussian_blur, gaussian_blur_into, get_rotation_matrix_2d,
+    letterbox, pyr_down, pyr_down_into, pyr_up, pyr_up_into, remap, resize, sharpen, sobel,
+    threshold, warp_affine, warp_perspective, BlurKernel, BorderMode, ColorMap, Interpolation,
+    ThresholdType,
 };
 
 const PAD_SENTINEL: u8 = 0xA5;
@@ -696,5 +698,166 @@ fn golden_apply_color_map_jet_and_inferno_endpoints() {
             "Inferno control stop luminance must rise monotonically at {idx}"
         );
         prev_luma = luma;
+    }
+}
+
+#[test]
+fn golden_pyr_down_and_pyr_up_match_f64_reference_and_energy_conservation() {
+    // Independent floating-point 2D reference for 5x5 binomial Gaussian pyramid downsampling
+    // (`[1, 4, 6, 4, 1] / 16` separable, sampled at `(2y, 2x)`) and 4x-scaled zero-insertion
+    // upsampling (`(1/64) * [1, 4, 6, 4, 1]^T [1, 4, 6, 4, 1]`).
+    const K: [f64; 5] = [1.0, 4.0, 6.0, 4.0, 1.0];
+
+    for channels in [1u8, 3u8, 4u8] {
+        let ch = usize::from(channels);
+        let src = make_strided_u8(15, 21, channels, 13);
+
+        // Verify pyr_down & pyr_down_into against f64 2D convolution
+        let down = pyr_down(&src).unwrap();
+        let mut down_into = Mat::empty();
+        let mut scratch = ScratchBuf::new();
+        pyr_down_into(&src, &mut down_into, &mut scratch).unwrap();
+        assert_eq!(max_abs_diff(&down, &down_into), 0);
+        assert_eq!((down.rows, down.cols, down.channels), (8, 11, channels));
+
+        for dr in 0..down.rows {
+            let drow = down.row_bytes(dr);
+            for dc in 0..down.cols {
+                for k in 0..ch {
+                    let mut sum = 0.0_f64;
+                    for (ky, &wy) in K.iter().enumerate() {
+                        let sr = (dr * 2 + ky as i32 - 2).clamp(0, src.rows - 1);
+                        let srow = src.row_bytes(sr);
+                        for (kx, &wx) in K.iter().enumerate() {
+                            let sc = (dc * 2 + kx as i32 - 2).clamp(0, src.cols - 1);
+                            sum += wy * wx * f64::from(srow[(sc as usize) * ch + k]);
+                        }
+                    }
+                    let expected = (sum / 256.0).round().clamp(0.0, 255.0) as u8;
+                    let actual = drow[(dc as usize) * ch + k];
+                    assert!(
+                        actual.abs_diff(expected) <= 1,
+                        "pyr_down golden mismatch at ({dr},{dc},ch={k}): got {actual}, expected {expected}"
+                    );
+                }
+            }
+        }
+
+        // Verify pyr_up & pyr_up_into against f64 4x-scaled zero-inserted 2D convolution
+        let up = pyr_up(&down).unwrap();
+        let mut up_into = Mat::empty();
+        pyr_up_into(&down, &mut up_into, &mut scratch).unwrap();
+        assert_eq!(max_abs_diff(&up, &up_into), 0);
+        assert_eq!(
+            (up.rows, up.cols, up.channels),
+            (down.rows * 2, down.cols * 2, channels)
+        );
+
+        for dr in 0..up.rows {
+            let drow = up.row_bytes(dr);
+            for dc in 0..up.cols {
+                for k in 0..ch {
+                    let mut sum = 0.0_f64;
+                    for (ky, &wy) in K.iter().enumerate() {
+                        let uy = dr + ky as i32 - 2;
+                        if uy.rem_euclid(2) != 0 {
+                            continue;
+                        }
+                        let sr = uy.div_euclid(2).clamp(0, down.rows - 1);
+                        let srow = down.row_bytes(sr);
+                        for (kx, &wx) in K.iter().enumerate() {
+                            let ux = dc + kx as i32 - 2;
+                            if ux.rem_euclid(2) != 0 {
+                                continue;
+                            }
+                            let sc = ux.div_euclid(2).clamp(0, down.cols - 1);
+                            sum += wy * wx * f64::from(srow[(sc as usize) * ch + k]);
+                        }
+                    }
+                    let expected = (sum / 64.0).round().clamp(0.0, 255.0) as u8;
+                    let actual = drow[(dc as usize) * ch + k];
+                    assert!(
+                        actual.abs_diff(expected) <= 1,
+                        "pyr_up golden mismatch at ({dr},{dc},ch={k}): got {actual}, expected {expected}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Impulse energy conservation: 255 impulse at interior (4, 4) in 9x9 gray upsamples to
+    // peak 4*(6*6/256)*255 ≈ 143 at (8, 8) with average intensity conserved (total sum ≈ 4*255).
+    let mut impulse = Mat::try_new(9, 9, 1).unwrap();
+    impulse.row_bytes_mut(4)[4] = 255;
+    let up_imp = pyr_up(&impulse).unwrap();
+    assert_eq!(up_imp.row_bytes(8)[8], 143);
+    let total_energy: u32 = up_imp.data.iter().map(|&v| u32::from(v)).sum();
+    assert!(
+        total_energy.abs_diff(4 * 255) <= 10,
+        "pyr_up impulse energy should be ~1020, got {total_energy}"
+    );
+}
+
+#[test]
+fn golden_calc_hist_and_equalize_hist_match_f64_cdf_reference() {
+    // Low-contrast strided image compressed into [80, 140] with 0xA5 stride sentinel padding.
+    let mut src = make_strided_u8(32, 48, 1, 17);
+    for r in 0..src.rows {
+        let row = src.row_bytes_mut(r);
+        for (c, px) in row.iter_mut().enumerate() {
+            *px = 80 + (((r as usize) * 7 + c * 3) % 61) as u8;
+        }
+    }
+
+    // Verify calc_hist / calc_hist_into / calc_hist_view exact counts
+    let hist = calc_hist(&src).unwrap();
+    let mut hist_into = [55u32; 256];
+    calc_hist_into(&src, &mut hist_into).unwrap();
+    assert_eq!(hist, hist_into);
+    assert_eq!(hist.iter().sum::<u32>(), (32 * 48) as u32);
+    assert!(hist[..80].iter().all(|&c| c == 0));
+    assert!(hist[141..].iter().all(|&c| c == 0));
+
+    let roi = src.roi(Rect::new(8, 4, 16, 12)).unwrap();
+    let roi_hist = calc_hist_view(&roi).unwrap();
+    assert_eq!(roi_hist.iter().sum::<u32>(), (16 * 12) as u32);
+
+    // Multi-channel strided histogram channel selection
+    let bgr = make_strided_u8(16, 24, 3, 11);
+    let mut ch_hist = [0u32; 256];
+    calc_hist_channel_into(&bgr, 2, &mut ch_hist).unwrap();
+    assert_eq!(ch_hist.iter().sum::<u32>(), (16 * 24) as u32);
+
+    // Verify equalize_hist & equalize_hist_into against independent f64 CDF formula
+    let eq = equalize_hist(&src).unwrap();
+    let mut eq_into = Mat::empty();
+    equalize_hist_into(&src, &mut eq_into).unwrap();
+    assert_eq!(max_abs_diff(&eq, &eq_into), 0);
+    assert_eq!(*eq.data.iter().min().unwrap(), 0);
+    assert_eq!(*eq.data.iter().max().unwrap(), 255);
+
+    let total = (src.rows as f64) * (src.cols as f64);
+    let first_idx = hist.iter().position(|&c| c > 0).unwrap();
+    let cdf_min = f64::from(hist[first_idx]);
+    let mut ref_lut = [0u8; 256];
+    let mut cdf = 0.0_f64;
+    for i in first_idx..256 {
+        cdf += f64::from(hist[i]);
+        ref_lut[i] = (((cdf - cdf_min) * 255.0) / (total - cdf_min))
+            .round()
+            .clamp(0.0, 255.0) as u8;
+    }
+
+    for r in 0..src.rows {
+        let srow = src.row_bytes(r);
+        let drow = eq.row_bytes(r);
+        for c in 0..src.cols as usize {
+            let expected = ref_lut[usize::from(srow[c])];
+            assert!(
+                drow[c].abs_diff(expected) <= 1,
+                "equalize_hist golden mismatch at ({r},{c}): got {}, expected {expected}",
+                drow[c]
+            );
+        }
     }
 }

@@ -9,11 +9,13 @@ use rustcv::core::f16::F16;
 use rustcv::core::mat::{ElementType, Mat, ScratchBuf, TensorLayout};
 use rustcv::core::pool::MatPool;
 use rustcv::imgproc::{
-    apply_color_map_into, box_blur_into, canny_into, circle, clahe_into, cvt_color_into, flip_into,
-    gaussian_blur_into, get_rotation_matrix_2d, letterbox_into, line, polylines, put_text,
-    rectangle, remap_into, resize_into, rotate_into, sharpen_into, sobel_into, threshold_into,
-    warp_affine_into, warp_perspective_into, BlurKernel, BorderMode, ColorConversionCode, ColorMap,
-    FlipCode, Interpolation, Point, Rect, RotateCode, Scalar, ThresholdType,
+    apply_color_map_into, box_blur_into, calc_hist_channel_into, calc_hist_into,
+    calc_hist_view_channel_into, calc_hist_view_into, canny_into, circle, clahe_into,
+    cvt_color_into, equalize_hist_into, flip_into, gaussian_blur_into, get_rotation_matrix_2d,
+    letterbox_into, line, polylines, put_text, pyr_down_into, pyr_up_into, rectangle, remap_into,
+    resize_into, rotate_into, sharpen_into, sobel_into, threshold_into, warp_affine_into,
+    warp_perspective_into, BlurKernel, BorderMode, ColorConversionCode, ColorMap, FlipCode,
+    Interpolation, Point, Rect, RotateCode, Scalar, ThresholdType,
 };
 
 struct CountingAllocator;
@@ -194,6 +196,13 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
     threshold_into(&gray, &mut dst, ThresholdType::Otsu).unwrap();
     clahe_into(&gray, &mut dst, 2.5, (4, 4), &mut scratch).unwrap();
     apply_color_map_into(&gray, &mut dst, ColorMap::Inferno).unwrap();
+    pyr_down_into(&strided_bgr, &mut dst, &mut scratch).unwrap();
+    pyr_up_into(&strided_bgr, &mut dst, &mut scratch).unwrap();
+    equalize_hist_into(&strided_gray, &mut dst).unwrap();
+
+    let gray_roi = strided_gray.roi(Rect::new(4, 4, 32, 24)).unwrap();
+    let bgr_roi = strided_bgr.roi(Rect::new(4, 4, 32, 24)).unwrap();
+    let mut hist = [0u32; 256];
 
     let allocs = measure_allocs(|| {
         // Sprint 3.1: All 7 color conversions
@@ -272,6 +281,18 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
         clahe_into(&strided_gray, &mut dst, 2.5, (4, 4), &mut scratch).unwrap();
         apply_color_map_into(&strided_gray, &mut dst, ColorMap::Jet).unwrap();
         apply_color_map_into(&strided_gray, &mut dst, ColorMap::Inferno).unwrap();
+
+        // v0.5.0 Stage 2: Gaussian image pyramids & histograms / equalization
+        pyr_down_into(&strided_bgr, &mut dst, &mut scratch).unwrap();
+        pyr_up_into(&strided_bgr, &mut dst, &mut scratch).unwrap();
+        pyr_down_into(&strided_gray, &mut dst, &mut scratch).unwrap();
+        pyr_up_into(&strided_gray, &mut dst, &mut scratch).unwrap();
+        calc_hist_into(&strided_gray, &mut hist).unwrap();
+        calc_hist_channel_into(&strided_bgr, 1, &mut hist).unwrap();
+        calc_hist_view_into(&gray_roi, &mut hist).unwrap();
+        calc_hist_view_channel_into(&bgr_roi, 2, &mut hist).unwrap();
+        std::hint::black_box(&hist);
+        equalize_hist_into(&strided_gray, &mut dst).unwrap();
 
         // In-place drawing primitives + 5x7 bitmap text rendering
         let poly = [Point::new(4, 4), Point::new(40, 4), Point::new(20, 40)];
