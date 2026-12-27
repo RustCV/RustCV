@@ -14,7 +14,7 @@ English | [简体中文](https://github.com/RustCV/RustCV/blob/main/README_zh.md
 [![Platform macOS](https://img.shields.io/badge/platform-macOS-lightgrey)](#)
 [![Platform Windows](https://img.shields.io/badge/platform-Windows-blueviolet)](#)
 [![WASM](https://img.shields.io/badge/wasm32-~42.5%20KiB-654FF0)](https://rustcv.org)
-[![License](https://img.shields.io/badge/license-MIT-yellow)](https://github.com/RustCV/RustCV/blob/main/LICENSE)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](https://github.com/RustCV/RustCV/blob/main/LICENSE-MIT)
 
 🌐 [Website & Live WASM Demo (rustcv.org)](https://rustcv.org) · 🩺 [Hardware Compatibility List](https://github.com/RustCV/RustCV/blob/main/docs/HCL.md) · 📊 [Benchmarks](https://github.com/RustCV/RustCV/blob/main/docs/BENCHMARKS.md) · 🗺️ [Roadmap](https://github.com/RustCV/RustCV/blob/main/docs/ROADMAP.md) · 📋 [Production Standards](https://github.com/RustCV/RustCV/blob/main/docs/PRODUCTION_STANDARDS.md) · 💬 [Discord](https://discord.gg/HkskXFgWAE)
 
@@ -235,7 +235,16 @@ We welcome all forms of contribution! Whether it's reporting an Issue, adding Go
 
 ## 📄 License
 
-Distributed under the MIT License. See [`LICENSE`](https://github.com/RustCV/RustCV/blob/main/LICENSE) for more information.
+Licensed under either of:
+
+- Apache License, Version 2.0 ([`LICENSE-APACHE`](https://github.com/RustCV/RustCV/blob/main/LICENSE-APACHE) or http://www.apache.org/licenses/LICENSE-2.0)
+- MIT license ([`LICENSE-MIT`](https://github.com/RustCV/RustCV/blob/main/LICENSE-MIT) or http://opensource.org/licenses/MIT)
+
+at your option.
+
+### Contribution
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in the work by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
 
 ---
 

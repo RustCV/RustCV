@@ -14,7 +14,7 @@
 [![Platform macOS](https://img.shields.io/badge/platform-macOS-lightgrey)](#)
 [![Platform Windows](https://img.shields.io/badge/platform-Windows-blueviolet)](#)
 [![WASM](https://img.shields.io/badge/wasm32-~42.5%20KiB-654FF0)](https://rustcv.org/zh/)
-[![License](https://img.shields.io/badge/license-MIT-yellow)](https://github.com/RustCV/RustCV/blob/main/LICENSE)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](https://github.com/RustCV/RustCV/blob/main/LICENSE-MIT)
 
 🌐 [官方网站与浏览器 WASM 实时体验 (rustcv.org)](https://rustcv.org/zh/) · 🩺 [硬件兼容表 (HCL)](https://github.com/RustCV/RustCV/blob/main/docs/HCL.md) · 📊 [性能基线](https://github.com/RustCV/RustCV/blob/main/docs/BENCHMARKS.md) · 🗺️ [路线图](https://github.com/RustCV/RustCV/blob/main/docs/ROADMAP.md) · 📋 [产品级标准](https://github.com/RustCV/RustCV/blob/main/docs/PRODUCTION_STANDARDS.md) · 💬 [Discord 社区](https://discord.gg/HkskXFgWAE)
 
@@ -234,7 +234,14 @@ RustCV 采用**门面模式 (Facade Pattern)**，底层由 `rustcv-camera` 驱�
 
 ## 📄 许可证 (License)
 
-基于 MIT 协议开源，详见 [`LICENSE`](https://github.com/RustCV/RustCV/blob/main/LICENSE)。
+本项目采用以下双协议开源，使用者可任选其一：
+
+- Apache License, Version 2.0（详见 [`LICENSE-APACHE`](https://github.com/RustCV/RustCV/blob/main/LICENSE-APACHE) 或 http://www.apache.org/licenses/LICENSE-2.0）
+- MIT 协议（详见 [`LICENSE-MIT`](https://github.com/RustCV/RustCV/blob/main/LICENSE-MIT) 或 http://opensource.org/licenses/MIT）
+
+### 贡献条款 (Contribution)
+
+除非您明确另作说明，您有意向本项目提交的任何贡献（按 Apache-2.0 协议第 5 条定义），均默认按上述 `MIT OR Apache-2.0` 双协议授权，不附加任何额外条款或条件。
 
 ---
 
