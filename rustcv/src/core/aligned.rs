@@ -237,7 +237,7 @@ impl Drop for AlignedBuf {
         if self.cap > 0 {
             let layout = Layout::from_size_align(self.cap, self.align)
                 .expect("existing allocation layout is always valid");
-            // SAFETY: `self.ptr` was allocated by `alloc_zeroed` with `layout` and is never
+            // SAFETY: `self.ptr` was allocated by the global allocator with `layout` and is never
             // accessed after `Drop`.
             unsafe { dealloc(self.ptr.as_ptr(), layout) };
         }
