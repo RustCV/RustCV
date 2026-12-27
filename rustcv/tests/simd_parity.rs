@@ -1,0 +1,288 @@
+//! End-to-end cross-architecture SIMD parity integration test suite.
+//!
+//! Validates that every SIMD-accelerated operator (`cvt_color_into`, `resize_into`,
+//! `gaussian_blur_into`, `box_blur_into`, `sobel_into`) matches independent pure-scalar
+//! reference implementations within strict rounding bounds (`max_abs_diff <= 1 LSB` vs `f64`,
+//! and bit-exact `0 LSB` vs fixed-point integer reference) across SIMD lane boundaries
+//! (`1..=257`), multi-channel layouts, and `0xA5`-padded strided source buffers.
+
+use rustcv::core::mat::{ElementType, Mat, ScratchBuf};
+use rustcv::core::simd_backend;
+use rustcv::imgproc::{
+    box_blur_into, cvt_color_into, gaussian_blur_into, resize_into, sobel_into, BlurKernel,
+    ColorConversionCode, Interpolation,
+};
+
+const PAD_SENTINEL: u8 = 0xA5;
+
+fn make_strided_pattern(rows: i32, cols: i32, channels: u8, extra_pad: usize) -> Mat {
+    let ch = usize::from(channels);
+    let packed = (cols as usize) * ch;
+    let step = packed + extra_pad;
+    let mut data = vec![PAD_SENTINEL; (rows as usize) * step];
+    for r in 0..rows as usize {
+        for c in 0..cols as usize {
+            for k in 0..ch {
+                let v = ((r * 31 + c * 17 + k * 73 + (r ^ c) * 13) & 0xFF) as u8;
+                data[r * step + c * ch + k] = v;
+            }
+        }
+    }
+    Mat::from_raw_parts(data, rows, cols, step, channels, ElementType::U8).unwrap()
+}
+
+fn max_abs_diff(a: &Mat, b: &Mat) -> u8 {
+    assert_eq!((a.rows, a.cols, a.channels), (b.rows, b.cols, b.channels));
+    let mut max_d = 0u8;
+    for r in 0..a.rows {
+        for (&x, &y) in a.row_bytes(r).iter().zip(b.row_bytes(r).iter()) {
+            max_d = max_d.max(x.abs_diff(y));
+        }
+    }
+    max_d
+}
+
+#[test]
+fn simd_backend_is_well_formed() {
+    let backend = simd_backend();
+    assert!(matches!(
+        backend,
+        "avx2" | "neon" | "wasm-simd128" | "scalar" | "rvv"
+    ));
+}
+
+#[test]
+fn simd_parity_cvt_color_across_lane_boundaries_and_strides() {
+    let mut dst = Mat::empty();
+    for &cols in &[1, 2, 3, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 131] {
+        let bgr = make_strided_pattern(7, cols, 3, 11);
+        let bgra = make_strided_pattern(7, cols, 4, 9);
+
+        // BgrToRgb / RgbToBgr (0 LSB exact)
+        cvt_color_into(&bgr, &mut dst, ColorConversionCode::BgrToRgb).unwrap();
+        for r in 0..bgr.rows {
+            let s = bgr.row_bytes(r);
+            let d = dst.row_bytes(r);
+            for c in 0..cols as usize {
+                assert_eq!(d[c * 3], s[c * 3 + 2]);
+                assert_eq!(d[c * 3 + 1], s[c * 3 + 1]);
+                assert_eq!(d[c * 3 + 2], s[c * 3]);
+            }
+        }
+
+        // BgrToGray (0 LSB exact against Q8 BT.601 formula)
+        cvt_color_into(&bgr, &mut dst, ColorConversionCode::BgrToGray).unwrap();
+        for r in 0..bgr.rows {
+            let s = bgr.row_bytes(r);
+            let d = dst.row_bytes(r);
+            for c in 0..cols as usize {
+                let expected = ((29 * u32::from(s[c * 3])
+                    + 150 * u32::from(s[c * 3 + 1])
+                    + 77 * u32::from(s[c * 3 + 2])
+                    + 128)
+                    >> 8) as u8;
+                assert_eq!(d[c], expected, "BgrToGray parity mismatch at cols={cols}");
+            }
+        }
+
+        // BgraToBgr (0 LSB exact)
+        cvt_color_into(&bgra, &mut dst, ColorConversionCode::BgraToBgr).unwrap();
+        for r in 0..bgra.rows {
+            let s = bgra.row_bytes(r);
+            let d = dst.row_bytes(r);
+            for c in 0..cols as usize {
+                assert_eq!(&d[c * 3..c * 3 + 3], &s[c * 4..c * 4 + 3]);
+            }
+        }
+
+        // BgrToBgra (0 LSB exact)
+        cvt_color_into(&bgr, &mut dst, ColorConversionCode::BgrToBgra).unwrap();
+        for r in 0..bgr.rows {
+            let s = bgr.row_bytes(r);
+            let d = dst.row_bytes(r);
+            for c in 0..cols as usize {
+                assert_eq!(&d[c * 4..c * 4 + 3], &s[c * 3..c * 3 + 3]);
+                assert_eq!(d[c * 4 + 3], 255);
+            }
+        }
+    }
+}
+
+#[test]
+fn simd_parity_resize_bilinear_within_1_lsb_of_f64_reference() {
+    let mut dst = Mat::empty();
+    for channels in [1u8, 3u8, 4u8] {
+        let ch = usize::from(channels);
+        let src = make_strided_pattern(29, 37, channels, 13);
+
+        // Cover downscale, upscale (heavy 2-row cache reuse), prime sizes, and > X_TILE=128
+        for &(dst_w, dst_h) in &[(1, 1), (15, 11), (16, 16), (33, 41), (71, 63), (145, 73)] {
+            resize_into(&src, &mut dst, dst_w, dst_h, Interpolation::Bilinear).unwrap();
+
+            let mut ref_mat = Mat::try_new(dst_h, dst_w, channels).unwrap();
+            let sx_scale = f64::from(src.cols) / f64::from(dst_w);
+            let sy_scale = f64::from(src.rows) / f64::from(dst_h);
+            for dy in 0..dst_h {
+                let sy =
+                    ((f64::from(dy) + 0.5) * sy_scale - 0.5).clamp(0.0, f64::from(src.rows - 1));
+                let y0 = sy.floor() as i32;
+                let y1 = (y0 + 1).min(src.rows - 1);
+                let wy = sy - f64::from(y0);
+                let r0 = src.row_bytes(y0);
+                let r1 = src.row_bytes(y1);
+                let drow = ref_mat.row_bytes_mut(dy);
+
+                for dx in 0..dst_w {
+                    let sx = ((f64::from(dx) + 0.5) * sx_scale - 0.5)
+                        .clamp(0.0, f64::from(src.cols - 1));
+                    let x0 = sx.floor() as usize;
+                    let x1 = (x0 + 1).min((src.cols - 1) as usize);
+                    let wx = sx - (x0 as f64);
+                    for k in 0..ch {
+                        let top = f64::from(r0[x0 * ch + k]) * (1.0 - wx)
+                            + f64::from(r0[x1 * ch + k]) * wx;
+                        let bot = f64::from(r1[x0 * ch + k]) * (1.0 - wx)
+                            + f64::from(r1[x1 * ch + k]) * wx;
+                        drow[(dx as usize) * ch + k] =
+                            (top * (1.0 - wy) + bot * wy).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+
+            let diff = max_abs_diff(&dst, &ref_mat);
+            assert!(
+                diff <= 1,
+                "resize_bilinear parity diff={diff} > 1 LSB for {channels}ch -> {dst_w}x{dst_h}"
+            );
+        }
+    }
+}
+
+#[test]
+fn simd_parity_gaussian_box_and_sobel_exact_against_scalar_reference() {
+    let mut dst = Mat::empty();
+    let mut scratch = ScratchBuf::new();
+
+    for channels in [1u8, 3u8, 4u8] {
+        let ch = usize::from(channels);
+        for &cols in &[1, 2, 4, 5, 16, 19, 35, 67] {
+            let src = make_strided_pattern(13, cols, channels, 7);
+
+            // 1. Gaussian 3x3 & 5x5 exact separable scalar reference
+            for (kernel, weights, bias, shift) in [
+                (BlurKernel::Size3, &[1u32, 2, 1][..], 2u32, 2u32),
+                (BlurKernel::Size5, &[1u32, 4, 6, 4, 1][..], 8u32, 4u32),
+            ] {
+                let rad = (weights.len() / 2) as i32;
+                gaussian_blur_into(&src, &mut dst, kernel, &mut scratch).unwrap();
+
+                let mut tmp = Mat::try_new(src.rows, src.cols, channels).unwrap();
+                for r in 0..src.rows {
+                    let srow = src.row_bytes(r);
+                    let trow = tmp.row_bytes_mut(r);
+                    for c in 0..src.cols {
+                        for k in 0..ch {
+                            let mut acc = 0u32;
+                            for (wi, &w) in weights.iter().enumerate() {
+                                let sc = (c + wi as i32 - rad).clamp(0, src.cols - 1) as usize;
+                                acc += w * u32::from(srow[sc * ch + k]);
+                            }
+                            trow[(c as usize) * ch + k] = ((acc + bias) >> shift) as u8;
+                        }
+                    }
+                }
+                let mut expected = Mat::try_new(src.rows, src.cols, channels).unwrap();
+                for r in 0..src.rows {
+                    let drow = expected.row_bytes_mut(r);
+                    for c in 0..src.cols as usize {
+                        for k in 0..ch {
+                            let mut acc = 0u32;
+                            for (wi, &w) in weights.iter().enumerate() {
+                                let sr = (r + wi as i32 - rad).clamp(0, src.rows - 1);
+                                acc += w * u32::from(tmp.row_bytes(sr)[c * ch + k]);
+                            }
+                            drow[c * ch + k] = ((acc + bias) >> shift) as u8;
+                        }
+                    }
+                }
+                assert_eq!(
+                    max_abs_diff(&dst, &expected),
+                    0,
+                    "gaussian {kernel:?} parity mismatch for {channels}ch cols={cols}"
+                );
+            }
+
+            // 2. Box blur: test both SIMD u32 fast path (ksize=5, 255) and u64 fallback (ksize=257)
+            for &ksize in &[5i32, 255i32, 257i32] {
+                box_blur_into(&src, &mut dst, ksize, &mut scratch).unwrap();
+                let rad = ksize / 2;
+                let k_u64 = ksize as u64;
+                let half = (ksize / 2) as u64;
+
+                let mut tmp = Mat::try_new(src.rows, src.cols, channels).unwrap();
+                for r in 0..src.rows {
+                    let srow = src.row_bytes(r);
+                    let trow = tmp.row_bytes_mut(r);
+                    for c in 0..src.cols {
+                        for k in 0..ch {
+                            let mut acc = 0u64;
+                            for d in -rad..=rad {
+                                let sc = (c + d).clamp(0, src.cols - 1) as usize;
+                                acc += u64::from(srow[sc * ch + k]);
+                            }
+                            trow[(c as usize) * ch + k] = ((acc + half) / k_u64) as u8;
+                        }
+                    }
+                }
+                let mut expected = Mat::try_new(src.rows, src.cols, channels).unwrap();
+                for r in 0..src.rows {
+                    let drow = expected.row_bytes_mut(r);
+                    for c in 0..src.cols as usize {
+                        for k in 0..ch {
+                            let mut acc = 0u64;
+                            for d in -rad..=rad {
+                                let sr = (r + d).clamp(0, src.rows - 1);
+                                acc += u64::from(tmp.row_bytes(sr)[c * ch + k]);
+                            }
+                            drow[c * ch + k] = ((acc + half) / k_u64) as u8;
+                        }
+                    }
+                }
+                assert_eq!(
+                    max_abs_diff(&dst, &expected),
+                    0,
+                    "box_blur ksize={ksize} parity mismatch for {channels}ch cols={cols}"
+                );
+            }
+        }
+    }
+
+    // 3. Sobel 3x3 across SIMD lane edges
+    for &cols in &[1, 2, 3, 17, 18, 19, 34, 65, 131] {
+        let gray = make_strided_pattern(11, cols, 1, 13);
+        sobel_into(&gray, &mut dst).unwrap();
+
+        let mut expected = Mat::try_new(gray.rows, gray.cols, 1).unwrap();
+        for r in 0..gray.rows {
+            let t = gray.row_bytes((r - 1).max(0));
+            let m = gray.row_bytes(r);
+            let b = gray.row_bytes((r + 1).min(gray.rows - 1));
+            let drow = expected.row_bytes_mut(r);
+            for c in 0..gray.cols {
+                let cl = (c - 1).max(0) as usize;
+                let cc = c as usize;
+                let cr = (c + 1).min(gray.cols - 1) as usize;
+                let gx = (i32::from(t[cr]) + 2 * i32::from(m[cr]) + i32::from(b[cr]))
+                    - (i32::from(t[cl]) + 2 * i32::from(m[cl]) + i32::from(b[cl]));
+                let gy = (i32::from(b[cl]) + 2 * i32::from(b[cc]) + i32::from(b[cr]))
+                    - (i32::from(t[cl]) + 2 * i32::from(t[cc]) + i32::from(t[cr]));
+                drow[cc] = (gx.abs() + gy.abs()).min(255) as u8;
+            }
+        }
+        assert_eq!(
+            max_abs_diff(&dst, &expected),
+            0,
+            "sobel parity mismatch at cols={cols}"
+        );
+    }
+}
