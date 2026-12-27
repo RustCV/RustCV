@@ -196,6 +196,9 @@ pub(crate) fn sobel_3x3_interior_row_scalar(top: &[u8], mid: &[u8], bot: &[u8], 
         .min(top.len().saturating_sub(2))
         .min(mid.len().saturating_sub(2))
         .min(bot.len().saturating_sub(2));
+    if n == 0 {
+        return;
+    }
     for (((d, t), m), b) in dst[..n]
         .iter_mut()
         .zip(top[..n + 2].windows(3))

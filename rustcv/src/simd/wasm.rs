@@ -22,6 +22,10 @@ pub(crate) fn swap_rb_row_wasm(src_row: &[u8], dst_row: &mut [u8]) {
         let m1_a = u8x16(
             255, 15, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
         );
+        // Slot 1 of `out1` comes from `a[15]`, so zero slot 1 in `out1_bc` via mask.
+        let mask_slot1 = u8x16(
+            255, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+        );
         let sp = src_row.as_ptr();
         let dp = dst_row.as_mut_ptr();
 
@@ -38,10 +42,6 @@ pub(crate) fn swap_rb_row_wasm(src_row: &[u8], dst_row: &mut [u8]) {
                     i8x16_shuffle::<2, 1, 0, 5, 4, 3, 8, 7, 6, 11, 10, 9, 14, 13, 12, 17>(a, b);
                 let out1_bc =
                     i8x16_shuffle::<0, 16, 4, 3, 2, 7, 6, 5, 10, 9, 8, 13, 12, 11, 16, 15>(b, c);
-                // Slot 1 of `out1` comes from `a[15]`, so zero slot 1 in `out1_bc` via mask.
-                let mask_slot1 = u8x16(
-                    255, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-                );
                 let out1 = v128_or(u8x16_swizzle(a, m1_a), v128_and(out1_bc, mask_slot1));
                 let out2 = i8x16_shuffle::<
                     14,
