@@ -65,11 +65,18 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: cargo fmt --all -- --check
 
-      - name: Clippy (All Targets)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Clippy (All Targets & Opt-in Features)
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p rustcv --features parallel,ndarray --all-targets -- -D warnings
+          cargo clippy -p rustcv-camera --features parallel --all-targets -- -D warnings
+          cargo check -p rustcv --features rustcv-camera/parallel
 
       - name: Run Unit, Integration & Zero-Alloc Tests
-        run: cargo test --workspace --verbose
+        run: |
+          cargo test --workspace --verbose
+          cargo test -p rustcv --features parallel,ndarray --verbose
+          cargo test -p rustcv-camera --features parallel --verbose
 
       - name: Check Rustdoc (Zero Warnings)
         if: matrix.os == 'ubuntu-latest'
@@ -78,7 +85,8 @@ jobs:
           RUSTDOCFLAGS: "-D warnings"
         run: |
           cargo doc --workspace --no-deps
-          cargo doc -p rustcv --no-deps --features camera,highgui,imgcodecs,ttf-font
+          cargo doc -p rustcv --no-deps --features camera,highgui,imgcodecs,ttf-font,parallel,ndarray
+          cargo doc -p rustcv-camera --no-deps --features tracing,parallel
 
       - name: Run Doc-Tests
         if: matrix.os == 'ubuntu-latest'
@@ -140,11 +148,19 @@ jobs:
           cargo check -p rustcv --no-default-features --features ttf-font
           cargo test -p rustcv --no-default-features --features ttf-font --lib
 
-      - name: Check WASM32 Targets
+      - name: Check & Test Parallel + ndarray (headless core)
+        run: |
+          cargo check -p rustcv --no-default-features --features parallel
+          cargo check -p rustcv --no-default-features --features ndarray
+          cargo test -p rustcv --no-default-features --features parallel,ndarray
+
+      - name: Check WASM32 Targets (Scalar & SIMD128)
         run: |
           cargo check -p rustcv --target wasm32-unknown-unknown --no-default-features
-          cargo check -p rustcv --target wasm32-unknown-unknown --no-default-features --features imgcodecs,ttf-font
+          cargo check -p rustcv --target wasm32-unknown-unknown --no-default-features --features imgcodecs,ttf-font,parallel,ndarray
+          RUSTFLAGS="-C target-feature=+simd128" cargo check -p rustcv --target wasm32-unknown-unknown --no-default-features --features ndarray
           cargo check --manifest-path website/wasm/Cargo.toml --target wasm32-unknown-unknown
+          RUSTFLAGS="-C target-feature=+simd128" cargo check --manifest-path website/wasm/Cargo.toml --target wasm32-unknown-unknown
 
       - name: Enforce Crate (<200 KiB) & WASM (<60 KiB) Size Gates
         shell: bash
@@ -195,7 +211,8 @@ jobs:
         run: |
           cargo check --workspace --lib
           cargo check -p rustcv --no-default-features --lib
-          cargo check -p rustcv --no-default-features --features ttf-font --lib
+          cargo check -p rustcv --no-default-features --features ttf-font,parallel,ndarray --lib
+          cargo check -p rustcv-camera --features parallel --lib
 
   aarch64-cross:
     name: ARM64 Linux Cross-Compile Check (aarch64)
@@ -224,9 +241,47 @@ jobs:
           BINDGEN_EXTRA_CLANG_ARGS_aarch64_unknown_linux_gnu: "--sysroot=/usr/aarch64-linux-gnu"
         run: |
           cargo check -p rustcv-camera --target aarch64-unknown-linux-gnu
-          cargo check -p rustcv-camera --features tracing --target aarch64-unknown-linux-gnu
+          cargo check -p rustcv-camera --features tracing,parallel --target aarch64-unknown-linux-gnu
           cargo check -p rustcv-doctor --target aarch64-unknown-linux-gnu
-          cargo check -p rustcv --no-default-features --features camera,imgcodecs,ttf-font --target aarch64-unknown-linux-gnu
+          cargo check -p rustcv --no-default-features --features camera,imgcodecs,ttf-font,parallel,ndarray --target aarch64-unknown-linux-gnu
+
+  riscv64-cross:
+    name: RISC-V 64 Cross-Compile & QEMU Runtime Tests (riscv64gc)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install RISC-V 64 cross-toolchain, Linux V4L2 headers & QEMU user emulator
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-riscv64-linux-gnu libc6-dev-riscv64-cross linux-libc-dev-riscv64-cross qemu-user
+
+      - name: Install Rust toolchain (with riscv64gc-unknown-linux-gnu target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: riscv64gc-unknown-linux-gnu
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cross-Check RISC-V 64 Linux Targets (V4L2, Doctor & Headless Core)
+        env:
+          BINDGEN_EXTRA_CLANG_ARGS_riscv64gc_unknown_linux_gnu: "--sysroot=/usr/riscv64-linux-gnu -isystem /usr/riscv64-linux-gnu/include"
+          CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER: "riscv64-linux-gnu-gcc"
+        run: |
+          cargo check -p rustcv-camera --target riscv64gc-unknown-linux-gnu
+          cargo check -p rustcv-camera --features tracing,parallel --target riscv64gc-unknown-linux-gnu
+          cargo check -p rustcv-doctor --target riscv64gc-unknown-linux-gnu
+          cargo check -p rustcv --no-default-features --features camera,imgcodecs,ttf-font,parallel,ndarray --target riscv64gc-unknown-linux-gnu
+
+      - name: Run RISC-V 64 Unit, Golden, Parity & Zero-Alloc Tests under QEMU
+        env:
+          CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER: "riscv64-linux-gnu-gcc"
+          CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_RUNNER: "qemu-riscv64 -L /usr/riscv64-linux-gnu"
+        run: cargo test -p rustcv --no-default-features --features parallel,ndarray --target riscv64gc-unknown-linux-gnu --lib --tests
 
   linux-vivid-v4l2:
     name: Linux V4L2 Real Kernel Driver Test (vivid)
