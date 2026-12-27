@@ -563,6 +563,26 @@ fn yuyv_to_bgr_strided_coeffs(
         return;
     }
 
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    if width.saturating_mul(height) >= 640 * 480 && height >= 32 {
+        use rayon::prelude::*;
+
+        let chunk_rows = (height / 8).max(16);
+        let chunk_dst_bytes = chunk_rows * dst_row_bytes;
+        dst[..min_dst]
+            .par_chunks_mut(chunk_dst_bytes)
+            .enumerate()
+            .for_each(|(chunk_idx, dst_chunk)| {
+                let y_start = chunk_idx * chunk_rows;
+                for (local_y, dst_row) in dst_chunk.chunks_exact_mut(dst_row_bytes).enumerate() {
+                    let y = y_start + local_y;
+                    let src_row = &src[y * src_stride..y * src_stride + pairs_per_row * 4];
+                    yuyv_row_to_bgr(src_row, dst_row, pairs_per_row, c);
+                }
+            });
+        return;
+    }
+
     for y in 0..height {
         let src_row = &src[y * src_stride..y * src_stride + pairs_per_row * 4];
         let dst_row = &mut dst[y * dst_row_bytes..(y + 1) * dst_row_bytes];
@@ -626,6 +646,29 @@ fn nv12_to_bgr_strided_coeffs(
     }
 
     let uv_plane = &src[y_plane_size..];
+
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    if width.saturating_mul(height) >= 640 * 480 && height >= 32 {
+        use rayon::prelude::*;
+
+        let chunk_rows = (height / 8).max(16);
+        let chunk_dst_bytes = chunk_rows * dst_row_bytes;
+        dst[..min_dst]
+            .par_chunks_mut(chunk_dst_bytes)
+            .enumerate()
+            .for_each(|(chunk_idx, dst_chunk)| {
+                let y_start = chunk_idx * chunk_rows;
+                for (local_y, dst_row) in dst_chunk.chunks_exact_mut(dst_row_bytes).enumerate() {
+                    let y = y_start + local_y;
+                    let y_row = &src[y * src_stride..y * src_stride + width];
+                    let uv_off = (y / 2) * src_stride;
+                    let uv_row = &uv_plane[uv_off..uv_off + uv_row_bytes];
+                    nv12_row_to_bgr(y_row, uv_row, dst_row, width, c);
+                }
+            });
+        return;
+    }
+
     for y in 0..height {
         let y_row = &src[y * src_stride..y * src_stride + width];
         let uv_off = (y / 2) * src_stride;
@@ -972,6 +1015,89 @@ mod tests {
             assert_eq!(mat.channels(), 3);
             assert_eq!(mat.step(), 6);
             assert_eq!(mat.data(), expected_data.as_slice());
+        }
+    }
+
+    #[test]
+    fn large_frame_yuyv_and_nv12_strided_decode_matches_scalar_exact() {
+        // 640x480 exercises the parallel row-stripe path under `--features parallel`
+        // as well as SIMD + strided padding across all rows.
+        let width = 640usize;
+        let height = 480usize;
+        let coeffs = YuvCoeffs::from_colorimetry(ColorSpace::Bt709, ColorRange::Limited);
+
+        // Strided YUYV (packed = 1280, stride = 1312)
+        let yuyv_stride = width * 2 + 32;
+        let mut yuyv = vec![0xA5u8; height * yuyv_stride];
+        for y in 0..height {
+            for x in 0..(width * 2) {
+                yuyv[y * yuyv_stride + x] = ((y * 13 + x * 7 + 19) & 0xFF) as u8;
+            }
+        }
+        let mut mat_yuyv = Mat::new();
+        Frame::from_slice(
+            &yuyv,
+            width as u32,
+            height as u32,
+            yuyv_stride,
+            PixelFormat::Yuyv,
+            0,
+            0,
+        )
+        .with_colorimetry(ColorSpace::Bt709, ColorRange::Limited)
+        .decode_into(&mut mat_yuyv)
+        .unwrap();
+
+        let mut exp_row = vec![0u8; width * 3];
+        for y in 0..height {
+            crate::simd::yuyv_row_to_bgr_scalar(
+                &yuyv[y * yuyv_stride..y * yuyv_stride + width * 2],
+                &mut exp_row,
+                width / 2,
+                coeffs,
+            );
+            let got_row = &mat_yuyv.data()[y * width * 3..(y + 1) * width * 3];
+            assert_eq!(got_row, exp_row.as_slice(), "YUYV 640x480 row {y} mismatch");
+        }
+
+        // Strided NV12 (width = 640, stride = 672)
+        let nv12_stride = width + 32;
+        let mut nv12 = vec![0xA5u8; (height + height / 2) * nv12_stride];
+        for y in 0..height {
+            for x in 0..width {
+                nv12[y * nv12_stride + x] = ((y * 17 + x * 5 + 3) & 0xFF) as u8;
+            }
+        }
+        let uv_base = height * nv12_stride;
+        for y in 0..(height / 2) {
+            for x in 0..width {
+                nv12[uv_base + y * nv12_stride + x] = ((y * 23 + x * 11 + 41) & 0xFF) as u8;
+            }
+        }
+        let mut mat_nv12 = Mat::new();
+        Frame::from_slice(
+            &nv12,
+            width as u32,
+            height as u32,
+            nv12_stride,
+            PixelFormat::Nv12,
+            1,
+            0,
+        )
+        .with_colorimetry(ColorSpace::Bt709, ColorRange::Limited)
+        .decode_into(&mut mat_nv12)
+        .unwrap();
+
+        for y in 0..height {
+            crate::simd::nv12_row_to_bgr_scalar(
+                &nv12[y * nv12_stride..y * nv12_stride + width],
+                &nv12[uv_base + (y / 2) * nv12_stride..uv_base + (y / 2) * nv12_stride + width],
+                &mut exp_row,
+                width,
+                coeffs,
+            );
+            let got_row = &mat_nv12.data()[y * width * 3..(y + 1) * width * 3];
+            assert_eq!(got_row, exp_row.as_slice(), "NV12 640x480 row {y} mismatch");
         }
     }
 }
