@@ -3,6 +3,7 @@
 pub mod aligned;
 pub mod f16;
 pub mod mat;
+pub mod parallel;
 pub mod pool;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod tick_meter;
@@ -13,6 +14,10 @@ pub use aligned::{AlignedBuf, PAGE_ALIGN, SIMD_ALIGN};
 pub use f16::F16;
 pub use mat::{
     ColorRange, ColorSpace, ElementType, Mat, MatView, MatViewMut, ScratchBuf, TensorLayout,
+};
+pub use parallel::{
+    parallel_config, parallel_enabled, set_parallel_config, ParallelConfig, ParallelPool,
+    DEFAULT_MIN_PARALLEL_PIXELS, DEFAULT_MIN_ROWS_PER_CHUNK,
 };
 pub use pool::{MatPool, PooledMat};
 #[cfg(not(target_arch = "wasm32"))]
