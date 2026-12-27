@@ -108,6 +108,11 @@ jobs:
           cargo run -p rustcv --example resize_letterbox_demo
           cargo run -p rustcv --example warp_remap_demo
           cargo run -p rustcv --example filter_edges_demo
+          cargo run -p rustcv --example pyramid_hist_demo
+          cargo run -p rustcv --example simd_parallel_demo
+          cargo run -p rustcv --no-default-features --features parallel --example simd_parallel_demo
+          cargo run -p rustcv --example dlpack_blob_demo
+          cargo run -p rustcv --no-default-features --features parallel,ndarray --example dlpack_blob_demo
           cargo run -p rustcv --example simulation_demo
           cargo run -p rustcv --example list_cameras
           cargo run -p rustcv --example custom_backend_demo
