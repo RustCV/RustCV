@@ -6,7 +6,8 @@
 //! Every flip and orthogonal rotation is a pure coordinate permutation that never interprets
 //! channel arithmetic. Each pixel is moved as an opaque block of
 //! `pixel_bytes = channels * elem_type.byte_size()` raw bytes, so a single set of kernels
-//! handles [`crate::core::mat::ElementType::U8`], [`crate::core::mat::ElementType::U16`], and
+//! handles [`crate::core::mat::ElementType::U8`], [`crate::core::mat::ElementType::U16`],
+//! [`crate::core::mat::ElementType::I16`], [`crate::core::mat::ElementType::F16`], and
 //! [`crate::core::mat::ElementType::F32`] across `1`, `3`, and `4` channels while preserving
 //! exact bit patterns (including floating-point `-0.0`, subnormals, and NaN payloads).
 //!
@@ -57,8 +58,8 @@ pub enum RotateCode {
 
 /// Flip `src` along the axis specified by `code`, returning a newly allocated tightly packed [`Mat`].
 ///
-/// Element-type agnostic (copies raw pixel bytes for `U8`, `U16`, and `F32` across 1/3/4
-/// channels). Prefer [`flip_into`] in loops to reuse an existing output buffer.
+/// Element-type agnostic (copies raw pixel bytes for `U8`, `U16`, `I16`, `F16`, and `F32` across
+/// 1/3/4 channels). Prefer [`flip_into`] in loops to reuse an existing output buffer.
 ///
 /// # Errors
 ///
@@ -73,10 +74,10 @@ pub fn flip(src: &Mat, code: FlipCode) -> Result<Mat> {
 /// Flip `src` into `dst`, reusing `dst`'s backing allocation when capacity suffices.
 ///
 /// Because flipping is an element-type-agnostic raw pixel-byte permutation, this works
-/// identically for all [`crate::core::mat::ElementType`]s (`U8`, `U16`, `F32`) and `1`/`3`/`4`
-/// channels while respecting arbitrary `src.step` row padding. Output sizing delegates to
-/// [`Mat::ensure_size`], avoiding heap reallocation whenever `dst.data.capacity()` is already
-/// large enough.
+/// identically for all [`crate::core::mat::ElementType`]s (`U8`, `U16`, `I16`, `F16`, `F32`) and
+/// `1`/`3`/`4` channels while respecting arbitrary `src.step` row padding. Output sizing
+/// delegates to [`Mat::ensure_size`], avoiding heap reallocation whenever `dst.data.capacity()` is
+/// already large enough.
 ///
 /// # Errors
 ///
@@ -126,8 +127,8 @@ pub fn flip_into(src: &Mat, dst: &mut Mat, code: FlipCode) -> Result<()> {
 
 /// Rotate `src` by a multiple of 90 degrees, returning a newly allocated tightly packed [`Mat`].
 ///
-/// Element-type agnostic (copies raw pixel bytes for `U8`, `U16`, and `F32` across 1/3/4
-/// channels). Prefer [`rotate_into`] in loops to reuse an existing output buffer.
+/// Element-type agnostic (copies raw pixel bytes for `U8`, `U16`, `I16`, `F16`, and `F32` across
+/// 1/3/4 channels). Prefer [`rotate_into`] in loops to reuse an existing output buffer.
 ///
 /// # Errors
 ///
@@ -141,8 +142,8 @@ pub fn rotate(src: &Mat, code: RotateCode) -> Result<Mat> {
 
 /// Rotate `src` into `dst`, reusing `dst`'s backing allocation when capacity suffices.
 ///
-/// Element-type agnostic across all [`crate::core::mat::ElementType`]s (`U8`, `U16`, `F32`)
-/// and `1`/`3`/`4` channels while respecting arbitrary `src.step` row padding. Note that
+/// Element-type agnostic across all [`crate::core::mat::ElementType`]s (`U8`, `U16`, `I16`, `F16`,
+/// `F32`) and `1`/`3`/`4` channels while respecting arbitrary `src.step` row padding. Note that
 /// [`RotateCode::Rotate90Cw`] and [`RotateCode::Rotate90Ccw`] swap dimensions
 /// `(rows, cols) -> (cols, rows)` while preserving the exact total byte count, so
 /// [`Mat::ensure_size`] reuses `dst`'s existing allocation without reallocating.
@@ -210,8 +211,8 @@ fn copy_row_reversed_fixed<const N: usize>(src_row: &[u8], dst_row: &mut [u8]) {
 
 /// Dispatches row reversal to a const-generic `N`-byte fast path covering all valid
 /// `(ElementType, channels)` pixel sizes:
-/// `1` (`U8×1`), `2` (`U16×1`), `3` (`U8×3`), `4` (`U8×4`/`F32×1`),
-/// `6` (`U16×3`), `8` (`U16×4`), `12` (`F32×3`), `16` (`F32×4`).
+/// `1` (`U8×1`), `2` (`U16`/`I16`/`F16×1`), `3` (`U8×3`), `4` (`U8×4`/`F32×1`),
+/// `6` (`U16`/`I16`/`F16×3`), `8` (`U16`/`I16`/`F16×4`), `12` (`F32×3`), `16` (`F32×4`).
 fn copy_row_reversed(src_row: &[u8], dst_row: &mut [u8], pixel_bytes: usize) {
     match pixel_bytes {
         1 => copy_row_reversed_fixed::<1>(src_row, dst_row),
@@ -442,7 +443,13 @@ mod tests {
 
     #[test]
     fn supports_all_channels_and_element_types() {
-        for elem_type in [ElementType::U8, ElementType::U16, ElementType::F32] {
+        for elem_type in [
+            ElementType::U8,
+            ElementType::U16,
+            ElementType::I16,
+            ElementType::F16,
+            ElementType::F32,
+        ] {
             for channels in [1u8, 3u8, 4u8] {
                 let mut src = Mat::try_new_with_type(2, 3, channels, elem_type).unwrap();
                 for (i, b) in src.data.iter_mut().enumerate() {
@@ -471,17 +478,35 @@ mod tests {
                 assert_eq!((roundtrip.rows, roundtrip.cols), (2, 3));
                 assert_eq!(roundtrip.data, src.data);
 
-                // Verify exact pixel preservation for U16 1ch and F32 1ch
-                if elem_type == ElementType::U16 && channels == 1 {
-                    let p00 = src.at_u16(0, 0).unwrap();
-                    let p12 = src.at_u16(1, 2).unwrap();
-                    assert_eq!(cw.at_u16(0, 1), Some(p00));
-                    assert_eq!(cw.at_u16(2, 0), Some(p12));
-                } else if elem_type == ElementType::F32 && channels == 1 {
-                    let p00 = src.at_f32(0, 0).unwrap().to_bits();
-                    let p12 = src.at_f32(1, 2).unwrap().to_bits();
-                    assert_eq!(cw.at_f32(0, 1).unwrap().to_bits(), p00);
-                    assert_eq!(cw.at_f32(2, 0).unwrap().to_bits(), p12);
+                // Verify exact bit-pattern preservation for multi-byte 1ch types
+                if channels == 1 {
+                    match elem_type {
+                        ElementType::U16 => {
+                            let p00 = src.at_u16(0, 0).unwrap();
+                            let p12 = src.at_u16(1, 2).unwrap();
+                            assert_eq!(cw.at_u16(0, 1), Some(p00));
+                            assert_eq!(cw.at_u16(2, 0), Some(p12));
+                        }
+                        ElementType::I16 => {
+                            let p00 = src.at_i16(0, 0).unwrap();
+                            let p12 = src.at_i16(1, 2).unwrap();
+                            assert_eq!(cw.at_i16(0, 1), Some(p00));
+                            assert_eq!(cw.at_i16(2, 0), Some(p12));
+                        }
+                        ElementType::F16 => {
+                            let p00 = src.at_f16(0, 0).unwrap().to_bits();
+                            let p12 = src.at_f16(1, 2).unwrap().to_bits();
+                            assert_eq!(cw.at_f16(0, 1).unwrap().to_bits(), p00);
+                            assert_eq!(cw.at_f16(2, 0).unwrap().to_bits(), p12);
+                        }
+                        ElementType::F32 => {
+                            let p00 = src.at_f32(0, 0).unwrap().to_bits();
+                            let p12 = src.at_f32(1, 2).unwrap().to_bits();
+                            assert_eq!(cw.at_f32(0, 1).unwrap().to_bits(), p00);
+                            assert_eq!(cw.at_f32(2, 0).unwrap().to_bits(), p12);
+                        }
+                        ElementType::U8 => {}
+                    }
                 }
             }
         }
