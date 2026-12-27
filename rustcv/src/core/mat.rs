@@ -1100,6 +1100,27 @@ pub struct MatView<'a> {
 }
 
 impl<'a> MatView<'a> {
+    /// Construct a [`MatView`] from pre-validated slice and HWC geometry metadata.
+    pub(crate) fn from_validated_slice(
+        data: &'a [u8],
+        rows: i32,
+        cols: i32,
+        step: usize,
+        channels: u8,
+        elem_type: ElementType,
+    ) -> Self {
+        Self {
+            data,
+            rows,
+            cols,
+            step,
+            channels,
+            elem_type,
+            color_space: ColorSpace::Srgb,
+            color_range: ColorRange::Full,
+        }
+    }
+
     /// Image height of this view in pixels (number of rows).
     pub fn rows(&self) -> i32 {
         self.rows

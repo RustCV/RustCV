@@ -43,6 +43,10 @@ pub mod videoio;
 
 // Re-export core types and structured error API.
 pub use core::aligned::{AlignedBuf, PAGE_ALIGN, SIMD_ALIGN};
+pub use core::dlpack::{
+    DLDataType, DLDataTypeCode, DLDevice, DLDeviceType, DLManagedTensor, DLManagedTensorVersioned,
+    DLPackVersion, DLTensor, DlPackTensor, DlPackTensorVersioned, DlPackView,
+};
 pub use core::f16::F16;
 pub use core::mat::{
     ColorRange, ColorSpace, ElementType, Mat, MatView, MatViewMut, ScratchBuf, TensorLayout,
@@ -67,6 +71,7 @@ pub use videoio::VideoCapture;
 /// Convenience prelude (`use rustcv::prelude::*;`).
 pub mod prelude {
     pub use crate::core::aligned::{AlignedBuf, PAGE_ALIGN, SIMD_ALIGN};
+    pub use crate::core::dlpack::{DlPackTensor, DlPackTensorVersioned, DlPackView};
     pub use crate::core::f16::F16;
     pub use crate::core::mat::{
         ColorRange, ColorSpace, ElementType, Mat, MatView, MatViewMut, ScratchBuf, TensorLayout,
