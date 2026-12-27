@@ -383,4 +383,105 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
         pool_allocs, 0,
         "expected 0 heap allocations in steady-state AlignedBuf + MatPool loop, observed {pool_allocs}"
     );
+
+    // Under `--features parallel`, verify that row-striped multi-core operators inside a warmed
+    // bounded `ParallelPool` perform 0 steady-state heap allocations.
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    {
+        use rustcv::core::parallel::{ParallelConfig, ParallelPool};
+
+        let par_pool = ParallelPool::new(
+            ParallelConfig::new()
+                .with_num_threads(2)
+                .with_min_pixels(1)
+                .with_min_rows_per_chunk(8),
+        )
+        .unwrap();
+
+        // Warm up thread pool worker deques once before enabling `CountingAllocator`.
+        par_pool.install(|| {
+            cvt_color_into(&strided_bgr, &mut dst, ColorConversionCode::BgrToRgb).unwrap();
+            cvt_color_into(&strided_bgr, &mut dst, ColorConversionCode::BgrToGray).unwrap();
+            resize_into(&strided_bgr, &mut dst, 160, 120, Interpolation::Bilinear).unwrap();
+            letterbox_into(
+                &strided_bgr,
+                &mut dst,
+                160,
+                120,
+                Scalar::all(114),
+                Interpolation::Bilinear,
+            )
+            .unwrap();
+            warp_affine_into(
+                &strided_bgr,
+                &mut dst,
+                &affine,
+                96,
+                64,
+                Interpolation::Bilinear,
+                BorderMode::Replicate,
+            )
+            .unwrap();
+            warp_perspective_into(
+                &strided_bgr,
+                &mut dst,
+                &homography,
+                96,
+                64,
+                Interpolation::Bilinear,
+                BorderMode::Constant(Scalar::all(0)),
+            )
+            .unwrap();
+            gaussian_blur_into(&strided_bgr, &mut dst, BlurKernel::Size5, &mut scratch).unwrap();
+            sobel_into(&strided_gray, &mut dst).unwrap();
+        });
+
+        let par_allocs = measure_allocs(|| {
+            par_pool.install(|| {
+                cvt_color_into(&strided_bgr, &mut dst, ColorConversionCode::BgrToRgb).unwrap();
+                cvt_color_into(&strided_bgr, &mut dst, ColorConversionCode::BgrToGray).unwrap();
+                resize_into(&strided_bgr, &mut dst, 160, 120, Interpolation::Bilinear).unwrap();
+                resize_into(&strided_bgr, &mut dst, 160, 120, Interpolation::Nearest).unwrap();
+                letterbox_into(
+                    &strided_bgr,
+                    &mut dst,
+                    160,
+                    120,
+                    Scalar::all(114),
+                    Interpolation::Bilinear,
+                )
+                .unwrap();
+                warp_affine_into(
+                    &strided_bgr,
+                    &mut dst,
+                    &affine,
+                    96,
+                    64,
+                    Interpolation::Bilinear,
+                    BorderMode::Replicate,
+                )
+                .unwrap();
+                warp_perspective_into(
+                    &strided_bgr,
+                    &mut dst,
+                    &homography,
+                    96,
+                    64,
+                    Interpolation::Bilinear,
+                    BorderMode::Constant(Scalar::all(0)),
+                )
+                .unwrap();
+                gaussian_blur_into(&strided_bgr, &mut dst, BlurKernel::Size3, &mut scratch)
+                    .unwrap();
+                gaussian_blur_into(&strided_bgr, &mut dst, BlurKernel::Size5, &mut scratch)
+                    .unwrap();
+                sobel_into(&strided_gray, &mut dst).unwrap();
+            });
+        });
+
+        assert_eq!(
+            par_allocs, 0,
+            "expected 0 heap allocations in steady-state parallel pipeline, observed {par_allocs}"
+        );
+    }
 }
