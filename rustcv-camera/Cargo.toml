@@ -62,3 +62,6 @@ name = "zero_copy_demo"
 
 [[example]]
 name = "resolution_bench"
+
+[[example]]
+name = "colorimetry_and_limits_demo"
