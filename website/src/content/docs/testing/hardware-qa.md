@@ -69,6 +69,8 @@ All 3 desktop platforms achieved **100% PASS (0 failures)** across automated bas
 Run the standalone diagnostic CLI to benchmark your hardware and submit a report to the [Hardware Compatibility List](https://github.com/RustCV/RustCV/blob/main/docs/HCL.md):
 
 ```bash
+cargo install rustcv-doctor && rustcv-doctor
+# or from a local workspace checkout:
 cargo run -p rustcv-doctor --release
 ```
 

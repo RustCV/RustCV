@@ -17,13 +17,14 @@ Lockstep release of `rustcv` (`0.4.0`), `rustcv-camera` (`0.4.0`), and the new `
   - Added `Camera::list_devices()`, `Camera::open_by_id()`, `Camera::permission_status()`, and `Camera::request_permission()` (mirrored on `VideoCapture`).
   - Added `CameraControls` (exposure, gain, focus, white balance) across Linux V4L2, Windows MSMF (`IAMCameraControl`/`IAMVideoProcAmp`), and macOS AVFoundation.
   - Added optional `tracing` feature in `rustcv-camera`.
-- **Diagnostics CLI, Examples & CI Hardening**:
-  - Added standalone workspace CLI `rustcv-doctor`, `rustcv/examples/list_cameras.rs`, Hardware Compatibility List ([`docs/HCL.md`](https://github.com/RustCV/RustCV/blob/main/docs/HCL.md)), ARM64 (`aarch64`) cross-compile CI, real Linux `vivid` V4L2 driver CI, and `cargo-semver-checks`.
+- **Diagnostics CLI, Examples, Dual License & CI Hardening**:
+  - Added standalone workspace CLI `rustcv-doctor` (`cargo install rustcv-doctor`), 5 `v0.4.0` examples (`list_cameras`, `custom_backend_demo`, `cancel_timeout_rollback_demo`, `camera_controls_demo`, `colorimetry_and_limits_demo`), Hardware Compatibility List ([`docs/HCL.md`](https://github.com/RustCV/RustCV/blob/main/docs/HCL.md)), ARM64 (`aarch64`) cross-compile CI, real Linux `vivid` V4L2 driver CI, and `cargo-semver-checks`.
+  - Adopted Rust-standard **`MIT OR Apache-2.0`** dual licensing with `LICENSE-MIT`, `LICENSE-APACHE`, and `NOTICE`.
   - Added guided cross-platform QA harness (`tools/qa`) and published real-machine hardware verification reports (0 failures across Linux V4L2, macOS AVFoundation, and Windows MSMF, including USB hot-unplug & auto-replug recovery): [`docs/test-reports/v0.4.0/SUMMARY.md`](https://github.com/RustCV/RustCV/blob/main/docs/test-reports/v0.4.0/SUMMARY.md).
 
 ### Changed & Hardened
 - **Atomic `set_resolution` Rollback**: Automatically restores the previous working capture configuration if hot-reloading fails.
-- **Colorimetry-Aware Decoding & MJPEG DHT Repair**: Supports `BT.601`/`BT.709` + `Limited`/`Full` YUV decoding with end-to-end colorimetry propagation onto `rustcv::Mat`, enforces `FrameDecodeLimits`, and auto-injects Annex K Huffman tables (`DHT`) for non-compliant UVC MJPEG cameras.
+- **Colorimetry-Aware Decoding & MJPEG DHT Repair**: Supports `BT.601`/`BT.709`/`BT.2020` + `Limited`/`Full` YUV decoding with end-to-end colorimetry propagation onto `rustcv::Mat`, enforces `FrameDecodeLimits`, and auto-injects Annex K Huffman tables (`DHT`) for non-compliant UVC MJPEG cameras.
 - **Cross-Platform Driver Hardening**: Linux `EINTR`/`O_CLOEXEC`/`poll + eventfd` cancellation & strict bounds checks; macOS `pthread_cond_timedwait`, `AVCaptureDeviceDiscoverySession` sorted by `uniqueID`, & `32BGRA` verification; Windows negative-pitch (`pitch < 0`) row copy fix, race-free `MFStartup`/`MFShutdown` + per-thread COM lifecycle, `FrameSlot` disconnect wakeup, & monotonic clock normalization.
 
 ## 0.3.1 (2026-12-26)

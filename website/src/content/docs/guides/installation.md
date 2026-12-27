@@ -70,6 +70,8 @@ rustcv-camera = "0.4"
 To inspect attached cameras, OS permissions, USB topology, and run a 3-second real capture jitter/drop check:
 
 ```bash
+cargo install rustcv-doctor && rustcv-doctor
+# or from a local workspace checkout:
 cargo run -p rustcv-doctor --release
 ```
 

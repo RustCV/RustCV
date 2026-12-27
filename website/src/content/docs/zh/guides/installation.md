@@ -70,6 +70,8 @@ rustcv-camera = "0.4"
 运行一键硬件体检工具（查看权限、USB 拓扑、原生支持模式并进行 3 秒实采抖动与丢帧检测）：
 
 ```bash
+cargo install rustcv-doctor && rustcv-doctor
+# 或在本地仓库中直接运行：
 cargo run -p rustcv-doctor --release
 ```
 

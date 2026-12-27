@@ -20,7 +20,7 @@
 
 - [Introduction](https://rustcv.org/guides/introduction/): Project overview and comparison with `opencv-rust`.
 - [Installation](https://rustcv.org/guides/installation/): Cargo dependencies (`0.4`), fine-grained feature flags (`camera`, `highgui`, `imgcodecs`, `ttf-font`, `turbojpeg`, `tracing`), `rustcv-doctor` CLI, MSRV `1.88`, headless edge & `wasm32` profiles.
-- [Quick Start](https://rustcv.org/guides/quick-start/): Complete live camera capture (`rustcv::Result`, `max_fps()`, hot-reload) plus all 8 hardware-free examples (`mat_roi_demo`, `imgcodecs_demo`, `color_transform_demo`, `drawing_demo`, `resize_letterbox_demo`, `warp_remap_demo`, `filter_edges_demo`, `simulation_demo`).
+- [Quick Start](https://rustcv.org/guides/quick-start/): Complete live camera capture (`rustcv::Result`, `max_fps()`, hot-reload) plus 12+ hardware-free examples (`mat_roi_demo`, `imgcodecs_demo`, `color_transform_demo`, `drawing_demo`, `resize_letterbox_demo`, `warp_remap_demo`, `filter_edges_demo`, `simulation_demo`, `custom_backend_demo`, `cancel_timeout_rollback_demo`, `list_cameras`, `camera_controls_demo`, `colorimetry_and_limits_demo`).
 - [VideoCapture API](https://rustcv.org/guides/videocapture/): OpenCV-style synchronous capture with `CameraConfig::max_fps()` and zero-copy `Mat` buffer reuse.
 - [Zero-Copy Camera API](https://rustcv.org/guides/zero-copy-camera/): Direct `Camera::next_frame() -> Frame<'_>` compile-time lifetime safety and `OwnedFrame`.
 - [Pixel Formats & Decoding](https://rustcv.org/guides/pixel-formats/): Stride-aware `YUYV`, `NV12`, `BGRA32`, `RGB24`, `BGR24`, and `MJPEG` decoding (`turbojpeg` + pure-Rust `jpeg-decoder` fallback).
@@ -41,7 +41,7 @@
 - [中文首页](https://rustcv.org/zh/): RustCV 中文官网与 ~42.5 KiB 真实 `rustcv::imgproc` 浏览器实时 7 模式 WASM 摄像头演示。
 - [项目简介](https://rustcv.org/zh/guides/introduction/): 项目定位与设计理念。
 - [安装指南](https://rustcv.org/zh/guides/installation/): Cargo 特性表、MSRV `1.88`、无头边缘端与 `wasm32` 配置。
-- [快速开始](https://rustcv.org/zh/guides/quick-start/): 完整摄像头高帧率采集、热重载与 8 个无硬件示例。
+- [快速开始](https://rustcv.org/zh/guides/quick-start/): 完整摄像头高帧率采集、热重载与 12+ 无硬件示例。
 - [VideoCapture API](https://rustcv.org/zh/guides/videocapture/): OpenCV 风格同步采集、`CameraConfig::max_fps()` 与零拷贝 `Mat` 复用。
 - [零拷贝 Camera API](https://rustcv.org/zh/guides/zero-copy-camera/): `Camera::next_frame() -> Frame<'_>` 编译期生命周期安全与 `OwnedFrame`。
 - [像素格式与解码](https://rustcv.org/zh/guides/pixel-formats/): Stride 感知 `YUYV`、`NV12`、`BGRA32`、`RGB24`、`BGR24` 与 `MJPEG` 解码。

@@ -74,7 +74,7 @@ cargo run --release --example camera_demo -p rustcv
 
 ## Hardware-Free Examples
 
-You can explore `rustcv`'s core `Mat`, `imgcodecs`, `imgproc`, and simulation pipelines without attaching a physical camera — all 8 hardware-free examples run directly in any terminal or headless CI environment:
+You can explore `rustcv`'s core `Mat`, `imgcodecs`, `imgproc`, `CameraBackend` HAL, and simulation pipelines without attaching a physical camera — 12+ hardware-free examples run directly in any terminal or headless CI environment:
 
 | Example | Command | Highlights |
 | :--- | :--- | :--- |

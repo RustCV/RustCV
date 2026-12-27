@@ -69,6 +69,8 @@ RustCV `v0.4.0` 已通过全引导跨平台 QA 测试引擎（`tools/qa`）与 `
 在本地运行一键硬件诊断工具即可测出你手头设备的实际帧率、抖动与控制支持度，欢迎提交到 [硬件兼容表 (HCL)](https://github.com/RustCV/RustCV/blob/main/docs/HCL.md)：
 
 ```bash
+cargo install rustcv-doctor && rustcv-doctor
+# 或在本地仓库中直接运行：
 cargo run -p rustcv-doctor --release
 ```
 

@@ -17,13 +17,14 @@ description: RustCV 版本演进、架构里程碑与升级迁移指南。
   - 新增 `Camera::list_devices()`、`Camera::open_by_id()`、`Camera::permission_status()` 与 `Camera::request_permission()`（`VideoCapture` 同步提供）。
   - 跨平台实现 `CameraControls`（曝光、增益、对焦、白平衡）：Linux V4L2、Windows MSMF（`IAMCameraControl`/`IAMVideoProcAmp`）与 macOS AVFoundation。
   - `rustcv-camera` 新增可选 `tracing` 日志埋点特性。
-- **诊断工具、示例与 CI 门禁升级**：
-  - 新增独立工作区 CLI 工具 `rustcv-doctor`、`rustcv/examples/list_cameras.rs` 与硬件兼容表（[`docs/HCL.md`](https://github.com/RustCV/RustCV/blob/main/docs/HCL.md)）；CI 新增 `aarch64` 交叉编译检查、Linux `vivid` 真实 V4L2 内核驱动测试与 `cargo-semver-checks`。
+- **诊断工具、示例、双协议与 CI 门禁升级**：
+  - 新增独立工作区 CLI 工具 `rustcv-doctor`（支持 `cargo install rustcv-doctor`）、5 个 `v0.4.0` 示例（`list_cameras`、`custom_backend_demo`、`cancel_timeout_rollback_demo`、`camera_controls_demo`、`colorimetry_and_limits_demo`）与硬件兼容表（[`docs/HCL.md`](https://github.com/RustCV/RustCV/blob/main/docs/HCL.md)）；CI 新增 `aarch64` 交叉编译检查、Linux `vivid` 真实 V4L2 内核驱动测试与 `cargo-semver-checks`。
+  - 升级为 Rust 生态标准的 **`MIT OR Apache-2.0`** 双协议并附 `NOTICE` 署名文件。
   - 新增跨平台全引导 QA 测试工具（`tools/qa`），并公开发布 Linux（V4L2）、macOS（AVFoundation）与 Windows（MSMF）三端全绿真机测试报告（含 0 丢帧压测与 USB 热插拔自动恢复）：[`docs/test-reports/v0.4.0/SUMMARY.md`](https://github.com/RustCV/RustCV/blob/main/docs/test-reports/v0.4.0/SUMMARY.md)。
 
 ### 加固与修复
 - **`set_resolution` 原子回滚**：热切换分辨率失败时自动恢复到旧可用配置，避免相机句柄报废。
-- **色彩空间感知解码与 MJPEG 缺 DHT 自动修复**：支持 `BT.601`/`BT.709` + `Limited`/`Full` 解码并全链路透传到 `rustcv::Mat`，强制 `FrameDecodeLimits` 上限，并为缺失标准霍夫曼表的廉价 UVC MJPEG 流自动注入 Annex K DHT。
+- **色彩空间感知解码与 MJPEG 缺 DHT 自动修复**：支持 `BT.601`/`BT.709`/`BT.2020` + `Limited`/`Full` 解码并全链路透传到 `rustcv::Mat`，强制 `FrameDecodeLimits` 上限，并为缺失标准霍夫曼表的廉价 UVC MJPEG 流自动注入 Annex K DHT。
 - **三端原生后端生产加固**：Linux `EINTR`/`O_CLOEXEC`/`poll + eventfd` 取消唤醒与严格边界检查；macOS `pthread_cond_timedwait`、`AVCaptureDeviceDiscoverySession` 按 `uniqueID` 排序及 `32BGRA` 校验；Windows 修复负步长（`pitch < 0`）倒置拷贝 bug、序列化 `MFStartup`/`MFShutdown` 与每线程 COM 生命周期、`FrameSlot` USB 拔线断连唤醒与单调时钟归一化。
 
 ## 0.3.1 (2026-12-26)
