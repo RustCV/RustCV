@@ -16,7 +16,23 @@ use rustcv::prelude::*;
 fn main() -> Result<()> {
     println!("=== RustCV: Pyramids, Histograms, AlignedBuf & MatPool Demo ===");
 
-    // 1. Pre-warm a bounded `MatPool` for steady-state zero-allocation frame recycling.
+    // 1. Allocate a 64-byte SIMD-aligned scratch buffer and verify zero-reallocation reuse.
+    let mut aligned = AlignedBuf::simd_zeroed(4096)?;
+    assert_eq!(aligned.alignment(), SIMD_ALIGN);
+    assert_eq!(aligned.as_ptr().addr() % SIMD_ALIGN, 0);
+    assert!(aligned.iter().all(|&b| b == 0));
+    let aligned_ptr = aligned.as_ptr();
+    aligned.try_resize(2048)?;
+    aligned.try_resize(4096)?;
+    assert_eq!(aligned.as_ptr(), aligned_ptr);
+    println!(
+        "[1/4 AlignedBuf] ptr={:?} align={}B len={}B (try_resize reused capacity)",
+        aligned.as_ptr(),
+        aligned.alignment(),
+        aligned.len()
+    );
+
+    // 2. Pre-warm a bounded `MatPool` for steady-state zero-allocation frame recycling.
     let pool = MatPool::new(4);
     pool.prewarm(1, 128, 160, 3, ElementType::U8)?;
 
@@ -33,7 +49,7 @@ fn main() -> Result<()> {
         }
     }
 
-    // 2. Build a 3-level Gaussian pyramid (`160x120 -> 80x60 -> 40x30`) and upsample back.
+    // 3. Build a 3-level Gaussian pyramid (`160x120 -> 80x60 -> 40x30`) and upsample back.
     let mut scratch = ScratchBuf::new();
     let mut level1 = Mat::empty();
     let mut level2 = Mat::empty();
@@ -46,7 +62,7 @@ fn main() -> Result<()> {
     assert_eq!((level2.cols, level2.rows), (40, 30));
     assert_eq!((upsampled.cols, upsampled.rows), (80, 60));
     println!(
-        "[1/3 Pyramid]  {}x{} -> {}x{} -> {}x{} -> pyr_up {}x{} (step={}B aligned)",
+        "[2/4 Pyramid]    {}x{} -> {}x{} -> {}x{} -> pyr_up {}x{} (step={}B aligned)",
         bgr.cols,
         bgr.rows,
         level1.cols,
@@ -58,7 +74,7 @@ fn main() -> Result<()> {
         bgr.step
     );
 
-    // 3. Low-contrast grayscale histogram, zero-copy ROI histogram, and histogram equalization.
+    // 4. Low-contrast grayscale histogram, zero-copy ROI histogram, and histogram equalization.
     let mut low_contrast = Mat::try_new(64, 96, 1)?;
     for r in 0..low_contrast.rows {
         let row = low_contrast.row_bytes_mut(r);
@@ -96,17 +112,17 @@ fn main() -> Result<()> {
     assert_eq!(hist_roi.iter().sum::<u32>(), 32 * 24);
     assert_eq!(hist_r.iter().sum::<u32>(), (bgr.rows * bgr.cols) as u32);
     println!(
-        "[2/3 Hist]     dynamic range [{lo0}, {hi0}] -> equalized [{lo1}, {hi1}]; ROI count={}",
+        "[3/4 Hist]       dynamic range [{lo0}, {hi0}] -> equalized [{lo1}, {hi1}]; ROI count={}",
         hist_roi.iter().sum::<u32>()
     );
 
-    // 4. Return `bgr` to `MatPool` and confirm buffer reuse.
+    // 5. Return `bgr` to `MatPool` and confirm buffer reuse.
     let ptr_before = bgr.data.as_ptr();
     drop(bgr);
     let recycled = pool.acquire(120, 160, 3, ElementType::U8)?;
     assert_eq!(recycled.data.as_ptr(), ptr_before);
     println!(
-        "[3/3 MatPool]  recycled backing buffer pointer={:?} (0 allocations)",
+        "[4/4 MatPool]    recycled backing buffer pointer={:?} (0 allocations)",
         recycled.data.as_ptr()
     );
 
