@@ -16,6 +16,7 @@
 pub mod color;
 pub mod drawing;
 pub mod filter;
+pub mod pyramid;
 pub mod resize;
 pub mod transform;
 pub mod warp;
@@ -29,6 +30,7 @@ pub use filter::{
     clahe_into, gaussian_blur, gaussian_blur_into, sharpen, sharpen_into, sobel, sobel_into,
     threshold, threshold_into, BlurKernel, ColorMap, ThresholdType,
 };
+pub use pyramid::{pyr_down, pyr_down_into, pyr_up, pyr_up_into};
 pub use resize::{letterbox, letterbox_into, resize, resize_into, Interpolation, LetterboxInfo};
 pub use transform::{flip, flip_into, rotate, rotate_into, FlipCode, RotateCode};
 pub use warp::{
