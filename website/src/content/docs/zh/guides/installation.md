@@ -4,7 +4,7 @@ description: 在 Cargo 项目中引入 rustcv 或 rustcv-camera，配置精细 F
 ---
 
 **最低支持 Rust 版本（MSRV）：** Rust **1.88**（由 CI 门禁持续验证）。  
-`rustcv` 在 crates.io 的打包体积仅约 152 KiB（`< 200 KiB`），不包含任何大体积内置字体文件。
+`rustcv` 打包体积由 CI 强制控制在 `< 200 KiB`（约 192 KiB），不包含任何大体积内置字体文件。
 
 ## 引入 `rustcv`
 
@@ -23,7 +23,10 @@ rustcv = "0.4"
 | `highgui` | 是 | 基于 `minifb` `0.28` 的跨平台桌面预览窗口。 |
 | `imgcodecs` | 是 | 基于 `image` `0.25` 的加固版图像编解码（`imread`、`imwrite`、`imdecode`、`imencode`），含 EXIF 自动校正与解压缩炸弹限制。 |
 | `ttf-font` | 否 | 可选 TrueType/OpenType 字体渲染（通过 `ab_glyph` 提供 `Font::from_file` / `Font::from_bytes` + `put_text_with_font`）。默认 `put_text` 使用零资源体积的 5×7 可打印 ASCII 位图字体。 |
+| `parallel` | 否 | 可选受控多核 Rayon 并行（`ParallelConfig` / `ParallelPool`），`imgproc` 与 `rustcv-camera` 解码共享受限线程池。 |
+| `ndarray` | 否 | 可选零拷贝 `ndarray` 3D/4D 视图（`as_array_view3`、`as_array_view4`、可变及 ROI 视图），完整感知 `step` 与 `TensorLayout`。 |
 | `turbojpeg` | 否 | 可选 `libjpeg-turbo` SIMD 加速 MJPEG 解码（自动启用 `camera`）。 |
+| `tracing` | 否 | 可选结构化 `tracing` 诊断日志转发至 `rustcv-camera`（自动启用 `camera`）。 |
 
 ### 常见裁剪配置
 
@@ -50,7 +53,7 @@ rustcv = { version = "0.4", default-features = false, features = ["camera"] }
 
 **极简 WebAssembly（`wasm32-unknown-unknown`）（仅 `core` + `imgproc`）：**
 
-零引入 `image`、`minifb`、`ab_glyph`、`rustcv-camera`（官网 7 模式实测 WASM 体积仅 **43,549 字节，约 42.5 KiB，Gzip 约 19.0 KiB**）：
+零引入 `image`、`minifb`、`ab_glyph`、`rustcv-camera`（官网 7 模式实测 `+simd128` WASM 体积仅 **46,182 字节，约 45.1 KiB，Gzip 约 20.2 KiB**）：
 
 ```toml
 [dependencies]
@@ -77,7 +80,7 @@ cargo run -p rustcv-doctor --release
 
 ## 平台环境说明
 
-- **Linux**：默认零 C 库依赖（`rustcv-camera` 通过 `v4l2-sys-mit` 直接调用内核 V4L2 `ioctl`，无需 `libv4l-dev`）。
+- **Linux（`x86_64`、`aarch64`、`riscv64gc`）**：默认零 C 库依赖（`rustcv-camera` 通过 `v4l2-sys-mit` 直接调用内核 V4L2 `ioctl`，无需 `libv4l-dev`），CI 持续验证 ARM64 与 RISC-V 64 交叉编译及 QEMU 运行时测试。
 - **macOS**：安装 Xcode Command Line Tools 即可自动编译薄 Objective-C 桥接层并链接系统 `AVFoundation` / `CoreMedia` / `CoreVideo` / `Accelerate` 框架。
 - **Windows**：标准 MSVC 工具链即可，开箱支持 Media Foundation。
 - **WebAssembly（`wasm32-unknown-unknown`）**：通过 `rustup target add wasm32-unknown-unknown` 安装目标平台；`Mat`、`ScratchBuf`、`imgproc` 以及可选的 `imgcodecs` / `ttf-font` 均原生支持 WASM 编译。

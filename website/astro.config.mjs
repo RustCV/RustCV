@@ -225,6 +225,7 @@ export default defineConfig({
             { slug: 'guides/zero-copy-camera' },
             { slug: 'guides/pixel-formats' },
             { slug: 'guides/mat-drawing-highgui' },
+            { slug: 'guides/opencv-migration' },
           ],
         },
         {

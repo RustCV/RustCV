@@ -4,7 +4,7 @@ description: Add RustCV or rustcv-camera to your Rust project and configure Carg
 ---
 
 **Minimum Supported Rust Version (MSRV):** Rust **1.88** (enforced in CI).  
-The packaged `rustcv` crate on crates.io is ~152 KiB (`< 200 KiB`) with zero bundled font assets.
+The packaged `rustcv` crate stays under **200 KiB** (~192 KiB CI-enforced) with zero bundled font assets.
 
 ## Adding `rustcv`
 
@@ -23,7 +23,10 @@ rustcv = "0.4"
 | `highgui` | Yes | Cross-platform desktop preview windows backed by `minifb` `0.28`. |
 | `imgcodecs` | Yes | Hardened image file and memory codecs (`imread`, `imwrite`, `imdecode`, `imencode`) via `image` `0.25` with EXIF orientation and decode limits. |
 | `ttf-font` | No | Optional TrueType/OpenType font loading (`Font::from_file` / `Font::from_bytes` + `put_text_with_font`) via `ab_glyph`. Default `put_text` uses a zero-payload 5×7 printable ASCII bitmap renderer. |
+| `parallel` | No | Optional controllable multi-core Rayon parallelism (`ParallelConfig` / `ParallelPool`) shared across `imgproc` and `rustcv-camera` decoding. |
+| `ndarray` | No | Optional zero-copy `ndarray` 3D/4D views (`as_array_view3`, `as_array_view4`, mutable & ROI views) respecting `step` and `TensorLayout`. |
 | `turbojpeg` | No | Optional SIMD-accelerated MJPEG decoding via `libjpeg-turbo` (automatically enables `camera`). |
+| `tracing` | No | Optional structured `tracing` diagnostics forwarded to `rustcv-camera` (automatically enables `camera`). |
 
 ### Common Build Profiles
 
@@ -50,7 +53,7 @@ rustcv = { version = "0.4", default-features = false, features = ["camera"] }
 
 **Compact WebAssembly (`wasm32-unknown-unknown`) (`core` + `imgproc` only):**
 
-Pulls zero `image`, `minifb`, `ab_glyph`, or `rustcv-camera` dependencies (the live 7-mode demo on `rustcv.org` compiles to **43,549 bytes (~42.5 KiB; ~19.0 KiB gzip)**):
+Pulls zero `image`, `minifb`, `ab_glyph`, or `rustcv-camera` dependencies (the live 7-mode demo on `rustcv.org` compiles to **46,182 bytes (~45.1 KiB; ~20.2 KiB gzip, `+simd128`)**):
 
 ```toml
 [dependencies]
@@ -77,7 +80,7 @@ cargo run -p rustcv-doctor --release
 
 ## Platform Requirements
 
-- **Linux**: Zero C library dependencies by default (`rustcv-camera` talks directly to kernel V4L2 ioctls via `v4l2-sys-mit`).
+- **Linux (`x86_64`, `aarch64`, `riscv64gc`)**: Zero C library dependencies by default (`rustcv-camera` talks directly to kernel V4L2 ioctls via `v4l2-sys-mit`). Cross-compile & RISC-V 64 QEMU runtime tests are verified in CI.
 - **macOS**: Xcode Command Line Tools (`clang`) to compile the thin Objective-C AVFoundation bridge; links system `AVFoundation`, `CoreMedia`, `CoreVideo`, `Foundation`, and `Accelerate` frameworks automatically.
 - **Windows**: Standard MSVC toolchain; uses `windows` 0.62 Media Foundation APIs out of the box.
 - **WebAssembly (`wasm32-unknown-unknown`)**: Install the target via `rustup target add wasm32-unknown-unknown`. `Mat`, `ScratchBuf`, `imgproc`, and optional `imgcodecs` / `ttf-font` compile cleanly to WASM.

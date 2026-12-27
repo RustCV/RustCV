@@ -26,7 +26,7 @@ import WasmCameraDemo from '../../../components/WasmCameraDemo.astro';
 
 ## 在浏览器中实时体验 RustCV
 
-点击授权摄像头或运行内置模拟帧源——画面中的绿色追踪框、实时 FPS HUD 以及 7 种实时模式（原色 + 6 种 `imgproc` 算子：灰度、Sobel 边缘、5×5 高斯模糊、锐化、均值二值化、热力伪彩）全部直接调用**真实 `rustcv::imgproc::*_into` + `ScratchBuf`，编译为约 42.5 KiB 的 WebAssembly 模块**（43,549 字节，Gzip 约 19.0 KiB，稳态运行零内存增长）在本地浏览器逐帧计算。
+点击授权摄像头或运行内置模拟帧源——画面中的绿色追踪框、实时 FPS HUD 以及 7 种实时模式（原色 + 6 种 `imgproc` 算子：灰度、Sobel 边缘、5×5 高斯模糊、锐化、均值二值化、热力伪彩）全部直接调用**真实 `rustcv::imgproc::*_into` + `ScratchBuf`，编译为约 45.1 KiB 的 SIMD128 WebAssembly 模块**（46,182 字节，Gzip 约 20.2 KiB，稳态运行零内存增长）在本地浏览器逐帧计算。
 
 <WasmCameraDemo lang="zh" />
 
@@ -87,28 +87,28 @@ fn main() -> rustcv::Result<()> {
 ## 核心优势
 
 <CardGrid>
-  <Card title="零拷贝采集与零分配算子" icon="rocket">
-    基于 <code>rustcv-camera</code> 编译期借用安全，结合多类型 <code>Mat</code>、零拷贝 <code>MatView</code> ROI 与 15+ 纯 Rust <code>imgproc::*_into</code> + <code>ScratchBuf</code> 算子，稳态热循环零堆分配。
+  <Card title="零拷贝采集与零分配 SIMD 算子" icon="rocket">
+    基于 <code>rustcv-camera</code> 编译期借用安全，结合多类型 <code>Mat</code>（<code>U8</code>/<code>U16</code>/<code>I16</code>/<code>F16</code>/<code>F32</code>、<code>HWC</code>/<code>CHW</code>）、<code>MatPool</code> 与 18+ SIMD 加速 <code>imgproc::*_into</code> 算子（含单遍 YOLOv8/VLA <code>blob_from_image_into</code> 与 CPU DLPack v1.0）。
   </Card>
-  <Card title="全平台原生驱动与精简打包" icon="laptop">
-    编译期按 <code>target_os</code> 自动链接 Linux V4L2 <code>ioctl</code>+<code>mmap</code>、macOS AVFoundation + <code>vImage</code>、Windows 纯同步 MSMF；强类型 <code>RustCvError</code> 与精细 Feature 裁剪（crate 约 152 KiB）。
+  <Card title="跨架构原生驱动与 RISC-V 64 支持" icon="laptop">
+    编译期按 <code>target_os</code> 自动构建 Linux V4L2（<code>x86_64</code>/<code>aarch64</code>/<code>riscv64gc</code>）、macOS AVFoundation 与 Windows 纯同步 MSMF；内置 ARM64 NEON、x86_64 AVX2、受控 Rayon 并行，打包保持 &lt; 200 KiB（约 192 KiB）。
   </Card>
   <Card title="Stride 感知解码与安全编解码" icon="setting">
     完整处理硬件行对齐填充，覆盖 <code>YUYV</code>、<code>NV12</code>、<code>BGRA32</code>、<code>RGB24</code>、<code>BGR24</code>、<code>MJPEG</code>，并提供加固版 <code>imgcodecs</code>（EXIF 自动校正、解压缩炸弹防护）与 <code>highgui</code>。
   </Card>
-  <Card title="无硬件 CI 与极简 WASM" icon="approve-check">
-    内置 <code>rustcv-simulation</code> 与 12+ 无硬件示例可直接在无头 CI 运行；关闭默认特性后可将真实 <code>rustcv::imgproc</code> 编译为 ~42.5 KiB <code>wasm32</code> 模块。
+  <Card title="无硬件 CI 与极简 SIMD128 WASM" icon="approve-check">
+    内置 <code>rustcv-simulation</code>、QEMU RISC-V 64 CI 与 15+ 无硬件示例可直接在无头 CI 运行；关闭默认特性后可将真实 <code>rustcv::imgproc</code> 编译为 ~45.1 KiB <code>+simd128</code> <code>wasm32</code> 模块。
   </Card>
 </CardGrid>
 
-## 平台支持
+## 平台与架构支持
 
-| 平台 | 后端技术 | 状态 | 核心能力 |
+| 平台 | 后端与加速技术 | 状态 | 核心能力 |
 | :--- | :--- | :--- | :--- |
-| [**Linux**](/zh/platforms/linux-v4l2/) | **V4L2** | 稳定支持 | 直接 `ioctl` + `mmap` + `poll`/`eventfd` 取消、`list_devices()`、V4L2 控制、色彩元数据、`max_fps()`、原子热重载 |
-| [**macOS**](/zh/platforms/macos-avf/) | **AVFoundation** | 稳定支持 | 薄 ObjC 桥接、`AVCaptureDeviceDiscoverySession`、`pthread_cond_timedwait` 取消、原生格式与控制、`vImage` 回退 |
-| [**Windows**](/zh/platforms/windows-msmf/) | **MSMF** | 稳定支持 | 纯同步 Media Foundation + `FrameSlot` 断连/超时、正负 pitch 与 2D Stride、DirectShow 控制、原子热重载 |
-| [**Web**](/zh/platforms/web-wasm/) | **WASM (`wasm32`)** | 已支持 | `Mat`、`ScratchBuf`、`imgproc` 与可选 `imgcodecs` 原生支持 `wasm32-unknown-unknown`（官网实测 ~42.5 KiB） |
+| [**Linux**](/zh/platforms/linux-v4l2/)（`x86_64`、`aarch64`、`riscv64gc`） | **V4L2** + **AVX2 / NEON / RISC-V** | 稳定支持 | 直接 `ioctl` + `mmap` + `poll`/`eventfd` 取消、`list_devices()`、V4L2 控制、SIMD 解码、RISC-V 64 QEMU CI |
+| [**macOS**](/zh/platforms/macos-avf/)（`aarch64`、`x86_64`） | **AVFoundation** + **NEON / AVX2** | 稳定支持 | 薄 ObjC 桥接、`AVCaptureDeviceDiscoverySession`、`pthread_cond_timedwait` 取消、原生格式与控制、`vImage` 回退 |
+| [**Windows**](/zh/platforms/windows-msmf/)（`x86_64`） | **MSMF** + **AVX2** | 稳定支持 | 纯同步 Media Foundation + `FrameSlot` 断连/超时、正负 pitch 与 2D Stride、DirectShow 控制、原子热重载 |
+| [**Web**](/zh/platforms/web-wasm/)（`wasm32`） | **WASM (`+simd128`)** | 已支持 | `Mat`、`ScratchBuf`、`imgproc`、融合 `blob` 与可选 `imgcodecs`/`ndarray` 原生支持 `wasm32-unknown-unknown`（官网实测 ~45.1 KiB） |
 
 ## 桌面端实拍效果
 
