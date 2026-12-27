@@ -222,6 +222,7 @@ cargo bench -p rustcv --bench imgproc
 RustCV is designed around the **Facade Pattern** backed by `rustcv-camera`, and is evolving toward dual pluggable HALs (`CameraBackend` + `AccelBackend`) for general computer vision, embodied AI robotics, and heterogeneous edge compute.
 
 - **Hardware Compatibility List (HCL)**: [`docs/HCL.md`](https://github.com/RustCV/RustCV/blob/main/docs/HCL.md)
+- **Cross-Platform Hardware QA Reports (`v0.4.0`)**: [`docs/test-reports/v0.4.0/SUMMARY.md`](https://github.com/RustCV/RustCV/blob/main/docs/test-reports/v0.4.0/SUMMARY.md) (Linux, macOS & Windows real-machine verification)
 - **Scalar Benchmarks (`v0.3.0`)**: [`docs/BENCHMARKS.md`](https://github.com/RustCV/RustCV/blob/main/docs/BENCHMARKS.md)
 - **Roadmap (`v0.4.0` → `v1.0.0` LTS)**: [`docs/ROADMAP.md`](https://github.com/RustCV/RustCV/blob/main/docs/ROADMAP.md)
 - **38-Point Production Standards**: [`docs/PRODUCTION_STANDARDS.md`](https://github.com/RustCV/RustCV/blob/main/docs/PRODUCTION_STANDARDS.md)

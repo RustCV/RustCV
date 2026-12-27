@@ -17,6 +17,7 @@ All notable changes to RustCV are documented in this file.
   - Added optional `tracing` feature in `rustcv-camera`.
 - **Diagnostics CLI, Examples & Production CI Gates**:
   - Added standalone workspace CLI crate `rustcv-doctor` (`cargo run -p rustcv-doctor --release`) reporting OS backend, camera permissions, USB bus topology, native modes, control availability, and a 3-second real capture jitter/drop soak probe, plus initial Hardware Compatibility List (`docs/HCL.md`).
+  - Added guided cross-platform QA harness (`tools/qa` + `scripts/qa-{linux,macos,windows}.*`) and published sanitized real-machine verification reports across Linux (V4L2), macOS (AVFoundation), and Windows (MSMF) in [`docs/test-reports/v0.4.0/SUMMARY.md`](docs/test-reports/v0.4.0/SUMMARY.md).
   - Added `rustcv/examples/list_cameras.rs` and enabled `#![warn(missing_docs)]` on `rustcv-camera` and `rustcv-doctor`.
   - Upgraded CI with ARM64 Linux (`aarch64-unknown-linux-gnu`) cross-compile verification, real Linux V4L2 `vivid` kernel driver integration testing (`rustcv-camera/tests/vivid_v4l2.rs`), and `cargo-semver-checks`.
 

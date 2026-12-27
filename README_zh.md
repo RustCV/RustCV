@@ -221,6 +221,7 @@ cargo bench -p rustcv --bench imgproc
 RustCV 采用**门面模式 (Facade Pattern)**，底层由 `rustcv-camera` 驱动，正面向通用视觉、具身智能机器人与异构边缘算力演进双插件化 HAL（`CameraBackend` + `AccelBackend`）。
 
 - **硬件兼容清单（HCL）**：[`docs/HCL.md`](https://github.com/RustCV/RustCV/blob/main/docs/HCL.md)
+- **跨平台真机测试报告（`v0.4.0`）**：[`docs/test-reports/v0.4.0/SUMMARY.md`](https://github.com/RustCV/RustCV/blob/main/docs/test-reports/v0.4.0/SUMMARY.md)（Linux / macOS / Windows 三端实机压测与热插拔恢复报告）
 - **纯标量性能基线（`v0.3.0`）**：[`docs/BENCHMARKS.md`](https://github.com/RustCV/RustCV/blob/main/docs/BENCHMARKS.md)
 - **演进路线图（`v0.4.0` → `v1.0.0` LTS）**：[`docs/ROADMAP.md`](https://github.com/RustCV/RustCV/blob/main/docs/ROADMAP.md)
 - **38 项商业/产品级工程标准**：[`docs/PRODUCTION_STANDARDS.md`](https://github.com/RustCV/RustCV/blob/main/docs/PRODUCTION_STANDARDS.md)
