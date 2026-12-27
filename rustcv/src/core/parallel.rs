@@ -9,7 +9,8 @@
 //!   (`min_pixels`, defaulting to `640 × 480 = 307_200`), and minimum row-stripe height
 //!   (`min_rows_per_chunk`, defaulting to `16`).
 //! - [`set_parallel_config`] / [`parallel_config`]: Process-wide runtime configuration backed by
-//!   a reusable bounded `rayon::ThreadPool` (zero per-frame heap allocations in steady state).
+//!   a reusable bounded `rayon::ThreadPool` (zero per-frame heap allocations in steady state, and
+//!   automatically shared with `rustcv-camera` YUV decoding when the `camera` feature is enabled).
 //! - [`ParallelPool`]: Scoped per-pipeline bounded thread pool so concurrent vision pipelines
 //!   can enforce independent CPU budgets via [`ParallelPool::install`].
 //!
@@ -17,9 +18,9 @@
 //! executes sequentially with zero overhead.
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::Arc;
+use std::sync::{OnceLock, RwLock};
 
 use crate::error::Result;
 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
@@ -37,7 +38,8 @@ pub const DEFAULT_MIN_ROWS_PER_CHUNK: usize = 16;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParallelConfig {
     /// Maximum worker threads for parallel execution:
-    /// - `0`: Use Rayon's default hardware concurrency.
+    /// - `0`: Use Rayon's default hardware concurrency (or the enclosing [`ParallelPool`] when
+    ///   nested inside an active pool).
     /// - `1`: Force strictly single-threaded execution (disables multi-core dispatch).
     /// - `N >= 2`: Execute inside a dedicated bounded `N`-thread pool.
     pub num_threads: usize,
@@ -137,77 +139,144 @@ pub const fn parallel_enabled() -> bool {
     cfg!(all(feature = "parallel", not(target_arch = "wasm32")))
 }
 
-// Lock-free global config mirror for zero-overhead threshold checks on every frame.
-static GLOBAL_NUM_THREADS: AtomicUsize = AtomicUsize::new(0);
-static GLOBAL_MIN_PIXELS: AtomicUsize = AtomicUsize::new(DEFAULT_MIN_PARALLEL_PIXELS);
-static GLOBAL_MIN_ROWS_PER_CHUNK: AtomicUsize = AtomicUsize::new(DEFAULT_MIN_ROWS_PER_CHUNK);
+#[cfg(all(feature = "camera", not(target_arch = "wasm32")))]
+#[inline]
+const fn to_decode_parallel_config(
+    cfg: ParallelConfig,
+) -> rustcv_camera::decode::DecodeParallelConfig {
+    rustcv_camera::decode::DecodeParallelConfig {
+        num_threads: cfg.num_threads,
+        min_pixels: cfg.min_pixels,
+        min_rows_per_chunk: cfg.min_rows_per_chunk,
+    }
+}
 
 thread_local! {
-    /// Per-thread override active inside [`ParallelPool::install`].
+    /// Explicit thread-local override active during [`ParallelPool::install`].
     static SCOPED_CONFIG: Cell<Option<ParallelConfig>> = const { Cell::new(None) };
+    /// Immutable per-worker default installed by [`ParallelPool::new`]'s `start_handler` so
+    /// tasks stolen across sibling worker threads inside `install` keep the pool's exact config.
+    static WORKER_CONFIG: Cell<Option<ParallelConfig>> = const { Cell::new(None) };
+    /// `true` on worker threads owned by a `rustcv` bounded pool (`ParallelPool` or global pool).
+    static IN_RUSTCV_POOL: Cell<bool> = const { Cell::new(false) };
 }
 
 struct ScopedConfigGuard {
     prev: Option<ParallelConfig>,
+    #[cfg(all(feature = "camera", not(target_arch = "wasm32")))]
+    prev_decode: Option<rustcv_camera::decode::DecodeParallelConfig>,
 }
 
 impl ScopedConfigGuard {
     fn enter(cfg: ParallelConfig) -> Self {
         let prev = SCOPED_CONFIG.with(|cell| cell.replace(Some(cfg)));
-        Self { prev }
+        #[cfg(all(feature = "camera", not(target_arch = "wasm32")))]
+        let prev_decode =
+            rustcv_camera::decode::enter_scoped_decode_config(to_decode_parallel_config(cfg));
+        Self {
+            prev,
+            #[cfg(all(feature = "camera", not(target_arch = "wasm32")))]
+            prev_decode,
+        }
     }
 }
 
 impl Drop for ScopedConfigGuard {
     fn drop(&mut self) {
-        SCOPED_CONFIG.with(|cell| cell.set(self.prev));
+        let _ = SCOPED_CONFIG.try_with(|cell| cell.set(self.prev));
+        #[cfg(all(feature = "camera", not(target_arch = "wasm32")))]
+        rustcv_camera::decode::restore_scoped_decode_config(self.prev_decode);
     }
 }
 
+struct GlobalParallelState {
+    config: ParallelConfig,
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    pool: Option<Arc<rayon::ThreadPool>>,
+}
+
+static GLOBAL_STATE: OnceLock<RwLock<GlobalParallelState>> = OnceLock::new();
+
+fn global_state_lock() -> &'static RwLock<GlobalParallelState> {
+    GLOBAL_STATE.get_or_init(|| {
+        RwLock::new(GlobalParallelState {
+            config: ParallelConfig::new(),
+            #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+            pool: None,
+        })
+    })
+}
+
 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-struct BoundedPoolEntry {
+fn build_rayon_pool(
     num_threads: usize,
-    pool: Arc<rayon::ThreadPool>,
-}
+    worker_config: Option<ParallelConfig>,
+) -> Result<Arc<rayon::ThreadPool>> {
+    #[cfg(all(feature = "camera", not(target_arch = "wasm32")))]
+    let decode_worker_cfg = worker_config.map(to_decode_parallel_config);
 
-#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-static GLOBAL_POOL: OnceLock<RwLock<Option<BoundedPoolEntry>>> = OnceLock::new();
-
-#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-fn global_pool_lock() -> &'static RwLock<Option<BoundedPoolEntry>> {
-    GLOBAL_POOL.get_or_init(|| RwLock::new(None))
-}
-
-#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-fn build_rayon_pool(num_threads: usize) -> Result<Arc<rayon::ThreadPool>> {
-    rayon::ThreadPoolBuilder::new()
+    let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(num_threads)
         .thread_name(|idx| format!("rustcv-worker-{idx}"))
+        .start_handler(move |_| {
+            let _ = IN_RUSTCV_POOL.try_with(|flag| flag.set(true));
+            if let Some(cfg) = worker_config {
+                let _ = WORKER_CONFIG.try_with(|cell| cell.set(Some(cfg)));
+            }
+            #[cfg(all(feature = "camera", not(target_arch = "wasm32")))]
+            rustcv_camera::decode::set_worker_decode_config(decode_worker_cfg, true);
+        })
         .build()
         .map(Arc::new)
         .map_err(|err| {
             RustCvError::Io(std::io::Error::other(format!(
                 "failed to create rustcv thread pool ({num_threads} threads): {err}"
             )))
-        })
+        })?;
+
+    // Prime every worker thread so OS thread boot, `start_handler`, and `crossbeam_epoch` TLS
+    // registration (`Stealer::steal()` / `Injector::steal()`) complete before returning,
+    // guaranteeing 0 steady-state heap allocations from the very first frame.
+    let actual_threads = pool.current_num_threads();
+    if actual_threads >= 2 {
+        fn prime_workers(n: usize, barrier: &std::sync::Barrier) {
+            if n <= 1 {
+                barrier.wait();
+            } else {
+                let mid = n / 2;
+                rayon::join(
+                    || prime_workers(mid, barrier),
+                    || prime_workers(n - mid, barrier),
+                );
+            }
+        }
+        let barrier = std::sync::Barrier::new(actual_threads);
+        pool.install(|| prime_workers(actual_threads, &barrier));
+    } else {
+        pool.broadcast(|_| {});
+    }
+
+    Ok(pool)
 }
 
 /// Returns the active [`ParallelConfig`] (respecting any enclosing [`ParallelPool::install`]
-/// scope, otherwise returning the process-wide configuration).
+/// scope or worker thread default, otherwise returning the process-wide configuration).
 #[inline]
 pub fn parallel_config() -> ParallelConfig {
     if let Some(scoped) = SCOPED_CONFIG.with(Cell::get) {
         return scoped;
     }
-    ParallelConfig {
-        num_threads: GLOBAL_NUM_THREADS.load(Ordering::Relaxed),
-        min_pixels: GLOBAL_MIN_PIXELS.load(Ordering::Relaxed),
-        min_rows_per_chunk: GLOBAL_MIN_ROWS_PER_CHUNK.load(Ordering::Relaxed),
+    if let Some(worker) = WORKER_CONFIG.with(Cell::get) {
+        return worker;
     }
+    global_state_lock()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .config
 }
 
 /// Updates the active process-wide [`ParallelConfig`], creating or releasing the bounded worker
-/// pool when `num_threads >= 2`.
+/// pool when `num_threads >= 2` and synchronizing `rustcv-camera` YUV decode parallelism.
 ///
 /// Strong exception safety: if OS thread pool creation fails, the previous configuration and
 /// worker pool remain active unchanged.
@@ -219,45 +288,47 @@ pub fn parallel_config() -> ParallelConfig {
 pub fn set_parallel_config(config: ParallelConfig) -> Result<()> {
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
     {
-        let lock = global_pool_lock();
-        let mut built_entry: Option<BoundedPoolEntry> = None;
+        let lock = global_state_lock();
+        let mut built_pool: Option<Arc<rayon::ThreadPool>> = None;
 
-        let old_entry = loop {
-            if config.num_threads >= 2 && built_entry.is_none() {
+        let (old_pool, old_decode_pool) = loop {
+            if config.num_threads >= 2 && built_pool.is_none() {
                 let already_matches = {
                     let read = lock.read().unwrap_or_else(|e| e.into_inner());
-                    matches!(
-                        read.as_ref(),
-                        Some(entry) if entry.num_threads == config.num_threads
-                    )
+                    read.pool.is_some() && read.config.num_threads == config.num_threads
                 };
                 if !already_matches {
-                    // Construct any new pool outside the write lock so failures leave global state untouched.
-                    built_entry = Some(BoundedPoolEntry {
-                        num_threads: config.num_threads,
-                        pool: build_rayon_pool(config.num_threads)?,
-                    });
+                    // Construct any new pool outside the write lock so failures leave global
+                    // state completely untouched.
+                    built_pool = Some(build_rayon_pool(config.num_threads, None)?);
                 }
             }
 
             let mut write = lock.write().unwrap_or_else(|e| e.into_inner());
             if config.num_threads >= 2 {
-                if matches!(
-                    write.as_ref(),
-                    Some(entry) if entry.num_threads == config.num_threads
-                ) {
-                    GLOBAL_NUM_THREADS.store(config.num_threads, Ordering::Relaxed);
-                    GLOBAL_MIN_PIXELS.store(config.min_pixels, Ordering::Relaxed);
-                    GLOBAL_MIN_ROWS_PER_CHUNK.store(config.min_rows_per_chunk, Ordering::Relaxed);
-                    // Drop any speculatively built duplicate pool outside the lock.
-                    break built_entry;
+                if write.pool.is_some() && write.config.num_threads == config.num_threads {
+                    write.config = config;
+                    #[cfg(feature = "camera")]
+                    let old_dec = rustcv_camera::decode::sync_decode_parallel_pool(
+                        to_decode_parallel_config(config),
+                        write.pool.as_ref().map(Arc::clone),
+                    );
+                    #[cfg(not(feature = "camera"))]
+                    let old_dec: Option<Arc<rayon::ThreadPool>> = None;
+                    // Drop any speculatively built duplicate pool outside the write lock.
+                    break (built_pool, old_dec);
                 }
-                if let Some(entry) = built_entry.take() {
-                    let replaced = write.replace(entry);
-                    GLOBAL_NUM_THREADS.store(config.num_threads, Ordering::Relaxed);
-                    GLOBAL_MIN_PIXELS.store(config.min_pixels, Ordering::Relaxed);
-                    GLOBAL_MIN_ROWS_PER_CHUNK.store(config.min_rows_per_chunk, Ordering::Relaxed);
-                    break replaced;
+                if let Some(pool) = built_pool.take() {
+                    #[cfg(feature = "camera")]
+                    let old_dec = rustcv_camera::decode::sync_decode_parallel_pool(
+                        to_decode_parallel_config(config),
+                        Some(Arc::clone(&pool)),
+                    );
+                    #[cfg(not(feature = "camera"))]
+                    let old_dec: Option<Arc<rayon::ThreadPool>> = None;
+                    let replaced = write.pool.replace(pool);
+                    write.config = config;
+                    break (replaced, old_dec);
                 }
                 // Another thread replaced/removed the matching pool between read and write lock;
                 // drop the write lock and construct the pool outside the lock.
@@ -265,21 +336,31 @@ pub fn set_parallel_config(config: ParallelConfig) -> Result<()> {
                 continue;
             }
 
-            let replaced = write.take();
-            GLOBAL_NUM_THREADS.store(config.num_threads, Ordering::Relaxed);
-            GLOBAL_MIN_PIXELS.store(config.min_pixels, Ordering::Relaxed);
-            GLOBAL_MIN_ROWS_PER_CHUNK.store(config.min_rows_per_chunk, Ordering::Relaxed);
-            break replaced;
+            let replaced = write.pool.take();
+            write.config = config;
+            #[cfg(feature = "camera")]
+            let old_dec = rustcv_camera::decode::sync_decode_parallel_pool(
+                to_decode_parallel_config(config),
+                None,
+            );
+            #[cfg(not(feature = "camera"))]
+            let old_dec: Option<Arc<rayon::ThreadPool>> = None;
+            break (replaced, old_dec);
         };
-        // Drop any replaced or unused pool strictly outside the write lock.
-        drop(old_entry);
+
+        // Drop any replaced or unused pools strictly outside all locks.
+        drop(old_decode_pool);
+        drop(old_pool);
     }
 
     #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
     {
-        GLOBAL_NUM_THREADS.store(config.num_threads, Ordering::Relaxed);
-        GLOBAL_MIN_PIXELS.store(config.min_pixels, Ordering::Relaxed);
-        GLOBAL_MIN_ROWS_PER_CHUNK.store(config.min_rows_per_chunk, Ordering::Relaxed);
+        let mut write = global_state_lock()
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        write.config = config;
+        #[cfg(all(feature = "camera", not(target_arch = "wasm32")))]
+        rustcv_camera::decode::sync_decode_parallel_config_only(to_decode_parallel_config(config));
     }
 
     Ok(())
@@ -288,8 +369,23 @@ pub fn set_parallel_config(config: ParallelConfig) -> Result<()> {
 /// Scoped, reusable bounded worker pool for isolating a specific vision pipeline's CPU budget.
 ///
 /// Constructing a [`ParallelPool`] once at startup and calling [`Self::install`] on each frame
-/// incurs **zero steady-state heap allocations** and guarantees that parallel operators inside
-/// `op` respect this pool's thread count and threshold without mutating process-wide settings.
+/// incurs **zero steady-state heap allocations** and guarantees that parallel operators (and
+/// `rustcv-camera` YUV decoders) inside `op` respect this pool's thread count and threshold
+/// without mutating process-wide settings.
+///
+/// # Nesting and External Rayon Pools
+///
+/// - Calling [`ParallelPool::install`] with `num_threads >= 2` executes inside that pool's
+///   dedicated workers (even when nested inside another pool or an external Rayon pool), and
+///   every worker thread inherits this pool's [`ParallelConfig`] so stolen `rayon::join` /
+///   `par_iter` tasks stay governed by the same policy.
+/// - Calling [`ParallelPool::install`] with `num_threads == 1` executes directly on the caller
+///   thread and forces strictly sequential execution for all `rustcv` operators and camera decode.
+/// - Calling [`ParallelPool::install`] with `num_threads == 0` runs on the caller thread with the
+///   pool's `min_pixels` / `min_rows_per_chunk` thresholds: if called outside any Rayon pool it
+///   uses Rayon's default pool (ignoring any process-wide `set_parallel_config` thread cap); if
+///   nested inside an enclosing `ParallelPool`, it remains within the enclosing pool to avoid
+///   oversubscribing threads.
 pub struct ParallelPool {
     config: ParallelConfig,
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
@@ -307,6 +403,10 @@ impl std::fmt::Debug for ParallelPool {
 impl ParallelPool {
     /// Construct a new [`ParallelPool`] governed by `config`.
     ///
+    /// When `config.num_threads >= 2` under `--features parallel`, worker threads are spawned
+    /// and primed once before returning so steady-state [`Self::install`] calls perform 0 heap
+    /// allocations from frame 1.
+    ///
     /// # Errors
     ///
     /// Returns [`crate::error::RustCvError::Io`] if thread pool creation fails under
@@ -314,7 +414,7 @@ impl ParallelPool {
     pub fn new(config: ParallelConfig) -> Result<Self> {
         #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
         let pool = if config.num_threads >= 2 {
-            Some(build_rayon_pool(config.num_threads)?)
+            Some(build_rayon_pool(config.num_threads, Some(config))?)
         } else {
             None
         };
@@ -332,7 +432,7 @@ impl ParallelPool {
     }
 
     /// Execute `op` inside this pool's bounded worker threads (or directly on the caller thread
-    /// when `num_threads == 1`, `wasm32`, or compiled without `parallel`).
+    /// when `num_threads <= 1`, `wasm32`, or compiled without `parallel`).
     pub fn install<R, F>(&self, op: F) -> R
     where
         F: FnOnce() -> R + Send,
@@ -381,44 +481,56 @@ pub(crate) fn for_each_row_chunk_mut<F>(
 
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
     {
-        let cfg = parallel_config();
+        // Snapshot the effective `(config, pool)` atomically so concurrent `set_parallel_config`
+        // updates can never tear fields or leak a `num_threads >= 2` call onto Rayon's global pool.
+        let scoped = SCOPED_CONFIG.with(Cell::get);
+        let worker = WORKER_CONFIG.with(Cell::get);
+        let (cfg, custom_pool) = if let Some(override_cfg) = scoped.or(worker) {
+            (override_cfg, None)
+        } else {
+            let guard = global_state_lock()
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let pool = if guard.config.num_threads >= 2 {
+                guard.pool.as_ref().map(Arc::clone)
+            } else {
+                None
+            };
+            (guard.config, pool)
+        };
+
         if cfg.should_parallelize(active_rows, cols) {
             let chunk_rows = cfg.chunk_rows(active_rows).max(1);
             if let Some(chunk_bytes) = chunk_rows.checked_mul(row_stride) {
                 use rayon::prelude::*;
 
-                let row_fn = &row_fn;
-                let mut run = move || {
-                    active.par_chunks_mut(chunk_bytes).enumerate().for_each(
-                        |(chunk_idx, chunk)| {
+                let run_par = |slice: &mut [u8]| {
+                    slice
+                        .par_chunks_mut(chunk_bytes)
+                        .enumerate()
+                        .for_each(|(chunk_idx, chunk)| {
                             row_fn(chunk_idx * chunk_rows, chunk);
-                        },
-                    );
+                        });
                 };
 
-                // If we are already executing inside a Rayon pool (e.g. `ParallelPool::install`),
-                // stay inside that pool instead of hopping across pools.
-                if rayon::current_thread_index().is_some() {
-                    run();
+                // Stay inside an active `rustcv` worker pool instead of hopping across pools.
+                if IN_RUSTCV_POOL.with(Cell::get) {
+                    run_par(active);
                     return;
                 }
 
-                // Clone `Arc<ThreadPool>` (0 heap allocations) and release the read lock before
-                // running the parallel workload. Only consult the global bounded pool when
-                // `cfg.num_threads >= 2` so a scoped `ParallelPool` with `num_threads == 0`
-                // uses Rayon's default pool rather than a stale process-wide cap.
-                let custom_pool = if cfg.num_threads >= 2 {
-                    let guard = global_pool_lock().read().unwrap_or_else(|e| e.into_inner());
-                    guard.as_ref().map(|entry| Arc::clone(&entry.pool))
-                } else {
-                    None
-                };
-
-                if let Some(pool) = custom_pool {
-                    pool.install(run);
-                } else {
-                    run();
+                if cfg.num_threads >= 2 {
+                    if let Some(pool) = custom_pool {
+                        pool.install(|| run_par(active));
+                        return;
+                    }
+                    // Defensive fallback: never leak onto Rayon's unbounded global pool.
+                    row_fn(0, active);
+                    return;
                 }
+
+                // `num_threads == 0`: dispatch via Rayon's default pool (or enclosing Rayon pool).
+                run_par(active);
                 return;
             }
         }
@@ -430,7 +542,19 @@ pub(crate) fn for_each_row_chunk_mut<F>(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
+
+    // Serialize tests that touch process-wide `set_parallel_config`.
+    static GLOBAL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct GlobalConfigRestore(ParallelConfig);
+    impl Drop for GlobalConfigRestore {
+        fn drop(&mut self) {
+            let _ = set_parallel_config(self.0);
+        }
+    }
 
     #[test]
     fn parallel_config_thresholds_and_chunk_sizing_work_cleanly() {
@@ -467,13 +591,23 @@ mod tests {
 
     #[test]
     fn for_each_row_chunk_mut_covers_every_row_exactly_once_and_respects_pool() {
-        let prev = parallel_config();
+        let _test_lock = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = GlobalConfigRestore(parallel_config());
+
         let cfg = ParallelConfig::new()
             .with_num_threads(2)
             .with_min_pixels(1)
             .with_min_rows_per_chunk(5);
         set_parallel_config(cfg).unwrap();
         assert_eq!(parallel_config(), cfg);
+
+        #[cfg(all(feature = "camera", not(target_arch = "wasm32")))]
+        {
+            let dec = rustcv_camera::decode::decode_parallel_config();
+            assert_eq!(dec.num_threads, 2);
+            assert_eq!(dec.min_pixels, 1);
+            assert_eq!(dec.min_rows_per_chunk, 5);
+        }
 
         // Odd non-multiple-of-chunk row count (67 rows x 13 bytes)
         let rows = 67usize;
@@ -493,16 +627,39 @@ mod tests {
             }
         }
 
-        // Scoped ParallelPool execution (both multi-threaded and single-threaded override)
-        let pool = ParallelPool::new(
+        // Distinct `num_threads` override: global = 1, scoped pool = 3
+        set_parallel_config(ParallelConfig::new().with_num_threads(1)).unwrap();
+        assert_eq!(parallel_config().num_threads, 1);
+
+        let pool3 = ParallelPool::new(
             ParallelConfig::new()
-                .with_num_threads(2)
+                .with_num_threads(3)
                 .with_min_pixels(1)
                 .with_min_rows_per_chunk(4),
         )
         .unwrap();
-        let sum = pool.install(|| {
-            assert_eq!(parallel_config().num_threads, 2);
+        let sum = pool3.install(|| {
+            assert_eq!(parallel_config().num_threads, 3);
+            #[cfg(all(feature = "camera", not(target_arch = "wasm32")))]
+            assert_eq!(
+                rustcv_camera::decode::decode_parallel_config().num_threads,
+                3
+            );
+
+            // Nested single-threaded override inside multi-threaded pool
+            let single_pool = ParallelPool::new(ParallelConfig::new().with_num_threads(1)).unwrap();
+            single_pool.install(|| {
+                assert_eq!(parallel_config().num_threads, 1);
+                assert!(!parallel_config().should_parallelize(1080, 1920));
+                #[cfg(all(feature = "camera", not(target_arch = "wasm32")))]
+                assert_eq!(
+                    rustcv_camera::decode::decode_parallel_config().num_threads,
+                    1
+                );
+            });
+            // Restored after nested install
+            assert_eq!(parallel_config().num_threads, 3);
+
             let mut local = vec![0u8; 40 * 16];
             for_each_row_chunk_mut(&mut local, 40, 16, 16, |r_start, chunk| {
                 let (rows_mut, _) = chunk.as_chunks_mut::<16>();
@@ -514,19 +671,44 @@ mod tests {
         });
         let expected_sum: u64 = (0..40u64).map(|r| r * 16).sum();
         assert_eq!(sum, expected_sum);
+        // Restored back to global config = 1
+        assert_eq!(parallel_config().num_threads, 1);
 
-        let single_pool = ParallelPool::new(ParallelConfig::new().with_num_threads(1)).unwrap();
-        single_pool.install(|| {
-            assert_eq!(parallel_config().num_threads, 1);
-            assert!(!parallel_config().should_parallelize(1080, 1920));
-        });
+        // Unwind safety: panic inside `ParallelPool::install` restores previous TLS config
+        let unwind_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pool3.install(|| {
+                assert_eq!(parallel_config().num_threads, 3);
+                panic!("intentional unwind check");
+            });
+        }));
+        assert!(unwind_res.is_err());
+        assert_eq!(parallel_config().num_threads, 1);
+        #[cfg(all(feature = "camera", not(target_arch = "wasm32")))]
+        assert_eq!(
+            rustcv_camera::decode::decode_parallel_config().num_threads,
+            1
+        );
+
+        // Sibling worker inheritance: tasks stolen via `rayon::join` keep `ParallelPool`'s config
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+        {
+            use rayon::prelude::*;
+            pool3.install(|| {
+                (0..64).into_par_iter().for_each(|_| {
+                    assert_eq!(parallel_config().num_threads, 3);
+                    assert_eq!(parallel_config().min_pixels, 1);
+                    #[cfg(feature = "camera")]
+                    assert_eq!(
+                        rustcv_camera::decode::decode_parallel_config().num_threads,
+                        3
+                    );
+                });
+            });
+        }
 
         // Edge cases: 0 rows / 0 stride never panic
         let mut empty = Vec::new();
         for_each_row_chunk_mut(&mut empty, 0, 10, 10, |_, _| panic!("must not execute"));
         for_each_row_chunk_mut(&mut empty, 10, 0, 0, |_, _| panic!("must not execute"));
-
-        // Restore default config cleanly
-        set_parallel_config(prev).unwrap();
     }
 }
