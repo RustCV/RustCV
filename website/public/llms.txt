@@ -31,6 +31,7 @@
 - [Windows (MSMF)](https://rustcv.org/platforms/windows-msmf/): Pure-synchronous Media Foundation (`IMFSourceReaderCallback` + `Mutex`/`Condvar`), `max_fps()`, and 2D stride handling.
 - [Web (WebAssembly)](https://rustcv.org/platforms/web-wasm/): Pure-Rust `Mat`, `ScratchBuf`, and 15+ zero-allocation `imgproc` operators on `wasm32-unknown-unknown` (~42.5 KiB live demo, optional `imgcodecs`/`ttf-font`).
 - [Simulation & Testing](https://rustcv.org/testing/simulation/): Hardware-free end-to-end testing with `rustcv-simulation` (`CameraBackend` + `VideoCapture::from_backend`), Linux `vivid` V4L2 tests, `rustcv-doctor`, `CountingAllocator` zero-alloc tests, and Criterion benchmarks.
+- [Hardware QA & Compatibility](https://rustcv.org/testing/hardware-qa/): Cross-platform `v0.4.0` real-machine verification reports (Linux V4L2, macOS AVFoundation, Windows MSMF — 0 failures, 0% drops, USB hot-unplug/replug auto-recovery) and verified camera HCL.
 - [Roadmap & Architecture Vision](https://rustcv.org/reference/roadmap/): `v0.4.0` shipped (`CameraBackend` HAL, `CameraControls`, `rustcv-doctor`), `v0.5.0` → `v1.0.0` LTS plan, dual pluggable HALs (`CameraBackend` + `AccelBackend`), Embodied AI robotics, and heterogeneous/domestic edge compute.
 - [Changelog](https://rustcv.org/reference/changelog/): Release history including `v0.4.0`, `v0.3.1`, `v0.3.0` (+ `v0.2 → v0.3` Migration Guide), `v0.2.1`, and `v0.2.0`.
 - [Contributing](https://rustcv.org/reference/contributing/): MSRV `1.88`, local verification commands, Criterion benchmarks, `SECURITY.md`, and `deny.toml`.
@@ -51,6 +52,7 @@
 - [Windows (MSMF)](https://rustcv.org/zh/platforms/windows-msmf/): 纯同步 Media Foundation、`max_fps()` 与 2D Stride 拷贝。
 - [Web (WebAssembly)](https://rustcv.org/zh/platforms/web-wasm/): `wasm32-unknown-unknown` 纯 Rust `Mat`、`ScratchBuf` 与 15+ 零分配 `imgproc` 算子（官网 ~42.5 KiB 演示）。
 - [仿真与无硬件测试](https://rustcv.org/zh/testing/simulation/): 使用 `rustcv-simulation` 编写无摄像头 CI 测试与 Criterion 基准。
+- [硬件兼容与真机测试报告](https://rustcv.org/zh/testing/hardware-qa/): `v0.4.0` Linux/macOS/Windows 三端全绿实机验收报告（0 丢帧、USB 热拔线与自动重连恢复）及硬件兼容表（HCL）。
 - [演进路线图](https://rustcv.org/zh/reference/roadmap/): `v0.4.0` 已落地（`CameraBackend` HAL、`CameraControls`、`rustcv-doctor`）、双插件化 HAL、具身智能机器人、异构/国产算力与 `v1.0.0` LTS 规划。
 - [更新日志](https://rustcv.org/zh/reference/changelog/): `v0.4.0`、`v0.3.1`、`v0.3.0` 发布说明与迁移指南。
 - [参与贡献](https://rustcv.org/zh/reference/contributing/): MSRV `1.88`、本地校验命令、Criterion 基准、`SECURITY.md` 与 `deny.toml`。

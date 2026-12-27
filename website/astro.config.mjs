@@ -243,6 +243,7 @@ export default defineConfig({
           translations: { 'zh-CN': '测试与参考' },
           items: [
             { slug: 'testing/simulation' },
+            { slug: 'testing/hardware-qa' },
             { slug: 'reference/roadmap' },
             { slug: 'reference/changelog' },
             { slug: 'reference/contributing' },
