@@ -5,7 +5,7 @@ members = [
     "rustcv-doctor",
     "rustcv-simulation",
 ]
-exclude = ["website/wasm"]
+exclude = ["website/wasm", "tools/qa"]
 resolver = "2"
 
 default-members = ["rustcv"]

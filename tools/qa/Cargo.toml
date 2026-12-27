@@ -1,0 +1,13 @@
+[package]
+name = "rustcv-qa"
+version = "0.4.0"
+edition = "2021"
+rust-version = "1.88"
+authors = ["Leon Li <leon@leonrust.com>"]
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Interactive cross-platform QA harness and public test report generator for RustCV."
+
+[dependencies]
+rustcv = { path = "../../rustcv" }
+rustcv-camera = { path = "../../rustcv-camera" }

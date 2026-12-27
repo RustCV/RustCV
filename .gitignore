@@ -5,3 +5,5 @@ website/node_modules
 website/dist
 website/.astro
 website/wasm/target
+tools/qa/target
+tools/qa/Cargo.lock
