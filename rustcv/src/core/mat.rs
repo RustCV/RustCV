@@ -3,11 +3,13 @@
 //!
 //! ## Memory Layout
 //!
-//! Pixel storage is row-major and channel-interleaved (HWC). Row `r` begins at byte offset
-//! `r * step`, and its active pixel payload spans `cols * channels * elem_type.byte_size()`
-//! bytes. When `step > row_byte_width()`, the trailing bytes on each row are alignment
-//! padding (common in hardware DMA / V4L2 / CoreVideo / Media Foundation buffers) and must
-//! never be interpreted as pixel data.
+//! Pixel storage supports both row-major channel-interleaved ([`TensorLayout::Hwc`], default)
+//! and planar channel-first ([`TensorLayout::Chw`]) layouts. In `Hwc`, row `r` begins at byte
+//! offset `r * step` and spans `cols * channels * elem_type.byte_size()` active bytes; in `Chw`,
+//! channel plane `c` begins at `c * rows * step` and each plane row spans
+//! `cols * elem_type.byte_size()` active bytes. When `step > row_byte_width()`, the trailing bytes
+//! on each row are alignment padding (common in hardware DMA / V4L2 / CoreVideo / Media
+//! Foundation / 64-byte SIMD buffers) and must never be interpreted as pixel data.
 //!
 //! ## Zero-Panic & Overflow Defense
 //!
@@ -252,9 +254,9 @@ pub(crate) fn validate_mat_params_aligned(
     layout: TensorLayout,
     row_align: usize,
 ) -> Result<(usize, usize)> {
-    if !row_align.is_power_of_two() {
+    if !row_align.is_power_of_two() || row_align > isize::MAX as usize {
         return Err(RustCvError::InvalidDimensions(format!(
-            "row alignment must be a power of two, got {row_align}"
+            "row alignment must be a power of two <= isize::MAX, got {row_align}"
         )));
     }
     let (packed_row, _) = validate_mat_params_with_layout(rows, cols, channels, elem_type, layout)?;
@@ -413,7 +415,7 @@ impl Mat {
         Self::try_new(rows, cols, channels).unwrap_or_else(|_| Self::empty())
     }
 
-    /// Create a zero-initialized typed matrix (`U8`, `U16`, or `F32`).
+    /// Create a zero-initialized typed matrix (`U8`, `U16`, `I16`, `F16`, or `F32`).
     ///
     /// Returns [`Mat::empty()`] on invalid dimensions or overflow.
     pub fn new_with_type(rows: i32, cols: i32, channels: u8, elem_type: ElementType) -> Self {
@@ -579,7 +581,7 @@ impl Mat {
     /// Bytes occupied by one channel plane (`rows * step`) for [`TensorLayout::Chw`] matrices,
     /// or `0` for empty or [`TensorLayout::Hwc`] matrices.
     pub fn plane_bytes(&self) -> usize {
-        if self.layout != TensorLayout::Chw || self.rows <= 0 {
+        if self.layout != TensorLayout::Chw || self.is_empty() {
             return 0;
         }
         (self.rows as usize).saturating_mul(self.step)
@@ -1661,13 +1663,38 @@ mod tests {
         assert_eq!(chw.plane_bytes(), 3 * 64);
         assert_eq!(chw.data.len(), 3 * 3 * 64);
 
-        // Non-power-of-two alignment rejected cleanly without mutating existing matrix.
+        // Non-power-of-two or > isize::MAX alignment rejected cleanly without mutating existing matrix.
         assert!(matches!(
             chw.ensure_size_aligned(2, 4, 3, ElementType::U8, TensorLayout::Hwc, 48),
             Err(RustCvError::InvalidDimensions(_))
         ));
+        assert!(matches!(
+            Mat::try_new_aligned(
+                0,
+                1,
+                1,
+                ElementType::U8,
+                TensorLayout::Hwc,
+                1usize << (usize::BITS - 1)
+            ),
+            Err(RustCvError::InvalidDimensions(_))
+        ));
         assert_eq!(chw.layout, TensorLayout::Chw);
         assert_eq!(chw.step, 64);
+
+        // Empty zero-col CHW matrix reports `plane_bytes() == 0`.
+        let empty_chw = Mat::from_raw_parts_with_layout(
+            Vec::new(),
+            4,
+            0,
+            64,
+            3,
+            ElementType::U8,
+            TensorLayout::Chw,
+        )
+        .unwrap();
+        assert!(empty_chw.is_empty());
+        assert_eq!(empty_chw.plane_bytes(), 0);
 
         // Reusing existing capacity with `ensure_size_aligned` does not reallocate.
         let ptr = chw.data.as_ptr();
