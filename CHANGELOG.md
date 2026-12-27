@@ -2,6 +2,30 @@
 
 All notable changes to RustCV are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Core Data Model Extensions, 64-Byte Alignment & `MatPool` (`rustcv::core`)**:
+  - Added zero-dependency IEEE-754 half-precision `F16` (`#[repr(transparent)]` over `u16` with exact round-to-nearest-ties-to-even `f32` conversion), `ElementType::{I16, F16}`, and explicit `TensorLayout::{Hwc, Chw}` planar channel-first layout on `Mat` (with strict HWC guards across `drawing`, `highgui`, `imgcodecs`, and `videoio`).
+  - Added `AlignedBuf` (`SIMD_ALIGN = 64`, `PAGE_ALIGN = 4096`), `Mat::try_new_aligned` / `ensure_size_aligned`, and best-fit recycling `MatPool` / `PooledMat` verified to perform 0 steady-state heap allocations.
+- **Image Pyramids & Histograms (`rustcv::imgproc::{pyramid, hist}`)**:
+  - Added separable 5×5 Gaussian pyramids (`pyr_down`/`pyr_down_into`, `pyr_up`/`pyr_up_into`) and zero-allocation stack histograms / equalization (`calc_hist*`, `calc_hist_view*`, `equalize_hist*`) with Golden Reference and zero-alloc verification.
+- **Cross-Architecture SIMD Engine & RISC-V 64 Support (`rustcv::simd`, `rustcv_camera::simd`)**:
+  - Added unified `simd_backend() -> &'static str` (`"neon"`, `"avx2"`, `"wasm-simd128"`, or `"scalar"`) across `rustcv`, `rustcv-camera`, and `rustcv-doctor`.
+  - Added bit-exact (`0 LSB`) ARM64 NEON, x86_64 AVX2, WASM SIMD128, and branchless `as_chunks` RISC-V-friendly scalar kernels for YUYV/NV12 decoding, color conversion, bilinear resize vertical blending, Gaussian blur, exact Q24 reciprocal box blur, and Sobel gradients (`tests/simd_parity.rs`).
+  - Rebuilt the website WASM demo with `-C target-feature=+simd128` + `wasm-opt --enable-simd` at **46,182 bytes (~45.1 KiB; ~20.2 KiB gzip)** (`< 60 KiB` gate).
+  - Added official **RISC-V 64 (`riscv64gc-unknown-linux-gnu`)** support in `deny.toml` and CI (`riscv64-cross` cross-compile + real `qemu-riscv64` runtime test suite).
+- **Controllable Multi-Core Parallelism (`parallel` Feature)**:
+  - Added opt-in `parallel = ["dep:rayon", "rustcv-camera?/parallel"]` with `ParallelConfig`, `set_parallel_config`, and scoped `ParallelPool::install` (sharing one bounded `Arc<rayon::ThreadPool>` across `rustcv` and `rustcv-camera` with zero duplicate threads and worker priming).
+  - Parallelized YUYV/NV12 decoding, `cvt_color_into`, `resize_into`, `letterbox_into`, `warp_affine_into`, `warp_perspective_into`, `gaussian_blur_into`, `sobel_into`, and `blob_from_image_into` with bit-exact parity (`tests/parallel_parity.rs`) and **0 steady-state heap allocations** (`tests/zero_alloc.rs --features parallel`).
+- **AI / VLA Zero-Copy Inference Bridge**:
+  - Added single-pass fused `blob_from_image` / `blob_from_image_into` (`BlobConfig::{yolov8, imagenet, vla_clip}`) fusing Letterbox/Resize + `BGR→RGB` + `(px * scale - mean) / std` + `HWC→CHW` (`F32`/`F16`) via stack-resident 256-entry LUTs (**~326 µs / 3,067 FPS** for `1280×720 → [1,3,640,640] F32` on Apple M4).
+  - Added pure-Rust zero-dependency CPU **DLPack v1.0** C ABI (`DLTensor`, `DLManagedTensor`, `DLManagedTensorVersioned`, `DlPackView`, `DlPackTensor`, `DlPackTensorVersioned`) with sound `deleter` lifecycle, zero-copy borrowed views, and validated CPU import (`as_mat_view`, `to_mat`).
+  - Added opt-in `ndarray` feature (`Mat::as_array_view3`, `as_array_view_mut3`, `as_array_view4`, `as_array_view_mut4`, `from_array_view3`, plus `MatView`/`MatViewMut` ROI views).
+- **Examples, Benchmarks & Migration Guide**:
+  - Added hardware-free `pyramid_hist_demo`, `simd_parallel_demo`, and `dlpack_blob_demo` examples smoke-tested in CI.
+  - Published `v0.5` NEON & parallel Criterion benchmarks in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) and added the OpenCV migration cheat sheet in [`docs/OPENCV_MIGRATION.md`](docs/OPENCV_MIGRATION.md).
+
 ## [0.4.0] - 2026-12-27
 
 ### Added
