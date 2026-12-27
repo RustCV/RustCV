@@ -42,6 +42,24 @@ pub struct Frame<'a> {
     _marker: PhantomData<&'a ()>,
 }
 
+impl std::fmt::Debug for Frame<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Frame")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("stride", &self.stride)
+            .field("pixel_format", &self.pixel_format)
+            .field("sequence", &self.sequence)
+            .field("sensor_timestamp_us", &self.sensor_timestamp_us)
+            .field("host_arrival_timestamp_us", &self.host_arrival_timestamp_us)
+            .field("clock_domain", &self.clock_domain)
+            .field("color_space", &self.color_space)
+            .field("color_range", &self.color_range)
+            .field("data_len", &self.data.len())
+            .finish()
+    }
+}
+
 impl<'a> Frame<'a> {
     /// Create a [`Frame`] from a borrowed byte slice with default clock/colorimetry metadata.
     pub fn from_slice(
