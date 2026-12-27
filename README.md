@@ -228,7 +228,7 @@ Every core capability ships with a dedicated runnable example (15 of 16 in `rust
 # Run full unit, Golden Reference, and 0-heap-allocation integration tests
 cargo test --workspace
 
-# Run Criterion benchmarks (see docs/BENCHMARKS.md for published scalar baselines)
+# Run Criterion benchmarks (see docs/BENCHMARKS.md for v0.5 SIMD/parallel & v0.3 scalar baselines)
 cargo bench -p rustcv --bench imgproc
 ```
 

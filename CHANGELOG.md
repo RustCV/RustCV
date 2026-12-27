@@ -10,7 +10,7 @@ All notable changes to RustCV are documented in this file.
   - Added `AlignedBuf` (`SIMD_ALIGN = 64`, `PAGE_ALIGN = 4096`), `Mat::try_new_aligned` / `ensure_size_aligned`, and best-fit recycling `MatPool` / `PooledMat` verified to perform 0 steady-state heap allocations.
 - **Image Pyramids & Histograms (`rustcv::imgproc::{pyramid, hist}`)**:
   - Added separable 5×5 Gaussian pyramids (`pyr_down`/`pyr_down_into`, `pyr_up`/`pyr_up_into`) and zero-allocation stack histograms / equalization (`calc_hist*`, `calc_hist_view*`, `equalize_hist*`) with Golden Reference and zero-alloc verification.
-- **Cross-Architecture SIMD Engine & RISC-V 64 Support (`rustcv::simd`, `rustcv_camera::simd`)**:
+- **Cross-Architecture SIMD Engine & RISC-V 64 Support (`rustcv::simd_backend`, `rustcv_camera::simd_backend`)**:
   - Added unified `simd_backend() -> &'static str` (`"neon"`, `"avx2"`, `"wasm-simd128"`, or `"scalar"`) across `rustcv`, `rustcv-camera`, and `rustcv-doctor`.
   - Added bit-exact (`0 LSB`) ARM64 NEON, x86_64 AVX2, WASM SIMD128, and branchless `as_chunks` RISC-V-friendly scalar kernels for YUYV/NV12 decoding, color conversion, bilinear resize vertical blending, Gaussian blur, exact Q24 reciprocal box blur, and Sobel gradients (`tests/simd_parity.rs`).
   - Rebuilt the website WASM demo with `-C target-feature=+simd128` + `wasm-opt --enable-simd` at **46,182 bytes (~45.1 KiB; ~20.2 KiB gzip)** (`< 60 KiB` gate).

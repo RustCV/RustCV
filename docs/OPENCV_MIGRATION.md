@@ -16,7 +16,7 @@ This cheat sheet maps common C++ (`cv::`) and Python (`cv2`) OpenCV workflows to
 | `mat.clone()` (strip stride padding) | `mat.clone_packed()` | Copies active bytes into a tightly packed `Mat`. |
 | Reusing frame buffers (`dst.create(...)`) | `dst.ensure_size(...)` + `*_into` operators + `ScratchBuf` | Verified **0 steady-state heap allocations** (`tests/zero_alloc.rs`). |
 | Custom frame buffer pool | `MatPool::new(cap)` -> `pool.acquire(...)` | Best-fit RAII `PooledMat` auto-recycles back on drop. |
-| `cv::TickMeter` | `TickMeter::new()` (`start`, `stop`, `get_time_milli`, `get_fps`) | Monotonic `Instant` timer (`rustcv::prelude::TickMeter`). |
+| `cv::TickMeter` | `TickMeter::new()` (`start`, `stop`, `reset`, `get_fps`, `get_counter`) | Monotonic `Instant` timer (`rustcv::prelude::TickMeter`). |
 
 ---
 
@@ -24,15 +24,15 @@ This cheat sheet maps common C++ (`cv::`) and Python (`cv2`) OpenCV workflows to
 
 | OpenCV (C++ / Python) | RustCV Equivalent | Notes |
 | :--- | :--- | :--- |
-| `cv::VideoCapture cap(0);` | `VideoCapture::open(0)?` | Native Linux V4L2, macOS AVFoundation, Windows MSMF (zero C++/FFmpeg deps). |
-| `cap.set(CAP_PROP_FRAME_WIDTH / HEIGHT / FPS)` | `CameraConfig::new().resolution(1280, 720).fps(30)` + `VideoCapture::open_with(0, cfg)?` | Unified lexicographic format negotiation across all 3 OS backends. |
+| `cv::VideoCapture cap(0);` | `VideoCapture::new(0)?` | Native Linux V4L2, macOS AVFoundation, Windows MSMF (zero C++/FFmpeg deps). |
+| `cap.set(CAP_PROP_FRAME_WIDTH / HEIGHT / FPS)` | `CameraConfig::new().resolution(1280, 720).fps(30)` + `VideoCapture::with_config(0, cfg)?` | Unified lexicographic format negotiation across all 3 OS backends. |
 | Enumerate cameras by stable ID | `VideoCapture::list_devices()?` -> `VideoCapture::open_by_id(&dev.id, cfg)?` | Stable OS IDs (`/dev/videoN`, AVFoundation `uniqueID`, MSMF symbolic link). |
 | Check OS camera permissions | `VideoCapture::permission_status()` / `request_permission()` | Pre-flight permission detection without opaque open failures. |
 | `cap.read(frame)` | `cap.read(&mut frame)?` | Reuses `frame`'s buffer; returns `Ok(true)` on frame, `Ok(false)` on EOS. |
 | Hot-reload resolution | `cap.set_resolution(1920, 1080)?` | Atomic rollback to previous working mode if hardware rejects the switch. |
 | Hardware exposure / gain / focus / WB | `cap.controls()` (`CameraControls` trait) | Synchronous V4L2 / AVFoundation / MSMF controls. |
 | Zero-copy raw YUYV/NV12/MJPEG buffer | `Camera::open(0)?` -> `cam.next_frame()?` | Direct zero-copy `Frame<'_>` with dual sensor/host timestamps & `CancelHandle`. |
-| Mock / CI hardware-free camera | `VideoCapture::from_backend(SimulatedCamera::new(...))` | Plugs any custom `CameraBackend` HAL (GMSL2, GigE, RealSense, ROS2) seamlessly. |
+| Mock / CI hardware-free camera | `VideoCapture::from_backend(SimulatedCamera::new(...), "sim0", cfg)?` | Plugs any custom `CameraBackend` HAL (GMSL2, GigE, RealSense, ROS2) seamlessly. |
 
 ---
 
@@ -48,7 +48,7 @@ Every allocating function has a zero-allocation `*_into` counterpart (`&mut Mat`
 | `cv::resize(src, dst, Size(w, h), INTER_LINEAR)` | `resize(&src, w, h, Interpolation::Bilinear)?` | `resize_into(&src, &mut dst, w, h, interp)?` |
 | YOLOv8 aspect-preserving letterbox | `letterbox(&src, 640, 640, Scalar::all(114), Interpolation::Bilinear)?` | `letterbox_into(&src, &mut dst, ...)?` -> `LetterboxInfo` |
 | `cv::getRotationMatrix2D` + `cv::warpAffine` | `get_rotation_matrix_2d(...)` + `warp_affine(...)?` | `warp_affine_into(&src, &mut dst, ...)?` |
-| `cv::warpPerspective` | `warp_perspective(&src, &h, w, h, interp, border)?` | `warp_perspective_into(&src, &mut dst, ...)?` |
+| `cv::warpPerspective` | `warp_perspective(&src, &homography, w, h, interp, border)?` | `warp_perspective_into(&src, &mut dst, ...)?` |
 | `cv::remap(src, dst, map_x, map_y, ...)` | `remap(&src, &map_x, &map_y, interp, border)?` | `remap_into(&src, &mut dst, ...)?` |
 | `cv::GaussianBlur(src, dst, Size(5,5), 0)` | `gaussian_blur(&src, BlurKernel::Size5)?` | `gaussian_blur_into(&src, &mut dst, BlurKernel::Size5, &mut scratch)?` |
 | `cv::blur` / `cv::boxFilter` | `box_blur(&src, ksize)?` | `box_blur_into(&src, &mut dst, ksize, &mut scratch)?` |
@@ -90,10 +90,10 @@ Every allocating function has a zero-allocation `*_into` counterpart (`&mut Mat`
 
 | OpenCV | RustCV Equivalent | Notes |
 | :--- | :--- | :--- |
-| `cv::imread(path, IMREAD_COLOR)` | `imgcodecs::imread(path, ImreadMode::Color)?` | Auto-applies EXIF Orientation (`1`–`8`) & decompression-bomb `ImageDecodeLimits`. |
-| `cv::imdecode(buf, mode)` / `cv::imencode(".jpg", mat, ...)` | `imgcodecs::imdecode(bytes, mode)?` / `imgcodecs::imencode(ImageFormat::Jpeg { quality: 90 }, &mat)?` | Pure-Rust PNG/JPEG/BMP, works natively and on `wasm32`. |
+| `cv::imread(path, IMREAD_COLOR)` | `imgcodecs::imread(path)?` / `imgcodecs::imread_with_mode(path, ImreadMode::Color)?` | Auto-applies EXIF Orientation (`1`–`8`) & decompression-bomb `ImageDecodeLimits`. |
+| `cv::imdecode(buf, mode)` / `cv::imencode(".jpg", mat, ...)` | `imgcodecs::imdecode(bytes, mode)?` / `imgcodecs::imencode(ImageFormat::Jpeg, &mat)?` | Pure-Rust PNG/JPEG/BMP, works natively and on `wasm32`. |
 | `cv::imwrite(path, mat)` | `imgcodecs::imwrite(path, &mat)?` | Stride-aware 1/3/4-channel encoding. |
-| `cv::imshow("win", mat)` + `cv::waitKey(1)` | `highgui::imshow("win", &mat)?` + `highgui::wait_key(1)` | Blocking `wait_key(0)` matches OpenCV; `is_window_open("win")` detects close button cleanly. |
+| `cv::imshow("win", mat)` + `cv::waitKey(1)` | `highgui::imshow("win", &mat)?` + `highgui::wait_key(1)?` | Blocking `wait_key(0)` matches OpenCV; `is_window_open("win")?` detects close button cleanly. |
 
 ---
 
@@ -102,12 +102,14 @@ Every allocating function has a zero-allocation `*_into` counterpart (`&mut Mat`
 ```rust
 use rustcv::imgproc::{blob_from_image_into, BlobConfig};
 use rustcv::prelude::*;
+use rustcv::CameraConfig;
 
 fn main() -> Result<()> {
     // Cap vision workers to 2 threads so control loops stay deterministic.
     set_parallel_config(ParallelConfig::new().with_num_threads(2))?;
 
-    let mut cap = VideoCapture::open_with(0, CameraConfig::new().resolution(1280, 720).fps(30))?;
+    let mut cap =
+        VideoCapture::with_config(0, CameraConfig::new().resolution(1280, 720).fps(30))?;
     let mut frame = Mat::empty();
     let mut tensor = Mat::empty();
     let yolo_cfg = BlobConfig::yolov8(640, 640);

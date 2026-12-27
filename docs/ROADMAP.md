@@ -4,8 +4,8 @@
 
 - **4-Crate Core Workspace:** `rustcv 0.4.0` (OpenCV-compatible facade, multi-type `Mat`/`MatView` ROI, typed `RustCvError`, fine-grained feature gates, 15+ zero-alloc `*_into` `imgproc` operators, `< 200 KiB` crate, `wasm32`), `rustcv-camera 0.4.0` (synchronous zero-copy capture engine & pluggable `CameraBackend` HAL), `rustcv-doctor 0.4.0` (hardware diagnostics & capture soak CLI), and `rustcv-simulation` (hardware-free CI `CameraBackend` generator, `publish = false`).
 - **Cross-Platform Capture:** Direct Linux V4L2 (`ioctl` + `mmap`), macOS AVFoundation (`bridge.m` native `activeFormat` + discrete UVC FPS negotiation + Accelerate `vImage`), and pure-synchronous Windows Media Foundation—with explicit `CameraConfig::max_fps()` support and verified parity against OpenCV 5.1.0 (e.g., Orbbec Gemini 335 at 60 FPS with 0% drops).
-- **WebAssembly & Website:** `wasm32-unknown-unknown` support (~42.5 KiB WASM bundle) directly invoking `rustcv::imgproc::*_into` + `ScratchBuf` for all 7 live browser modes (Color + 6 `imgproc` operators) at [rustcv.org](https://rustcv.org).
-- **Production Standards & Benchmarks:** See [PRODUCTION_STANDARDS.md](./PRODUCTION_STANDARDS.md) for the 38-point commercial-grade engineering checklist and [BENCHMARKS.md](./BENCHMARKS.md) for reproducible Criterion `v0.3.0` scalar baselines.
+- **WebAssembly & Website:** `wasm32-unknown-unknown` support (~45.1 KiB `+simd128` WASM bundle) directly invoking `rustcv::imgproc::*_into` + `ScratchBuf` for all 7 live browser modes (Color + 6 `imgproc` operators) at [rustcv.org](https://rustcv.org).
+- **Production Standards & Benchmarks:** See [PRODUCTION_STANDARDS.md](./PRODUCTION_STANDARDS.md) for the 38-point commercial-grade engineering checklist and [BENCHMARKS.md](./BENCHMARKS.md) for reproducible Criterion `v0.5` SIMD/parallel & `v0.3` scalar benchmarks.
 
 ---
 
