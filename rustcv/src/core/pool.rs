@@ -102,10 +102,10 @@ impl MatPool {
         let mut iter = created.into_iter();
         {
             let mut guard = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-            for mat in &mut iter {
-                if guard.len() >= self.max_pooled {
+            while guard.len() < self.max_pooled {
+                let Some(mat) = iter.next() else {
                     break;
-                }
+                };
                 guard.push(mat);
             }
         }
@@ -152,8 +152,8 @@ impl MatPool {
         let (_, needed_bytes) =
             validate_mat_params_aligned(rows, cols, channels, elem_type, layout, row_align)?;
 
-        let mat = if self.max_pooled == 0 {
-            Mat::empty()
+        let (mat, from_pool) = if self.max_pooled == 0 {
+            (Mat::empty(), false)
         } else {
             let mut guard = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
             // Prefer the smallest pooled buffer whose capacity already satisfies `needed_bytes`;
@@ -173,18 +173,26 @@ impl MatPool {
                 });
 
             match pick_idx {
-                Some(idx) => guard.swap_remove(idx),
-                None => Mat::empty(),
+                Some(idx) => (guard.swap_remove(idx), true),
+                None => (Mat::empty(), false),
             }
         };
 
-        // Wrap in `PooledMat` BEFORE resizing so that an OOM failure returns the intact buffer
-        // to the pool instead of silently losing it.
+        // Wrap in `PooledMat` BEFORE resizing so that an OOM failure returns a previously pooled
+        // buffer intact, while freshly constructed empty placeholders are detached so they never
+        // pollute the pool with 0-capacity entries.
         let mut pooled = PooledMat {
             pool: self,
             mat: Some(mat),
         };
-        pooled.ensure_size_aligned(rows, cols, channels, elem_type, layout, row_align)?;
+        if let Err(err) =
+            pooled.ensure_size_aligned(rows, cols, channels, elem_type, layout, row_align)
+        {
+            if !from_pool {
+                let _ = pooled.into_inner();
+            }
+            return Err(err);
+        }
         Ok(pooled)
     }
 }
@@ -366,5 +374,30 @@ mod tests {
         assert_eq!(full.len(), 2);
         full.prewarm(2, 8, 8, 3, ElementType::U8).unwrap();
         assert_eq!(full.len(), 2);
+
+        // An OOM-failing `acquire` on an empty pool must NOT insert a 0-capacity dummy Mat.
+        // Request ~3.5 EiB (<= `isize::MAX` on 64-bit so it reaches `try_reserve_exact`, yet
+        // far above any OS virtual address space so `malloc` rejects it instantaneously).
+        let empty_pool = MatPool::new(4);
+        assert!(matches!(
+            empty_pool.acquire(1_000_000_000, 1_000_000_000, 1, ElementType::F32),
+            Err(RustCvError::MemoryLimitExceeded(_))
+        ));
+        assert!(empty_pool.is_empty());
+
+        // An OOM-failing `acquire` on a populated pool must preserve the popped buffer intact.
+        let populated = MatPool::new(4);
+        let orig_ptr = {
+            let m = populated.acquire(8, 8, 3, ElementType::U8).unwrap();
+            m.data.as_ptr()
+        };
+        assert_eq!(populated.len(), 1);
+        assert!(matches!(
+            populated.acquire(1_000_000_000, 1_000_000_000, 1, ElementType::F32),
+            Err(RustCvError::MemoryLimitExceeded(_))
+        ));
+        assert_eq!(populated.len(), 1);
+        let recovered = populated.acquire(8, 8, 3, ElementType::U8).unwrap();
+        assert_eq!(recovered.data.as_ptr(), orig_ptr);
     }
 }
