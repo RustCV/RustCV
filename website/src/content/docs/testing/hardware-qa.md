@@ -75,8 +75,11 @@ cargo run -p rustcv-doctor --release
 Or run the full guided cross-platform QA suite:
 
 ```bash
-# Linux / macOS
-./scripts/qa-linux.sh   # or ./scripts/qa-macos.sh
+# Linux
+./scripts/qa-linux.sh
+
+# macOS
+./scripts/qa-macos.sh
 
 # Windows (PowerShell)
 .\scripts\qa-windows.ps1

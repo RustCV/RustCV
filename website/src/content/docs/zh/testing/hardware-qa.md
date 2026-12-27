@@ -75,8 +75,11 @@ cargo run -p rustcv-doctor --release
 或运行完整的三平台全引导 QA 套件生成公开报告：
 
 ```bash
-# Linux / macOS
-./scripts/qa-linux.sh   # 或 ./scripts/qa-macos.sh
+# Linux
+./scripts/qa-linux.sh
+
+# macOS
+./scripts/qa-macos.sh
 
 # Windows (PowerShell)
 .\scripts\qa-windows.ps1
