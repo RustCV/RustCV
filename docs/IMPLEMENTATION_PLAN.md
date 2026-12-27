@@ -135,16 +135,16 @@ This document details the engineering execution for **`v0.3.0`** (completed), **
 - [x] **Tests**: Add Golden Reference accuracy tests (`tests/golden_imgproc.rs`) and steady-state 0-allocation gates (`tests/zero_alloc.rs`).
 
 ### Stage 3: Cross-Arch SIMD Engine & RISC-V-Friendly Scalar Kernels
-- [ ] **Unified SIMD Dispatch & Observability (`rustcv/src/simd/`, `rustcv-camera/src/simd/`, `rustcv-doctor`)**
+- [x] **Unified SIMD Dispatch & Observability (`rustcv/src/simd/`, `rustcv-camera/src/simd/`, `rustcv-doctor`)**
   - Expose `rustcv::core::simd_backend() -> &'static str` (`"avx2"` / `"neon"` / `"wasm-simd128"` / `"scalar"`, reserving `"rvv"`).
   - Report active `SIMD Backend:` in `rustcv-doctor` diagnostics.
   - Structure all scalar fallback loops as branchless fixed-width `slice::as_chunks` kernels to maximize LLVM auto-vectorization (including `-C target-feature=+v` on RVV 1.0 RISC-V boards) while keeping `MSRV 1.88`.
-- [ ] **Camera YUV Decode SIMD (`rustcv-camera/src/decode.rs`, `simd/`)**
+- [x] **Camera YUV Decode SIMD (`rustcv-camera/src/decode.rs`, `simd/`)**
   - Accelerate `YUYV → BGR24` and `NV12 → BGR24` with fixed-point **ARM64 NEON** and **x86_64 AVX2** across all colorimetry matrices (`BT.601`/`BT.709`/`BT.2020` × `Limited`/`Full`).
-- [ ] **`imgproc` Hot-Path SIMD (NEON + AVX2 + WASM SIMD128)**
+- [x] **`imgproc` Hot-Path SIMD (NEON + AVX2 + WASM SIMD128)**
   - Accelerate `cvt_color_into` (`BgrToRgb`, `RgbToBgr`, `BgrToGray`, `BgraToBgr`, `BgrToBgra`), `resize_into` (`Bilinear`), `gaussian_blur_into` (`Size3`/`Size5`), `box_blur_into`, and `sobel_into`.
   - Rebuild `website/wasm` with `+simd128` while enforcing the `< 60 KiB` WASM size gate.
-- [ ] **Cross-Arch Rounding Bounds**: Add `simd_parity` tests enforcing `max_abs_diff <= 1 LSB` (`u8`) between SIMD and scalar paths, and document cross-architecture rounding bounds.
+- [x] **Cross-Arch Rounding Bounds**: Add `simd_parity` tests enforcing `max_abs_diff <= 1 LSB` (`u8`) between SIMD and scalar paths, and document cross-architecture rounding bounds.
 
 ### Stage 4: Controllable Multi-Core Parallelism (`parallel` Feature)
 - [ ] **Controllable Thread Pool (`rustcv/src/core/parallel.rs`)**
