@@ -173,12 +173,13 @@ This document details the engineering execution for **`v0.3.0`** (completed), **
   - Execute `cargo test -p rustcv --no-default-features --features parallel,ndarray --target riscv64gc-unknown-linux-gnu` under `qemu-riscv64` to verify `F16`, `AlignedBuf`, `DLPack`, `golden_imgproc`, and `zero_alloc` on real RISC-V 64 instructions.
 
 ### Stage 7: Examples, Benchmarks vs. OpenCV/`nokhwa`, Migration Guide & Release Readiness
-- [ ] **Main Repo Hardware-Free Examples (CI Smoke-Tested)**: Add `pyramid_hist_demo.rs`, `simd_parallel_demo.rs`, and `dlpack_blob_demo.rs`.
-- [ ] **Companion `rustcv-examples` Flagship Demo**: Add real-time Camera → RustCV fused blob + DLPack → `ort` (ONNX Runtime) YOLOv8 detection → `LetterboxInfo` box projection demo (keeping heavy `ort` out of main `RustCV/Cargo.lock`).
-- [ ] **Benchmarks, Migration Cheat Sheet & Website Sync**:
+- [x] **Main Repo Hardware-Free Examples (CI Smoke-Tested)**: Add `pyramid_hist_demo.rs`, `simd_parallel_demo.rs`, and `dlpack_blob_demo.rs`.
+- [ ] **Companion `rustcv-examples` Flagship Demo**: Add real-time Camera → RustCV fused blob + DLPack → `ort` (ONNX Runtime) YOLOv8 detection → `LetterboxInfo` box projection demo (deferred until user-approved `v0.5.0` publish on crates.io so standalone `rustcv-examples` CI stays green while keeping heavy `ort` out of main `RustCV/Cargo.lock`).
+- [x] **Benchmarks, Migration Cheat Sheet & Website Sync**:
   - Publish `v0.5.0` (`NEON` / `AVX2` / `Rayon`) vs. `v0.3.0` scalar vs. OpenCV / `nokhwa` reproducible benchmarks in [BENCHMARKS.md](./BENCHMARKS.md).
   - Add `docs/OPENCV_MIGRATION.md` + bilingual website guides (`rustcv.org`) and announce official **x86_64 + ARM64 + RISC-V 64 + WASM32** support.
-- [ ] **Pre-Release Quality Gates**: Multi-model read-only swarm review (0 Critical / 0 High / 0 Medium), `cargo-deny` audit, and 3-platform `tools/qa` hardware verification before user-approved `v0.5.0` release.
+- [x] **Pre-Release Automated & Swarm Quality Gates**: Per-stage strictly read-only `/swarm` review across Stages 1–7 (`0 Critical / 0 High / 0 Medium`), `cargo-deny` audit, full `< 200 KiB` `.crate` (`196,953 B`) & `< 60 KiB` `+simd128` WASM (`46,182 B`) gates, and `0` steady-state heap allocations (`tests/zero_alloc.rs` sequential & parallel).
+- [ ] **3-Platform Physical Hardware QA & User-Approved Release**: Run 3-platform `tools/qa` physical camera verification (Linux V4L2, macOS AVFoundation, Windows MSMF) and cut `v0.5.0` release only upon explicit user approval.
 
 ---
 
