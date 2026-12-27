@@ -1,6 +1,7 @@
 //! Pure-Rust image processing primitives: color space conversions, geometric transforms,
-//! resizing, affine/perspective warping, lookup-table remapping, spatial filtering, edge
-//! detection, thresholding, CLAHE, false-color colormaps, and 2D raster drawing.
+//! resizing, image pyramids, histograms, affine/perspective warping, lookup-table remapping,
+//! spatial filtering, edge detection, thresholding, CLAHE, false-color colormaps, and 2D
+//! raster drawing.
 //!
 //! All operators share three core design principles:
 //! - **OpenCV-familiar conventions**: BGR channel ordering for 3-channel color images,
@@ -16,6 +17,7 @@
 pub mod color;
 pub mod drawing;
 pub mod filter;
+pub mod hist;
 pub mod pyramid;
 pub mod resize;
 pub mod transform;
@@ -29,6 +31,10 @@ pub use filter::{
     apply_color_map, apply_color_map_into, box_blur, box_blur_into, canny, canny_into, clahe,
     clahe_into, gaussian_blur, gaussian_blur_into, sharpen, sharpen_into, sobel, sobel_into,
     threshold, threshold_into, BlurKernel, ColorMap, ThresholdType,
+};
+pub use hist::{
+    calc_hist, calc_hist_channel_into, calc_hist_into, calc_hist_view, calc_hist_view_channel_into,
+    calc_hist_view_into, equalize_hist, equalize_hist_into,
 };
 pub use pyramid::{pyr_down, pyr_down_into, pyr_up, pyr_up_into};
 pub use resize::{letterbox, letterbox_into, resize, resize_into, Interpolation, LetterboxInfo};
