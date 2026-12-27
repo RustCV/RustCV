@@ -314,14 +314,15 @@ mod tests {
     fn yuyv_simd_matches_scalar_exact_across_all_colorimetries_and_widths() {
         for &(space, range) in &ALL_COLORIMETRIES {
             let coeffs = YuvCoeffs::from_colorimetry(space, range);
-            for pairs in [1usize, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 33, 65] {
+            for pairs in [0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 33, 65] {
                 let mut src = vec![0u8; pairs * 4];
                 for (i, b) in src.iter_mut().enumerate() {
                     *b = ((i * 37 + (i / 4) * 19 + 11) & 0xFF) as u8;
                 }
-                // Inject boundary extremes (0, 16, 128, 235, 240, 255) into first pairs
-                if pairs >= 2 {
-                    src[0..8].copy_from_slice(&[0, 0, 255, 255, 16, 240, 235, 16]);
+                // Inject boundary extremes (0, 16, 128, 235, 240, 255, and max-blue Y=255,U=255,V=0)
+                if pairs >= 3 {
+                    src[0..12]
+                        .copy_from_slice(&[0, 0, 255, 255, 16, 240, 235, 16, 255, 255, 255, 0]);
                 }
 
                 let mut expected = vec![0xAAu8; pairs * 6];
@@ -341,7 +342,7 @@ mod tests {
     fn nv12_simd_matches_scalar_exact_across_all_colorimetries_and_widths() {
         for &(space, range) in &ALL_COLORIMETRIES {
             let coeffs = YuvCoeffs::from_colorimetry(space, range);
-            for width in [1usize, 2, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65] {
+            for width in [0usize, 1, 2, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65] {
                 let uv_len = width.div_ceil(2) * 2;
                 let mut y = vec![0u8; width];
                 let mut uv = vec![0u8; uv_len];
@@ -351,9 +352,9 @@ mod tests {
                 for (i, b) in uv.iter_mut().enumerate() {
                     *b = ((i * 53 + 13) & 0xFF) as u8;
                 }
-                if width >= 4 {
-                    y[0..4].copy_from_slice(&[0, 16, 235, 255]);
-                    uv[0..4].copy_from_slice(&[0, 255, 240, 16]);
+                if width >= 6 {
+                    y[0..6].copy_from_slice(&[0, 16, 235, 255, 255, 255]);
+                    uv[0..6].copy_from_slice(&[0, 255, 240, 16, 255, 0]);
                 }
 
                 let mut expected = vec![0xAAu8; width * 3];
@@ -366,6 +367,15 @@ mod tests {
                     "NV12 SIMD parity mismatch for {space:?}/{range:?} width={width}"
                 );
             }
+
+            // Truncated `uv_row` must never panic or read out of bounds on any backend
+            let y_trunc = vec![128u8; 32];
+            let uv_trunc = vec![128u8; 5];
+            let mut exp_t = vec![0xAAu8; 32 * 3];
+            let mut act_t = vec![0xAAu8; 32 * 3];
+            nv12_row_to_bgr_scalar(&y_trunc, &uv_trunc, &mut exp_t, 32, coeffs);
+            nv12_row_to_bgr(&y_trunc, &uv_trunc, &mut act_t, 32, coeffs);
+            assert_eq!(act_t, exp_t);
         }
     }
 }

@@ -59,14 +59,16 @@ fn simd_parity_cvt_color_across_lane_boundaries_and_strides() {
         let bgra = make_strided_pattern(7, cols, 4, 9);
 
         // BgrToRgb / RgbToBgr (0 LSB exact)
-        cvt_color_into(&bgr, &mut dst, ColorConversionCode::BgrToRgb).unwrap();
-        for r in 0..bgr.rows {
-            let s = bgr.row_bytes(r);
-            let d = dst.row_bytes(r);
-            for c in 0..cols as usize {
-                assert_eq!(d[c * 3], s[c * 3 + 2]);
-                assert_eq!(d[c * 3 + 1], s[c * 3 + 1]);
-                assert_eq!(d[c * 3 + 2], s[c * 3]);
+        for code in [ColorConversionCode::BgrToRgb, ColorConversionCode::RgbToBgr] {
+            cvt_color_into(&bgr, &mut dst, code).unwrap();
+            for r in 0..bgr.rows {
+                let s = bgr.row_bytes(r);
+                let d = dst.row_bytes(r);
+                for c in 0..cols as usize {
+                    assert_eq!(d[c * 3], s[c * 3 + 2]);
+                    assert_eq!(d[c * 3 + 1], s[c * 3 + 1]);
+                    assert_eq!(d[c * 3 + 2], s[c * 3]);
+                }
             }
         }
 
@@ -165,8 +167,20 @@ fn simd_parity_gaussian_box_and_sobel_exact_against_scalar_reference() {
 
     for channels in [1u8, 3u8, 4u8] {
         let ch = usize::from(channels);
-        for &cols in &[1, 2, 4, 5, 16, 19, 35, 67] {
-            let src = make_strided_pattern(13, cols, channels, 7);
+        for &(rows, cols) in &[
+            (1, 1),
+            (1, 19),
+            (13, 1),
+            (13, 2),
+            (13, 3),
+            (13, 4),
+            (13, 5),
+            (13, 16),
+            (13, 19),
+            (13, 35),
+            (13, 67),
+        ] {
+            let src = make_strided_pattern(rows, cols, channels, 7);
 
             // 1. Gaussian 3x3 & 5x5 exact separable scalar reference
             for (kernel, weights, bias, shift) in [
