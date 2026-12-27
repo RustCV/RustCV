@@ -433,6 +433,7 @@ pub fn run_multi_camera_test(devices: &[DeviceInfo]) -> CheckResult {
     let start = Instant::now();
     let mut logs = Vec::new();
     let mut passed = 0usize;
+    let mut skipped = 0usize;
     let mut failed = 0usize;
 
     for dev in devices {
@@ -443,6 +444,7 @@ pub fn run_multi_camera_test(devices: &[DeviceInfo]) -> CheckResult {
             Ok(mut cap) => {
                 let mut frame = Mat::empty();
                 let mut frames = 0u32;
+                let mut warmup_decode_skips = 0u32;
                 let t0 = Instant::now();
                 let mut err_msg = None;
                 while frames < 20 {
@@ -452,6 +454,13 @@ pub fn run_multi_camera_test(devices: &[DeviceInfo]) -> CheckResult {
                         Ok(false) => {
                             err_msg = Some("unexpected EOF".to_string());
                             break;
+                        }
+                        Err(rustcv::RustCvError::Camera(rustcv::CameraError::DecodeError(_)))
+                            if frames == 0 && warmup_decode_skips < 5 =>
+                        {
+                            // Some UVC MJPEG cameras (e.g. DJI Osmo / Logitech) emit 1-3 truncated
+                            // warmup frames immediately after STREAMON before syncing to a full frame.
+                            warmup_decode_skips += 1;
                         }
                         Err(e) => {
                             err_msg = Some(format!("{e}"));
@@ -468,8 +477,13 @@ pub fn run_multi_camera_test(devices: &[DeviceInfo]) -> CheckResult {
                     logs.push(line);
                 } else {
                     passed += 1;
+                    let note = if warmup_decode_skips > 0 {
+                        format!(" (skipped {warmup_decode_skips} MJPEG warmup frame(s))")
+                    } else {
+                        String::new()
+                    };
                     let line = format!(
-                        "[PASS] [{}] {} (id={}): {}x{}, {} frames ({:.1} fps)",
+                        "[PASS] [{}] {} (id={}): {}x{}, {} frames ({:.1} fps){note}",
                         dev.index,
                         dev.name,
                         dev.id,
@@ -481,6 +495,15 @@ pub fn run_multi_camera_test(devices: &[DeviceInfo]) -> CheckResult {
                     println!("  {line}");
                     logs.push(line);
                 }
+            }
+            Err(rustcv::RustCvError::Camera(rustcv::CameraError::FormatNotSupported)) => {
+                skipped += 1;
+                let line = format!(
+                    "[SKIP] [{}] {} (id={}): non-RGB / IR capture format (FormatNotSupported)",
+                    dev.index, dev.name, dev.id
+                );
+                println!("  {line}");
+                logs.push(line);
             }
             Err(err) => {
                 failed += 1;
@@ -494,20 +517,29 @@ pub fn run_multi_camera_test(devices: &[DeviceInfo]) -> CheckResult {
         }
     }
 
+    let summary = if skipped > 0 {
+        format!(
+            "{passed} passed, {skipped} skipped (IR/non-RGB), {failed} failed out of {} devices",
+            devices.len()
+        )
+    } else {
+        format!(
+            "{passed}/{} cameras opened and captured 20 frames cleanly",
+            devices.len()
+        )
+    };
+
     CheckResult {
         stage: stage.to_string(),
         name,
         command: "VideoCapture::open_by_id across all devices".to_string(),
-        status: if failed == 0 {
+        status: if failed == 0 && passed > 0 {
             CheckStatus::Pass
         } else {
             CheckStatus::Fail
         },
         duration_secs: start.elapsed().as_secs_f64(),
-        summary: format!(
-            "{passed}/{} cameras opened and captured 20 frames cleanly",
-            devices.len()
-        ),
+        summary,
         log_excerpt: logs.join("\n"),
     }
 }

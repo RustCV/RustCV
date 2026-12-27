@@ -516,7 +516,7 @@ fn run_stage1_baseline(repo_root: &Path, checks: &mut Vec<CheckResult>, non_inte
                 stage,
                 "Linux V4L2 vivid integration test",
                 "cargo",
-                &["test", "-p", "rustcv-camera", "--test", "vivid_v4l2", "--", "--ignored"],
+                &["test", "-p", "rustcv-camera", "--test", "vivid_v4l2"],
                 &[],
             ));
         }

@@ -79,22 +79,17 @@ pub fn run_command_check(
     }
 }
 
-/// Extract key metrics (FPS, dropped frames, jitter) from `rustcv-doctor` stdout for the table.
+/// Extract key metrics (negotiated mode, effective FPS, drops, jitter) from `rustcv-doctor` output.
 pub fn summarize_doctor_output(output: &str) -> String {
     let mut parts = Vec::new();
     for line in output.lines() {
         let trimmed = line.trim();
-        let lower = trimmed.to_ascii_lowercase();
-        if lower.contains("fps")
-            || lower.contains("dropped")
-            || lower.contains("jitter")
-            || lower.contains("frames:")
-            || lower.contains("p99")
+        if trimmed.starts_with("Negotiated Mode:")
+            || trimmed.starts_with("Effective FPS:")
+            || trimmed.starts_with("Frames Dropped:")
+            || trimmed.starts_with("Frame Interval:")
         {
             parts.push(trimmed.to_string());
-        }
-        if parts.len() >= 3 {
-            break;
         }
     }
     if parts.is_empty() {
