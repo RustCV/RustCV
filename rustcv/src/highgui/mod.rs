@@ -139,13 +139,15 @@ struct DisplayLayout {
     min_bytes: usize,
 }
 
-/// Validate that `mat` is a non-empty `U8` 1/3/4-channel image with sound stride and buffer bounds.
+/// Validate that `mat` is a non-empty `U8` interleaved (`HWC`) 1/3/4-channel image with sound
+/// stride and buffer bounds.
 fn validate_display_mat(mat: &Mat) -> Result<DisplayLayout> {
     if mat.is_empty() {
         return Err(RustCvError::InvalidDimensions(
             "cannot display an empty Mat".to_string(),
         ));
     }
+    mat.validate_hwc("highgui::imshow")?;
     if mat.elem_type != ElementType::U8 {
         return Err(RustCvError::UnsupportedFormat(format!(
             "highgui only supports U8 images, got {:?}",
@@ -985,5 +987,32 @@ mod tests {
         })
         .join();
         assert!(bg_checks.is_ok());
+    }
+
+    #[test]
+    fn validate_display_mat_rejects_chw_matrices() {
+        use crate::core::mat::TensorLayout;
+
+        for channels in [1u8, 3u8, 4u8] {
+            let chw = Mat::try_new_with_layout(4, 8, channels, ElementType::U8, TensorLayout::Chw)
+                .unwrap();
+            assert!(
+                matches!(
+                    validate_display_mat(&chw),
+                    Err(RustCvError::UnsupportedFormat(_))
+                ),
+                "expected UnsupportedFormat for {channels}ch CHW Mat"
+            );
+        }
+
+        // Even when CHW row stride happens to be >= cols * channels due to 64-byte alignment
+        // (e.g., cols=4, channels=3, step=64 >= 12), CHW must still be rejected.
+        let aligned_chw =
+            Mat::try_new_aligned(4, 4, 3, ElementType::U8, TensorLayout::Chw, 64).unwrap();
+        assert!(aligned_chw.step >= (aligned_chw.cols as usize) * 3);
+        assert!(matches!(
+            validate_display_mat(&aligned_chw),
+            Err(RustCvError::UnsupportedFormat(_))
+        ));
     }
 }
