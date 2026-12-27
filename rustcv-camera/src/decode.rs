@@ -17,84 +17,7 @@ use crate::frame::Frame;
 use crate::hal::{ColorRange, ColorSpace};
 use crate::mat::Mat;
 use crate::pixel_format::PixelFormat;
-
-/// Fixed-point 8-bit YUV→BGR matrix coefficients.
-#[derive(Debug, Clone, Copy)]
-struct YuvCoeffs {
-    y_offset: i32,
-    y_scale: i32,
-    v_to_r: i32,
-    u_to_g: i32,
-    v_to_g: i32,
-    u_to_b: i32,
-}
-
-impl YuvCoeffs {
-    /// Select fixed-point 8-bit YUV→RGB coefficients matching `(color_space, color_range)`.
-    ///
-    /// Unknown colorimetry defaults to standard UVC BT.601 studio/limited range (`[16..235]`),
-    /// preserving full compatibility with legacy webcams.
-    const fn from_colorimetry(space: ColorSpace, range: ColorRange) -> Self {
-        let is_full = matches!(range, ColorRange::Full);
-
-        match (space, is_full) {
-            // ITU-R BT.2020 Limited (Y: 16..235, Cb/Cr: 16..240)
-            (ColorSpace::Bt2020, false) => Self {
-                y_offset: 16,
-                y_scale: 298,
-                v_to_r: 430,
-                u_to_g: 48,
-                v_to_g: 167,
-                u_to_b: 548,
-            },
-            // ITU-R BT.2020 Full (Y/Cb/Cr: 0..255)
-            (ColorSpace::Bt2020, true) => Self {
-                y_offset: 0,
-                y_scale: 256,
-                v_to_r: 377,
-                u_to_g: 42,
-                v_to_g: 146,
-                u_to_b: 482,
-            },
-            // ITU-R BT.709 Limited (Y: 16..235, Cb/Cr: 16..240)
-            (ColorSpace::Bt709, false) => Self {
-                y_offset: 16,
-                y_scale: 298,
-                v_to_r: 459,
-                u_to_g: 55,
-                v_to_g: 136,
-                u_to_b: 541,
-            },
-            // ITU-R BT.709 Full (Y/Cb/Cr: 0..255)
-            (ColorSpace::Bt709, true) => Self {
-                y_offset: 0,
-                y_scale: 256,
-                v_to_r: 403,
-                u_to_g: 48,
-                v_to_g: 120,
-                u_to_b: 475,
-            },
-            // ITU-R BT.601 Full (Y/Cb/Cr: 0..255)
-            (_, true) => Self {
-                y_offset: 0,
-                y_scale: 256,
-                v_to_r: 359,
-                u_to_g: 88,
-                v_to_g: 183,
-                u_to_b: 454,
-            },
-            // ITU-R BT.601 Limited (Y: 16..235, Cb/Cr: 16..240)
-            (_, false) => Self {
-                y_offset: 16,
-                y_scale: 298,
-                v_to_r: 409,
-                u_to_g: 100,
-                v_to_g: 208,
-                u_to_b: 516,
-            },
-        }
-    }
-}
+use crate::simd::{nv12_row_to_bgr, yuyv_row_to_bgr, YuvCoeffs};
 
 /// Decode a [`Frame`] into a packed BGR24 [`Mat`] using default [`FrameDecodeLimits`].
 pub fn decode_frame(
@@ -641,26 +564,9 @@ fn yuyv_to_bgr_strided_coeffs(
     }
 
     for y in 0..height {
-        let src_row = &src[y * src_stride..];
-        let dst_row = &mut dst[y * dst_row_bytes..];
-
-        for i in 0..pairs_per_row {
-            let si = i * 4;
-            let di = i * 6;
-
-            let y0 = (src_row[si] as i32 - c.y_offset) * c.y_scale;
-            let u = src_row[si + 1] as i32 - 128;
-            let y1 = (src_row[si + 2] as i32 - c.y_offset) * c.y_scale;
-            let v = src_row[si + 3] as i32 - 128;
-
-            dst_row[di] = clamp((y0 + c.u_to_b * u + 128) >> 8);
-            dst_row[di + 1] = clamp((y0 - c.u_to_g * u - c.v_to_g * v + 128) >> 8);
-            dst_row[di + 2] = clamp((y0 + c.v_to_r * v + 128) >> 8);
-
-            dst_row[di + 3] = clamp((y1 + c.u_to_b * u + 128) >> 8);
-            dst_row[di + 4] = clamp((y1 - c.u_to_g * u - c.v_to_g * v + 128) >> 8);
-            dst_row[di + 5] = clamp((y1 + c.v_to_r * v + 128) >> 8);
-        }
+        let src_row = &src[y * src_stride..y * src_stride + pairs_per_row * 4];
+        let dst_row = &mut dst[y * dst_row_bytes..(y + 1) * dst_row_bytes];
+        yuyv_row_to_bgr(src_row, dst_row, pairs_per_row, c);
     }
 }
 
@@ -721,21 +627,11 @@ fn nv12_to_bgr_strided_coeffs(
 
     let uv_plane = &src[y_plane_size..];
     for y in 0..height {
-        let y_row = &src[y * src_stride..];
-        let uv_row = &uv_plane[(y / 2) * src_stride..];
-        let dst_row = &mut dst[y * dst_row_bytes..];
-
-        for (x, &y_byte) in y_row.iter().take(width).enumerate() {
-            let y_val = (y_byte as i32 - c.y_offset) * c.y_scale;
-            let uv_idx = (x / 2) * 2;
-            let u = uv_row[uv_idx] as i32 - 128;
-            let v = uv_row[uv_idx + 1] as i32 - 128;
-
-            let di = x * 3;
-            dst_row[di] = clamp((y_val + c.u_to_b * u + 128) >> 8);
-            dst_row[di + 1] = clamp((y_val - c.u_to_g * u - c.v_to_g * v + 128) >> 8);
-            dst_row[di + 2] = clamp((y_val + c.v_to_r * v + 128) >> 8);
-        }
+        let y_row = &src[y * src_stride..y * src_stride + width];
+        let uv_off = (y / 2) * src_stride;
+        let uv_row = &uv_plane[uv_off..uv_off + uv_row_bytes];
+        let dst_row = &mut dst[y * dst_row_bytes..(y + 1) * dst_row_bytes];
+        nv12_row_to_bgr(y_row, uv_row, dst_row, width, c);
     }
 }
 
@@ -875,13 +771,6 @@ fn copy_bgr24_strided(src: &[u8], dst: &mut [u8], width: usize, height: usize, s
             d_row.copy_from_slice(s_row);
         }
     }
-}
-
-// ─── Helpers ────────────────────────────────────────────────────────────────
-
-#[inline(always)]
-fn clamp(val: i32) -> u8 {
-    val.clamp(0, 255) as u8
 }
 
 #[cfg(test)]
