@@ -18,7 +18,8 @@ Lockstep release of `rustcv` (`0.4.0`), `rustcv-camera` (`0.4.0`), and the new `
   - Added `CameraControls` (exposure, gain, focus, white balance) across Linux V4L2, Windows MSMF (`IAMCameraControl`/`IAMVideoProcAmp`), and macOS AVFoundation.
   - Added optional `tracing` feature in `rustcv-camera`.
 - **Diagnostics CLI, Examples & CI Hardening**:
-  - Added standalone workspace CLI `rustcv-doctor`, `rustcv/examples/list_cameras.rs`, Hardware Compatibility List (`docs/HCL.md`), ARM64 (`aarch64`) cross-compile CI, real Linux `vivid` V4L2 driver CI, and `cargo-semver-checks`.
+  - Added standalone workspace CLI `rustcv-doctor`, `rustcv/examples/list_cameras.rs`, Hardware Compatibility List ([`docs/HCL.md`](https://github.com/RustCV/RustCV/blob/main/docs/HCL.md)), ARM64 (`aarch64`) cross-compile CI, real Linux `vivid` V4L2 driver CI, and `cargo-semver-checks`.
+  - Added guided cross-platform QA harness (`tools/qa`) and published real-machine hardware verification reports (0 failures across Linux V4L2, macOS AVFoundation, and Windows MSMF, including USB hot-unplug & auto-replug recovery): [`docs/test-reports/v0.4.0/SUMMARY.md`](https://github.com/RustCV/RustCV/blob/main/docs/test-reports/v0.4.0/SUMMARY.md).
 
 ### Changed & Hardened
 - **Atomic `set_resolution` Rollback**: Automatically restores the previous working capture configuration if hot-reloading fails.

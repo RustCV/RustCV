@@ -18,7 +18,8 @@ description: RustCV 版本演进、架构里程碑与升级迁移指南。
   - 跨平台实现 `CameraControls`（曝光、增益、对焦、白平衡）：Linux V4L2、Windows MSMF（`IAMCameraControl`/`IAMVideoProcAmp`）与 macOS AVFoundation。
   - `rustcv-camera` 新增可选 `tracing` 日志埋点特性。
 - **诊断工具、示例与 CI 门禁升级**：
-  - 新增独立工作区 CLI 工具 `rustcv-doctor`、`rustcv/examples/list_cameras.rs` 与硬件兼容表（`docs/HCL.md`）；CI 新增 `aarch64` 交叉编译检查、Linux `vivid` 真实 V4L2 内核驱动测试与 `cargo-semver-checks`。
+  - 新增独立工作区 CLI 工具 `rustcv-doctor`、`rustcv/examples/list_cameras.rs` 与硬件兼容表（[`docs/HCL.md`](https://github.com/RustCV/RustCV/blob/main/docs/HCL.md)）；CI 新增 `aarch64` 交叉编译检查、Linux `vivid` 真实 V4L2 内核驱动测试与 `cargo-semver-checks`。
+  - 新增跨平台全引导 QA 测试工具（`tools/qa`），并公开发布 Linux（V4L2）、macOS（AVFoundation）与 Windows（MSMF）三端全绿真机测试报告（含 0 丢帧压测与 USB 热插拔自动恢复）：[`docs/test-reports/v0.4.0/SUMMARY.md`](https://github.com/RustCV/RustCV/blob/main/docs/test-reports/v0.4.0/SUMMARY.md)。
 
 ### 加固与修复
 - **`set_resolution` 原子回滚**：热切换分辨率失败时自动恢复到旧可用配置，避免相机句柄报废。
