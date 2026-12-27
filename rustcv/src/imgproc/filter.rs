@@ -188,8 +188,8 @@ pub fn gaussian_blur_into(
     // Because each byte column is independent across channels, the vertical pass operates
     // uniformly on contiguous row byte slices for every channel count.
     match kernel {
-        BlurKernel::Size3 => gaussian_vert_3(tmp, &mut dst.data, rows, row_bytes),
-        BlurKernel::Size5 => gaussian_vert_5(tmp, &mut dst.data, rows, row_bytes),
+        BlurKernel::Size3 => gaussian_vert_3(tmp, &mut dst.data, rows, cols, row_bytes),
+        BlurKernel::Size5 => gaussian_vert_5(tmp, &mut dst.data, rows, cols, row_bytes),
     }
 
     Ok(())
@@ -200,39 +200,40 @@ fn gaussian_horiz_3<const CH: usize>(src: &Mat, tmp: &mut [u8], row_bytes: usize
     let rows = src.rows as usize;
     let cols = src.cols as usize;
 
-    for r in 0..rows {
-        let src_row = src.try_row_bytes(r as i32)?;
-        let tmp_row = &mut tmp[r * row_bytes..(r + 1) * row_bytes];
-        let (src_px, _) = src_row.as_chunks::<CH>();
-        // Left border (c = 0) and right border (c = cols - 1) before running the interior SIMD pass.
-        {
-            let (tmp_px, _) = tmp_row.as_chunks_mut::<CH>();
-            if cols == 1 {
-                tmp_px[0] = src_px[0];
-                continue;
+    crate::core::parallel::for_each_row_chunk_mut(tmp, rows, cols, row_bytes, |r_start, chunk| {
+        for (local_r, tmp_row) in chunk.chunks_exact_mut(row_bytes).enumerate() {
+            let src_row = src.row_bytes((r_start + local_r) as i32);
+            let (src_px, _) = src_row.as_chunks::<CH>();
+            // Left border (c = 0) and right border (c = cols - 1) before running the interior SIMD pass.
+            {
+                let (tmp_px, _) = tmp_row.as_chunks_mut::<CH>();
+                if cols == 1 {
+                    tmp_px[0] = src_px[0];
+                    continue;
+                }
+                for k in 0..CH {
+                    let acc = 3 * u32::from(src_px[0][k]) + u32::from(src_px[1][k]);
+                    tmp_px[0][k] = ((acc + 2) >> 2) as u8;
+                }
+                let last = cols - 1;
+                for k in 0..CH {
+                    let acc = u32::from(src_px[last - 1][k]) + 3 * u32::from(src_px[last][k]);
+                    tmp_px[last][k] = ((acc + 2) >> 2) as u8;
+                }
             }
-            for k in 0..CH {
-                let acc = 3 * u32::from(src_px[0][k]) + u32::from(src_px[1][k]);
-                tmp_px[0][k] = ((acc + 2) >> 2) as u8;
-            }
-            let last = cols - 1;
-            for k in 0..CH {
-                let acc = u32::from(src_px[last - 1][k]) + 3 * u32::from(src_px[last][k]);
-                tmp_px[last][k] = ((acc + 2) >> 2) as u8;
-            }
-        }
 
-        // Interior (c in 1..cols-1): channel-agnostic SIMD 3-tap row kernel.
-        if cols > 2 {
-            let n = (cols - 2) * CH;
-            crate::simd::gaussian_3tap_row(
-                &src_row[..n],
-                &src_row[CH..CH + n],
-                &src_row[2 * CH..2 * CH + n],
-                &mut tmp_row[CH..CH + n],
-            );
+            // Interior (c in 1..cols-1): channel-agnostic SIMD 3-tap row kernel.
+            if cols > 2 {
+                let n = (cols - 2) * CH;
+                crate::simd::gaussian_3tap_row(
+                    &src_row[..n],
+                    &src_row[CH..CH + n],
+                    &src_row[2 * CH..2 * CH + n],
+                    &mut tmp_row[CH..CH + n],
+                );
+            }
         }
-    }
+    });
 
     Ok(())
 }
@@ -243,111 +244,116 @@ fn gaussian_horiz_5<const CH: usize>(src: &Mat, tmp: &mut [u8], row_bytes: usize
     let cols = src.cols as usize;
     let last = cols - 1;
 
-    for r in 0..rows {
-        let src_row = src.try_row_bytes(r as i32)?;
-        let tmp_row = &mut tmp[r * row_bytes..(r + 1) * row_bytes];
-        let (src_px, _) = src_row.as_chunks::<CH>();
-        if cols < 5 {
-            let (tmp_px, _) = tmp_row.as_chunks_mut::<CH>();
-            for c in 0..cols {
-                let p0 = src_px[c.saturating_sub(2)];
-                let p1 = src_px[c.saturating_sub(1)];
-                let p2 = src_px[c];
-                let p3 = src_px[(c + 1).min(last)];
-                let p4 = src_px[(c + 2).min(last)];
-                for k in 0..CH {
-                    let acc = u32::from(p0[k])
-                        + 4 * u32::from(p1[k])
-                        + 6 * u32::from(p2[k])
-                        + 4 * u32::from(p3[k])
-                        + u32::from(p4[k]);
-                    tmp_px[c][k] = ((acc + 8) >> 4) as u8;
+    crate::core::parallel::for_each_row_chunk_mut(tmp, rows, cols, row_bytes, |r_start, chunk| {
+        for (local_r, tmp_row) in chunk.chunks_exact_mut(row_bytes).enumerate() {
+            let src_row = src.row_bytes((r_start + local_r) as i32);
+            let (src_px, _) = src_row.as_chunks::<CH>();
+            if cols < 5 {
+                let (tmp_px, _) = tmp_row.as_chunks_mut::<CH>();
+                for c in 0..cols {
+                    let p0 = src_px[c.saturating_sub(2)];
+                    let p1 = src_px[c.saturating_sub(1)];
+                    let p2 = src_px[c];
+                    let p3 = src_px[(c + 1).min(last)];
+                    let p4 = src_px[(c + 2).min(last)];
+                    for k in 0..CH {
+                        let acc = u32::from(p0[k])
+                            + 4 * u32::from(p1[k])
+                            + 6 * u32::from(p2[k])
+                            + 4 * u32::from(p3[k])
+                            + u32::from(p4[k]);
+                        tmp_px[c][k] = ((acc + 8) >> 4) as u8;
+                    }
                 }
+                continue;
             }
-            continue;
-        }
 
-        // Left border (c = 0, 1) and right border (c = cols - 2, cols - 1) before SIMD interior.
-        {
-            let (tmp_px, _) = tmp_row.as_chunks_mut::<CH>();
-            for c in 0..2usize {
-                let p0 = src_px[c.saturating_sub(2)];
-                let p1 = src_px[c.saturating_sub(1)];
-                let p2 = src_px[c];
-                let p3 = src_px[c + 1];
-                let p4 = src_px[c + 2];
-                for k in 0..CH {
-                    let acc = u32::from(p0[k])
-                        + 4 * u32::from(p1[k])
-                        + 6 * u32::from(p2[k])
-                        + 4 * u32::from(p3[k])
-                        + u32::from(p4[k]);
-                    tmp_px[c][k] = ((acc + 8) >> 4) as u8;
+            // Left border (c = 0, 1) and right border (c = cols - 2, cols - 1) before SIMD interior.
+            {
+                let (tmp_px, _) = tmp_row.as_chunks_mut::<CH>();
+                for c in 0..2usize {
+                    let p0 = src_px[c.saturating_sub(2)];
+                    let p1 = src_px[c.saturating_sub(1)];
+                    let p2 = src_px[c];
+                    let p3 = src_px[c + 1];
+                    let p4 = src_px[c + 2];
+                    for k in 0..CH {
+                        let acc = u32::from(p0[k])
+                            + 4 * u32::from(p1[k])
+                            + 6 * u32::from(p2[k])
+                            + 4 * u32::from(p3[k])
+                            + u32::from(p4[k]);
+                        tmp_px[c][k] = ((acc + 8) >> 4) as u8;
+                    }
+                }
+                for c in (cols - 2)..cols {
+                    let p0 = src_px[c - 2];
+                    let p1 = src_px[c - 1];
+                    let p2 = src_px[c];
+                    let p3 = src_px[(c + 1).min(last)];
+                    let p4 = src_px[(c + 2).min(last)];
+                    for k in 0..CH {
+                        let acc = u32::from(p0[k])
+                            + 4 * u32::from(p1[k])
+                            + 6 * u32::from(p2[k])
+                            + 4 * u32::from(p3[k])
+                            + u32::from(p4[k]);
+                        tmp_px[c][k] = ((acc + 8) >> 4) as u8;
+                    }
                 }
             }
-            for c in (cols - 2)..cols {
-                let p0 = src_px[c - 2];
-                let p1 = src_px[c - 1];
-                let p2 = src_px[c];
-                let p3 = src_px[(c + 1).min(last)];
-                let p4 = src_px[(c + 2).min(last)];
-                for k in 0..CH {
-                    let acc = u32::from(p0[k])
-                        + 4 * u32::from(p1[k])
-                        + 6 * u32::from(p2[k])
-                        + 4 * u32::from(p3[k])
-                        + u32::from(p4[k]);
-                    tmp_px[c][k] = ((acc + 8) >> 4) as u8;
-                }
-            }
-        }
 
-        // Interior columns (c in 2..cols-2): channel-agnostic SIMD 5-tap row kernel.
-        // `cols >= 5` is guaranteed by the early `if cols < 5` guard above.
-        let n = (cols - 4) * CH;
-        crate::simd::gaussian_5tap_row(
-            &src_row[..n],
-            &src_row[CH..CH + n],
-            &src_row[2 * CH..2 * CH + n],
-            &src_row[3 * CH..3 * CH + n],
-            &src_row[4 * CH..4 * CH + n],
-            &mut tmp_row[2 * CH..2 * CH + n],
-        );
-    }
+            // Interior columns (c in 2..cols-2): channel-agnostic SIMD 5-tap row kernel.
+            // `cols >= 5` is guaranteed by the early `if cols < 5` guard above.
+            let n = (cols - 4) * CH;
+            crate::simd::gaussian_5tap_row(
+                &src_row[..n],
+                &src_row[CH..CH + n],
+                &src_row[2 * CH..2 * CH + n],
+                &src_row[3 * CH..3 * CH + n],
+                &src_row[4 * CH..4 * CH + n],
+                &mut tmp_row[2 * CH..2 * CH + n],
+            );
+        }
+    });
 
     Ok(())
 }
 
 /// Vertical `[1, 2, 1] / 4` Gaussian pass from packed `tmp` into packed `dst`.
-fn gaussian_vert_3(tmp: &[u8], dst: &mut [u8], rows: usize, row_bytes: usize) {
+fn gaussian_vert_3(tmp: &[u8], dst: &mut [u8], rows: usize, cols: usize, row_bytes: usize) {
     let last_r = rows - 1;
-    for r in 0..rows {
-        let s0 = &tmp[r.saturating_sub(1) * row_bytes..(r.saturating_sub(1) + 1) * row_bytes];
-        let s1 = &tmp[r * row_bytes..(r + 1) * row_bytes];
-        let r2 = (r + 1).min(last_r);
-        let s2 = &tmp[r2 * row_bytes..(r2 + 1) * row_bytes];
-        let dst_row = &mut dst[r * row_bytes..(r + 1) * row_bytes];
-        crate::simd::gaussian_3tap_row(s0, s1, s2, dst_row);
-    }
+    crate::core::parallel::for_each_row_chunk_mut(dst, rows, cols, row_bytes, |r_start, chunk| {
+        for (local_r, dst_row) in chunk.chunks_exact_mut(row_bytes).enumerate() {
+            let r = r_start + local_r;
+            let s0 = &tmp[r.saturating_sub(1) * row_bytes..(r.saturating_sub(1) + 1) * row_bytes];
+            let s1 = &tmp[r * row_bytes..(r + 1) * row_bytes];
+            let r2 = (r + 1).min(last_r);
+            let s2 = &tmp[r2 * row_bytes..(r2 + 1) * row_bytes];
+            crate::simd::gaussian_3tap_row(s0, s1, s2, dst_row);
+        }
+    });
 }
 
 /// Vertical `[1, 4, 6, 4, 1] / 16` Gaussian pass from packed `tmp` into packed `dst`.
-fn gaussian_vert_5(tmp: &[u8], dst: &mut [u8], rows: usize, row_bytes: usize) {
+fn gaussian_vert_5(tmp: &[u8], dst: &mut [u8], rows: usize, cols: usize, row_bytes: usize) {
     let last_r = rows - 1;
-    for r in 0..rows {
-        let r0 = r.saturating_sub(2);
-        let r1 = r.saturating_sub(1);
-        let r3 = (r + 1).min(last_r);
-        let r4 = (r + 2).min(last_r);
+    crate::core::parallel::for_each_row_chunk_mut(dst, rows, cols, row_bytes, |r_start, chunk| {
+        for (local_r, dst_row) in chunk.chunks_exact_mut(row_bytes).enumerate() {
+            let r = r_start + local_r;
+            let r0 = r.saturating_sub(2);
+            let r1 = r.saturating_sub(1);
+            let r3 = (r + 1).min(last_r);
+            let r4 = (r + 2).min(last_r);
 
-        let s0 = &tmp[r0 * row_bytes..(r0 + 1) * row_bytes];
-        let s1 = &tmp[r1 * row_bytes..(r1 + 1) * row_bytes];
-        let s2 = &tmp[r * row_bytes..(r + 1) * row_bytes];
-        let s3 = &tmp[r3 * row_bytes..(r3 + 1) * row_bytes];
-        let s4 = &tmp[r4 * row_bytes..(r4 + 1) * row_bytes];
-        let dst_row = &mut dst[r * row_bytes..(r + 1) * row_bytes];
-        crate::simd::gaussian_5tap_row(s0, s1, s2, s3, s4, dst_row);
-    }
+            let s0 = &tmp[r0 * row_bytes..(r0 + 1) * row_bytes];
+            let s1 = &tmp[r1 * row_bytes..(r1 + 1) * row_bytes];
+            let s2 = &tmp[r * row_bytes..(r + 1) * row_bytes];
+            let s3 = &tmp[r3 * row_bytes..(r3 + 1) * row_bytes];
+            let s4 = &tmp[r4 * row_bytes..(r4 + 1) * row_bytes];
+            crate::simd::gaussian_5tap_row(s0, s1, s2, s3, s4, dst_row);
+        }
+    });
 }
 
 // ============================================================================
@@ -772,47 +778,55 @@ pub fn sobel_into(src: &Mat, dst: &mut Mat) -> Result<()> {
     let last_r = rows - 1;
     let last_c = cols - 1;
 
-    for r in 0..rows {
-        let top = src.try_row_bytes((r - 1).max(0))?;
-        let mid = src.try_row_bytes(r)?;
-        let bot = src.try_row_bytes((r + 1).min(last_r))?;
-        let dst_row = dst.try_row_bytes_mut(r)?;
+    crate::core::parallel::for_each_row_chunk_mut(
+        &mut dst.data,
+        rows as usize,
+        cols,
+        cols,
+        |r_start, chunk| {
+            for (local_r, dst_row) in chunk.chunks_exact_mut(cols).enumerate() {
+                let r = (r_start + local_r) as i32;
+                let top = src.row_bytes((r - 1).max(0));
+                let mid = src.row_bytes(r);
+                let bot = src.row_bytes((r + 1).min(last_r));
 
-        if cols == 1 {
-            // Replicated horizontal neighbors make Gx == 0; Gy = 4 * (bot[0] - top[0]).
-            let gy = 4 * (i32::from(bot[0]) - i32::from(top[0]));
-            dst_row[0] = gy.abs().min(255) as u8;
-            continue;
-        }
+                if cols == 1 {
+                    // Replicated horizontal neighbors make Gx == 0; Gy = 4 * (bot[0] - top[0]).
+                    let gy = 4 * (i32::from(bot[0]) - i32::from(top[0]));
+                    dst_row[0] = gy.abs().min(255) as u8;
+                    continue;
+                }
 
-        // Left border (c = 0): left column replicates c = 0.
-        {
-            let (gx, gy) = sobel_3x3(
-                top[0], top[0], top[1], mid[0], mid[1], bot[0], bot[0], bot[1],
-            );
-            dst_row[0] = (gx.abs() + gy.abs()).min(255) as u8;
-        }
+                // Left border (c = 0): left column replicates c = 0.
+                {
+                    let (gx, gy) = sobel_3x3(
+                        top[0], top[0], top[1], mid[0], mid[1], bot[0], bot[0], bot[1],
+                    );
+                    dst_row[0] = (gx.abs() + gy.abs()).min(255) as u8;
+                }
 
-        // Interior columns (c in 1..cols-1): SIMD 3x3 Sobel gradient magnitude.
-        if cols > 2 {
-            crate::simd::sobel_3x3_interior_row(top, mid, bot, &mut dst_row[1..last_c]);
-        }
+                // Interior columns (c in 1..cols-1): SIMD 3x3 Sobel gradient magnitude.
+                if cols > 2 {
+                    crate::simd::sobel_3x3_interior_row(top, mid, bot, &mut dst_row[1..last_c]);
+                }
 
-        // Right border (c = cols - 1): right column replicates c = cols - 1.
-        {
-            let (gx, gy) = sobel_3x3(
-                top[last_c - 1],
-                top[last_c],
-                top[last_c],
-                mid[last_c - 1],
-                mid[last_c],
-                bot[last_c - 1],
-                bot[last_c],
-                bot[last_c],
-            );
-            dst_row[last_c] = (gx.abs() + gy.abs()).min(255) as u8;
-        }
-    }
+                // Right border (c = cols - 1): right column replicates c = cols - 1.
+                {
+                    let (gx, gy) = sobel_3x3(
+                        top[last_c - 1],
+                        top[last_c],
+                        top[last_c],
+                        mid[last_c - 1],
+                        mid[last_c],
+                        bot[last_c - 1],
+                        bot[last_c],
+                        bot[last_c],
+                    );
+                    dst_row[last_c] = (gx.abs() + gy.abs()).min(255) as u8;
+                }
+            }
+        },
+    );
 
     Ok(())
 }
@@ -933,7 +947,7 @@ pub fn canny_into(
     // Stage 1: 5×5 Separable Gaussian Smoothing (`src -> buf_a -> buf_b`)
     // ------------------------------------------------------------------------
     gaussian_horiz_5::<1>(src, buf_a, cols)?;
-    gaussian_vert_5(buf_a, buf_b, rows, cols);
+    gaussian_vert_5(buf_a, buf_b, rows, cols, cols);
 
     // ------------------------------------------------------------------------
     // Stage 2: 3×3 Sobel Gradients (`buf_b -> buf_mag (u16), buf_a (dir)`)

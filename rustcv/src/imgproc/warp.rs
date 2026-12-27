@@ -705,23 +705,33 @@ fn warp_affine_kernel<const CH: usize, const BILINEAR: bool, const REPLICATE: bo
     let src_rows = src.rows;
     let src_cols = src.cols;
     let src_step = src.step;
-    let dst_row_bytes = (dst.cols as usize) * CH;
+    let dst_rows = dst.rows as usize;
+    let dst_cols = dst.cols as usize;
+    let dst_row_bytes = dst_cols * CH;
     let [inv00, inv01, inv_tx, inv10, inv11, inv_ty] = *inv;
 
-    for (dy, dst_row) in dst.data.chunks_exact_mut(dst_row_bytes).enumerate() {
-        let dy_f = dy as f64;
-        let row_sx = inv01 * dy_f + inv_tx;
-        let row_sy = inv11 * dy_f + inv_ty;
-        let (dst_pixels, _) = dst_row.as_chunks_mut::<CH>();
-        for (dx, dst_px) in dst_pixels.iter_mut().enumerate() {
-            let dx_f = dx as f64;
-            let sx = inv00 * dx_f + row_sx;
-            let sy = inv10 * dx_f + row_sy;
-            sample_pixel::<CH, BILINEAR, REPLICATE>(
-                src_data, src_rows, src_cols, src_step, sx, sy, border_px, dst_px,
-            );
-        }
-    }
+    crate::core::parallel::for_each_row_chunk_mut(
+        &mut dst.data,
+        dst_rows,
+        dst_cols,
+        dst_row_bytes,
+        |dy_start, chunk| {
+            for (local_dy, dst_row) in chunk.chunks_exact_mut(dst_row_bytes).enumerate() {
+                let dy_f = (dy_start + local_dy) as f64;
+                let row_sx = inv01 * dy_f + inv_tx;
+                let row_sy = inv11 * dy_f + inv_ty;
+                let (dst_pixels, _) = dst_row.as_chunks_mut::<CH>();
+                for (dx, dst_px) in dst_pixels.iter_mut().enumerate() {
+                    let dx_f = dx as f64;
+                    let sx = inv00 * dx_f + row_sx;
+                    let sy = inv10 * dx_f + row_sy;
+                    sample_pixel::<CH, BILINEAR, REPLICATE>(
+                        src_data, src_rows, src_cols, src_step, sx, sy, border_px, dst_px,
+                    );
+                }
+            }
+        },
+    );
 }
 
 /// Dispatches perspective backward sampling over `(interpolation, border)` for channel count `CH`.
@@ -761,29 +771,39 @@ fn warp_perspective_kernel<const CH: usize, const BILINEAR: bool, const REPLICAT
     let src_rows = src.rows;
     let src_cols = src.cols;
     let src_step = src.step;
-    let dst_row_bytes = (dst.cols as usize) * CH;
+    let dst_rows = dst.rows as usize;
+    let dst_cols = dst.cols as usize;
+    let dst_row_bytes = dst_cols * CH;
     let [inv00, inv01, inv02, inv10, inv11, inv12, inv20, inv21, inv22] = *inv;
 
-    for (dy, dst_row) in dst.data.chunks_exact_mut(dst_row_bytes).enumerate() {
-        let dy_f = dy as f64;
-        let row_x = inv01 * dy_f + inv02;
-        let row_y = inv11 * dy_f + inv12;
-        let row_w = inv21 * dy_f + inv22;
-        let (dst_pixels, _) = dst_row.as_chunks_mut::<CH>();
-        for (dx, dst_px) in dst_pixels.iter_mut().enumerate() {
-            let dx_f = dx as f64;
-            let w = inv20 * dx_f + row_w;
-            if !w.is_finite() || w.abs() < SINGULAR_EPS {
-                dst_px.copy_from_slice(&border_px[..CH]);
-            } else {
-                let sx = (inv00 * dx_f + row_x) / w;
-                let sy = (inv10 * dx_f + row_y) / w;
-                sample_pixel::<CH, BILINEAR, REPLICATE>(
-                    src_data, src_rows, src_cols, src_step, sx, sy, border_px, dst_px,
-                );
+    crate::core::parallel::for_each_row_chunk_mut(
+        &mut dst.data,
+        dst_rows,
+        dst_cols,
+        dst_row_bytes,
+        |dy_start, chunk| {
+            for (local_dy, dst_row) in chunk.chunks_exact_mut(dst_row_bytes).enumerate() {
+                let dy_f = (dy_start + local_dy) as f64;
+                let row_x = inv01 * dy_f + inv02;
+                let row_y = inv11 * dy_f + inv12;
+                let row_w = inv21 * dy_f + inv22;
+                let (dst_pixels, _) = dst_row.as_chunks_mut::<CH>();
+                for (dx, dst_px) in dst_pixels.iter_mut().enumerate() {
+                    let dx_f = dx as f64;
+                    let w = inv20 * dx_f + row_w;
+                    if !w.is_finite() || w.abs() < SINGULAR_EPS {
+                        dst_px.copy_from_slice(&border_px[..CH]);
+                    } else {
+                        let sx = (inv00 * dx_f + row_x) / w;
+                        let sy = (inv10 * dx_f + row_y) / w;
+                        sample_pixel::<CH, BILINEAR, REPLICATE>(
+                            src_data, src_rows, src_cols, src_step, sx, sy, border_px, dst_px,
+                        );
+                    }
+                }
             }
-        }
-    }
+        },
+    );
 }
 
 /// Dispatches coordinate-map remapping over `(interpolation, border)` for channel count `CH`.

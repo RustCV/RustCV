@@ -454,41 +454,58 @@ fn resize_nearest_region<const C: usize>(
     let max_sy = f64::from(src.rows - 1);
 
     let region_w_usize = region_w as usize;
+    let region_h_usize = region_h as usize;
     let dst_x0_usize = dst_x0 as usize;
-    let mut x_lut = [0usize; X_TILE];
+    let dst_step = dst.step;
+    let y_byte_start = (dst_y0 as usize) * dst_step;
+    let y_byte_end = y_byte_start + region_h_usize * dst_step;
 
-    let mut y_start = 0;
-    while y_start < region_h {
-        let y_end = y_start.saturating_add(Y_TILE).min(region_h);
+    crate::core::parallel::for_each_row_chunk_mut(
+        &mut dst.data[y_byte_start..y_byte_end],
+        region_h_usize,
+        region_w_usize,
+        dst_step,
+        |stripe_y0, stripe_buf| {
+            let stripe_h = (stripe_buf.len() / dst_step) as i32;
+            let mut x_lut = [0usize; X_TILE];
 
-        let mut x_start = 0usize;
-        while x_start < region_w_usize {
-            let tile_len = (region_w_usize - x_start).min(X_TILE);
+            let mut local_y_start = 0i32;
+            while local_y_start < stripe_h {
+                let local_y_end = local_y_start.saturating_add(Y_TILE).min(stripe_h);
 
-            for (i, slot) in x_lut[..tile_len].iter_mut().enumerate() {
-                let dx = (x_start + i) as f64;
-                *slot = ((dx + 0.5) * scale_x).floor().clamp(0.0, max_sx) as usize;
-            }
+                let mut x_start = 0usize;
+                while x_start < region_w_usize {
+                    let tile_len = (region_w_usize - x_start).min(X_TILE);
 
-            let dst_tile_start = dst_x0_usize + x_start;
-            let dst_tile_end = dst_tile_start + tile_len;
+                    for (i, slot) in x_lut[..tile_len].iter_mut().enumerate() {
+                        let dx = (x_start + i) as f64;
+                        *slot = ((dx + 0.5) * scale_x).floor().clamp(0.0, max_sx) as usize;
+                    }
 
-            for dy in y_start..y_end {
-                let sy = ((f64::from(dy) + 0.5) * scale_y).floor().clamp(0.0, max_sy) as i32;
-                let (src_px, _) = src.row_bytes(sy).as_chunks::<C>();
-                let (dst_px, _) = dst.row_bytes_mut(dst_y0 + dy).as_chunks_mut::<C>();
-                let dst_tile = &mut dst_px[dst_tile_start..dst_tile_end];
+                    let dst_tile_start = dst_x0_usize + x_start;
+                    let dst_tile_end = dst_tile_start + tile_len;
 
-                for (out, &sx) in dst_tile.iter_mut().zip(&x_lut[..tile_len]) {
-                    *out = src_px[sx];
+                    for local_dy in local_y_start..local_y_end {
+                        let dy = stripe_y0 + (local_dy as usize);
+                        let sy = ((dy as f64 + 0.5) * scale_y).floor().clamp(0.0, max_sy) as i32;
+                        let (src_px, _) = src.row_bytes(sy).as_chunks::<C>();
+                        let row_off = (local_dy as usize) * dst_step;
+                        let (dst_px, _) =
+                            stripe_buf[row_off..row_off + dst_step].as_chunks_mut::<C>();
+                        let dst_tile = &mut dst_px[dst_tile_start..dst_tile_end];
+
+                        for (out, &sx) in dst_tile.iter_mut().zip(&x_lut[..tile_len]) {
+                            *out = src_px[sx];
+                        }
+                    }
+
+                    x_start += tile_len;
                 }
+
+                local_y_start = local_y_end;
             }
-
-            x_start += tile_len;
-        }
-
-        y_start = y_end;
-    }
+        },
+    );
 }
 
 /// Zero-allocation stack-tiled Q12 fixed-point bilinear resampling (`INTER_LINEAR` semantics)
@@ -518,16 +535,11 @@ fn resize_bilinear_region<const C: usize>(
     let max_sy_i32 = src.rows - 1;
 
     let region_w_usize = region_w as usize;
+    let region_h_usize = region_h as usize;
     let dst_x0_usize = dst_x0 as usize;
-
-    let mut x0_lut = [0usize; X_TILE];
-    let mut x1_lut = [0usize; X_TILE];
-    let mut wx_lut = [0u16; X_TILE];
-    // Two-row stack cache holding horizontally Q12-interpolated strips (`tile_len * C` `u32`
-    // values, max `128 * 4 = 512` `u32`s per row = 4 KiB total, 0 heap allocations). Consecutive
-    // output rows sharing `y0` or `y1` reuse cached horizontal rows directly, while the vertical
-    // Q24 combine runs in contiguous SIMD (`NEON` / `AVX2` / `WASM SIMD128`).
-    let mut row_bufs = [[0u32; X_TILE * 4]; 2];
+    let dst_step = dst.step;
+    let y_byte_start = (dst_y0 as usize) * dst_step;
+    let y_byte_end = y_byte_start + region_h_usize * dst_step;
 
     #[inline(always)]
     fn interp_horiz_strip<const C: usize>(
@@ -555,91 +567,112 @@ fn resize_bilinear_region<const C: usize>(
         }
     }
 
-    let mut y_start = 0;
-    while y_start < region_h {
-        let y_end = y_start.saturating_add(Y_TILE).min(region_h);
+    crate::core::parallel::for_each_row_chunk_mut(
+        &mut dst.data[y_byte_start..y_byte_end],
+        region_h_usize,
+        region_w_usize,
+        dst_step,
+        |stripe_y0, stripe_buf| {
+            let stripe_h = (stripe_buf.len() / dst_step) as i32;
+            let mut x0_lut = [0usize; X_TILE];
+            let mut x1_lut = [0usize; X_TILE];
+            let mut wx_lut = [0u16; X_TILE];
+            // Two-row per-worker stack cache (`4 KiB`, 0 heap allocations) holding horizontally
+            // Q12-interpolated strips (`tile_len * C` `u32` values). Consecutive output rows
+            // sharing `y0` or `y1` reuse cached horizontal rows directly, while the vertical
+            // Q24 combine runs in contiguous SIMD (`NEON` / `AVX2` / `WASM SIMD128`).
+            let mut row_bufs = [[0u32; X_TILE * 4]; 2];
 
-        let mut x_start = 0usize;
-        while x_start < region_w_usize {
-            let tile_len = (region_w_usize - x_start).min(X_TILE);
-            let n_elems = tile_len * C;
+            let mut local_y_start = 0i32;
+            while local_y_start < stripe_h {
+                let local_y_end = local_y_start.saturating_add(Y_TILE).min(stripe_h);
 
-            // Precompute horizontal indices and Q12 weights for this tile strip once per Y band.
-            for i in 0..tile_len {
-                let dx = (x_start + i) as f64;
-                let sx = ((dx + 0.5) * scale_x - 0.5).clamp(0.0, max_sx);
-                let x0 = sx.floor() as usize;
-                let x1 = (x0 + 1).min(max_sx_usize);
-                let wx = sx - (x0 as f64);
-                let wx_q = ((wx * f64::from(COEF_SCALE)).round() as u32).min(COEF_SCALE) as u16;
-                x0_lut[i] = x0;
-                x1_lut[i] = x1;
-                wx_lut[i] = wx_q;
+                let mut x_start = 0usize;
+                while x_start < region_w_usize {
+                    let tile_len = (region_w_usize - x_start).min(X_TILE);
+                    let n_elems = tile_len * C;
+
+                    // Precompute horizontal indices and Q12 weights for this strip once per Y band.
+                    for i in 0..tile_len {
+                        let dx = (x_start + i) as f64;
+                        let sx = ((dx + 0.5) * scale_x - 0.5).clamp(0.0, max_sx);
+                        let x0 = sx.floor() as usize;
+                        let x1 = (x0 + 1).min(max_sx_usize);
+                        let wx = sx - (x0 as f64);
+                        let wx_q =
+                            ((wx * f64::from(COEF_SCALE)).round() as u32).min(COEF_SCALE) as u16;
+                        x0_lut[i] = x0;
+                        x1_lut[i] = x1;
+                        wx_lut[i] = wx_q;
+                    }
+
+                    let dst_byte_start = (dst_x0_usize + x_start) * C;
+                    let dst_byte_end = dst_byte_start + n_elems;
+                    let mut cached_y = [-1i32; 2];
+
+                    for local_dy in local_y_start..local_y_end {
+                        let dy = stripe_y0 + (local_dy as usize);
+                        let sy = ((dy as f64 + 0.5) * scale_y - 0.5).clamp(0.0, max_sy);
+                        let y0 = sy.floor() as i32;
+                        let y1 = (y0 + 1).min(max_sy_i32);
+                        let wy = sy - f64::from(y0);
+                        let wy_q = ((wy * f64::from(COEF_SCALE)).round() as u32).min(COEF_SCALE);
+                        let inv_wy_q = COEF_SCALE - wy_q;
+
+                        let idx0 = if cached_y[0] == y0 {
+                            0
+                        } else if cached_y[1] == y0 {
+                            1
+                        } else {
+                            let slot = usize::from(cached_y[0] == y1);
+                            interp_horiz_strip::<C>(
+                                src.row_bytes(y0),
+                                &x0_lut[..tile_len],
+                                &x1_lut[..tile_len],
+                                &wx_lut[..tile_len],
+                                &mut row_bufs[slot][..n_elems],
+                            );
+                            cached_y[slot] = y0;
+                            slot
+                        };
+
+                        let idx1 = if y1 == y0 {
+                            idx0
+                        } else if cached_y[0] == y1 {
+                            0
+                        } else if cached_y[1] == y1 {
+                            1
+                        } else {
+                            let slot = 1 - idx0;
+                            interp_horiz_strip::<C>(
+                                src.row_bytes(y1),
+                                &x0_lut[..tile_len],
+                                &x1_lut[..tile_len],
+                                &wx_lut[..tile_len],
+                                &mut row_bufs[slot][..n_elems],
+                            );
+                            cached_y[slot] = y1;
+                            slot
+                        };
+
+                        let row_off = (local_dy as usize) * dst_step;
+                        let dst_row = &mut stripe_buf[row_off..row_off + dst_step];
+                        crate::simd::resize_bilinear_vert_row(
+                            &row_bufs[idx0][..n_elems],
+                            &row_bufs[idx1][..n_elems],
+                            &mut dst_row[dst_byte_start..dst_byte_end],
+                            inv_wy_q,
+                            wy_q,
+                        );
+                    }
+
+                    x_start += tile_len;
+                }
+
+                local_y_start = local_y_end;
             }
-
-            let dst_byte_start = (dst_x0_usize + x_start) * C;
-            let dst_byte_end = dst_byte_start + n_elems;
-            let mut cached_y = [-1i32; 2];
-
-            for dy in y_start..y_end {
-                let sy = ((f64::from(dy) + 0.5) * scale_y - 0.5).clamp(0.0, max_sy);
-                let y0 = sy.floor() as i32;
-                let y1 = (y0 + 1).min(max_sy_i32);
-                let wy = sy - f64::from(y0);
-                let wy_q = ((wy * f64::from(COEF_SCALE)).round() as u32).min(COEF_SCALE);
-                let inv_wy_q = COEF_SCALE - wy_q;
-
-                let idx0 = if cached_y[0] == y0 {
-                    0
-                } else if cached_y[1] == y0 {
-                    1
-                } else {
-                    let slot = usize::from(cached_y[0] == y1);
-                    interp_horiz_strip::<C>(
-                        src.row_bytes(y0),
-                        &x0_lut[..tile_len],
-                        &x1_lut[..tile_len],
-                        &wx_lut[..tile_len],
-                        &mut row_bufs[slot][..n_elems],
-                    );
-                    cached_y[slot] = y0;
-                    slot
-                };
-
-                let idx1 = if y1 == y0 {
-                    idx0
-                } else if cached_y[0] == y1 {
-                    0
-                } else if cached_y[1] == y1 {
-                    1
-                } else {
-                    let slot = 1 - idx0;
-                    interp_horiz_strip::<C>(
-                        src.row_bytes(y1),
-                        &x0_lut[..tile_len],
-                        &x1_lut[..tile_len],
-                        &wx_lut[..tile_len],
-                        &mut row_bufs[slot][..n_elems],
-                    );
-                    cached_y[slot] = y1;
-                    slot
-                };
-
-                let dst_row = dst.row_bytes_mut(dst_y0 + dy);
-                crate::simd::resize_bilinear_vert_row(
-                    &row_bufs[idx0][..n_elems],
-                    &row_bufs[idx1][..n_elems],
-                    &mut dst_row[dst_byte_start..dst_byte_end],
-                    inv_wy_q,
-                    wy_q,
-                );
-            }
-
-            x_start += tile_len;
-        }
-
-        y_start = y_end;
-    }
+        },
+    );
 }
 
 #[cfg(test)]

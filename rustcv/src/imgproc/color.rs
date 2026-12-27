@@ -111,32 +111,43 @@ pub fn cvt_color_into(src: &Mat, dst: &mut Mat, code: ColorConversionCode) -> Re
     dst.color_space = src.color_space;
     dst.color_range = src.color_range;
 
-    // Process one active pixel row at a time so trailing `src.step` padding bytes are skipped
-    // while `dst` rows remain tightly packed.
-    for r in 0..src.rows {
-        let src_row = src.try_row_bytes(r)?;
-        let dst_row = dst.try_row_bytes_mut(r)?;
-        match code {
-            ColorConversionCode::BgrToRgb | ColorConversionCode::RgbToBgr => {
-                swap_rb_row(src_row, dst_row);
+    // Process active scanlines in row stripes (automatically parallelized when `--features parallel`
+    // is active and the frame exceeds `ParallelConfig::min_pixels`), skipping trailing `src.step`
+    // padding bytes while writing tightly packed `dst` rows.
+    let rows = src.rows as usize;
+    let cols = src.cols as usize;
+    let dst_step = dst.step;
+    crate::core::parallel::for_each_row_chunk_mut(
+        &mut dst.data,
+        rows,
+        cols,
+        dst_step,
+        |r_start, chunk| {
+            for (local_r, dst_row) in chunk.chunks_exact_mut(dst_step).enumerate() {
+                let src_row = src.row_bytes((r_start + local_r) as i32);
+                match code {
+                    ColorConversionCode::BgrToRgb | ColorConversionCode::RgbToBgr => {
+                        swap_rb_row(src_row, dst_row);
+                    }
+                    ColorConversionCode::BgrToGray => {
+                        bgr_to_gray_row(src_row, dst_row);
+                    }
+                    ColorConversionCode::GrayToBgr => {
+                        gray_to_bgr_row(src_row, dst_row);
+                    }
+                    ColorConversionCode::BgrToHsv => {
+                        bgr_to_hsv_row(src_row, dst_row);
+                    }
+                    ColorConversionCode::BgraToBgr => {
+                        bgra_to_bgr_row(src_row, dst_row);
+                    }
+                    ColorConversionCode::BgrToBgra => {
+                        bgr_to_bgra_row(src_row, dst_row);
+                    }
+                }
             }
-            ColorConversionCode::BgrToGray => {
-                bgr_to_gray_row(src_row, dst_row);
-            }
-            ColorConversionCode::GrayToBgr => {
-                gray_to_bgr_row(src_row, dst_row);
-            }
-            ColorConversionCode::BgrToHsv => {
-                bgr_to_hsv_row(src_row, dst_row);
-            }
-            ColorConversionCode::BgraToBgr => {
-                bgra_to_bgr_row(src_row, dst_row);
-            }
-            ColorConversionCode::BgrToBgra => {
-                bgr_to_bgra_row(src_row, dst_row);
-            }
-        }
-    }
+        },
+    );
 
     Ok(())
 }
