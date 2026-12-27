@@ -1,0 +1,309 @@
+//! Thread-safe reusable [`MatPool`] and RAII [`PooledMat`] guard for zero-allocation pipelines.
+
+use std::fmt;
+use std::ops::{Deref, DerefMut};
+use std::sync::Mutex;
+
+use crate::core::mat::{validate_mat_params_aligned, ElementType, Mat, TensorLayout};
+use crate::error::Result;
+
+/// Bounded, thread-safe pool of reusable [`Mat`] buffers.
+///
+/// Checking out a [`PooledMat`] reuses an existing backing `Vec<u8>` whenever capacity suffices
+/// (selecting the smallest pooled buffer that fits) and automatically returns the buffer to the
+/// pool on [`Drop`], keeping steady-state frame pipelines at zero heap allocations without
+/// risking unbounded memory growth.
+///
+/// **Note on stale bytes:** Like [`Mat::ensure_size`] and [`crate::ScratchBuf`], recycled buffers
+/// may retain bytes from previous uses when reused in place without growing. Callers that need
+/// zero-initialized pixels should fill the buffer explicitly (`mat.data.fill(0)`).
+pub struct MatPool {
+    buffers: Mutex<Vec<Mat>>,
+    max_pooled: usize,
+}
+
+impl MatPool {
+    /// Create an empty pool holding up to `max_pooled` recycled [`Mat`] buffers.
+    pub fn new(max_pooled: usize) -> Self {
+        Self {
+            buffers: Mutex::new(Vec::with_capacity(max_pooled.min(64))),
+            max_pooled,
+        }
+    }
+
+    /// Return the configured upper bound on cached buffers.
+    pub fn max_pooled(&self) -> usize {
+        self.max_pooled
+    }
+
+    /// Return the current number of idle buffers sitting in the pool.
+    pub fn len(&self) -> usize {
+        self.buffers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    /// Returns `true` if the pool currently holds no idle buffers.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Drop all idle buffers currently cached in the pool.
+    pub fn clear(&self) {
+        self.buffers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    /// Pre-allocate `count` `Hwc` buffers (clamped to [`Self::max_pooled`]) so the first
+    /// steady-state iterations perform zero heap allocations.
+    pub fn prewarm(
+        &self,
+        count: usize,
+        rows: i32,
+        cols: i32,
+        channels: u8,
+        elem_type: ElementType,
+    ) -> Result<()> {
+        self.prewarm_with_layout(count, rows, cols, channels, elem_type, TensorLayout::Hwc)
+    }
+
+    /// Pre-allocate `count` buffers with an explicit [`TensorLayout`].
+    pub fn prewarm_with_layout(
+        &self,
+        count: usize,
+        rows: i32,
+        cols: i32,
+        channels: u8,
+        elem_type: ElementType,
+        layout: TensorLayout,
+    ) -> Result<()> {
+        let to_create = count.min(self.max_pooled);
+        let mut created = Vec::with_capacity(to_create);
+        for _ in 0..to_create {
+            created.push(Mat::try_new_with_layout(
+                rows, cols, channels, elem_type, layout,
+            )?);
+        }
+        let mut guard = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+        for mat in created {
+            if guard.len() >= self.max_pooled {
+                break;
+            }
+            guard.push(mat);
+        }
+        Ok(())
+    }
+
+    /// Acquire a tightly packed `Hwc` [`PooledMat`] sized for `(rows, cols, channels, elem_type)`.
+    pub fn acquire(
+        &self,
+        rows: i32,
+        cols: i32,
+        channels: u8,
+        elem_type: ElementType,
+    ) -> Result<PooledMat<'_>> {
+        self.acquire_with_layout(rows, cols, channels, elem_type, TensorLayout::Hwc)
+    }
+
+    /// Acquire a tightly packed [`PooledMat`] with an explicit [`TensorLayout`].
+    pub fn acquire_with_layout(
+        &self,
+        rows: i32,
+        cols: i32,
+        channels: u8,
+        elem_type: ElementType,
+        layout: TensorLayout,
+    ) -> Result<PooledMat<'_>> {
+        self.acquire_aligned(rows, cols, channels, elem_type, layout, 1)
+    }
+
+    /// Acquire a row-stride-aligned [`PooledMat`] where each row stride is rounded up to
+    /// `row_align` bytes (must be a power of two).
+    pub fn acquire_aligned(
+        &self,
+        rows: i32,
+        cols: i32,
+        channels: u8,
+        elem_type: ElementType,
+        layout: TensorLayout,
+        row_align: usize,
+    ) -> Result<PooledMat<'_>> {
+        // Validate dimensions and compute required byte size before mutating the pool.
+        let (_, needed_bytes) =
+            validate_mat_params_aligned(rows, cols, channels, elem_type, layout, row_align)?;
+
+        let mut mat = {
+            let mut guard = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+            // Prefer the smallest pooled buffer whose capacity already satisfies `needed_bytes`.
+            let best_fit = guard
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.data.capacity() >= needed_bytes)
+                .min_by_key(|(_, m)| m.data.capacity())
+                .map(|(i, _)| i);
+
+            if let Some(idx) = best_fit {
+                guard.swap_remove(idx)
+            } else {
+                guard.pop().unwrap_or_else(Mat::empty)
+            }
+        };
+
+        mat.ensure_size_aligned(rows, cols, channels, elem_type, layout, row_align)?;
+        Ok(PooledMat {
+            pool: self,
+            mat: Some(mat),
+        })
+    }
+}
+
+impl fmt::Debug for MatPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MatPool")
+            .field("idle", &self.len())
+            .field("max_pooled", &self.max_pooled)
+            .finish()
+    }
+}
+
+/// RAII handle to a [`Mat`] checked out from a [`MatPool`].
+///
+/// Automatically returns the backing `Mat` to its pool when dropped unless detached via
+/// [`Self::into_inner`].
+pub struct PooledMat<'a> {
+    pool: &'a MatPool,
+    mat: Option<Mat>,
+}
+
+impl<'a> PooledMat<'a> {
+    /// Detach the inner [`Mat`] from the pool so it will not be recycled on drop.
+    pub fn into_inner(mut self) -> Mat {
+        self.mat.take().unwrap_or_else(Mat::empty)
+    }
+}
+
+impl Deref for PooledMat<'_> {
+    type Target = Mat;
+    fn deref(&self) -> &Self::Target {
+        self.mat
+            .as_ref()
+            .expect("PooledMat always holds a Mat until drop")
+    }
+}
+
+impl DerefMut for PooledMat<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.mat
+            .as_mut()
+            .expect("PooledMat always holds a Mat until drop")
+    }
+}
+
+impl Drop for PooledMat<'_> {
+    fn drop(&mut self) {
+        if let Some(mat) = self.mat.take() {
+            let mut guard = self.pool.buffers.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.len() < self.pool.max_pooled {
+                guard.push(mat);
+            }
+        }
+    }
+}
+
+impl fmt::Debug for PooledMat<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("PooledMat").field(self.deref()).finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::aligned::SIMD_ALIGN;
+
+    #[test]
+    fn mat_pool_recycles_best_fit_respects_cap_and_supports_aligned_and_chw() {
+        let pool = MatPool::new(2);
+        assert!(pool.is_empty());
+        assert_eq!(pool.max_pooled(), 2);
+
+        pool.prewarm(2, 16, 16, 3, ElementType::U8).unwrap();
+        assert_eq!(pool.len(), 2);
+
+        let ptr1 = {
+            let mut m = pool.acquire(16, 16, 3, ElementType::U8).unwrap();
+            assert_eq!(pool.len(), 1);
+            assert_eq!((m.rows, m.cols, m.channels), (16, 16, 3));
+            m.data[0] = 77;
+            m.data.as_ptr()
+        };
+        assert_eq!(pool.len(), 2);
+
+        // Next acquire reuses one of the pooled allocations without reallocating.
+        let m2 = pool.acquire(8, 8, 3, ElementType::U8).unwrap();
+        assert_eq!((m2.rows, m2.cols, m2.layout), (8, 8, TensorLayout::Hwc));
+        assert!(m2.data.capacity() >= 16 * 16 * 3);
+        let _ = ptr1;
+        drop(m2);
+        assert_eq!(pool.len(), 2);
+
+        // Pool capacity cap: acquiring 3 simultaneous buffers and dropping all 3 keeps only 2.
+        let a = pool.acquire(4, 4, 3, ElementType::U8).unwrap();
+        let b = pool.acquire(4, 4, 3, ElementType::U8).unwrap();
+        let c = pool.acquire(4, 4, 3, ElementType::U8).unwrap();
+        assert_eq!(pool.len(), 0);
+        drop(a);
+        drop(b);
+        drop(c);
+        assert_eq!(pool.len(), 2);
+
+        // Aligned CHW checkout from pool.
+        let aligned = pool
+            .acquire_aligned(4, 10, 3, ElementType::F32, TensorLayout::Chw, SIMD_ALIGN)
+            .unwrap();
+        assert_eq!(aligned.layout, TensorLayout::Chw);
+        assert_eq!(aligned.step % SIMD_ALIGN, 0);
+        assert_eq!(aligned.step, 64);
+
+        // `into_inner` detaches without returning to pool.
+        let before = pool.len();
+        let detached = aligned.into_inner();
+        assert_eq!(detached.step, 64);
+        assert_eq!(pool.len(), before);
+    }
+
+    #[test]
+    fn mat_pool_selects_smallest_fitting_buffer() {
+        let pool = MatPool::new(4);
+        let small_ptr = {
+            let m = pool.acquire(4, 4, 1, ElementType::U8).unwrap(); // 16 bytes
+            m.data.as_ptr()
+        };
+        let large_ptr = {
+            let m = pool.acquire(64, 64, 3, ElementType::U8).unwrap(); // 12288 bytes
+            m.data.as_ptr()
+        };
+        // Wait: `large` reused `small` and grew it; push a second distinct small buffer now.
+        let _ = (small_ptr, large_ptr);
+        pool.clear();
+
+        // Populate pool with one 32-byte buffer and one 4096-byte buffer simultaneously.
+        let small = pool.acquire(4, 8, 1, ElementType::U8).unwrap();
+        let large = pool.acquire(64, 64, 1, ElementType::U8).unwrap();
+        let small_cap = small.data.capacity();
+        let small_p = small.data.as_ptr();
+        let large_p = large.data.as_ptr();
+        drop(large);
+        drop(small);
+        assert_eq!(pool.len(), 2);
+
+        // Acquiring 16 bytes must pick the smaller 32-byte buffer rather than the 4096-byte one.
+        let picked = pool.acquire(4, 4, 1, ElementType::U8).unwrap();
+        assert_eq!(picked.data.as_ptr(), small_p);
+        assert_eq!(picked.data.capacity(), small_cap);
+        assert_ne!(picked.data.as_ptr(), large_p);
+    }
+}

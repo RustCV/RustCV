@@ -249,6 +249,51 @@ fn validate_mat_params_with_layout(
     Ok((step, total_bytes))
 }
 
+/// Validate matrix dimensions, channel count, layout, and row-stride alignment.
+pub(crate) fn validate_mat_params_aligned(
+    rows: i32,
+    cols: i32,
+    channels: u8,
+    elem_type: ElementType,
+    layout: TensorLayout,
+    row_align: usize,
+) -> Result<(usize, usize)> {
+    if !row_align.is_power_of_two() {
+        return Err(RustCvError::InvalidDimensions(format!(
+            "row alignment must be a power of two, got {row_align}"
+        )));
+    }
+    let (packed_row, _) =
+        validate_mat_params_with_layout(rows, cols, channels, elem_type, layout)?;
+    let step = if packed_row == 0 {
+        0
+    } else {
+        packed_row.checked_next_multiple_of(row_align).ok_or_else(|| {
+            RustCvError::InvalidDimensions("aligned row stride overflow".to_string())
+        })?
+    };
+    let total_bytes = match layout {
+        TensorLayout::Hwc => (rows as usize).checked_mul(step).ok_or_else(|| {
+            RustCvError::InvalidDimensions("aligned matrix byte size overflow".to_string())
+        })?,
+        TensorLayout::Chw => (rows as usize)
+            .checked_mul(step)
+            .and_then(|plane| plane.checked_mul(channels as usize))
+            .ok_or_else(|| {
+                RustCvError::InvalidDimensions(
+                    "aligned planar matrix byte size overflow".to_string(),
+                )
+            })?,
+    };
+    if total_bytes > isize::MAX as usize {
+        return Err(RustCvError::MemoryLimitExceeded(format!(
+            "aligned matrix byte size {} exceeds address space limit",
+            total_bytes
+        )));
+    }
+    Ok((step, total_bytes))
+}
+
 /// OpenCV-compatible owned image matrix with stride, multi-type, layout, and colorimetry support.
 #[derive(Clone)]
 pub struct Mat {
@@ -319,6 +364,39 @@ impl Mat {
         data.try_reserve_exact(size).map_err(|_| {
             RustCvError::MemoryLimitExceeded(format!(
                 "failed to allocate {} bytes for {}x{} Mat",
+                size, cols, rows
+            ))
+        })?;
+        data.resize(size, 0);
+        Ok(Self {
+            data,
+            rows,
+            cols,
+            step,
+            channels,
+            elem_type,
+            color_space: ColorSpace::Srgb,
+            color_range: ColorRange::Full,
+            layout,
+        })
+    }
+
+    /// Fallible constructor creating a zero-initialized matrix whose row stride (`step`) is
+    /// rounded up to a multiple of `row_align` bytes (must be a power of two, e.g. `64`).
+    pub fn try_new_aligned(
+        rows: i32,
+        cols: i32,
+        channels: u8,
+        elem_type: ElementType,
+        layout: TensorLayout,
+        row_align: usize,
+    ) -> Result<Self> {
+        let (step, size) =
+            validate_mat_params_aligned(rows, cols, channels, elem_type, layout, row_align)?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(size).map_err(|_| {
+            RustCvError::MemoryLimitExceeded(format!(
+                "failed to allocate {} bytes for {}x{} aligned Mat",
                 size, cols, rows
             ))
         })?;
@@ -469,8 +547,22 @@ impl Mat {
         elem_type: ElementType,
         layout: TensorLayout,
     ) -> Result<()> {
+        self.ensure_size_aligned(rows, cols, channels, elem_type, layout, 1)
+    }
+
+    /// Reconfigure and resize this `Mat` in-place with an explicit [`TensorLayout`] and
+    /// power-of-two `row_align` stride alignment, reusing existing capacity whenever possible.
+    pub fn ensure_size_aligned(
+        &mut self,
+        rows: i32,
+        cols: i32,
+        channels: u8,
+        elem_type: ElementType,
+        layout: TensorLayout,
+        row_align: usize,
+    ) -> Result<()> {
         let (step, size) =
-            validate_mat_params_with_layout(rows, cols, channels, elem_type, layout)?;
+            validate_mat_params_aligned(rows, cols, channels, elem_type, layout, row_align)?;
         if size > self.data.capacity() {
             let additional = size - self.data.len();
             self.data.try_reserve_exact(additional).map_err(|_| {
@@ -1558,5 +1650,38 @@ mod tests {
             chw.try_plane_bytes(0),
             Err(RustCvError::UnsupportedFormat(_))
         ));
+    }
+
+    #[test]
+    fn try_new_aligned_and_ensure_size_aligned_round_step_to_power_of_two() {
+        // 10 cols * 3 ch * 1 byte = 30 -> aligned to 64 bytes
+        let m = Mat::try_new_aligned(4, 10, 3, ElementType::U8, TensorLayout::Hwc, 64).unwrap();
+        assert_eq!(m.step, 64);
+        assert_eq!(m.data.len(), 4 * 64);
+        assert!(!m.is_continuous());
+        assert_eq!(m.row_bytes(3).len(), 30);
+
+        // CHW aligned: 10 cols * 4 bytes (F32) = 40 -> aligned to 64 bytes
+        let mut chw =
+            Mat::try_new_aligned(3, 10, 3, ElementType::F32, TensorLayout::Chw, 64).unwrap();
+        assert_eq!(chw.step, 64);
+        assert_eq!(chw.plane_bytes(), 3 * 64);
+        assert_eq!(chw.data.len(), 3 * 3 * 64);
+
+        // Non-power-of-two alignment rejected cleanly without mutating existing matrix.
+        assert!(matches!(
+            chw.ensure_size_aligned(2, 4, 3, ElementType::U8, TensorLayout::Hwc, 48),
+            Err(RustCvError::InvalidDimensions(_))
+        ));
+        assert_eq!(chw.layout, TensorLayout::Chw);
+        assert_eq!(chw.step, 64);
+
+        // Reusing existing capacity with `ensure_size_aligned` does not reallocate.
+        let ptr = chw.data.as_ptr();
+        chw.ensure_size_aligned(2, 5, 3, ElementType::U8, TensorLayout::Hwc, 64)
+            .unwrap();
+        assert_eq!(chw.data.as_ptr(), ptr);
+        assert_eq!(chw.step, 64);
+        assert_eq!(chw.layout, TensorLayout::Hwc);
     }
 }

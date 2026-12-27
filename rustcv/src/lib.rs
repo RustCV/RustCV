@@ -40,10 +40,12 @@ pub mod imgproc;
 pub mod videoio;
 
 // Re-export core types and structured error API.
+pub use core::aligned::{AlignedBuf, PAGE_ALIGN, SIMD_ALIGN};
 pub use core::f16::F16;
 pub use core::mat::{
     ColorRange, ColorSpace, ElementType, Mat, MatView, MatViewMut, ScratchBuf, TensorLayout,
 };
+pub use core::pool::{MatPool, PooledMat};
 pub use core::types::{Point, Rect, Scalar};
 pub use error::{Result, RustCvError};
 #[cfg(all(feature = "camera", not(target_arch = "wasm32")))]
@@ -57,10 +59,12 @@ pub use videoio::VideoCapture;
 
 /// Convenience prelude (`use rustcv::prelude::*;`).
 pub mod prelude {
+    pub use crate::core::aligned::{AlignedBuf, PAGE_ALIGN, SIMD_ALIGN};
     pub use crate::core::f16::F16;
     pub use crate::core::mat::{
         ColorRange, ColorSpace, ElementType, Mat, MatView, MatViewMut, ScratchBuf, TensorLayout,
     };
+    pub use crate::core::pool::{MatPool, PooledMat};
     #[cfg(not(target_arch = "wasm32"))]
     pub use crate::core::tick_meter::TickMeter;
     pub use crate::core::types::{Point, Rect, Scalar};
