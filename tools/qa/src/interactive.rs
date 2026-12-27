@@ -241,13 +241,19 @@ pub fn run_usb_hotplug_recovery_test(usb_device: &DeviceInfo) -> CheckResult {
         "  [Phase 1 OK] Clean disconnect detected in {disconnect_detect_ms} ms: {disconnect_reason}"
     );
 
-    // Wait briefly so OS device tree settles after physical unplug.
-    thread::sleep(Duration::from_millis(800));
-    let post_unplug_ids: Vec<String> = Camera::list_devices()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|d| d.id)
-        .collect();
+    // Wait up to 5 seconds for the OS device tree to confirm the USB camera is no longer listed,
+    // preventing a stale cache or slow USB teardown from falsely triggering a 0 ms replug.
+    let disappear_start = Instant::now();
+    let mut post_unplug_ids: Vec<String> = Vec::new();
+    while disappear_start.elapsed() < Duration::from_secs(5) {
+        let current = Camera::list_devices().unwrap_or_default();
+        let still_present = current.iter().any(|d| d.id == usb_device.id);
+        post_unplug_ids = current.into_iter().map(|d| d.id).collect();
+        if !still_present {
+            break;
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
 
     // ── Phase 2: Poll for Replug -> Isolated GUI Subprocess (Recovered) ─────
     println!(
@@ -259,6 +265,7 @@ pub fn run_usb_hotplug_recovery_test(usb_device: &DeviceInfo) -> CheckResult {
     let replug_wait_start = Instant::now();
     let replug_timeout = Duration::from_secs(60);
     let mut replugged_device: Option<DeviceInfo> = None;
+    let mut next_progress_sec: u64 = 5;
 
     while replug_wait_start.elapsed() < replug_timeout {
         if let Ok(current_devices) = Camera::list_devices() {
@@ -267,6 +274,11 @@ pub fn run_usb_hotplug_recovery_test(usb_device: &DeviceInfo) -> CheckResult {
                 replugged_device = Some(found);
                 break;
             }
+        }
+        let elapsed_secs = replug_wait_start.elapsed().as_secs();
+        if elapsed_secs >= next_progress_sec {
+            println!("      Waiting for USB camera replug... ({elapsed_secs}s / 60s)");
+            next_progress_sec += 5;
         }
         thread::sleep(Duration::from_millis(300));
     }
