@@ -510,6 +510,7 @@ fn mat_to_dynamic_image(mat: &Mat) -> Result<image::DynamicImage> {
             mat.elem_type
         )));
     }
+    mat.validate_hwc("image encoding")?;
     let width = u32::try_from(mat.cols).map_err(|_| {
         RustCvError::InvalidDimensions(format!("invalid image width: {}", mat.cols))
     })?;
@@ -1360,5 +1361,22 @@ mod tests {
             try_alloc_encode_buf(usize::MAX),
             Err(RustCvError::MemoryLimitExceeded(_))
         ));
+    }
+
+    #[test]
+    fn imencode_rejects_chw_matrices() {
+        use crate::core::mat::TensorLayout;
+
+        for channels in [1u8, 3u8, 4u8] {
+            let chw = Mat::try_new_with_layout(4, 4, channels, ElementType::U8, TensorLayout::Chw)
+                .unwrap();
+            assert!(
+                matches!(
+                    imencode(ImageFormat::Png, &chw),
+                    Err(RustCvError::UnsupportedFormat(_))
+                ),
+                "expected UnsupportedFormat when encoding {channels}ch CHW Mat"
+            );
+        }
     }
 }
