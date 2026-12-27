@@ -404,7 +404,15 @@ impl NormLut {
                 }
                 match config.elem_type {
                     ElementType::F32 => f32_bytes[c][v] = norm.to_ne_bytes(),
-                    ElementType::F16 => f16_bytes[c][v] = F16::from_f32(norm).to_ne_bytes(),
+                    ElementType::F16 => {
+                        let half = F16::from_f32(norm);
+                        if !half.is_finite() {
+                            return Err(RustCvError::InvalidDimensions(format!(
+                                "blob_from_image F16 normalization overflowed for channel {c} value {v}"
+                            )));
+                        }
+                        f16_bytes[c][v] = half.to_ne_bytes();
+                    }
                     _ => unreachable!(),
                 }
             }
@@ -1339,11 +1347,78 @@ mod tests {
             ),
             Err(RustCvError::InvalidDimensions(_))
         ));
+        // Negative zero std, +/-Inf params, F32 & F16 normalization overflow, truncated src
+        assert!(matches!(
+            blob_from_image_into(
+                &bgr,
+                &mut dst,
+                &BlobConfig::yolov8(32, 32).with_std([1.0, -0.0, 1.0])
+            ),
+            Err(RustCvError::InvalidDimensions(_))
+        ));
+        assert!(matches!(
+            blob_from_image_into(
+                &bgr,
+                &mut dst,
+                &BlobConfig::yolov8(32, 32).with_mean([f32::INFINITY, 0.0, 0.0])
+            ),
+            Err(RustCvError::InvalidDimensions(_))
+        ));
+        assert!(matches!(
+            blob_from_image_into(
+                &bgr,
+                &mut dst,
+                &BlobConfig::yolov8(32, 32)
+                    .with_scale(1e38)
+                    .with_std([1e-5, 1.0, 1.0])
+            ),
+            Err(RustCvError::InvalidDimensions(_))
+        ));
+        assert!(matches!(
+            blob_from_image_into(
+                &bgr,
+                &mut dst,
+                &BlobConfig::yolov8(32, 32)
+                    .with_elem_type(ElementType::F16)
+                    .with_scale(1000.0)
+            ),
+            Err(RustCvError::InvalidDimensions(_))
+        ));
+        let mut truncated = bgr.clone();
+        truncated.data.truncate(10);
+        assert!(matches!(
+            blob_from_image_into(&truncated, &mut dst, &BlobConfig::yolov8(32, 32)),
+            Err(RustCvError::InvalidDimensions(_))
+        ));
 
         // Strong exception safety: dst untouched across all failures
         assert_eq!(dst.rows, 8);
         assert_eq!(dst.cols, 8);
         assert_eq!(dst.data, snapshot);
+
+        // Identity region (`src == region`) with non-zero pad_x / pad_y AND reusing an
+        // aligned padded-stride `dst` resets `dst.step` cleanly.
+        let mut aligned_dst = Mat::try_new_aligned(
+            32,
+            33,
+            3,
+            ElementType::F32,
+            TensorLayout::Chw,
+            crate::core::aligned::SIMD_ALIGN,
+        )
+        .unwrap();
+        assert!(aligned_dst.step > 33 * 4);
+        for &(dst_w, dst_h) in &[(24, 32), (40, 16)] {
+            let cfg =
+                BlobConfig::yolov8(dst_w, dst_h).with_resize_mode(BlobResizeMode::Letterbox {
+                    pad_color: Scalar::new(10, 20, 30),
+                });
+            let (exp, exp_info) = reference_blob(&bgr, &cfg);
+            let got_info = blob_from_image_into(&bgr, &mut aligned_dst, &cfg).unwrap();
+            assert_eq!(got_info, exp_info);
+            assert_eq!(aligned_dst.step, (dst_w as usize) * 4);
+            assert_eq!(aligned_dst.data, exp.data);
+        }
     }
 
     #[test]
