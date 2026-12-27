@@ -118,8 +118,8 @@ jobs:
           cliff = open("cliff_section.md", encoding="utf-8").read().strip()
 
           parts = [
-              f"📦 **Crates.io:** [`rustcv {version}`](https://crates.io/crates/rustcv/{version}) · [`rustcv-camera {version}`](https://crates.io/crates/rustcv-camera/{version})  \n"
-              f"🌐 **Website & Live WASM Demo:** [rustcv.org](https://rustcv.org) · 📚 **Docs:** [docs.rs/rustcv](https://docs.rs/rustcv/{version}) · 📊 **Benchmarks:** [`docs/BENCHMARKS.md`](https://github.com/RustCV/RustCV/blob/{tag}/docs/BENCHMARKS.md)"
+              f"📦 **Crates.io:** [`rustcv {version}`](https://crates.io/crates/rustcv/{version}) · [`rustcv-camera {version}`](https://crates.io/crates/rustcv-camera/{version}) · [`rustcv-doctor {version}`](https://crates.io/crates/rustcv-doctor/{version})  \n"
+              f"🌐 **Website & Live WASM Demo:** [rustcv.org](https://rustcv.org) · 📚 **Docs:** [docs.rs/rustcv](https://docs.rs/rustcv/{version}) · 🩺 **HCL:** [`docs/HCL.md`](https://github.com/RustCV/RustCV/blob/{tag}/docs/HCL.md) · ✅ **QA Reports:** [`docs/test-reports/{tag}/SUMMARY.md`](https://github.com/RustCV/RustCV/blob/{tag}/docs/test-reports/{tag}/SUMMARY.md)"
           ]
 
           if changelog:
