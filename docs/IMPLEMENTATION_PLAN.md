@@ -147,10 +147,10 @@ This document details the engineering execution for **`v0.3.0`** (completed), **
 - [x] **Cross-Arch Rounding Bounds**: Add `simd_parity` tests enforcing `max_abs_diff <= 1 LSB` (`u8`) between SIMD and scalar paths, and document cross-architecture rounding bounds.
 
 ### Stage 4: Controllable Multi-Core Parallelism (`parallel` Feature)
-- [ ] **Controllable Thread Pool (`rustcv/src/core/parallel.rs`)**
+- [x] **Controllable Thread Pool (`rustcv/src/core/parallel.rs`)**
   - Add opt-in `parallel = ["dep:rayon"]` (wired across `rustcv` and `rustcv-camera`).
   - Provide `ParallelConfig` / bounded worker pool so vision workloads never starve real-time robotics control loops, with adaptive pixel-count thresholds (e.g., `>= 640×480`) to avoid thread-dispatch overhead on small frames.
-- [ ] **Row-Striped Parallel Kernels**
+- [x] **Row-Striped Parallel Kernels**
   - Parallelize `YUYV/NV12` decoding, `cvt_color_into`, `resize_into`, `warp_affine_into`, `warp_perspective_into`, `gaussian_blur_into`, `sobel_into`, and fused blob preprocessing with pre-sliced `ScratchBuf` workspace.
   - Verify 0 steady-state heap allocations under `--features parallel` in `tests/zero_alloc.rs`.
 
