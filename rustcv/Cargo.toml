@@ -71,6 +71,10 @@ name = "custom_backend_demo"
 required-features = ["camera"]
 
 [[example]]
+name = "cancel_timeout_rollback_demo"
+required-features = ["camera"]
+
+[[example]]
 name = "simulation_demo"
 required-features = ["camera", "imgcodecs"]
 
