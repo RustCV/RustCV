@@ -6,6 +6,7 @@
 
 @import AVFoundation;
 @import Accelerate;
+@import CoreFoundation;
 @import CoreMedia;
 @import CoreVideo;
 @import Foundation;
@@ -256,6 +257,11 @@ int avf_request_permission(void)
 /// (with external UVC & Continuity Camera support) sorted deterministically by `uniqueID`.
 static NSArray<AVCaptureDevice *> *enumerate_video_devices(void)
 {
+    // In headless CLI processes without an active AppKit event loop, CoreMediaIO USB
+    // attach/detach notifications queue on the thread's CFRunLoop and do not refresh
+    // `AVCaptureDeviceDiscoverySession` until the run loop is briefly pumped.
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
+
     NSMutableArray<AVCaptureDeviceType> *types = [NSMutableArray array];
     [types addObject:AVCaptureDeviceTypeBuiltInWideAngleCamera];
 #if defined(__MAC_14_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_14_0
@@ -279,9 +285,15 @@ static NSArray<AVCaptureDevice *> *enumerate_video_devices(void)
         [AVCaptureDeviceDiscoverySession discoverySessionWithDeviceTypes:types
                                                                mediaType:AVMediaTypeVideo
                                                                 position:AVCaptureDevicePositionUnspecified];
-    NSArray<AVCaptureDevice *> *devices = session.devices;
-    return [devices sortedArrayUsingComparator:^NSComparisonResult(AVCaptureDevice *a,
-                                                                   AVCaptureDevice *b) {
+    NSMutableArray<AVCaptureDevice *> *connected =
+        [NSMutableArray arrayWithCapacity:session.devices.count];
+    for (AVCaptureDevice *dev in session.devices) {
+        if (dev.isConnected) {
+            [connected addObject:dev];
+        }
+    }
+    return [connected sortedArrayUsingComparator:^NSComparisonResult(AVCaptureDevice *a,
+                                                                     AVCaptureDevice *b) {
         return [a.uniqueID compare:b.uniqueID];
     }];
 }
