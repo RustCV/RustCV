@@ -141,10 +141,8 @@ pub fn cvt_color_into(src: &Mat, dst: &mut Mat, code: ColorConversionCode) -> Re
     Ok(())
 }
 
-/// Swaps channel 0 and channel 2 across a tightly-sliced 3-channel row (`BGR <-> RGB`).
-///
-/// Viewing the row as fixed 3-byte chunks (`&[[u8; 3]]`) lets the compiler prove every
-/// `[0..3]` access is in-bounds, eliminating per-pixel bounds checks in the inner loop.
+/// Swaps channel 0 and channel 2 across a tightly-sliced 3-channel row (`BGR <-> RGB`) via
+/// `crate::simd::swap_rb_row` (`NEON` / `AVX2` / `WASM SIMD128` / chunked scalar).
 fn swap_rb_row(src_row: &[u8], dst_row: &mut [u8]) {
     crate::simd::swap_rb_row(src_row, dst_row);
 }

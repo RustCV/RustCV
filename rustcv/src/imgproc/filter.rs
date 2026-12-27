@@ -303,17 +303,16 @@ fn gaussian_horiz_5<const CH: usize>(src: &Mat, tmp: &mut [u8], row_bytes: usize
         }
 
         // Interior columns (c in 2..cols-2): channel-agnostic SIMD 5-tap row kernel.
-        if cols > 4 {
-            let n = (cols - 4) * CH;
-            crate::simd::gaussian_5tap_row(
-                &src_row[..n],
-                &src_row[CH..CH + n],
-                &src_row[2 * CH..2 * CH + n],
-                &src_row[3 * CH..3 * CH + n],
-                &src_row[4 * CH..4 * CH + n],
-                &mut tmp_row[2 * CH..2 * CH + n],
-            );
-        }
+        // `cols >= 5` is guaranteed by the early `if cols < 5` guard above.
+        let n = (cols - 4) * CH;
+        crate::simd::gaussian_5tap_row(
+            &src_row[..n],
+            &src_row[CH..CH + n],
+            &src_row[2 * CH..2 * CH + n],
+            &src_row[3 * CH..3 * CH + n],
+            &src_row[4 * CH..4 * CH + n],
+            &mut tmp_row[2 * CH..2 * CH + n],
+        );
     }
 
     Ok(())
