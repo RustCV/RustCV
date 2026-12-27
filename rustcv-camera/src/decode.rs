@@ -276,16 +276,6 @@ pub fn sync_decode_parallel_pool(
     std::mem::replace(&mut write.pool, pool)
 }
 
-/// Synchronize `rustcv-camera`'s decode parallel policy from `rustcv` (non-parallel builds).
-#[doc(hidden)]
-#[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
-pub fn sync_decode_parallel_config_only(config: DecodeParallelConfig) {
-    let mut write = global_decode_state()
-        .write()
-        .unwrap_or_else(|e| e.into_inner());
-    write.config = config;
-}
-
 /// Enter a thread-local scoped decode parallel override, returning the previous override.
 #[doc(hidden)]
 pub fn enter_scoped_decode_config(config: DecodeParallelConfig) -> Option<DecodeParallelConfig> {

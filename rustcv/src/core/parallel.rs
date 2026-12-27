@@ -358,9 +358,9 @@ pub fn set_parallel_config(config: ParallelConfig) -> Result<()> {
         let mut write = global_state_lock()
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        write.config = config;
         #[cfg(all(feature = "camera", not(target_arch = "wasm32")))]
-        rustcv_camera::decode::sync_decode_parallel_config_only(to_decode_parallel_config(config));
+        rustcv_camera::decode::set_decode_parallel_config(to_decode_parallel_config(config))?;
+        write.config = config;
     }
 
     Ok(())
