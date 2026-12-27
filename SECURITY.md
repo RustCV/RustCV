@@ -1,14 +1,14 @@
 # Security Policy
 
-The RustCV maintainers take the security and memory safety of `rustcv`, `rustcv-camera`, and associated workspace crates seriously. We appreciate responsible disclosure from security researchers and community members.
+The RustCV maintainers take the security and memory safety of `rustcv`, `rustcv-camera`, `rustcv-doctor`, and associated workspace crates seriously. We appreciate responsible disclosure from security researchers and community members.
 
 ## Supported Versions
 
 | Version | Status | Security Fixes |
 | :--- | :--- | :--- |
-| `0.3.x` | Current release (supported) | Yes |
-| `0.2.x` | Maintenance | Yes (security fixes) |
-| `< 0.2.0` | End of life | No |
+| `0.4.x` | Current release (supported) | Yes |
+| `0.3.x` | Maintenance | Yes (critical security fixes) |
+| `< 0.3.0` | End of life | No |
 
 ## Reporting a Vulnerability
 
@@ -21,7 +21,7 @@ Instead, please report suspected vulnerabilities privately through one of the fo
 
 To help us triage and reproduce the issue quickly, please include as much of the following as possible:
 
-- Affected crate(s) (`rustcv`, `rustcv-camera`, etc.) and exact version or commit SHA
+- Affected crate(s) (`rustcv`, `rustcv-camera`, `rustcv-doctor`, etc.) and exact version or commit SHA
 - Operating system, CPU architecture, Rust toolchain version, and enabled Cargo features
 - Minimal reproduction steps, proof-of-concept code, or crafted input file/frame
 - Description of the security impact (e.g., memory corruption, panic/DoS, unbounded allocation)
@@ -41,17 +41,21 @@ If you have not received an acknowledgement within 72 hours, please follow up vi
 
 Security reports covering any of the following areas are explicitly in scope:
 
-- **Memory safety & `unsafe` FFI in `rustcv-camera`:**
-  - Linux V4L2 `ioctl` / `mmap` ring-buffer management, buffer bounds validation (`bytesused`, buffer index), and file descriptor lifecycle safety
-  - macOS AVFoundation Objective-C/C FFI bridge (`CVPixelBuffer` locking, pixel format assumptions, `vImage` conversions, cross-thread buffer handoff)
-  - Windows Media Foundation (MSMF) COM/FFI lifecycle, 2D stride buffer copies (including negative-pitch buffers), and callback synchronization
-  - Unsound lifetimes, use-after-free, data races, or out-of-bounds writes when handling malformed hardware frames
+- **Memory safety, `unsafe` FFI & hardware lifecycle in `rustcv-camera`:**
+  - Linux V4L2 `ioctl` / `mmap` ring-buffer management, buffer bounds validation (`bytesused`, buffer index), `poll`/`eventfd` cancellation, `CameraControls` ioctls, and file descriptor lifecycle safety
+  - macOS AVFoundation Objective-C/C FFI bridge (`CVPixelBuffer` locking, pixel format assumptions, `vImage` conversions, ARC synchronization during USB disconnect notifications, and cross-thread buffer handoff)
+  - Windows Media Foundation (MSMF) COM/FFI lifecycle, 2D stride buffer copies (including negative-pitch buffers), `IAMCameraControl`/`IAMVideoProcAmp` calls, and `FrameSlot` callback synchronization
+  - Unsound lifetimes, use-after-free, data races, or out-of-bounds writes when handling malformed hardware frames or USB hot-unplug events
 - **Image & MJPEG decoder DoS / decompression bombs:**
-  - Crafted JPEG, PNG, BMP, or MJPEG inputs in `rustcv::imgcodecs` or `rustcv-camera` that bypass decode limits or trigger excessive memory allocation, CPU exhaustion, or panics
+  - Crafted JPEG, PNG, BMP, or MJPEG inputs in `rustcv::imgcodecs` (`ImageDecodeLimits`) or `rustcv-camera` (`FrameDecodeLimits`, `ensure_mjpeg_huffman_tables`) that bypass decode limits or trigger excessive memory allocation, CPU exhaustion, or panics
 - **`Mat` bounds checks & integer-overflow safety:**
   - Out-of-bounds indexing or slice panics in `Mat`, `MatView` / ROI slicing, or `imgproc` operators
   - Integer overflows in dimension, channel, or stride arithmetic (`width * height * channels`, row byte offset calculation)
   - Unsafe handling of negative, zero, or extreme image dimensions
+
+## Supply-Chain Security
+
+RustCV enforces continuous supply-chain auditing in CI via `cargo-deny` (`deny.toml`), verifying all direct and transitive dependencies against the RustSec Advisory Database and permissive license compliance (`MIT OR Apache-2.0`), alongside an explicit `MSRV 1.88` compiler gate.
 
 ### Out of Scope
 
