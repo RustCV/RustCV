@@ -1,6 +1,6 @@
-# RustCV Implementation Plan (`v0.3.0` & `v0.4.0`)
+# RustCV Implementation Plan (`v0.3.0` – `v0.5.0`)
 
-This document details the near-term engineering execution for **`v0.3.0`** (completed) and **`v0.4.0`** (completed) from [ROADMAP.md](./ROADMAP.md) and [PRODUCTION_STANDARDS.md](./PRODUCTION_STANDARDS.md).
+This document details the engineering execution for **`v0.3.0`** (completed), **`v0.4.0`** (completed), and **`v0.5.0`** (planned) from [ROADMAP.md](./ROADMAP.md) and [PRODUCTION_STANDARDS.md](./PRODUCTION_STANDARDS.md).
 
 ---
 
@@ -94,6 +94,94 @@ This document details the near-term engineering execution for **`v0.3.0`** (comp
 
 ---
 
+## Release `v0.5.0` — Cross-Arch SIMD, Parallelism, RISC-V Support & AI/DLPack Bridge (Planned)
+
+> Focused 100% on maximizing pure-CPU throughput across **x86_64**, **ARM64 (`aarch64`)**, **RISC-V 64 (`riscv64gc`)**, and **WebAssembly (`wasm32`)**, controllable multi-core `rayon` parallelism, AI tensor layouts (`I16`/`F16`, `HWC`/`CHW`, 64-byte alignment, `MatPool`), single-pass fused preprocessing, zero-copy CPU **DLPack v1.0** & `ndarray` interop, reproducible benchmarks vs. OpenCV/`nokhwa`, and an OpenCV → RustCV migration cheat sheet.
+
+### Target Architecture & Acceleration Matrix
+
+| Architecture | Target Triples | Representative Hardware | `v0.5.0` Acceleration Strategy | CI Verification Gate |
+| :--- | :--- | :--- | :--- | :--- |
+| **x86_64** | `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`, `x86_64-apple-darwin` | Desktops, servers, industrial PCs | Runtime `is_x86_feature_detected!("avx2")` dispatch (auto scalar fallback on older CPUs) | Native CI (`ubuntu-latest`, `windows-latest`) + `vivid` V4L2 |
+| **ARM64** | `aarch64-apple-darwin`, `aarch64-unknown-linux-gnu` | Apple Silicon (M1–M4), RK3588, Jetson, Ascend ARM host, Horizon RDK | Compile-time baseline **ARM64 NEON** + optional `rayon` multi-core | macOS CI + `aarch64` Linux cross-compile (V4L2 + `doctor`) |
+| **RISC-V 64** | `riscv64gc-unknown-linux-gnu` | SpacemiT K1, T-Head TH1520, StarFive JH7110, Sophgo SG2042/SG2000 | Branchless chunked (`slice::as_chunks`) auto-vectorization-friendly scalar kernels + optional `rayon` multi-core + reserved `simd/rvv` slot (no unstable nightly intrinsics; preserves `MSRV 1.88`) | Linux `riscv64` cross-compile + **`qemu-riscv64` runtime test execution** |
+| **WebAssembly** | `wasm32-unknown-unknown` | Browser live CV (`rustcv.org`), edge sandboxes | Compile-time `#[cfg(target_feature = "simd128")]` **WASM SIMD128** | `wasm32` build + `< 60 KiB` WASM size gate |
+
+### Feature & Footprint Policy
+- **Default features unchanged**: `default = ["camera", "highgui", "imgcodecs"]`; `--no-default-features` remains zero heavy dependencies, enforcing `< 200 KiB` packaged `rustcv` `.crate` gate.
+- **Two new opt-in features** (both `MIT OR Apache-2.0`, compliant with `deny.toml`):
+  - `parallel` (`dep:rayon`, forwarded to `rustcv-camera/parallel`): row-striped multi-core parallelism with configurable thread-pool limits.
+  - `ndarray` (`dep:ndarray`): zero-copy `Mat` ↔ `ndarray::ArrayView3` / `ArrayView4` interop.
+- **Zero-dependency built-ins**: `F16` (IEEE-754 `u16`), `I16`, `TensorLayout::{Hwc, Chw}`, `AlignedBuf`, `MatPool`, fused YOLO/VLA preprocessing, and standard **CPU DLPack v1.0 C ABI**.
+- **Strict CI Whitelist Policy**: All CI workflows (including any new `riscv64-cross` job or dedicated workflow) MUST strictly use `paths` whitelist triggers—never `paths-ignore` blacklists—so `docs/**`, `tools/**`, `scripts/**`, and website-only edits never trigger heavy Rust CI runs.
+
+### Stage 1: Core Data Model Extensions, 64B Alignment & `MatPool` (`rustcv::core`)
+- [ ] **Zero-Dependency `F16` & `I16` (`rustcv/src/core/f16.rs`, `mat.rs`)**
+  - Implement `#[repr(transparent)] pub struct F16(pub u16)` with exact IEEE-754 binary16 ↔ `f32` conversion (NaN, Inf, subnormals, round-to-nearest-even).
+  - Extend `#[non_exhaustive] ElementType` with `I16` and `F16` (2 bytes each) and add safe typed accessors (`at_i16`, `at_f16`, typed row slices).
+- [ ] **Tensor Layout Metadata (`rustcv/src/core/mat.rs`)**
+  - Add `pub enum TensorLayout { #[default] Hwc, Chw }` and `Mat::try_new_chw` / `with_layout` constructors to lock AI tensor layout contracts prior to `v1.0`.
+- [ ] **64-Byte Aligned Buffers & `MatPool` (`rustcv/src/core/aligned.rs`, `pool.rs`)**
+  - Add `AlignedBuf` (64-byte cache-line/SIMD default alignment, configurable up to 4 KB page alignment) and `Mat::try_new_aligned`.
+  - Add bounded reusable `MatPool` for steady-state zero-allocation frame recycling.
+
+### Stage 2: Image Pyramids & Histograms (`rustcv::imgproc`)
+- [ ] **Image Pyramids (`rustcv/src/imgproc/pyramid.rs`)**
+  - `pyr_down` / `pyr_down_into` (5×5 separable `[1, 4, 6, 4, 1] / 16` Gaussian filter + 2× decimation with `&mut ScratchBuf`).
+  - `pyr_up` / `pyr_up_into` (2× zero-insertion upsampling + 4× Gaussian smoothing with `&mut ScratchBuf`).
+- [ ] **Histograms & Equalization (`rustcv/src/imgproc/hist.rs`)**
+  - `calc_hist` / `calc_hist_into` (256-bin `[u32; 256]` over `Mat` or `MatView` ROI, zero heap allocations).
+  - `equalize_hist` / `equalize_hist_into` (global CDF LUT equalization complementing local `clahe_into`).
+- [ ] **Tests**: Add Golden Reference accuracy tests (`tests/golden_imgproc.rs`) and steady-state 0-allocation gates (`tests/zero_alloc.rs`).
+
+### Stage 3: Cross-Arch SIMD Engine & RISC-V-Friendly Scalar Kernels
+- [ ] **Unified SIMD Dispatch & Observability (`rustcv/src/simd/`, `rustcv-camera/src/simd/`, `rustcv-doctor`)**
+  - Expose `rustcv::core::simd_backend() -> &'static str` (`"avx2"` / `"neon"` / `"wasm-simd128"` / `"scalar"`, reserving `"rvv"`).
+  - Report active `SIMD Backend:` in `rustcv-doctor` diagnostics.
+  - Structure all scalar fallback loops as branchless fixed-width `slice::as_chunks` kernels to maximize LLVM auto-vectorization (including `-C target-feature=+v` on RVV 1.0 RISC-V boards) while keeping `MSRV 1.88`.
+- [ ] **Camera YUV Decode SIMD (`rustcv-camera/src/decode.rs`, `simd/`)**
+  - Accelerate `YUYV → BGR24` and `NV12 → BGR24` with fixed-point **ARM64 NEON** and **x86_64 AVX2** across all colorimetry matrices (`BT.601`/`BT.709`/`BT.2020` × `Limited`/`Full`).
+- [ ] **`imgproc` Hot-Path SIMD (NEON + AVX2 + WASM SIMD128)**
+  - Accelerate `cvt_color_into` (`BgrToRgb`, `RgbToBgr`, `BgrToGray`, `BgraToBgr`, `BgrToBgra`), `resize_into` (`Bilinear`), `gaussian_blur_into` (`Size3`/`Size5`), `box_blur_into`, and `sobel_into`.
+  - Rebuild `website/wasm` with `+simd128` while enforcing the `< 60 KiB` WASM size gate.
+- [ ] **Cross-Arch Rounding Bounds**: Add `simd_parity` tests enforcing `max_abs_diff <= 1 LSB` (`u8`) between SIMD and scalar paths, and document cross-architecture rounding bounds.
+
+### Stage 4: Controllable Multi-Core Parallelism (`parallel` Feature)
+- [ ] **Controllable Thread Pool (`rustcv/src/core/parallel.rs`)**
+  - Add opt-in `parallel = ["dep:rayon"]` (wired across `rustcv` and `rustcv-camera`).
+  - Provide `ParallelConfig` / bounded worker pool so vision workloads never starve real-time robotics control loops, with adaptive pixel-count thresholds (e.g., `>= 640×480`) to avoid thread-dispatch overhead on small frames.
+- [ ] **Row-Striped Parallel Kernels**
+  - Parallelize `YUYV/NV12` decoding, `cvt_color_into`, `resize_into`, `warp_affine_into`, `warp_perspective_into`, `gaussian_blur_into`, `sobel_into`, and fused blob preprocessing with pre-sliced `ScratchBuf` workspace.
+  - Verify 0 steady-state heap allocations under `--features parallel` in `tests/zero_alloc.rs`.
+
+### Stage 5: AI / VLA Zero-Copy Inference Bridge
+- [ ] **Single-Pass Fused Preprocessing (`rustcv/src/imgproc/blob.rs`)**
+  - Add `BlobConfig` (presets: `yolov8(640, 640)`, `imagenet(224, 224)`, `vla_clip(224, 224)`) and `blob_from_image` / `blob_from_image_into`.
+  - Fuse `Letterbox / Resize` (returning `Option<LetterboxInfo>`) + `BGR → RGB` + `(px * scale - mean) / std` + `HWC → CHW` (`F32` / `F16`) into a single cache-friendly pass with 0 steady-state allocations.
+- [ ] **Zero-Dependency CPU DLPack v1.0 (`rustcv/src/core/dlpack.rs`)**
+  - Pure-Rust `#[repr(C)]` `DLManagedTensor` / `DLTensor` / `DLDevice` (`kDLCPU = 1`, reserving GPU device enums for `v0.7`).
+  - Zero-copy export (`[H, W, C]`, `[C, H, W]`, `[1, C, H, W]`) with safe `deleter` lifecycle and safe CPU DLPack import views.
+- [ ] **Optional `ndarray` Interop (`rustcv/src/core/ndarray_interop.rs`)**
+  - Under `features = ["ndarray"]`, add `as_array_view3::<T>()` / `as_array_view_mut3::<T>()` respecting row `step` and `TensorLayout`.
+
+### Stage 6: RISC-V 64 (`riscv64gc`) CI Cross-Compile, QEMU Runtime Tests & Strict Whitelist Gates
+- [ ] **Supply-Chain Audit (`deny.toml`)**: Add `"riscv64gc-unknown-linux-gnu"` to `[graph] targets`.
+- [ ] **CI `riscv64-cross` Job (`.github/workflows/ci.yml` — Strict `paths` Whitelist)**
+  - Keep `.github/workflows/ci.yml` strictly under the `paths` whitelist (never `paths-ignore`).
+  - Install `gcc-riscv64-linux-gnu`, `libc6-dev-riscv64-cross`, `linux-libc-dev-riscv64-cross`, and `qemu-user`.
+  - Cross-check `rustcv-camera` (V4L2 + `tracing`), `rustcv-doctor`, and `rustcv` (`camera,imgcodecs,ttf-font,parallel,ndarray`) for `riscv64gc-unknown-linux-gnu`.
+  - Execute `cargo test -p rustcv --no-default-features --features parallel,ndarray --target riscv64gc-unknown-linux-gnu` under `qemu-riscv64` to verify `F16`, `AlignedBuf`, `DLPack`, `golden_imgproc`, and `zero_alloc` on real RISC-V 64 instructions.
+
+### Stage 7: Examples, Benchmarks vs. OpenCV/`nokhwa`, Migration Guide & Release Readiness
+- [ ] **Main Repo Hardware-Free Examples (CI Smoke-Tested)**: Add `pyramid_hist_demo.rs`, `simd_parallel_demo.rs`, and `dlpack_blob_demo.rs`.
+- [ ] **Companion `rustcv-examples` Flagship Demo**: Add real-time Camera → RustCV fused blob + DLPack → `ort` (ONNX Runtime) YOLOv8 detection → `LetterboxInfo` box projection demo (keeping heavy `ort` out of main `RustCV/Cargo.lock`).
+- [ ] **Benchmarks, Migration Cheat Sheet & Website Sync**:
+  - Publish `v0.5.0` (`NEON` / `AVX2` / `Rayon`) vs. `v0.3.0` scalar vs. OpenCV / `nokhwa` reproducible benchmarks in [BENCHMARKS.md](./BENCHMARKS.md).
+  - Add `docs/OPENCV_MIGRATION.md` + bilingual website guides (`rustcv.org`) and announce official **x86_64 + ARM64 + RISC-V 64 + WASM32** support.
+- [ ] **Pre-Release Quality Gates**: Multi-model read-only swarm review (0 Critical / 0 High / 0 Medium), `cargo-deny` audit, and 3-platform `tools/qa` hardware verification before user-approved `v0.5.0` release.
+
+---
+
 ## Standard Verification Commands (Every Sprint)
 
 ```bash
@@ -101,10 +189,11 @@ cargo fmt --all -- --check
 cargo check --workspace --all-targets
 cargo clippy --workspace --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
-RUSTDOCFLAGS="-D warnings" cargo doc -p rustcv --no-deps --features camera,highgui,imgcodecs,ttf-font
+RUSTDOCFLAGS="-D warnings" cargo doc -p rustcv --no-deps --features camera,highgui,imgcodecs,ttf-font,parallel,ndarray
 cargo test --workspace
 cargo test --doc --workspace
 cargo test -p rustcv --no-default-features
+cargo test -p rustcv --no-default-features --features parallel,ndarray
 cargo check -p rustcv --no-default-features --features camera
 cargo check -p rustcv --target wasm32-unknown-unknown --no-default-features
 cargo check --manifest-path website/wasm/Cargo.toml --target wasm32-unknown-unknown
