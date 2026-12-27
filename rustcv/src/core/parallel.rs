@@ -800,5 +800,49 @@ mod tests {
         let mut empty = Vec::new();
         for_each_row_chunk_mut(&mut empty, 0, 10, 10, |_, _| panic!("must not execute"));
         for_each_row_chunk_mut(&mut empty, 10, 0, 0, |_, _| panic!("must not execute"));
+
+        // Direct planar3 edge cases: odd rows, unequal plane lengths, and 0 rows/stride
+        let mut p0 = vec![0u8; 37 * 8];
+        let mut p1 = vec![0u8; 37 * 8];
+        let mut p2 = vec![0u8; 29 * 8]; // shorter plane clamps active_rows to 29
+        pool3.install(|| {
+            for_each_planar3_row_chunk_mut(
+                &mut p0,
+                &mut p1,
+                &mut p2,
+                37,
+                8,
+                8,
+                |r_start, c0, c1, c2| {
+                    let stripe_h = c0.len() / 8;
+                    assert_eq!(c1.len(), c0.len());
+                    assert_eq!(c2.len(), c0.len());
+                    for local_r in 0..stripe_h {
+                        let r = (r_start + local_r) as u8;
+                        let off = local_r * 8;
+                        c0[off..off + 8].fill(r);
+                        c1[off..off + 8].fill(r.wrapping_add(1));
+                        c2[off..off + 8].fill(r.wrapping_add(2));
+                    }
+                },
+            );
+        });
+        for r in 0..29usize {
+            assert!(p0[r * 8..(r + 1) * 8].iter().all(|&v| v == r as u8));
+            assert!(p1[r * 8..(r + 1) * 8]
+                .iter()
+                .all(|&v| v == (r as u8).wrapping_add(1)));
+            assert!(p2[r * 8..(r + 1) * 8]
+                .iter()
+                .all(|&v| v == (r as u8).wrapping_add(2)));
+        }
+        assert!(p0[29 * 8..].iter().all(|&v| v == 0));
+        let (mut e0, mut e1, mut e2) = (Vec::new(), Vec::new(), Vec::new());
+        for_each_planar3_row_chunk_mut(&mut e0, &mut e1, &mut e2, 0, 8, 8, |_, _, _, _| {
+            panic!("must not execute")
+        });
+        for_each_planar3_row_chunk_mut(&mut e0, &mut e1, &mut e2, 8, 8, 0, |_, _, _, _| {
+            panic!("must not execute")
+        });
     }
 }
