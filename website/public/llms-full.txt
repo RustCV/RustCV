@@ -25,7 +25,10 @@ RustCV is a pure-Rust, zero-copy computer vision framework designed as the spiri
 | `highgui` | Yes | Cross-platform desktop preview windows (`minifb 0.28`). |
 | `imgcodecs` | Yes | Hardened image file/memory codecs (`image 0.25`, EXIF orientation `1..=8`, `ImageDecodeLimits`). |
 | `ttf-font` | No | Optional TrueType/OpenType font loading (`Font::from_file` / `Font::from_bytes` + `put_text_with_font` via `ab_glyph`). Default `put_text` uses a zero-payload 95-char printable ASCII 5×7 bitmap renderer. |
+| `parallel` | No | Optional controllable multi-core Rayon acceleration (`ParallelConfig`, `set_parallel_config`, scoped `ParallelPool`) shared across `imgproc` and `rustcv-camera` decode. |
+| `ndarray` | No | Optional zero-copy `ndarray` 3D/4D views (`as_array_view3`/`4`, mutable & ROI views) respecting `step` and `TensorLayout`. |
 | `turbojpeg` | No | Optional SIMD-accelerated MJPEG decoding via `libjpeg-turbo` (enables `camera`). |
+| `tracing` | No | Optional structured `tracing` diagnostics forwarded to `rustcv-camera` (enables `camera`). |
 
 ```toml
 [dependencies]
@@ -57,19 +60,20 @@ rustcv-camera = "0.4"
 
 All fallible public APIs in `rustcv` return `rustcv::Result<T>` (backed by `RustCvError` via `thiserror`, re-exported in `rustcv::prelude::*`) instead of `anyhow::Result`. Variants: `Camera` (non-wasm + `camera` feature), `InvalidDimensions`, `InvalidRoi`, `UnsupportedFormat`, `UnsupportedChannels { expected, actual }`, `MemoryLimitExceeded`, `ImageCodec`, `Window`, and `Io`. `RustCvError`, `ElementType`, `ColorSpace`, `ImreadMode`, and `ImageFormat` are marked `#[non_exhaustive]`.
 
-### 3.2 Multi-Type `Mat`, Zero-Copy `MatView` ROI & `ScratchBuf`
+### 3.2 Multi-Type `Mat`, Alignment, `MatPool`, Zero-Copy `MatView` ROI & `ScratchBuf`
 
-- `Mat` supports `ElementType::{U8, U16, F32}`, `1`/`3`/`4` channels, arbitrary row stride `step`, `ColorSpace::{Srgb, Bt601, Bt709}`, and `ColorRange::{Full, Limited}`.
-- Overflow/OOM-safe constructors & sizing: `Mat::try_new`, `Mat::try_new_with_type`, `Mat::from_raw_parts`, `Mat::ensure_size` (enforces `isize::MAX` slice bound and uses `Vec::try_reserve_exact`).
+- `Mat` supports `ElementType::{U8, U16, I16, F16, F32}` (including zero-dependency IEEE-754 `F16`), `1`/`3`/`4` channels, explicit `TensorLayout::{Hwc, Chw}` metadata, arbitrary row stride `step`, `ColorSpace::{Srgb, Bt601, Bt709, Bt2020}`, and `ColorRange::{Full, Limited}`.
+- Overflow/OOM-safe constructors, alignment & pooling: `Mat::try_new`, `Mat::try_new_with_type`, `Mat::try_new_chw`, `Mat::try_new_aligned` (`SIMD_ALIGN = 64`, `PAGE_ALIGN = 4096`), `Mat::from_raw_parts`, `Mat::ensure_size` (enforces `isize::MAX` slice bound and uses `Vec::try_reserve_exact`), `AlignedBuf`, and best-fit recycling `MatPool` / `PooledMat`.
 - Zero-copy ROI views: `mat.roi(rect) -> Result<MatView<'_>>` and `mat.roi_mut(rect) -> Result<MatViewMut<'_>>` preserving parent `step`.
 - `ScratchBuf`: reusable byte workspace passed to `*_into` operators that need temporary planes so steady-state frame loops perform zero heap allocations.
 
-### 3.3 Pure-Rust `imgproc` Operators (15+, Zero-Alloc `*_into` Contract)
+### 3.3 Pure-Rust `imgproc` Operators (18+, SIMD/Parallel, Zero-Alloc `*_into` & AI Bridge)
 
-Every operator pairs a convenience allocating wrapper with a zero-allocation `*_into` counterpart verified at **0 steady-state heap allocations** by a `CountingAllocator` CI test:
-- **Color & Transform**: `cvt_color` / `cvt_color_into` (7 `ColorConversionCode`s: `BgrToRgb`, `RgbToBgr`, `BgrToGray`, `GrayToBgr`, `BgrToHsv`, `BgraToBgr`, `BgrToBgra`), `flip` / `flip_into` (`FlipCode::{Horizontal, Vertical, Both}` — `U8`/`U16`/`F32`), `rotate` / `rotate_into` (`RotateCode::{Rotate90Cw, Rotate180, Rotate90Ccw}` — `U8`/`U16`/`F32`).
+Every operator pairs a convenience allocating wrapper with a zero-allocation `*_into` counterpart verified at **0 steady-state heap allocations** (sequentially and under `--features parallel,ndarray`) by `tests/zero_alloc.rs`, with cross-arch SIMD (`neon`, `avx2`, `wasm-simd128`, RISC-V-friendly scalar; `simd_backend()`):
+- **Color & Transform**: `cvt_color` / `cvt_color_into` (7 `ColorConversionCode`s: `BgrToRgb`, `RgbToBgr`, `BgrToGray`, `GrayToBgr`, `BgrToHsv`, `BgraToBgr`, `BgrToBgra`), `flip` / `flip_into` (`FlipCode::{Horizontal, Vertical, Both}` — `U8`/`U16`/`I16`/`F16`/`F32`), `rotate` / `rotate_into` (`RotateCode::{Rotate90Cw, Rotate180, Rotate90Ccw}` — `U8`/`U16`/`I16`/`F16`/`F32`).
 - **Geometry & Warping**: `resize` / `resize_into` (`Interpolation::{Nearest, Bilinear}`), `letterbox` / `letterbox_into` (returns `LetterboxInfo` with `map_point_to_src` / `map_rect_to_src`), `get_rotation_matrix_2d`, `warp_affine` / `warp_affine_into`, `warp_perspective` / `warp_perspective_into`, `remap` / `remap_into` (`F32` lookup maps, `BorderMode::{Constant, Replicate}`).
-- **Filtering & Edges**: `gaussian_blur` / `gaussian_blur_into` (`BlurKernel::{Size3, Size5}` + `&mut ScratchBuf`), `box_blur` / `box_blur_into` (`&mut ScratchBuf`), `sharpen` / `sharpen_into`, `sobel` / `sobel_into`, `canny` / `canny_into` (`&mut ScratchBuf`), `threshold` / `threshold_into` (`ThresholdType::{Binary(u8), Mean, Otsu}`), `clahe` / `clahe_into` (`&mut ScratchBuf`), `apply_color_map` / `apply_color_map_into` (`ColorMap::{Jet, Inferno}`).
+- **Filtering, Pyramids, Histograms & Edges**: `gaussian_blur` / `gaussian_blur_into` (`BlurKernel::{Size3, Size5}` + `&mut ScratchBuf`), `box_blur` / `box_blur_into` (`&mut ScratchBuf`), `sharpen` / `sharpen_into`, `sobel` / `sobel_into`, `canny` / `canny_into` (`&mut ScratchBuf`), `threshold` / `threshold_into` (`ThresholdType::{Binary(u8), Mean, Otsu}`), `clahe` / `clahe_into` (`&mut ScratchBuf`), `apply_color_map` / `apply_color_map_into` (`ColorMap::{Jet, Inferno}`), `pyr_down` / `pyr_down_into`, `pyr_up` / `pyr_up_into`, `calc_hist*` / `calc_hist_view*`, `equalize_hist` / `equalize_hist_into`.
+- **AI / VLA Fused Preprocessing, CPU DLPack v1.0 & `ndarray`**: Single-pass fused `blob_from_image` / `blob_from_image_into` (`BlobConfig::{yolov8, imagenet, vla_clip}`, `F32`/`F16`, `HWC→CHW`), pure-Rust zero-dependency CPU **DLPack v1.0** (`Mat::as_dlpack_view`, `into_dlpack`, `into_dlpack_versioned`, validated CPU import `as_mat_view` / `to_mat`), and opt-in `ndarray` 3D/4D views (`features = ["ndarray"]`).
 - **In-Place Drawing** (1ch gray & 3ch BGR `U8`, filled when `thickness < 0`, stroked when `thickness > 0`): `rectangle`, `line`, `circle`, `polylines`, `put_text` (default zero-payload 95-char printable ASCII 5×7 bitmap), and optional `put_text_with_font` (`Font::from_file` / `Font::from_bytes` under `features = ["ttf-font"]`).
 
 ### 3.4 Hardened `imgcodecs` (`image 0.25`) & `highgui` (`minifb 0.28`)
@@ -155,10 +159,10 @@ All decoders in `rustcv_camera::decode` convert into tightly packed BGR24, respe
 
 ## 6. Examples, Diagnostics, Benchmarks & Hardware-Free Testing
 
-- **`rustcv` Examples (10 total: 8 hardware-free + `list_cameras` + `camera_demo`)**:
-  - Hardware-free: `mat_roi_demo`, `imgcodecs_demo`, `color_transform_demo`, `drawing_demo`, `resize_letterbox_demo`, `warp_remap_demo`, `filter_edges_demo`, `simulation_demo`.
-  - Hardware discovery & desktop capture: `list_cameras`, `camera_demo`.
-- **`rustcv-camera` Examples**: `raw_camera_demo`, `zero_copy_demo`, `resolution_bench`.
+- **`rustcv` Examples (16 total: 15 hardware-free/CI-safe + `camera_demo`)**:
+  - Hardware-free / CI-safe: `mat_roi_demo`, `pyramid_hist_demo`, `simd_parallel_demo`, `dlpack_blob_demo`, `imgcodecs_demo`, `color_transform_demo`, `drawing_demo`, `resize_letterbox_demo`, `warp_remap_demo`, `filter_edges_demo`, `simulation_demo`, `custom_backend_demo`, `cancel_timeout_rollback_demo`, `list_cameras`, `camera_controls_demo`.
+  - Live desktop capture: `camera_demo`.
+- **`rustcv-camera` Examples**: `colorimetry_and_limits_demo` (hardware-free), `raw_camera_demo`, `zero_copy_demo`, `resolution_bench`.
 - **`rustcv-doctor` CLI**: Standalone hardware diagnostics binary (`cargo run -p rustcv-doctor`, or `--no-capture` for CI) reporting OS backend, permissions, USB topology, native modes, controls, and a 3-second real-capture jitter/drop soak probe (see `docs/HCL.md`).
 - **Testing & Benchmarks**: `SimulatedCamera` (`rustcv-simulation`) implements `CameraBackend` directly and plugs into `VideoCapture::from_backend` / `Camera::from_backend` (legacy `FrameSource` is deprecated with a compatibility adapter). Run `cargo test --workspace` (includes `CountingAllocator` zero-alloc CI verification), `RUSTCV_REQUIRE_VIVID=1 cargo test -p rustcv-camera --test vivid_v4l2 -- --nocapture` on Linux with `vivid`, and `cargo bench -p rustcv --bench imgproc` (Criterion). Security & supply-chain policies live in `SECURITY.md` and `deny.toml`.
 

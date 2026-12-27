@@ -1,11 +1,11 @@
 ---
 title: Mat, Imgproc, Codecs & HighGUI
-description: Multi-type Mat, zero-copy MatView ROI, 15+ zero-allocation imgproc operators, hardened imgcodecs, and minifb HighGUI windows.
+description: Multi-type Mat, zero-copy MatView ROI, 18+ zero-allocation imgproc operators, hardened imgcodecs, and minifb HighGUI windows.
 ---
 
 ## Multi-Type `Mat`, Zero-Copy ROI & `ScratchBuf`
 
-`rustcv::Mat` is an owned, stride-aware image matrix supporting `1`, `3`, or `4` channels across `ElementType::{U8, U16, F32}`, along with `ColorSpace` (`Srgb`, `Bt601`, `Bt709`) and `ColorRange` (`Full`, `Limited`) metadata.
+`rustcv::Mat` is an owned, stride-aware image and tensor matrix supporting `1`, `3`, or `4` channels across `ElementType::{U8, U16, I16, F16, F32}`, explicit `TensorLayout::{Hwc, Chw}` layout metadata, 64-byte SIMD alignment (`AlignedBuf`, `Mat::try_new_aligned`), best-fit frame recycling (`MatPool`), and `ColorSpace` (`Srgb`, `Bt601`, `Bt709`, `Bt2020`) / `ColorRange` (`Full`, `Limited`) metadata.
 
 All fallible constructors (`try_new`, `try_new_with_type`, `from_raw_parts`, `ensure_size`) use overflow-checked arithmetic, enforce Rust's `isize::MAX` slice bound, and allocate via `try_reserve_exact` so invalid or malicious dimensions return structured `RustCvError` instead of panicking or aborting.
 

@@ -1,11 +1,11 @@
 ---
 title: Mat、Imgproc、编解码与 HighGUI
-description: 多类型 Mat、零拷贝 MatView ROI、15+ 零分配 imgproc 算子、加固版 imgcodecs 与 minifb HighGUI 窗口。
+description: 多类型 Mat、零拷贝 MatView ROI、18+ 零分配 imgproc 算子、加固版 imgcodecs 与 minifb HighGUI 窗口。
 ---
 
 ## 多类型 `Mat`、零拷贝 ROI 与 `ScratchBuf`
 
-`rustcv::Mat` 是拥有自身内存并支持行步长（`step`）的图像矩阵，原生支持 `1` / `3` / `4` 通道及 `ElementType::{U8, U16, F32}`，并携带 `ColorSpace`（`Srgb`、`Bt601`、`Bt709`）与 `ColorRange`（`Full`、`Limited`）色彩元数据。
+`rustcv::Mat` 是拥有自身内存并支持行步长（`step`）的图像与张量矩阵，原生支持 `1` / `3` / `4` 通道及 `ElementType::{U8, U16, I16, F16, F32}`、显式 `TensorLayout::{Hwc, Chw}` 布局、64 字节 SIMD 对齐（`AlignedBuf`、`Mat::try_new_aligned`）、最优适配帧缓冲池（`MatPool`），并携带 `ColorSpace`（`Srgb`、`Bt601`、`Bt709`、`Bt2020`）与 `ColorRange`（`Full`、`Limited`）色彩元数据。
 
 所有可失败构造器（`try_new`、`try_new_with_type`、`from_raw_parts`、`ensure_size`）均采用防溢出算术、显式校验 `isize::MAX` 上界并通过 `try_reserve_exact` 分配内存，面对非法或恶意尺寸时返回结构化 `RustCvError` 而绝不 panic 或 OOM 中止。
 
