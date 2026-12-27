@@ -5,6 +5,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use rustcv::core::aligned::{AlignedBuf, SIMD_ALIGN};
+use rustcv::core::f16::F16;
 use rustcv::core::mat::{ElementType, Mat, ScratchBuf, TensorLayout};
 use rustcv::core::pool::MatPool;
 use rustcv::imgproc::{
@@ -28,6 +29,13 @@ unsafe impl GlobalAlloc for CountingAllocator {
             ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
         }
         unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        if COUNTING_ENABLED.load(Ordering::Relaxed) {
+            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe { System.alloc_zeroed(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
@@ -61,10 +69,12 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
         let mut v = Vec::<u8>::with_capacity(64);
         v.push(1);
         std::hint::black_box(v);
+        let aligned_probe = AlignedBuf::simd_zeroed(64).unwrap();
+        std::hint::black_box(aligned_probe);
     });
     assert!(
-        probe_allocs > 0,
-        "CountingAllocator self-check failed: expected > 0 allocations, observed 0"
+        probe_allocs >= 2,
+        "CountingAllocator self-check failed: expected >= 2 allocations (Vec + AlignedBuf), observed {probe_allocs}"
     );
 
     let mut bgr = Mat::try_new(64, 96, 3).unwrap();
@@ -319,22 +329,30 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
     );
 
     // Verify `AlignedBuf` resize-within-capacity and `MatPool` steady-state checkout/return
-    // perform strictly 0 heap allocations.
+    // (including padded `SIMD_ALIGN` CHW stride and `I16`/`F16` accessors) perform 0 allocations.
     let mut aligned = AlignedBuf::simd_zeroed(4096).unwrap();
     let pool = MatPool::new(4);
-    pool.prewarm(2, 64, 96, 3, ElementType::F32).unwrap();
+    // `cols = 100` with `F16` (200 B/row) rounds up to `256` B under 64-byte `SIMD_ALIGN` (56 B pad).
+    pool.prewarm(2, 64, 128, 3, ElementType::F32).unwrap();
 
     let pool_allocs = measure_allocs(|| {
         for _ in 0..8 {
             aligned.try_resize(1024).unwrap();
             aligned.try_resize(4096).unwrap();
+            std::hint::black_box(aligned.as_slice());
 
-            let mut m1 = pool.acquire(64, 96, 3, ElementType::U8).unwrap();
-            m1.data[0] = 42;
+            let mut m1 = pool.acquire(64, 96, 1, ElementType::I16).unwrap();
+            assert!(m1.set_i16(0, 0, -512));
+            std::hint::black_box(m1.at_i16(0, 0));
+
             let mut m2 = pool
-                .acquire_aligned(64, 96, 3, ElementType::F16, TensorLayout::Chw, SIMD_ALIGN)
+                .acquire_aligned(64, 100, 3, ElementType::F16, TensorLayout::Chw, SIMD_ALIGN)
                 .unwrap();
-            m2.data[0] = 7;
+            assert_eq!(m2.step, 256);
+            m2.try_plane_row_bytes_mut(2, 0).unwrap()[0..2]
+                .copy_from_slice(&F16::ONE.to_ne_bytes());
+            std::hint::black_box(m2.try_plane_row_bytes(2, 0).unwrap());
+
             drop(m1);
             drop(m2);
         }
