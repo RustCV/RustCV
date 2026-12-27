@@ -2,8 +2,11 @@
 //! Compiles platform-specific C/ObjC bridge code.
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_OS");
     #[cfg(target_os = "macos")]
-    build_avf_bridge();
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        build_avf_bridge();
+    }
 }
 
 #[cfg(target_os = "macos")]
