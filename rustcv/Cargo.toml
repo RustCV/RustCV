@@ -21,7 +21,7 @@ categories = [
     "wasm",
 ]
 readme = "../README.md"
-exclude = ["tests/**"]
+exclude = ["tests/**", "benches/**", "examples/**"]
 
 [package.metadata.docs.rs]
 features = ["ttf-font", "parallel", "ndarray"]
