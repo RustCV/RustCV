@@ -24,7 +24,7 @@ readme = "../README.md"
 exclude = ["tests/**"]
 
 [package.metadata.docs.rs]
-features = ["ttf-font", "parallel"]
+features = ["ttf-font", "parallel", "ndarray"]
 
 [features]
 default = ["camera", "highgui", "imgcodecs"]
@@ -35,6 +35,7 @@ ttf-font = ["dep:ab_glyph"]
 turbojpeg = ["camera", "rustcv-camera/turbojpeg"]
 tracing = ["camera", "rustcv-camera/tracing"]
 parallel = ["dep:rayon", "rustcv-camera?/parallel"]
+ndarray = ["dep:ndarray"]
 
 [dependencies]
 thiserror = "2"
@@ -46,6 +47,7 @@ image = { version = "0.25.4", optional = true, default-features = false, feature
     "bmp",
 ] }
 ab_glyph = { version = "0.2", optional = true }
+ndarray = { version = "0.16", optional = true, default-features = false, features = ["std"] }
 
 # --- Desktop native camera capture, windowing & optional multi-core parallelism ---
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

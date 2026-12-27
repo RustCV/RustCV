@@ -4,6 +4,8 @@ pub mod aligned;
 pub mod dlpack;
 pub mod f16;
 pub mod mat;
+#[cfg(feature = "ndarray")]
+pub mod ndarray_interop;
 pub mod parallel;
 pub mod pool;
 #[cfg(not(target_arch = "wasm32"))]
@@ -22,6 +24,8 @@ pub use f16::F16;
 pub use mat::{
     ColorRange, ColorSpace, ElementType, Mat, MatView, MatViewMut, ScratchBuf, TensorLayout,
 };
+#[cfg(feature = "ndarray")]
+pub use ndarray_interop::MatElement;
 pub use parallel::{
     parallel_config, parallel_enabled, set_parallel_config, ParallelConfig, ParallelPool,
     DEFAULT_MIN_PARALLEL_PIXELS, DEFAULT_MIN_ROWS_PER_CHUNK,

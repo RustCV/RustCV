@@ -1121,6 +1121,12 @@ impl<'a> MatView<'a> {
         }
     }
 
+    /// Raw backing byte slice starting at pixel `(0, 0)` of this view.
+    #[cfg(feature = "ndarray")]
+    pub(crate) fn raw_data(&self) -> &'a [u8] {
+        self.data
+    }
+
     /// Image height of this view in pixels (number of rows).
     pub fn rows(&self) -> i32 {
         self.rows
@@ -1215,6 +1221,12 @@ pub struct MatViewMut<'a> {
 }
 
 impl<'a> MatViewMut<'a> {
+    /// Raw mutable backing byte slice starting at pixel `(0, 0)` of this view.
+    #[cfg(feature = "ndarray")]
+    pub(crate) fn raw_data_mut(&mut self) -> &mut [u8] {
+        self.data
+    }
+
     /// Image height of this view in pixels (number of rows).
     pub fn rows(&self) -> i32 {
         self.rows
