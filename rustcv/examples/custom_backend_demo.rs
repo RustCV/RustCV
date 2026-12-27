@@ -108,7 +108,7 @@ impl CameraBackend for PushThreadBackend {
                 let mut data = vec![0u8; (width * height * 3) as usize];
                 // Fill a distinct BGR gradient per sequence number.
                 let shade = ((seq * 40) % 255) as u8;
-                for px in data.chunks_exact_mut(3) {
+                for px in data.as_chunks_mut::<3>().0 {
                     px[0] = shade;
                     px[1] = 255u8.saturating_sub(shade);
                     px[2] = 128;
