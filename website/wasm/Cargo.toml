@@ -24,6 +24,7 @@ panic = "abort"
 [package.metadata.wasm-pack.profile.release]
 wasm-opt = [
     "-Oz",
+    "--enable-simd",
     "--converge",
     "--strip-debug",
     "--strip-producers",
