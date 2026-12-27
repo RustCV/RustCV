@@ -5,7 +5,7 @@
 //! with zero hidden background threads and reuses the caller's [`Mat`] allocation across
 //! frames after the first decode.
 
-use crate::core::mat::{ColorRange, ColorSpace, ElementType, Mat};
+use crate::core::mat::{ColorRange, ColorSpace, ElementType, Mat, TensorLayout};
 use crate::error::{Result, RustCvError};
 use rustcv_camera::{
     Camera, CameraBackend, CameraConfig, CameraControls, CancelHandle, ColorRange as CamColorRange,
@@ -75,6 +75,7 @@ fn clear_mat_metadata(mat: &mut Mat) {
     mat.cols = 0;
     mat.channels = 0;
     mat.step = 0;
+    mat.layout = TensorLayout::Hwc;
 }
 
 /// OpenCV-style synchronous video capture device.
@@ -249,6 +250,7 @@ impl VideoCapture {
             mat.channels = channels;
             mat.step = cam_step;
             mat.elem_type = ElementType::U8;
+            mat.layout = TensorLayout::Hwc;
             mat.color_space = map_color_space(cam_cs);
             mat.color_range = map_color_range(cam_cr);
             self.width = cols;
@@ -576,5 +578,32 @@ mod tests {
                 rustcv_camera::CameraError::StreamNotStarted
             ))
         ));
+    }
+
+    #[test]
+    fn videocapture_read_resets_chw_mat_layout_to_hwc() {
+        let sim = SimulatedCamera::new(32, 24)
+            .with_pixel_format(PixelFormat::Bgr24)
+            .with_pattern(Pattern::SolidBgr(10, 20, 30))
+            .with_max_frames(2);
+        let mut cap =
+            VideoCapture::from_backend(sim, "sim-chw", CameraConfig::new().resolution(32, 24))
+                .unwrap();
+
+        let mut mat =
+            Mat::try_new_with_layout(16, 16, 3, ElementType::F32, TensorLayout::Chw).unwrap();
+        assert_eq!(mat.layout, TensorLayout::Chw);
+
+        assert!(cap.read(&mut mat).unwrap());
+        assert_eq!(mat.layout, TensorLayout::Hwc);
+        assert_eq!(mat.elem_type, ElementType::U8);
+        assert_eq!((mat.rows, mat.cols, mat.channels), (24, 32, 3));
+        assert_eq!(mat.at_bgr(0, 0), Some([10, 20, 30]));
+
+        // Error path (`clear_mat_metadata`) must also reset layout back to HWC.
+        mat.layout = TensorLayout::Chw;
+        clear_mat_metadata(&mut mat);
+        assert_eq!(mat.layout, TensorLayout::Hwc);
+        assert!(mat.is_empty());
     }
 }
