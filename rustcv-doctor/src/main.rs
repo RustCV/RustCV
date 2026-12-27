@@ -217,6 +217,7 @@ fn main() -> ExitCode {
         std::env::consts::ARCH
     );
     println!("Capture Backend:   {}", backend_name());
+    println!("SIMD Backend:      {}", rustcv_camera::simd_backend());
     println!(
         "TurboJPEG SIMD:    {}",
         if cfg!(feature = "turbojpeg") {
