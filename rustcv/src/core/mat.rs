@@ -74,6 +74,17 @@ pub enum ColorRange {
     Limited,
 }
 
+/// Memory layout of channel data inside a [`Mat`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TensorLayout {
+    /// Row-major, channel-interleaved (`[H, W, C]`), standard OpenCV image layout.
+    #[default]
+    Hwc,
+    /// Planar channel-first (`[C, H, W]`), standard AI/DL inference tensor layout.
+    Chw,
+}
+
 /// Reusable scratch buffer for zero-allocation `*_into` image processing operators.
 ///
 /// Operators that require temporary workspace (e.g., separable convolution intermediate rows
@@ -170,17 +181,18 @@ impl ScratchBuf {
     }
 }
 
-/// Validate matrix dimensions, channel count, and byte-size arithmetic.
+/// Validate matrix dimensions, channel count, layout, and byte-size arithmetic.
 ///
 /// In addition to preventing `usize` multiplication overflow, we explicitly reject any
 /// total byte size exceeding `isize::MAX` because Rust's `Vec` / slice invariants forbid
 /// single allocations larger than `isize::MAX` bytes (which would otherwise panic inside
 /// `RawVec` with `capacity overflow` on 64-bit targets for e.g. `i32::MAX * i32::MAX * 4`).
-fn validate_mat_params(
+fn validate_mat_params_with_layout(
     rows: i32,
     cols: i32,
     channels: u8,
     elem_type: ElementType,
+    layout: TensorLayout,
 ) -> Result<(usize, usize)> {
     if rows < 0 || cols < 0 {
         return Err(RustCvError::InvalidDimensions(format!(
@@ -194,15 +206,40 @@ fn validate_mat_params(
             actual: channels,
         });
     }
-    let pixel_bytes = (channels as usize)
-        .checked_mul(elem_type.byte_size())
-        .ok_or_else(|| RustCvError::InvalidDimensions("pixel byte size overflow".to_string()))?;
-    let step = (cols as usize)
-        .checked_mul(pixel_bytes)
-        .ok_or_else(|| RustCvError::InvalidDimensions("row stride overflow".to_string()))?;
-    let total_bytes = (rows as usize)
-        .checked_mul(step)
-        .ok_or_else(|| RustCvError::InvalidDimensions("matrix byte size overflow".to_string()))?;
+    let (step, total_bytes) = match layout {
+        TensorLayout::Hwc => {
+            let pixel_bytes = (channels as usize)
+                .checked_mul(elem_type.byte_size())
+                .ok_or_else(|| {
+                    RustCvError::InvalidDimensions("pixel byte size overflow".to_string())
+                })?;
+            let step = (cols as usize)
+                .checked_mul(pixel_bytes)
+                .ok_or_else(|| RustCvError::InvalidDimensions("row stride overflow".to_string()))?;
+            let total = (rows as usize)
+                .checked_mul(step)
+                .ok_or_else(|| {
+                    RustCvError::InvalidDimensions("matrix byte size overflow".to_string())
+                })?;
+            (step, total)
+        }
+        TensorLayout::Chw => {
+            let step = (cols as usize)
+                .checked_mul(elem_type.byte_size())
+                .ok_or_else(|| RustCvError::InvalidDimensions("row stride overflow".to_string()))?;
+            let plane = (rows as usize)
+                .checked_mul(step)
+                .ok_or_else(|| {
+                    RustCvError::InvalidDimensions("plane byte size overflow".to_string())
+                })?;
+            let total = (channels as usize)
+                .checked_mul(plane)
+                .ok_or_else(|| {
+                    RustCvError::InvalidDimensions("matrix byte size overflow".to_string())
+                })?;
+            (step, total)
+        }
+    };
     if total_bytes > isize::MAX as usize {
         return Err(RustCvError::MemoryLimitExceeded(format!(
             "matrix byte size {} exceeds address space limit",
@@ -212,25 +249,28 @@ fn validate_mat_params(
     Ok((step, total_bytes))
 }
 
-/// OpenCV-compatible owned image matrix with stride, multi-type, and colorimetry support.
+/// OpenCV-compatible owned image matrix with stride, multi-type, layout, and colorimetry support.
 #[derive(Clone)]
 pub struct Mat {
-    /// Raw backing byte buffer in row-major, channel-interleaved (HWC) order.
+    /// Raw backing byte buffer in [`Self::layout`] order (`Hwc` or `Chw`).
     pub data: Vec<u8>,
     /// Image height in pixels (number of rows).
     pub rows: i32,
     /// Image width in pixels (number of columns).
     pub cols: i32,
-    /// Bytes per row (stride). For tightly packed images, `step == cols * channels * elem_type.byte_size()`.
+    /// Bytes per row (stride). For tightly packed `Hwc`, `step == cols * channels * elem_type.byte_size()`;
+    /// for tightly packed `Chw`, `step == cols * elem_type.byte_size()`.
     pub step: usize,
-    /// Number of interleaved channels per pixel (`1`, `3`, or `4`; `0` for an empty matrix).
+    /// Number of channels (`1`, `3`, or `4`; `0` for an empty matrix).
     pub channels: u8,
-    /// Primitive scalar type stored for each channel element (`U8`, `U16`, or `F32`).
+    /// Primitive scalar type stored for each channel element (`U8`, `U16`, `I16`, `F16`, or `F32`).
     pub elem_type: ElementType,
     /// Color space associated with the pixel values.
     pub color_space: ColorSpace,
     /// Quantization dynamic range associated with the pixel values.
     pub color_range: ColorRange,
+    /// Channel memory layout (`Hwc` interleaved or `Chw` planar).
+    pub layout: TensorLayout,
 }
 
 impl Default for Mat {
@@ -245,14 +285,36 @@ impl Mat {
         Self::try_new_with_type(rows, cols, channels, ElementType::U8)
     }
 
-    /// Fallible constructor creating a zero-initialized typed matrix (`U8`, `U16`, or `F32`).
+    /// Fallible constructor creating a zero-initialized typed matrix (`U8`, `U16`, `I16`, `F16`, or `F32`).
     pub fn try_new_with_type(
         rows: i32,
         cols: i32,
         channels: u8,
         elem_type: ElementType,
     ) -> Result<Self> {
-        let (step, size) = validate_mat_params(rows, cols, channels, elem_type)?;
+        Self::try_new_with_layout(rows, cols, channels, elem_type, TensorLayout::Hwc)
+    }
+
+    /// Fallible constructor creating a zero-initialized planar (`CHW`) matrix (`[C, H, W]`).
+    pub fn try_new_chw(
+        rows: i32,
+        cols: i32,
+        channels: u8,
+        elem_type: ElementType,
+    ) -> Result<Self> {
+        Self::try_new_with_layout(rows, cols, channels, elem_type, TensorLayout::Chw)
+    }
+
+    /// Fallible constructor creating a zero-initialized matrix with explicit [`TensorLayout`].
+    pub fn try_new_with_layout(
+        rows: i32,
+        cols: i32,
+        channels: u8,
+        elem_type: ElementType,
+        layout: TensorLayout,
+    ) -> Result<Self> {
+        let (step, size) =
+            validate_mat_params_with_layout(rows, cols, channels, elem_type, layout)?;
         let mut data = Vec::new();
         data.try_reserve_exact(size).map_err(|_| {
             RustCvError::MemoryLimitExceeded(format!(
@@ -270,6 +332,7 @@ impl Mat {
             elem_type,
             color_space: ColorSpace::Srgb,
             color_range: ColorRange::Full,
+            layout,
         })
     }
 
@@ -298,7 +361,29 @@ impl Mat {
         channels: u8,
         elem_type: ElementType,
     ) -> Result<Self> {
-        let (packed_row, _) = validate_mat_params(rows, cols, channels, elem_type)?;
+        Self::from_raw_parts_with_layout(
+            data,
+            rows,
+            cols,
+            step,
+            channels,
+            elem_type,
+            TensorLayout::Hwc,
+        )
+    }
+
+    /// Construct a `Mat` from an existing byte buffer with explicit [`TensorLayout`].
+    pub fn from_raw_parts_with_layout(
+        data: Vec<u8>,
+        rows: i32,
+        cols: i32,
+        step: usize,
+        channels: u8,
+        elem_type: ElementType,
+        layout: TensorLayout,
+    ) -> Result<Self> {
+        let (packed_row, _) =
+            validate_mat_params_with_layout(rows, cols, channels, elem_type, layout)?;
         if rows > 0 && cols > 0 {
             if step < packed_row {
                 return Err(RustCvError::InvalidDimensions(format!(
@@ -306,12 +391,22 @@ impl Mat {
                     step, packed_row
                 )));
             }
-            let min_bytes = ((rows as usize) - 1)
-                .checked_mul(step)
-                .and_then(|v| v.checked_add(packed_row))
-                .ok_or_else(|| {
-                    RustCvError::InvalidDimensions("strided buffer size overflow".to_string())
-                })?;
+            let min_bytes = match layout {
+                TensorLayout::Hwc => ((rows as usize) - 1)
+                    .checked_mul(step)
+                    .and_then(|v| v.checked_add(packed_row))
+                    .ok_or_else(|| {
+                        RustCvError::InvalidDimensions("strided buffer size overflow".to_string())
+                    })?,
+                TensorLayout::Chw => (rows as usize)
+                    .checked_mul(step)
+                    .and_then(|plane| plane.checked_mul(channels as usize))
+                    .ok_or_else(|| {
+                        RustCvError::InvalidDimensions(
+                            "strided planar buffer size overflow".to_string(),
+                        )
+                    })?,
+            };
             if data.len() < min_bytes {
                 return Err(RustCvError::InvalidDimensions(format!(
                     "buffer too small: got {} bytes, need at least {}",
@@ -329,6 +424,7 @@ impl Mat {
             elem_type,
             color_space: ColorSpace::Srgb,
             color_range: ColorRange::Full,
+            layout,
         })
     }
 
@@ -343,15 +439,16 @@ impl Mat {
             elem_type: ElementType::U8,
             color_space: ColorSpace::Srgb,
             color_range: ColorRange::Full,
+            layout: TensorLayout::Hwc,
         }
     }
 
-    /// Reconfigure and resize this `Mat` in-place to tightly packed dimensions,
+    /// Reconfigure and resize this `Mat` in-place to tightly packed `Hwc` dimensions,
     /// reusing the existing `Vec<u8>` allocation whenever capacity suffices.
     ///
-    /// Resets [`Self::color_space`] and [`Self::color_range`] to their defaults
-    /// (`ColorSpace::Srgb` and `ColorRange::Full`) so reused destination matrices
-    /// never carry stale colorimetry tags across unrelated operations.
+    /// Resets [`Self::color_space`], [`Self::color_range`], and [`Self::layout`] to their defaults
+    /// (`ColorSpace::Srgb`, `ColorRange::Full`, `TensorLayout::Hwc`) so reused destination matrices
+    /// never carry stale metadata across unrelated operations.
     pub fn ensure_size(
         &mut self,
         rows: i32,
@@ -359,7 +456,21 @@ impl Mat {
         channels: u8,
         elem_type: ElementType,
     ) -> Result<()> {
-        let (step, size) = validate_mat_params(rows, cols, channels, elem_type)?;
+        self.ensure_size_with_layout(rows, cols, channels, elem_type, TensorLayout::Hwc)
+    }
+
+    /// Reconfigure and resize this `Mat` in-place with an explicit [`TensorLayout`],
+    /// reusing the existing `Vec<u8>` allocation whenever capacity suffices.
+    pub fn ensure_size_with_layout(
+        &mut self,
+        rows: i32,
+        cols: i32,
+        channels: u8,
+        elem_type: ElementType,
+        layout: TensorLayout,
+    ) -> Result<()> {
+        let (step, size) =
+            validate_mat_params_with_layout(rows, cols, channels, elem_type, layout)?;
         if size > self.data.capacity() {
             let additional = size - self.data.len();
             self.data.try_reserve_exact(additional).map_err(|_| {
@@ -379,6 +490,80 @@ impl Mat {
         self.elem_type = elem_type;
         self.color_space = ColorSpace::default();
         self.color_range = ColorRange::default();
+        self.layout = layout;
+        Ok(())
+    }
+
+    /// Bytes occupied by one channel plane (`rows * step`) for [`TensorLayout::Chw`] matrices,
+    /// or `0` for empty or [`TensorLayout::Hwc`] matrices.
+    pub fn plane_bytes(&self) -> usize {
+        if self.layout != TensorLayout::Chw || self.rows <= 0 {
+            return 0;
+        }
+        (self.rows as usize).saturating_mul(self.step)
+    }
+
+    /// Fallible read-only access to the contiguous byte plane of `channel` in a `CHW` matrix.
+    pub fn try_plane_bytes(&self, channel: u8) -> Result<&[u8]> {
+        let (start, end) = self.plane_byte_range(channel)?;
+        self.data.get(start..end).ok_or_else(|| {
+            RustCvError::InvalidDimensions(format!(
+                "plane {} byte range {}..{} exceeds buffer length {}",
+                channel,
+                start,
+                end,
+                self.data.len()
+            ))
+        })
+    }
+
+    /// Fallible mutable access to the contiguous byte plane of `channel` in a `CHW` matrix.
+    pub fn try_plane_bytes_mut(&mut self, channel: u8) -> Result<&mut [u8]> {
+        let (start, end) = self.plane_byte_range(channel)?;
+        let len = self.data.len();
+        self.data.get_mut(start..end).ok_or_else(|| {
+            RustCvError::InvalidDimensions(format!(
+                "plane {} byte range {}..{} exceeds buffer length {}",
+                channel, start, end, len
+            ))
+        })
+    }
+
+    /// Fallible read-only access to active bytes of `row` in `channel` of a `CHW` matrix.
+    pub fn try_plane_row_bytes(&self, channel: u8, row: i32) -> Result<&[u8]> {
+        let (start, end) = self.plane_row_byte_range(channel, row)?;
+        self.data.get(start..end).ok_or_else(|| {
+            RustCvError::InvalidDimensions(format!(
+                "plane {} row {} byte range {}..{} exceeds buffer length {}",
+                channel,
+                row,
+                start,
+                end,
+                self.data.len()
+            ))
+        })
+    }
+
+    /// Fallible mutable access to active bytes of `row` in `channel` of a `CHW` matrix.
+    pub fn try_plane_row_bytes_mut(&mut self, channel: u8, row: i32) -> Result<&mut [u8]> {
+        let (start, end) = self.plane_row_byte_range(channel, row)?;
+        let len = self.data.len();
+        self.data.get_mut(start..end).ok_or_else(|| {
+            RustCvError::InvalidDimensions(format!(
+                "plane {} row {} byte range {}..{} exceeds buffer length {}",
+                channel, row, start, end, len
+            ))
+        })
+    }
+
+    /// Validate that this matrix uses [`TensorLayout::Hwc`].
+    pub fn validate_hwc(&self, op: &str) -> Result<()> {
+        if self.layout != TensorLayout::Hwc {
+            return Err(RustCvError::UnsupportedFormat(format!(
+                "{op} requires TensorLayout::Hwc, got {:?}",
+                self.layout
+            )));
+        }
         Ok(())
     }
 
@@ -392,12 +577,16 @@ impl Mat {
         (self.channels as usize).saturating_mul(self.elem_type.byte_size())
     }
 
-    /// Active (non-padded) bytes per row (`cols * pixel_bytes()`).
+    /// Active (non-padded) bytes per row: `cols * channels * elem_size` for `Hwc`,
+    /// or `cols * elem_size` for planar `Chw`.
     pub fn row_byte_width(&self) -> usize {
         if self.cols <= 0 {
             return 0;
         }
-        (self.cols as usize).saturating_mul(self.pixel_bytes())
+        match self.layout {
+            TensorLayout::Hwc => (self.cols as usize).saturating_mul(self.pixel_bytes()),
+            TensorLayout::Chw => (self.cols as usize).saturating_mul(self.elem_type.byte_size()),
+        }
     }
 
     /// Returns `true` if rows are tightly packed without trailing stride padding.
@@ -578,14 +767,18 @@ impl Mat {
         Some(f32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
     }
 
-    /// Clone into a tightly packed `Mat` (stripping any trailing row padding).
+    /// Clone into a tightly packed `Mat` (stripping any trailing row padding while preserving [`Self::layout`]).
     pub fn clone_packed(&self) -> Self {
         if self.is_empty() {
             return Self::empty();
         }
-        let Ok(mut out) =
-            Self::try_new_with_type(self.rows, self.cols, self.channels, self.elem_type)
-        else {
+        let Ok(mut out) = Self::try_new_with_layout(
+            self.rows,
+            self.cols,
+            self.channels,
+            self.elem_type,
+            self.layout,
+        ) else {
             return Self::empty();
         };
         out.color_space = self.color_space;
@@ -596,11 +789,28 @@ impl Mat {
         if self.is_continuous() && self.data.len() >= out_len {
             out.data.copy_from_slice(&self.data[..out_len]);
         } else {
-            for r in 0..self.rows {
-                let src = self.row_bytes(r);
-                let dst = out.row_bytes_mut(r);
-                let n = src.len().min(dst.len()).min(row_w);
-                dst[..n].copy_from_slice(&src[..n]);
+            match self.layout {
+                TensorLayout::Hwc => {
+                    for r in 0..self.rows {
+                        let src = self.row_bytes(r);
+                        let dst = out.row_bytes_mut(r);
+                        let n = src.len().min(dst.len()).min(row_w);
+                        dst[..n].copy_from_slice(&src[..n]);
+                    }
+                }
+                TensorLayout::Chw => {
+                    for c in 0..self.channels {
+                        for r in 0..self.rows {
+                            if let (Ok(src), Ok(dst)) = (
+                                self.try_plane_row_bytes(c, r),
+                                out.try_plane_row_bytes_mut(c, r),
+                            ) {
+                                let n = src.len().min(dst.len()).min(row_w);
+                                dst[..n].copy_from_slice(&src[..n]);
+                            }
+                        }
+                    }
+                }
             }
         }
         out
@@ -653,7 +863,67 @@ impl Mat {
         })
     }
 
+    fn plane_byte_range(&self, channel: u8) -> Result<(usize, usize)> {
+        if self.layout != TensorLayout::Chw {
+            return Err(RustCvError::UnsupportedFormat(format!(
+                "planar access requires TensorLayout::Chw, got {:?}",
+                self.layout
+            )));
+        }
+        if channel >= self.channels {
+            return Err(RustCvError::UnsupportedChannels {
+                expected: format!("0..{}", self.channels),
+                actual: channel,
+            });
+        }
+        if self.rows < 0 || self.cols < 0 {
+            return Err(RustCvError::InvalidDimensions(format!(
+                "invalid matrix dimensions: {}x{}",
+                self.cols, self.rows
+            )));
+        }
+        let plane = (self.rows as usize)
+            .checked_mul(self.step)
+            .ok_or_else(|| RustCvError::InvalidDimensions("plane offset overflow".to_string()))?;
+        let start = (channel as usize)
+            .checked_mul(plane)
+            .ok_or_else(|| RustCvError::InvalidDimensions("plane start overflow".to_string()))?;
+        let end = start
+            .checked_add(plane)
+            .ok_or_else(|| RustCvError::InvalidDimensions("plane end overflow".to_string()))?;
+        Ok((start, end))
+    }
+
+    fn plane_row_byte_range(&self, channel: u8, row: i32) -> Result<(usize, usize)> {
+        let (plane_start, _) = self.plane_byte_range(channel)?;
+        if row < 0 || row >= self.rows {
+            return Err(RustCvError::InvalidDimensions(format!(
+                "row {} out of bounds for height {}",
+                row, self.rows
+            )));
+        }
+        let row_off = (row as usize)
+            .checked_mul(self.step)
+            .ok_or_else(|| RustCvError::InvalidDimensions("row offset overflow".to_string()))?;
+        let start = plane_start
+            .checked_add(row_off)
+            .ok_or_else(|| RustCvError::InvalidDimensions("plane row start overflow".to_string()))?;
+        let width_bytes = (self.cols as usize)
+            .checked_mul(self.elem_type.byte_size())
+            .ok_or_else(|| RustCvError::InvalidDimensions("row width overflow".to_string()))?;
+        let end = start
+            .checked_add(width_bytes)
+            .ok_or_else(|| RustCvError::InvalidDimensions("row end overflow".to_string()))?;
+        Ok((start, end))
+    }
+
     fn row_byte_range(&self, row: i32) -> Result<(usize, usize)> {
+        if self.layout != TensorLayout::Hwc {
+            return Err(RustCvError::UnsupportedFormat(
+                "row_bytes requires TensorLayout::Hwc; use try_plane_row_bytes for CHW matrices"
+                    .to_string(),
+            ));
+        }
         if row < 0 || row >= self.rows || self.cols < 0 {
             return Err(RustCvError::InvalidDimensions(format!(
                 "row {} out of bounds for height {}",
@@ -680,6 +950,12 @@ impl Mat {
     /// the last row of an ROI touching the right/bottom boundary does not require trailing
     /// parent columns past `rect.x + rect.width`.
     fn validate_roi(&self, rect: Rect) -> Result<(usize, usize)> {
+        if self.layout != TensorLayout::Hwc {
+            return Err(RustCvError::InvalidRoi(format!(
+                "ROI views require TensorLayout::Hwc, got {:?}",
+                self.layout
+            )));
+        }
         if self.is_empty() {
             return Err(RustCvError::InvalidRoi(
                 "cannot take ROI of empty Mat".to_string(),
@@ -938,6 +1214,7 @@ impl fmt::Debug for Mat {
             .field("step", &self.step)
             .field("color_space", &self.color_space)
             .field("color_range", &self.color_range)
+            .field("layout", &self.layout)
             .finish()
     }
 }
@@ -1171,6 +1448,7 @@ mod tests {
             elem_type: ElementType::U8,
             color_space: ColorSpace::Srgb,
             color_range: ColorRange::Full,
+            layout: TensorLayout::Hwc,
         };
         let rect = Rect::new(0, 1, 1, 2);
 
@@ -1193,5 +1471,92 @@ mod tests {
         m.ensure_size(2, 4, 3, ElementType::U8).unwrap();
         assert_eq!(m.color_space, ColorSpace::Srgb);
         assert_eq!(m.color_range, ColorRange::Full);
+    }
+
+    #[test]
+    fn tensor_layout_chw_allocation_planes_strided_clone_and_hwc_guards() {
+        let mut chw = Mat::try_new_chw(4, 6, 3, ElementType::F32).unwrap();
+        assert_eq!(chw.layout, TensorLayout::Chw);
+        assert_eq!(chw.step, 6 * 4);
+        assert_eq!(chw.row_byte_width(), 6 * 4);
+        assert_eq!(chw.plane_bytes(), 4 * 6 * 4);
+        assert_eq!(chw.data.len(), 3 * 4 * 6 * 4);
+        assert!(chw.is_continuous());
+
+        // Write distinct markers into each channel plane via `try_plane_row_bytes_mut`.
+        for c in 0..3u8 {
+            for r in 0..4i32 {
+                let row = chw.try_plane_row_bytes_mut(c, r).unwrap();
+                assert_eq!(row.len(), 6 * 4);
+                let val = (c as f32) * 100.0 + (r as f32);
+                row[0..4].copy_from_slice(&val.to_ne_bytes());
+            }
+        }
+        assert_eq!(chw.try_plane_bytes(0).unwrap().len(), 4 * 6 * 4);
+        assert_eq!(chw.try_plane_bytes(2).unwrap()[0..4], 200.0f32.to_ne_bytes());
+        assert!(matches!(
+            chw.try_plane_bytes(3),
+            Err(RustCvError::UnsupportedChannels { .. })
+        ));
+
+        // HWC-only operations must reject CHW matrices cleanly instead of misinterpreting planes.
+        assert!(matches!(
+            chw.try_row_bytes(0),
+            Err(RustCvError::UnsupportedFormat(_))
+        ));
+        assert!(matches!(
+            chw.roi(Rect::new(0, 0, 2, 2)),
+            Err(RustCvError::InvalidRoi(_))
+        ));
+        assert!(matches!(
+            chw.validate_hwc("test"),
+            Err(RustCvError::UnsupportedFormat(_))
+        ));
+
+        // Strided CHW matrix + `clone_packed()` preserves layout and strips trailing row padding.
+        let strided_step = 8usize; // 4 cols * 1 byte U8 + 4 bytes padding per row
+        let mut raw = vec![0xAAu8; 3 * 2 * strided_step];
+        for c in 0..3usize {
+            for r in 0..2usize {
+                let base = (c * 2 + r) * strided_step;
+                raw[base..base + 4].copy_from_slice(&[c as u8, r as u8, 10, 20]);
+            }
+        }
+        let strided = Mat::from_raw_parts_with_layout(
+            raw,
+            2,
+            4,
+            strided_step,
+            3,
+            ElementType::U8,
+            TensorLayout::Chw,
+        )
+        .unwrap();
+        assert!(!strided.is_continuous());
+        let packed = strided.clone_packed();
+        assert_eq!(packed.layout, TensorLayout::Chw);
+        assert!(packed.is_continuous());
+        assert_eq!(packed.step, 4);
+        assert_eq!(packed.try_plane_row_bytes(2, 1).unwrap(), &[2, 1, 10, 20]);
+
+        // `ensure_size_with_layout` reuses existing capacity without reallocation, and `ensure_size`
+        // resets layout back to Hwc.
+        let ptr = chw.data.as_ptr();
+        chw.ensure_size_with_layout(2, 4, 3, ElementType::F16, TensorLayout::Chw)
+            .unwrap();
+        assert_eq!(chw.data.as_ptr(), ptr);
+        assert_eq!(chw.layout, TensorLayout::Chw);
+        assert_eq!(chw.step, 8);
+
+        chw.ensure_size(2, 4, 3, ElementType::U8).unwrap();
+        assert_eq!(chw.layout, TensorLayout::Hwc);
+        assert_eq!(chw.step, 12);
+        assert!(chw.validate_hwc("test").is_ok());
+
+        // `try_plane_bytes` rejects HWC matrices.
+        assert!(matches!(
+            chw.try_plane_bytes(0),
+            Err(RustCvError::UnsupportedFormat(_))
+        ));
     }
 }

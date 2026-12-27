@@ -7,7 +7,9 @@ pub mod tick_meter;
 pub mod types;
 
 pub use f16::F16;
-pub use mat::{ColorRange, ColorSpace, ElementType, Mat, MatView, MatViewMut, ScratchBuf};
+pub use mat::{
+    ColorRange, ColorSpace, ElementType, Mat, MatView, MatViewMut, ScratchBuf, TensorLayout,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use tick_meter::TickMeter;
 pub use types::{Point, Rect, Scalar};
