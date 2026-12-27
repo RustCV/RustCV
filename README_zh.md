@@ -13,10 +13,11 @@
 [![Platform Linux](https://img.shields.io/badge/platform-Linux-blue)](#)
 [![Platform macOS](https://img.shields.io/badge/platform-macOS-lightgrey)](#)
 [![Platform Windows](https://img.shields.io/badge/platform-Windows-blueviolet)](#)
-[![WASM](https://img.shields.io/badge/wasm32-~42.5%20KiB-654FF0)](https://rustcv.org/zh/)
+[![Arch](https://img.shields.io/badge/arch-x86__64%20%7C%20ARM64%20%7C%20RISC--V%2064%20%7C%20WASM32-teal)](#)
+[![WASM](https://img.shields.io/badge/wasm32-~45.1%20KiB%20SIMD128-654FF0)](https://rustcv.org/zh/)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](https://github.com/RustCV/RustCV/blob/main/LICENSE-MIT)
 
-🌐 [官方网站与浏览器 WASM 实时体验 (rustcv.org)](https://rustcv.org/zh/) · 🩺 [硬件兼容表 (HCL)](https://github.com/RustCV/RustCV/blob/main/docs/HCL.md) · 📊 [性能基线](https://github.com/RustCV/RustCV/blob/main/docs/BENCHMARKS.md) · 🗺️ [路线图](https://github.com/RustCV/RustCV/blob/main/docs/ROADMAP.md) · 📋 [产品级标准](https://github.com/RustCV/RustCV/blob/main/docs/PRODUCTION_STANDARDS.md) · 💬 [Discord 社区](https://discord.gg/HkskXFgWAE)
+🌐 [官方网站与浏览器 WASM 实时体验 (rustcv.org)](https://rustcv.org/zh/) · 🩺 [硬件兼容表 (HCL)](https://github.com/RustCV/RustCV/blob/main/docs/HCL.md) · 📊 [性能基准](https://github.com/RustCV/RustCV/blob/main/docs/BENCHMARKS.md) · 🔄 [OpenCV 迁移指南](https://github.com/RustCV/RustCV/blob/main/docs/OPENCV_MIGRATION.md) · 🗺️ [路线图](https://github.com/RustCV/RustCV/blob/main/docs/ROADMAP.md) · 💬 [Discord 社区](https://discord.gg/HkskXFgWAE)
 
 **RustCV 是 OpenCV 在 Rust 时代的精神续作。**
 它提供统一的门面层（Facade），让你用最熟悉的 API 风格，享受 Rust 的内存安全、零拷贝采集与零堆分配图像处理性能。
@@ -32,35 +33,39 @@
 - **对标 OpenCV 与强类型错误**：提供经典的 `VideoCapture`、`Mat`/`MatView`、`imgproc`、`imgcodecs`、`highgui` API，公开接口统一返回结构化 `rustcv::Result<T>`（`RustCvError`）。
 - **稳态零堆分配算子**：所有核心 `imgproc` 算子均成对提供易用封装与 `*_into` + `&mut ScratchBuf` 零分配复用接口，并由自定义计数分配器测试（`rustcv/tests/zero_alloc.rs`）在 CI 中强制守门。
 - **零开销同步采集引擎**：底层直接基于 `rustcv-camera`，无隐藏异步运行时或后台通道拷贝。
-- **模块化超轻量打包**：通过精细化 Cargo Feature 裁剪，发布包体积仅 **~152 KiB**（CI `< 200 KiB` 门禁），官网 [rustcv.org](https://rustcv.org/zh/) 的 7 算子浏览器实时 WASM 模块仅 **~42.5 KiB**。
+- **模块化超轻量打包**：通过精细化 Cargo Feature 裁剪，发布包体积保持在 **< 200 KiB**（约 192 KiB，CI 门禁），官网 [rustcv.org](https://rustcv.org/zh/) 的 7 算子浏览器实时 SIMD128 WASM 模块仅 **~45.1 KiB**。
 
 ## ✨ 核心特性 (Key Features)
 
-- 🦀 **纯 Rust 核心矩阵（`Mat` 与零拷贝 `MatView` ROI）**：
-  - 支持多类型（`U8`/`U16`/`F32`）与多通道（`1`/`3`/`4`），携带 `ColorSpace`/`ColorRange` 元信息，全链路溢出与 `isize::MAX` OOM 防护，支持零拷贝 `Mat::roi(rect)` / `Mat::roi_mut(rect)` 子图视图。
-- ⚡ **15+ 稳态零堆分配 `imgproc` 视觉算子**：
-  - **色彩与变换**：`cvt_color`（7 种 BGR/RGB/Gray/HSV/BGRA 转换）、`flip`、`rotate`（90°/180°/270°）。
+- 🦀 **纯 Rust 核心矩阵（`Mat`、`MatView`、`AlignedBuf` 与 `MatPool`）**：
+  - 支持多类型（`U8`/`U16`/`I16`/零依赖 IEEE-754 `F16`/`F32`）、多通道（`1`/`3`/`4`）与双布局（`TensorLayout::{Hwc, Chw}`），携带 `ColorSpace`/`ColorRange` 元信息，支持 64 字节 SIMD 对齐（`AlignedBuf`）、帧缓冲池回收（`MatPool`）与零拷贝 `Mat::roi(rect)` / `Mat::roi_mut(rect)` 视图。
+- ⚡ **跨架构 SIMD、可控多核并行与 18+ 稳态零分配 `imgproc` 算子**：
+  - **跨架构 SIMD 与并行**：原生支持 **ARM64 NEON**、**x86_64 AVX2**、**WASM SIMD128** 以及面向 **RISC-V 64** 优化的无分支标量内核（`simd_backend()`）；可选受控多核 `parallel`（`ParallelConfig` / `ParallelPool`），与相机解码共享同一受限线程池且保持**稳态 0 堆分配**。
+  - **色彩、变换、金字塔与直方图**：`cvt_color`（7 种转换）、`flip`、`rotate`、高斯金字塔（`pyr_down`/`pyr_up`）以及直方图与均衡化（`calc_hist`/`calc_hist_view`/`equalize_hist`）。
   - **缩放与几何映射**：`resize`（`Nearest`/`Bilinear`）、YOLO/VLA `letterbox`（含 `LetterboxInfo` 检测框坐标反映射）、`get_rotation_matrix_2d`、`warp_affine`、`warp_perspective` 与 `F32` 查表 `remap`。
-  - **滤波、边缘与对比度**：可分离 `gaussian_blur`（`3×3`/`5×5`）、`box_blur`、`sharpen`、`sobel`、完整四阶段 `canny`、`threshold`（`Binary`/`Mean`/`Otsu`）、`clahe` 与 `apply_color_map`（`Jet`/`Inferno`）——100% Safe Rust。
+  - **滤波、边缘与对比度**：可分离 `gaussian_blur`（`3×3`/`5×5`）、`box_blur`、`sharpen`、`sobel`、完整四阶段 `canny`、`threshold`（`Binary`/`Mean`/`Otsu`）、`clahe` 与 `apply_color_map`（`Jet`/`Inferno`）。
   - **2D 绘图原语**：`rectangle`、`line`、`circle`、`polylines`（空心与实心填充）、内置零负担 95 字符 5×7 点阵 `put_text`，并支持可选 `ttf-font` 加载自定义 TrueType/中文字体。
+- 🤖 **AI / VLA 零拷贝推理桥接**：
+  - **单遍融合预处理**：`blob_from_image_into`（内置 `BlobConfig::{yolov8, imagenet, vla_clip}` 预设）单次遍历融合 `Letterbox/Resize + BGR→RGB + (px * scale - mean) / std + HWC→CHW`（支持 `F32`/`F16`），Apple M4 上 720p→640×640 YOLOv8 仅 ~326 µs（~3,067 FPS）。
+  - **零依赖 CPU DLPack v1.0 与 `ndarray`**：纯 Rust `#[repr(C)]` `DLTensor` / `DLManagedTensor` / `DLManagedTensorVersioned`（`kDLCPU = 1`）零拷贝导出与校验导入，外加可选 `features = ["ndarray"]` 步长感知 3D/4D 零拷贝视图（`as_array_view3`/`as_array_view4`）。
 - 🖼️ **生产级加固 `imgcodecs` 与 `highgui`**：
   - 文件与内存编解码 `imread`/`imwrite`/`imdecode`/`imencode`（PNG/JPEG/BMP、1/3/4 通道 Stride 支持），自动应用 **EXIF 旋转方向（`1`–`8`）**，内置 `ImageDecodeLimits` 防解压炸弹。
   - 跨平台 `minifb 0.28` 预览窗口，支持窗口关闭检测（`is_window_open`）、步长渲染与完整键盘映射。
-- 🎥 **可插拔相机 HAL（`CameraBackend`）与生产级加固驱动（`v0.4.0`）**：
+- 🎥 **可插拔相机 HAL（`CameraBackend`）与生产级加固驱动**：
   - 公开零开销 `CameraBackend` trait（`Camera<B = PlatformBackend>` + `Box<dyn CameraBackend>`）、`Camera::list_devices()`（含 USB `bus_info` 拓扑）与 `open_by_id()`、权限预检 `permission_status()`、`timeout()` + 跨线程 `CancelHandle`、同步硬件控制 `CameraControls`（曝光/增益/对焦/白平衡）、双时间戳与 `StreamStats`、热切分辨率失败自动回滚、色彩空间感知解码 + MJPEG 缺失 DHT 自动修复，以及一键体检工具 **`rustcv-doctor`**。
-  - **Linux**：直接 `V4L2` `ioctl` + `mmap` + `poll`/`eventfd` 取消唤醒（无 `libv4l` C 依赖）、`max_fps()`、防低光降帧与 V4L2 硬件控制。
-  - **macOS**：原生 `AVFoundation` ObjC 桥接（`AVCaptureDeviceDiscoverySession`、`pthread_cond_timedwait`、精选 `activeFormat` 与 UVC 离散帧率协商、`vImage` 回退）。
-  - **Windows**：原生同步 `MediaFoundation`（MSMF），支持 `FrameSlot` 超时/拔线断连唤醒、负步长 2D 拷贝与 `IAMCameraControl`/`IAMVideoProcAmp` 控制。
-  - **WebAssembly（`wasm32`）**：核心 `Mat` + `imgproc` 关闭默认特性后仅 ~42.5 KiB（[在线体验](https://rustcv.org/zh/)）。
+  - **Linux（`x86_64` / `aarch64` / `riscv64gc`）**：直接 `V4L2` `ioctl` + `mmap` + `poll`/`eventfd` 取消唤醒（无 `libv4l` C 依赖）、`max_fps()`、防低光降帧与 V4L2 硬件控制。
+  - **macOS（`aarch64` / `x86_64`）**：原生 `AVFoundation` ObjC 桥接（`AVCaptureDeviceDiscoverySession`、`pthread_cond_timedwait`、精选 `activeFormat` 与 UVC 离散帧率协商、`vImage` 回退）。
+  - **Windows（`x86_64`）**：原生同步 `MediaFoundation`（MSMF），支持 `FrameSlot` 超时/拔线断连唤醒、负步长 2D 拷贝与 `IAMCameraControl`/`IAMVideoProcAmp` 控制。
+  - **WebAssembly（`wasm32`）**：核心 `Mat` + `imgproc` 关闭默认特性后编译为 ~45.1 KiB `+simd128` WASM（[在线体验](https://rustcv.org/zh/)）。
 
-## 🖥️ 平台支持 (Platform Support)
+## 🖥️ 平台与架构支持 (Platform & Architecture Support)
 
-| 平台        | 后端技术            | 状态        | 核心能力                                                                                               |
-| :---------- | :------------------ | :---------- | :----------------------------------------------------------------------------------------------------- |
-| **Linux**   | **V4L2**            | 🟢 稳定支持 | 直接 `ioctl` + `mmap` 零拷贝采集，YUYV/NV12/MJPEG 解码，防低光降帧，`max_fps()`，动态分辨率热重载。     |
-| **macOS**   | **AVFoundation**    | 🟢 稳定支持 | 薄 ObjC 桥接，原生 `activeFormat` 与 UVC 离散帧率协商，`max_fps()`，`vImage` 回退缩放，动态热重载。     |
-| **Windows** | **MSMF**            | 🟢 稳定支持 | 纯同步 Media Foundation（`YUYV`/`NV12`/`BGRA32`/`MJPEG`），2D Stride 拷贝，`max_fps()`，动态热重载。   |
-| **Web**     | **WASM (`wasm32`)** | 🟢 已支持   | 纯 Rust `Mat`、`imgproc`（及可选 `imgcodecs`）原生支持 `wasm32-unknown-unknown`（[在线体验](https://rustcv.org/zh/)）。 |
+| 平台 / 架构 | 后端与加速技术 | 状态 | 核心能力 |
+| :--- | :--- | :--- | :--- |
+| **Linux**（`x86_64`、`aarch64`、`riscv64gc`） | **V4L2** + **AVX2 / NEON / RISC-V 标量** | 🟢 稳定支持 | 直接 `ioctl` + `mmap` 零拷贝采集，SIMD YUYV/NV12/MJPEG 解码，硬件控制，RISC-V 64 QEMU CI 实测。 |
+| **macOS**（`aarch64`、`x86_64`） | **AVFoundation** + **NEON / AVX2** | 🟢 稳定支持 | 薄 ObjC 桥接，原生 `activeFormat` 与 UVC 离散帧率协商，`max_fps()`，动态热重载。 |
+| **Windows**（`x86_64`） | **MSMF** + **AVX2** | 🟢 稳定支持 | 纯同步 Media Foundation（`YUYV`/`NV12`/`BGRA32`/`MJPEG`），2D Stride 拷贝，`max_fps()`，动态热重载。 |
+| **Web**（`wasm32-unknown-unknown`） | **WASM (`+simd128`)** | 🟢 已支持 | 纯 Rust `Mat`、`imgproc`、融合 `blob` 及可选 `imgcodecs`/`ndarray`（官网 ~45.1 KiB [在线体验](https://rustcv.org/zh/)）。 |
 
 ## 📦 安装与特性裁剪 (Installation & Features)
 
@@ -87,7 +92,10 @@ rustcv = "0.4"
 | `highgui` | 是 | 跨平台桌面预览窗口（`minifb 0.28`）。 |
 | `imgcodecs` | 是 | PNG/JPEG/BMP 文件与内存编解码（`image 0.25`），含 EXIF 自动校正与安全限制。 |
 | `ttf-font` | 否 | 可选 TrueType 字体加载（`Font::from_file` / `Font::from_bytes` + `put_text_with_font`）。 |
+| `parallel` | 否 | 可选受控多核 Rayon 并行加速（`ParallelConfig` / `ParallelPool`），`imgproc` 与相机解码共享线程池。 |
+| `ndarray` | 否 | 可选零拷贝 `ndarray` 3D/4D 视图（`as_array_view3`、`as_array_view4`、可变及 ROI 视图）。 |
 | `turbojpeg` | 否 | 可选 `libjpeg-turbo` SIMD 加速 MJPEG 解码（自动启用 `camera`）。 |
+| `tracing` | 否 | 可选结构化 `tracing` 诊断日志转发至 `rustcv-camera`（自动启用 `camera`）。 |
 
 > 从 `v0.2.x` 升级请查阅 [`v0.2 → v0.3` 迁移指南](https://github.com/RustCV/RustCV/blob/main/CHANGELOG.md#migration-guide-v02--v03)。
 
@@ -192,11 +200,14 @@ while let Ok(frame) = cam.next_frame() {
 
 ## 🧪 逐功能可运行示例、测试与基准
 
-每个核心模块均配有独立可运行 Example（`rustcv` 中 13 个示例有 **12 个完全无硬件安全运行**，外加 `rustcv-camera` 的 `colorimetry_and_limits_demo`，并全部在 CI 中自动冒烟验证）：
+每个核心模块均配有独立可运行 Example（`rustcv` 中 16 个示例有 **15 个完全无硬件安全运行**，外加 `rustcv-camera` 的 `colorimetry_and_limits_demo`，并全部在 CI 中自动冒烟验证）：
 
 | 示例名称 | 运行命令 | 核心演示内容 |
 | :--- | :--- | :--- |
 | **`mat_roi_demo`** | `cargo run --no-default-features --example mat_roi_demo -p rustcv` | 多类型 `Mat`（`U8`/`U16`/`F32`）、零拷贝 `MatView` ROI、`ScratchBuf` 与溢出防护 |
+| **`pyramid_hist_demo`** | `cargo run --no-default-features --example pyramid_hist_demo -p rustcv` | 高斯金字塔（`pyr_down`/`pyr_up`）、直方图与均衡化、64B `AlignedBuf` 与 `MatPool` |
+| **`simd_parallel_demo`** | `cargo run --no-default-features --features parallel --example simd_parallel_demo -p rustcv` | `simd_backend()`、受控 `ParallelConfig` / `ParallelPool`、单核与 4 核比特级一致 |
+| **`dlpack_blob_demo`** | `cargo run --no-default-features --features parallel,ndarray --example dlpack_blob_demo -p rustcv` | 单遍 YOLOv8/CLIP `blob_from_image_into`（`F32`/`F16`）、CPU DLPack v1.0 与 `ndarray` |
 | **`imgcodecs_demo`** | `cargo run --example imgcodecs_demo -p rustcv` | PNG/JPEG/BMP 文件与内存编解码、EXIF 方向自动校正、`ImageDecodeLimits` |
 | **`color_transform_demo`** | `cargo run --example color_transform_demo -p rustcv` | 全部 7 种 `cvt_color_into`、`flip_into`、`rotate_into` 稳态复用 |
 | **`drawing_demo`** | `cargo run --example drawing_demo -p rustcv` | `rectangle`、`line`、`circle`、`polylines`、5×7 `put_text`、可选 `--features ttf-font` |
@@ -226,7 +237,8 @@ RustCV 采用**门面模式 (Facade Pattern)**，底层由 `rustcv-camera` 驱�
 
 - **硬件兼容清单（HCL）**：[`docs/HCL.md`](https://github.com/RustCV/RustCV/blob/main/docs/HCL.md)
 - **跨平台真机测试报告（`v0.4.0`）**：[`docs/test-reports/v0.4.0/SUMMARY.md`](https://github.com/RustCV/RustCV/blob/main/docs/test-reports/v0.4.0/SUMMARY.md)（Linux / macOS / Windows 三端实机压测与热插拔恢复报告）
-- **纯标量性能基线（`v0.3.0`）**：[`docs/BENCHMARKS.md`](https://github.com/RustCV/RustCV/blob/main/docs/BENCHMARKS.md)
+- **性能基准（`v0.5` SIMD 与并行 vs. `v0.3` 标量基线）**：[`docs/BENCHMARKS.md`](https://github.com/RustCV/RustCV/blob/main/docs/BENCHMARKS.md)
+- **OpenCV → RustCV 迁移速查表**：[`docs/OPENCV_MIGRATION.md`](https://github.com/RustCV/RustCV/blob/main/docs/OPENCV_MIGRATION.md)
 - **演进路线图（`v0.4.0` → `v1.0.0` LTS）**：[`docs/ROADMAP.md`](https://github.com/RustCV/RustCV/blob/main/docs/ROADMAP.md)
 - **38 项商业/产品级工程标准**：[`docs/PRODUCTION_STANDARDS.md`](https://github.com/RustCV/RustCV/blob/main/docs/PRODUCTION_STANDARDS.md)
 - **近期迭代实施计划**：[`docs/IMPLEMENTATION_PLAN.md`](https://github.com/RustCV/RustCV/blob/main/docs/IMPLEMENTATION_PLAN.md)

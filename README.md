@@ -13,10 +13,11 @@ English | [简体中文](https://github.com/RustCV/RustCV/blob/main/README_zh.md
 [![Platform Linux](https://img.shields.io/badge/platform-Linux-blue)](#)
 [![Platform macOS](https://img.shields.io/badge/platform-macOS-lightgrey)](#)
 [![Platform Windows](https://img.shields.io/badge/platform-Windows-blueviolet)](#)
-[![WASM](https://img.shields.io/badge/wasm32-~42.5%20KiB-654FF0)](https://rustcv.org)
+[![Arch](https://img.shields.io/badge/arch-x86__64%20%7C%20ARM64%20%7C%20RISC--V%2064%20%7C%20WASM32-teal)](#)
+[![WASM](https://img.shields.io/badge/wasm32-~45.1%20KiB%20SIMD128-654FF0)](https://rustcv.org)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](https://github.com/RustCV/RustCV/blob/main/LICENSE-MIT)
 
-🌐 [Website & Live WASM Demo (rustcv.org)](https://rustcv.org) · 🩺 [Hardware Compatibility List](https://github.com/RustCV/RustCV/blob/main/docs/HCL.md) · 📊 [Benchmarks](https://github.com/RustCV/RustCV/blob/main/docs/BENCHMARKS.md) · 🗺️ [Roadmap](https://github.com/RustCV/RustCV/blob/main/docs/ROADMAP.md) · 📋 [Production Standards](https://github.com/RustCV/RustCV/blob/main/docs/PRODUCTION_STANDARDS.md) · 💬 [Discord](https://discord.gg/HkskXFgWAE)
+🌐 [Website & Live WASM Demo (rustcv.org)](https://rustcv.org) · 🩺 [Hardware Compatibility List](https://github.com/RustCV/RustCV/blob/main/docs/HCL.md) · 📊 [Benchmarks](https://github.com/RustCV/RustCV/blob/main/docs/BENCHMARKS.md) · 🔄 [OpenCV Migration](https://github.com/RustCV/RustCV/blob/main/docs/OPENCV_MIGRATION.md) · 🗺️ [Roadmap](https://github.com/RustCV/RustCV/blob/main/docs/ROADMAP.md) · 💬 [Discord](https://discord.gg/HkskXFgWAE)
 
 **RustCV is the spiritual successor to OpenCV in the Rust ecosystem.**
 It provides a unified Facade layer, allowing you to enjoy Rust's memory safety, zero-copy capture, and zero-allocation image processing using the familiar classical API style.
@@ -32,35 +33,39 @@ It provides a unified Facade layer, allowing you to enjoy Rust's memory safety, 
 - **OpenCV Parity & Typed Errors**: Familiar `VideoCapture`, `Mat`/`MatView`, `imgproc`, `imgcodecs`, and `highgui` APIs backed by structured `rustcv::Result<T>` (`RustCvError`).
 - **Zero-Allocation Hot Paths**: Every core `imgproc` operator pairs an ergonomic wrapper with a `*_into` + `&mut ScratchBuf` steady-state counterpart—verified to perform **0 heap allocations** in CI (`rustcv/tests/zero_alloc.rs`).
 - **Zero-Overhead Synchronous Capture**: Powered directly by `rustcv-camera` with compile-time lifetime zero-copy frame access—no hidden async runtime or background channel copies.
-- **Modular & Ultra-Lightweight**: Fine-grained feature gates shrink the published `rustcv` crate to **~152 KiB** (`< 200 KiB` CI gate) and power the live 7-operator browser demo at [rustcv.org](https://rustcv.org) in **~42.5 KiB of WebAssembly**.
+- **Modular & Ultra-Lightweight**: Fine-grained feature gates keep the published `rustcv` crate under **200 KiB** (~192 KiB CI-enforced) and power the live 7-operator browser demo at [rustcv.org](https://rustcv.org) in **~45.1 KiB of SIMD128 WebAssembly**.
 
 ## ✨ Key Features
 
-- **🦀 Pure Rust Core (`Mat` & `MatView` ROI)**:
-  - Multi-type (`U8`, `U16`, `F32`) and multi-channel (`1`, `3`, `4`) `Mat` with explicit `ColorSpace`/`ColorRange` metadata, overflow/`isize::MAX` OOM guards, and zero-copy `Mat::roi(rect)` / `Mat::roi_mut(rect)` views.
-- **⚡ Zero-Allocation Pure-Rust `imgproc` (15+ Operators)**:
-  - **Color & Transforms**: `cvt_color` (BGR/RGB/Gray/HSV/BGRA), `flip`, `rotate` (90° CW / 180° / 90° CCW).
+- **🦀 Pure Rust Core (`Mat`, `MatView`, `AlignedBuf` & `MatPool`)**:
+  - Multi-type (`U8`, `U16`, `I16`, zero-dep IEEE-754 `F16`, `F32`), multi-channel (`1`, `3`, `4`), and dual-layout (`TensorLayout::{Hwc, Chw}`) `Mat` with `ColorSpace`/`ColorRange` metadata, 64-byte SIMD alignment (`AlignedBuf`), best-fit frame recycling (`MatPool`), and zero-copy `Mat::roi(rect)` / `Mat::roi_mut(rect)` views.
+- **⚡ Cross-Arch SIMD, Controllable Parallelism & 18+ Zero-Alloc `imgproc` Operators**:
+  - **SIMD & Multi-Core**: Native **ARM64 NEON**, **x86_64 AVX2**, **WASM SIMD128**, and RISC-V-friendly branchless scalar kernels (`simd_backend()`), plus opt-in bounded Rayon parallelism (`ParallelConfig` / `ParallelPool`) shared across `imgproc` and camera decoding with **0 steady-state heap allocations**.
+  - **Color, Transforms & Pyramids**: `cvt_color` (7 modes), `flip`, `rotate`, Gaussian pyramids (`pyr_down`, `pyr_up`), and histograms (`calc_hist`, `calc_hist_view`, `equalize_hist`).
   - **Resize & Geometry**: `resize` (`Nearest`/`Bilinear`), YOLO/VLA `letterbox` (with `LetterboxInfo` inverse box/point mapping), `get_rotation_matrix_2d`, `warp_affine`, `warp_perspective`, and `F32` lookup-table `remap`.
-  - **Filtering, Edges & Contrast**: Separable `gaussian_blur` (`3×3`/`5×5`), `box_blur`, `sharpen`, `sobel`, 4-stage `canny`, `threshold` (`Binary`/`Mean`/`Otsu`), `clahe`, and `apply_color_map` (`Jet`/`Inferno`) — 100% safe Rust.
+  - **Filtering, Edges & Contrast**: Separable `gaussian_blur` (`3×3`/`5×5`), `box_blur`, `sharpen`, `sobel`, 4-stage `canny`, `threshold` (`Binary`/`Mean`/`Otsu`), `clahe`, and `apply_color_map` (`Jet`/`Inferno`).
   - **2D Drawing**: `rectangle`, `line`, `circle`, `polylines` (filled & stroked), built-in 95-char 5×7 ASCII `put_text`, plus optional `ttf-font` (`Font::from_file` / `put_text_with_font`).
+- **🤖 AI / VLA Zero-Copy Inference Bridge**:
+  - **Single-Pass Fused Preprocessing**: `blob_from_image_into` (`BlobConfig::{yolov8, imagenet, vla_clip}`) fuses `Letterbox/Resize + BGR→RGB + (px * scale - mean) / std + HWC→CHW` (`F32`/`F16`) in one cache-resident pass (~326 µs / 3,067 FPS for 720p→640×640 YOLOv8 on Apple M4).
+  - **Zero-Dependency CPU DLPack v1.0 & `ndarray`**: Standard `#[repr(C)]` `DLTensor` / `DLManagedTensor` / `DLManagedTensorVersioned` (`kDLCPU = 1`) zero-copy export & validated import, plus optional `features = ["ndarray"]` strided 3D/4D views (`as_array_view3`, `as_array_view4`).
 - **🖼️ Hardened `imgcodecs` & `highgui`**:
   - File & in-memory `imread`/`imwrite`/`imdecode`/`imencode` (PNG/JPEG/BMP, 1/3/4ch strided), automatic **EXIF Orientation (`1`–`8`)**, and `ImageDecodeLimits` decompression-bomb defense.
   - Cross-platform `minifb 0.28` preview windows with close detection (`is_window_open`), stride support, and expanded keyboard mapping.
-- **🎥 Pluggable Camera HAL (`CameraBackend`) & Hardened Native Drivers (`v0.4.0`)**:
+- **🎥 Pluggable Camera HAL (`CameraBackend`) & Hardened Native Drivers**:
   - Public `CameraBackend` trait (`Camera<B = PlatformBackend>` + `Box<dyn CameraBackend>`), `Camera::list_devices()` with USB `bus_info` topology & `open_by_id()`, pre-flight `permission_status()`, `timeout()` + cross-thread `CancelHandle`, synchronous `CameraControls` (exposure/gain/focus/WB), dual timestamps + `StreamStats`, atomic `set_resolution` rollback, colorimetry-aware decoders, automatic MJPEG missing-DHT repair, and the **`rustcv-doctor`** diagnostic CLI.
-  - **Linux**: Direct `V4L2` `ioctl` + `mmap` + `poll`/`eventfd` cancellation (no `libv4l` C dependency), `max_fps()`, low-light FPS lock, V4L2 `CameraControls`.
-  - **macOS**: Native `AVFoundation` Objective-C bridge (`AVCaptureDeviceDiscoverySession`, `pthread_cond_timedwait`, `activeFormat` + UVC discrete FPS negotiation, Accelerate `vImage` fallback).
-  - **Windows**: Native synchronous `MediaFoundation` (MSMF) with `FrameSlot` timeout/disconnect safety, negative-pitch 2D stride copy, and `IAMCameraControl`/`IAMVideoProcAmp` controls.
-  - **WebAssembly (`wasm32`)**: Core `Mat` + `imgproc` compile with `default-features = false` to ~42.5 KiB WASM ([Live Demo](https://rustcv.org)).
+  - **Linux (`x86_64` / `aarch64` / `riscv64gc`)**: Direct `V4L2` `ioctl` + `mmap` + `poll`/`eventfd` cancellation (no `libv4l` C dependency), `max_fps()`, low-light FPS lock, V4L2 `CameraControls`.
+  - **macOS (`aarch64` / `x86_64`)**: Native `AVFoundation` Objective-C bridge (`AVCaptureDeviceDiscoverySession`, `pthread_cond_timedwait`, `activeFormat` + UVC discrete FPS negotiation, Accelerate `vImage` fallback).
+  - **Windows (`x86_64`)**: Native synchronous `MediaFoundation` (MSMF) with `FrameSlot` timeout/disconnect safety, negative-pitch 2D stride copy, and `IAMCameraControl`/`IAMVideoProcAmp` controls.
+  - **WebAssembly (`wasm32`)**: Core `Mat` + `imgproc` compile with `default-features = false` to ~45.1 KiB `+simd128` WASM ([Live Demo](https://rustcv.org)).
 
-## 🖥️ Platform Support
+## 🖥️ Platform & Architecture Support
 
-| Platform    | Backend Technology | Status           | Core Capabilities                                                                                                                      |
-| :---------- | :----------------- | :--------------- | :------------------------------------------------------------------------------------------------------------------------------------- |
-| **Linux**   | **V4L2**           | 🟢 Stable Support | Direct `ioctl` + `mmap` zero-copy capture, YUYV/NV12/MJPEG decoding, low-light FPS lock, `max_fps()`, dynamic resolution hot-reload.   |
-| **macOS**   | **AVFoundation**   | 🟢 Stable Support | Thin ObjC bridge, native `activeFormat` & UVC discrete FPS negotiation, `max_fps()`, Accelerate `vImage` fallback, dynamic hot-reload. |
-| **Windows** | **MSMF**           | 🟢 Stable Support | Pure synchronous Media Foundation (`YUYV`/`NV12`/`BGRA32`/`MJPEG`), 2D stride copy, `max_fps()`, dynamic resolution hot-reload.        |
-| **Web**     | **WASM (`wasm32`)** | 🟢 Supported      | Pure-Rust `Mat`, `imgproc`, and optional `imgcodecs` compile cleanly to `wasm32-unknown-unknown` ([Live Demo](https://rustcv.org)).    |
+| Platform / Arch | Backend / Acceleration | Status | Core Capabilities |
+| :--- | :--- | :--- | :--- |
+| **Linux** (`x86_64`, `aarch64`, `riscv64gc`) | **V4L2** + **AVX2 / NEON / RISC-V scalar** | 🟢 Stable Support | Direct `ioctl` + `mmap` zero-copy capture, SIMD YUYV/NV12/MJPEG decode, `CameraControls`, RISC-V 64 QEMU-verified CI. |
+| **macOS** (`aarch64`, `x86_64`) | **AVFoundation** + **NEON / AVX2** | 🟢 Stable Support | Thin ObjC bridge, native `activeFormat` & UVC discrete FPS negotiation, `max_fps()`, dynamic hot-reload. |
+| **Windows** (`x86_64`) | **MSMF** + **AVX2** | 🟢 Stable Support | Pure synchronous Media Foundation (`YUYV`/`NV12`/`BGRA32`/`MJPEG`), 2D stride copy, `max_fps()`, dynamic hot-reload. |
+| **Web** (`wasm32-unknown-unknown`) | **WASM (`+simd128`)** | 🟢 Supported | Pure-Rust `Mat`, `imgproc`, fused `blob`, and optional `imgcodecs`/`ndarray` (~45.1 KiB live demo at [rustcv.org](https://rustcv.org)). |
 
 ## 📦 Installation & Feature Flags
 
@@ -87,7 +92,10 @@ rustcv = "0.4"
 | `highgui` | Yes | Cross-platform desktop preview windows (`minifb 0.28`). |
 | `imgcodecs` | Yes | PNG/JPEG/BMP file & memory codecs (`image 0.25`) with EXIF orientation & decode limits. |
 | `ttf-font` | No | Optional TrueType font loading (`Font::from_file` / `Font::from_bytes` + `put_text_with_font`). |
+| `parallel` | No | Optional controllable multi-core Rayon acceleration (`ParallelConfig` / `ParallelPool`) shared across `imgproc` & camera decode. |
+| `ndarray` | No | Optional zero-copy `ndarray` 3D/4D views (`as_array_view3`, `as_array_view4`, mutable & ROI views). |
 | `turbojpeg` | No | Optional SIMD-accelerated MJPEG decoding via `libjpeg-turbo` (enables `camera`). |
+| `tracing` | No | Optional structured `tracing` diagnostics forwarded to `rustcv-camera` (enables `camera`). |
 
 > Upgrading from `v0.2.x`? See the [`v0.2 → v0.3` Migration Guide](https://github.com/RustCV/RustCV/blob/main/CHANGELOG.md#migration-guide-v02--v03).
 
@@ -193,11 +201,14 @@ while let Ok(frame) = cam.next_frame() {
 
 ## 🧪 Runnable Examples, Tests & Benchmarks
 
-Every core capability ships with a dedicated runnable example (12 of 13 in `rustcv` plus `colorimetry_and_limits_demo` in `rustcv-camera` are **100% hardware-free safe** and smoke-tested in CI):
+Every core capability ships with a dedicated runnable example (15 of 16 in `rustcv` plus `colorimetry_and_limits_demo` in `rustcv-camera` are **100% hardware-free safe** and smoke-tested in CI):
 
 | Example | Command | Focus |
 | :--- | :--- | :--- |
 | **`mat_roi_demo`** | `cargo run --no-default-features --example mat_roi_demo -p rustcv` | Multi-type `Mat` (`U8`/`U16`/`F32`), zero-copy `MatView` ROI, `ScratchBuf`, overflow guards |
+| **`pyramid_hist_demo`** | `cargo run --no-default-features --example pyramid_hist_demo -p rustcv` | Gaussian pyramids (`pyr_down`/`pyr_up`), histograms / equalization, 64B `AlignedBuf` & `MatPool` |
+| **`simd_parallel_demo`** | `cargo run --no-default-features --features parallel --example simd_parallel_demo -p rustcv` | `simd_backend()`, bounded `ParallelConfig` / `ParallelPool`, bit-exact 1T vs 4T parity |
+| **`dlpack_blob_demo`** | `cargo run --no-default-features --features parallel,ndarray --example dlpack_blob_demo -p rustcv` | Single-pass YOLOv8/CLIP `blob_from_image_into` (`F32`/`F16`), CPU DLPack v1.0 & `ndarray` |
 | **`imgcodecs_demo`** | `cargo run --example imgcodecs_demo -p rustcv` | PNG/JPEG/BMP file & memory codecs, EXIF Orientation `1`–`8`, `ImageDecodeLimits` |
 | **`color_transform_demo`** | `cargo run --example color_transform_demo -p rustcv` | All 7 `cvt_color_into` conversions, `flip_into`, `rotate_into` with steady-state reuse |
 | **`drawing_demo`** | `cargo run --example drawing_demo -p rustcv` | `rectangle`, `line`, `circle`, `polylines`, 5×7 `put_text`, optional `--features ttf-font` |
@@ -227,7 +238,8 @@ RustCV is designed around the **Facade Pattern** backed by `rustcv-camera`, and 
 
 - **Hardware Compatibility List (HCL)**: [`docs/HCL.md`](https://github.com/RustCV/RustCV/blob/main/docs/HCL.md)
 - **Cross-Platform Hardware QA Reports (`v0.4.0`)**: [`docs/test-reports/v0.4.0/SUMMARY.md`](https://github.com/RustCV/RustCV/blob/main/docs/test-reports/v0.4.0/SUMMARY.md) (Linux, macOS & Windows real-machine verification)
-- **Scalar Benchmarks (`v0.3.0`)**: [`docs/BENCHMARKS.md`](https://github.com/RustCV/RustCV/blob/main/docs/BENCHMARKS.md)
+- **Benchmarks (`v0.5` SIMD & Parallel vs. `v0.3` Scalar)**: [`docs/BENCHMARKS.md`](https://github.com/RustCV/RustCV/blob/main/docs/BENCHMARKS.md)
+- **OpenCV → RustCV Migration Guide**: [`docs/OPENCV_MIGRATION.md`](https://github.com/RustCV/RustCV/blob/main/docs/OPENCV_MIGRATION.md)
 - **Roadmap (`v0.4.0` → `v1.0.0` LTS)**: [`docs/ROADMAP.md`](https://github.com/RustCV/RustCV/blob/main/docs/ROADMAP.md)
 - **38-Point Production Standards**: [`docs/PRODUCTION_STANDARDS.md`](https://github.com/RustCV/RustCV/blob/main/docs/PRODUCTION_STANDARDS.md)
 - **Near-Term Implementation Plan**: [`docs/IMPLEMENTATION_PLAN.md`](https://github.com/RustCV/RustCV/blob/main/docs/IMPLEMENTATION_PLAN.md)
