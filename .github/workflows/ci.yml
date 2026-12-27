@@ -118,6 +118,10 @@ jobs:
           cargo run -p rustcv --example filter_edges_demo
           cargo run -p rustcv --example simulation_demo
           cargo run -p rustcv --example list_cameras
+          cargo run -p rustcv --example custom_backend_demo
+          cargo run -p rustcv --example cancel_timeout_rollback_demo
+          cargo run -p rustcv --example camera_controls_demo
+          cargo run -p rustcv-camera --example colorimetry_and_limits_demo
           cargo run -p rustcv-doctor -- --no-capture
 
   check-features-wasm:
