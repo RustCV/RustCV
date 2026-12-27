@@ -8,6 +8,7 @@ pub mod pool;
 pub mod tick_meter;
 pub mod types;
 
+pub use crate::simd::simd_backend;
 pub use aligned::{AlignedBuf, PAGE_ALIGN, SIMD_ALIGN};
 pub use f16::F16;
 pub use mat::{

@@ -36,6 +36,7 @@ pub mod highgui;
 #[cfg(feature = "imgcodecs")]
 pub mod imgcodecs;
 pub mod imgproc;
+pub(crate) mod simd;
 #[cfg(all(feature = "camera", not(target_arch = "wasm32")))]
 pub mod videoio;
 
@@ -46,6 +47,7 @@ pub use core::mat::{
     ColorRange, ColorSpace, ElementType, Mat, MatView, MatViewMut, ScratchBuf, TensorLayout,
 };
 pub use core::pool::{MatPool, PooledMat};
+pub use core::simd_backend;
 pub use core::types::{Point, Rect, Scalar};
 pub use error::{Result, RustCvError};
 #[cfg(all(feature = "camera", not(target_arch = "wasm32")))]
@@ -65,6 +67,7 @@ pub mod prelude {
         ColorRange, ColorSpace, ElementType, Mat, MatView, MatViewMut, ScratchBuf, TensorLayout,
     };
     pub use crate::core::pool::{MatPool, PooledMat};
+    pub use crate::core::simd_backend;
     #[cfg(not(target_arch = "wasm32"))]
     pub use crate::core::tick_meter::TickMeter;
     pub use crate::core::types::{Point, Rect, Scalar};
