@@ -41,6 +41,7 @@ pub mod hal;
 mod mat;
 mod negotiate;
 mod pixel_format;
+pub(crate) mod simd;
 mod videocapture;
 
 // ─── Public re-exports ──────────────────────────────────────────────────────
@@ -56,4 +57,5 @@ pub use hal::{
 };
 pub use mat::Mat;
 pub use pixel_format::{fcc, PixelFormat};
+pub use simd::simd_backend;
 pub use videocapture::VideoCapture;
