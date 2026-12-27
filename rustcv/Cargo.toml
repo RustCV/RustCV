@@ -67,6 +67,10 @@ name = "list_cameras"
 required-features = ["camera"]
 
 [[example]]
+name = "custom_backend_demo"
+required-features = ["camera"]
+
+[[example]]
 name = "simulation_demo"
 required-features = ["camera", "imgcodecs"]
 
