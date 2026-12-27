@@ -24,7 +24,7 @@ struct CliArgs {
     skip_baseline: bool,
     merge_only: bool,
     help: bool,
-    internal_preview: Option<String>,
+    internal_preview: Option<(String, String)>,
     internal_hotplug_phase1: Option<(String, String)>,
     internal_hotplug_phase2: Option<String>,
     result_file: Option<PathBuf>,
@@ -71,7 +71,10 @@ fn parse_args() -> Result<CliArgs, String> {
                 let id = it
                     .next()
                     .ok_or_else(|| "--internal-preview requires a device id".to_string())?;
-                args.internal_preview = Some(id);
+                let res_spec = it
+                    .next()
+                    .ok_or_else(|| "--internal-preview requires W1xH1,W2xH2".to_string())?;
+                args.internal_preview = Some((id, res_spec));
             }
             "--internal-hotplug-phase1" => {
                 let id = it
@@ -140,12 +143,12 @@ fn main() -> ExitCode {
 
     // Internal GUI subprocess entrypoints: exit immediately after window closes so the OS
     // reclaims native macOS/X11/Wayland/Win32 windows cleanly before the parent prompts stdin.
-    if let Some(id) = cli.internal_preview {
+    if let Some((id, res_spec)) = cli.internal_preview {
         let Some(rf) = cli.result_file else {
             eprintln!("error: --internal-preview requires --result-file");
             return ExitCode::FAILURE;
         };
-        return interactive::child_preview_hotreload(&id, &rf);
+        return interactive::child_preview_hotreload(&id, &res_spec, &rf);
     }
     if let Some((id, name)) = cli.internal_hotplug_phase1 {
         let Some(rf) = cli.result_file else {
@@ -561,13 +564,26 @@ fn format_device_list(devices: &[DeviceInfo]) -> String {
     devices
         .iter()
         .map(|d| {
+            let mut dims: Vec<(u32, u32)> = Vec::new();
+            for m in &d.supported_modes {
+                if !dims.contains(&(m.width, m.height)) {
+                    dims.push((m.width, m.height));
+                }
+            }
+            dims.sort_by_key(|&(w, h)| (u64::from(w) * u64::from(h), w, h));
+            let res_list = dims
+                .iter()
+                .map(|(w, h)| format!("{w}x{h}"))
+                .collect::<Vec<_>>()
+                .join(", ");
             format!(
-                "[{}] {} | id={} | bus={} | modes={}",
+                "[{}] {} | id={} | bus={} | modes={} | resolutions=[{}]",
                 d.index,
                 d.name,
                 d.id,
                 d.bus_info.as_deref().unwrap_or("n/a"),
-                d.supported_modes.len()
+                d.supported_modes.len(),
+                res_list
             )
         })
         .collect::<Vec<_>>()

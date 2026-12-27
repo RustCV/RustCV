@@ -21,16 +21,59 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 // Parent-side orchestrators (spawn short-lived GUI child processes)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Interactive live preview, 480p <-> 720p resolution hot-reload, and window close verification.
+/// Pick two distinct hardware-supported resolutions for hot-reload testing.
+///
+/// Prefers `640x480 <-> 1280x720` when both are advertised; otherwise selects two distinct
+/// resolutions actually supported by the camera (preferring resolutions that fit comfortably
+/// on desktop displays, e.g. `<= 1920` wide, before falling back to any two distinct modes).
+fn pick_hotreload_pair(device: &DeviceInfo) -> ((u32, u32), (u32, u32)) {
+    let mut dims: Vec<(u32, u32)> = Vec::new();
+    for m in &device.supported_modes {
+        if m.width > 0 && m.height > 0 && !dims.contains(&(m.width, m.height)) {
+            dims.push((m.width, m.height));
+        }
+    }
+    dims.sort_by_key(|&(w, h)| (u64::from(w) * u64::from(h), w, h));
+
+    if dims.contains(&(640, 480)) && dims.contains(&(1280, 720)) {
+        return ((640, 480), (1280, 720));
+    }
+
+    let desktop_dims: Vec<(u32, u32)> = dims
+        .iter()
+        .copied()
+        .filter(|&(w, h)| w <= 1920 && h <= 1920)
+        .collect();
+    let pool = if desktop_dims.len() >= 2 {
+        &desktop_dims
+    } else {
+        &dims
+    };
+
+    if pool.len() >= 2 {
+        (pool[0], pool[pool.len() - 1])
+    } else if pool.len() == 1 {
+        (pool[0], pool[0])
+    } else {
+        ((640, 480), (1280, 720))
+    }
+}
+
+/// Interactive live preview, dynamic resolution hot-reload, and window close verification.
 pub fn run_preview_hotreload_test(device: &DeviceInfo) -> CheckResult {
     let stage = "Stage 3: Interactive Hardware";
-    let name = format!("Live preview & 480p<->720p hot-reload ({})", device.name);
+    let ((w1, h1), (w2, h2)) = pick_hotreload_pair(device);
+    let name = format!("Live preview & {w1}x{h1}<->{w2}x{h2} hot-reload ({})", device.name);
     println!("\n============================================================");
     println!("[INTERACTIVE] {name}");
     println!("Target camera: [{}] {} (id={})", device.index, device.name, device.id);
     println!("Instructions:");
     println!("  1. Verify colors, orientation, and absence of stride artifacts.");
-    println!("  2. Press SPACE at least 3 times to toggle 640x480 <-> 1280x720.");
+    if (w1, h1) == (w2, h2) {
+        println!("  2. Note: this camera only advertises a single resolution ({w1}x{h1}).");
+    } else {
+        println!("  2. Press SPACE at least 3 times to toggle {w1}x{h1} <-> {w2}x{h2}.");
+    }
     println!("  3. Press ESC, 'q', or click the window close button (X) to finish.");
     println!("============================================================");
     let _ = prompt_line("Press Enter to open the preview window (or Ctrl+C to abort)... ");
@@ -52,10 +95,12 @@ pub fn run_preview_hotreload_test(device: &DeviceInfo) -> CheckResult {
         }
     };
 
+    let res_spec = format!("{w1}x{h1},{w2}x{h2}");
     let child_status = Command::new(&exe)
         .args([
             "--internal-preview",
             &device.id,
+            &res_spec,
             "--result-file",
             &result_path.to_string_lossy(),
         ])
@@ -523,10 +568,11 @@ pub fn run_permission_interactive_check() -> CheckResult {
 // Child-process GUI entrypoints (exit immediately when window closes)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Subprocess entrypoint: live preview + 480p <-> 720p hot-reload.
-pub fn child_preview_hotreload(device_id: &str, result_file: &Path) -> ExitCode {
+/// Subprocess entrypoint: live preview + dynamic resolution hot-reload.
+pub fn child_preview_hotreload(device_id: &str, res_spec: &str, result_file: &Path) -> ExitCode {
+    let ((w1, h1), (w2, h2)) = parse_res_pair(res_spec);
     let cfg = CameraConfig::new()
-        .resolution(640, 480)
+        .resolution(w1, h1)
         .max_fps()
         .timeout(Duration::from_secs(3));
 
@@ -537,10 +583,15 @@ pub fn child_preview_hotreload(device_id: &str, result_file: &Path) -> ExitCode 
             return ExitCode::SUCCESS;
         }
     };
+    println!(
+        "  [preview] Opened requested {w1}x{h1} -> actual {}x{} (toggle target: {w2}x{h2})",
+        cap.get_width(),
+        cap.get_height()
+    );
 
     let win = "RustCV QA - Preview & Hot-Reload";
     let mut frame = Mat::empty();
-    let mut high_res = false;
+    let mut use_second = false;
     let mut total_frames: u64 = 0;
     let mut reload_ok: u32 = 0;
     let mut reload_fail: u32 = 0;
@@ -590,16 +641,28 @@ pub fn child_preview_hotreload(device_id: &str, result_file: &Path) -> ExitCode 
                     break;
                 }
                 if key == 32 {
-                    high_res = !high_res;
-                    let (w, h) = if high_res { (1280, 720) } else { (640, 480) };
+                    let prev_w = cap.get_width();
+                    let prev_h = cap.get_height();
+                    use_second = !use_second;
+                    let (w, h) = if use_second { (w2, h2) } else { (w1, h1) };
                     match cap.set_resolution(w, h) {
                         Ok(()) => {
+                            let aw = cap.get_width();
+                            let ah = cap.get_height();
                             reload_ok += 1;
-                            println!("  [hot-reload] Switched to {w}x{h} OK");
+                            if aw == prev_w && ah == prev_h {
+                                println!(
+                                    "  [hot-reload] Requested {w}x{h} -> actual {aw}x{ah} (unchanged; check supported modes)"
+                                );
+                            } else {
+                                println!(
+                                    "  [hot-reload] Requested {w}x{h} -> actual {aw}x{ah} OK"
+                                );
+                            }
                         }
                         Err(err) => {
                             reload_fail += 1;
-                            high_res = !high_res;
+                            use_second = !use_second;
                             println!("  [hot-reload] Switch to {w}x{h} returned error (rollback tested): {err}");
                         }
                     }
@@ -841,6 +904,19 @@ fn find_replugged_device(
         .iter()
         .find(|d| d.name == target.name && !post_unplug_ids.contains(&d.id))
         .cloned()
+}
+
+fn parse_res_pair(spec: &str) -> ((u32, u32), (u32, u32)) {
+    let parse_one = |s: &str| -> Option<(u32, u32)> {
+        let (w, h) = s.split_once('x')?;
+        Some((w.parse().ok()?, h.parse().ok()?))
+    };
+    if let Some((a, b)) = spec.split_once(',') {
+        if let (Some(p1), Some(p2)) = (parse_one(a), parse_one(b)) {
+            return (p1, p2);
+        }
+    }
+    ((640, 480), (1280, 720))
 }
 
 fn temp_result_path(tag: &str) -> PathBuf {
