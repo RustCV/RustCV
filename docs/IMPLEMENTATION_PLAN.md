@@ -165,8 +165,8 @@ This document details the engineering execution for **`v0.3.0`** (completed), **
   - Under `features = ["ndarray"]`, add `as_array_view3::<T>()` / `as_array_view_mut3::<T>()` respecting row `step` and `TensorLayout`.
 
 ### Stage 6: RISC-V 64 (`riscv64gc`) CI Cross-Compile, QEMU Runtime Tests & Strict Whitelist Gates
-- [ ] **Supply-Chain Audit (`deny.toml`)**: Add `"riscv64gc-unknown-linux-gnu"` to `[graph] targets`.
-- [ ] **CI `riscv64-cross` Job (`.github/workflows/ci.yml` — Strict `paths` Whitelist)**
+- [x] **Supply-Chain Audit (`deny.toml`)**: Add `"riscv64gc-unknown-linux-gnu"` to `[graph] targets`.
+- [x] **CI `riscv64-cross` Job (`.github/workflows/ci.yml` — Strict `paths` Whitelist)**
   - Keep `.github/workflows/ci.yml` strictly under the `paths` whitelist (never `paths-ignore`).
   - Install `gcc-riscv64-linux-gnu`, `libc6-dev-riscv64-cross`, `linux-libc-dev-riscv64-cross`, and `qemu-user`.
   - Cross-check `rustcv-camera` (V4L2 + `tracing`), `rustcv-doctor`, and `rustcv` (`camera,imgcodecs,ttf-font,parallel,ndarray`) for `riscv64gc-unknown-linux-gnu`.
