@@ -429,10 +429,16 @@ impl<'a> DlPackView<'a> {
         self.dtype
     }
 
-    /// Build a read-only [`DLTensor`] valid for as long as `&self` is borrowed.
+    /// Build a read-only [`DLTensor`] pointing into `self`'s inline `shape`/`strides` arrays and
+    /// the borrowed [`Mat`] pixel buffer.
     ///
-    /// Note: The C ABI uses `*mut` pointers inside [`DLTensor`], but the returned descriptor
-    /// borrows an immutable [`Mat`] and **must not** be written through by C consumers.
+    /// # Lifetime Caution
+    ///
+    /// Because [`DLTensor`] is a plain `#[repr(C)]` FFI struct holding raw pointers, Rust cannot
+    /// tie its lifetime to `&self`. Callers **must** keep `self` alive and unmoved for the entire
+    /// duration that any FFI consumer reads the returned `DLTensor`'s `data`, `shape`, or
+    /// `strides` pointers, and **must not** write through `data` (the borrowed [`Mat`] is
+    /// immutable).
     pub fn as_dl_tensor(&self) -> DLTensor {
         DLTensor {
             data: self.data as *mut c_void,
@@ -673,6 +679,11 @@ impl DlPackTensorVersioned {
         }
     }
 
+    /// Return the validated RustCV [`ElementType`] of this versioned tensor.
+    pub fn elem_type(&self) -> Result<ElementType> {
+        self.as_dl_tensor().dtype.to_element_type()
+    }
+
     /// Zero-copy [`MatView`] borrow over a compatible HWC (or 1-channel) CPU DLPack tensor.
     pub fn as_mat_view(&self, layout: TensorLayout) -> Result<MatView<'_>> {
         // SAFETY: `self` owns and validated the underlying CPU `DLTensor`.
@@ -718,9 +729,14 @@ unsafe fn validate_cpu_dl_tensor_detail(tensor: &DLTensor) -> Result<ValidatedDl
         )));
     }
     let ndim = tensor.ndim as usize;
-    if tensor.shape.is_null() {
+    if tensor.shape.is_null() || !tensor.shape.is_aligned() {
         return Err(RustCvError::InvalidDimensions(
-            "DLTensor shape pointer must not be null".to_string(),
+            "DLTensor shape pointer must be non-null and aligned".to_string(),
+        ));
+    }
+    if !tensor.strides.is_null() && !tensor.strides.is_aligned() {
+        return Err(RustCvError::InvalidDimensions(
+            "DLTensor strides pointer must be aligned when non-null".to_string(),
         ));
     }
     if tensor.data.is_null() {
@@ -798,6 +814,14 @@ unsafe fn validate_cpu_dl_tensor_detail(tensor: &DLTensor) -> Result<ValidatedDl
     if byte_offset > isize::MAX as usize {
         return Err(RustCvError::InvalidDimensions(format!(
             "DLTensor byte_offset ({byte_offset}) exceeds isize::MAX"
+        )));
+    }
+    if byte_offset
+        .checked_add(span_bytes)
+        .is_none_or(|total| total > isize::MAX as usize)
+    {
+        return Err(RustCvError::MemoryLimitExceeded(format!(
+            "DLTensor byte_offset ({byte_offset}) + byte span ({span_bytes}) exceeds isize::MAX"
         )));
     }
     let base_addr = (tensor.data as usize)
@@ -1284,6 +1308,7 @@ mod tests {
         assert_eq!(ver.shape(), &[3, 4, 6]);
         let ver_raw = ver.into_raw();
         let ver_adopted = unsafe { DlPackTensorVersioned::from_raw(ver_raw) }.unwrap();
+        assert_eq!(ver_adopted.elem_type().unwrap(), ElementType::F16);
         let ver_mat = ver_adopted.to_mat(TensorLayout::Chw).unwrap();
         assert_eq!(ver_mat.data, chw_f16.data);
 
