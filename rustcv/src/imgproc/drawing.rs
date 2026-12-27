@@ -8,7 +8,7 @@
 //! coordinates (`i32::MIN`..=`i32::MAX`), huge thicknesses, or non-drawable matrices never
 //! panic or stall.
 
-use crate::core::mat::{ElementType, Mat};
+use crate::core::mat::{ElementType, Mat, TensorLayout};
 #[cfg(feature = "ttf-font")]
 use crate::error::{Result, RustCvError};
 
@@ -32,16 +32,20 @@ struct Bounds64 {
     y_max: i64,
 }
 
-/// Returns `true` if `mat` is a non-empty 8-bit 1-channel (grayscale) or 3-channel (BGR) image.
+/// Returns `true` if `mat` is a non-empty 8-bit 1-channel (grayscale) or 3-channel (BGR)
+/// interleaved ([`TensorLayout::Hwc`]) image.
 #[inline]
 fn is_drawable(mat: &Mat) -> bool {
-    !mat.is_empty() && mat.elem_type == ElementType::U8 && matches!(mat.channels, 1 | 3)
+    !mat.is_empty()
+        && mat.layout == TensorLayout::Hwc
+        && mat.elem_type == ElementType::U8
+        && matches!(mat.channels, 1 | 3)
 }
 
 /// Writes a single pixel at `(x, y)` with bounds and checked-offset guards, respecting `mat.step`.
 #[inline]
 fn set_pixel(mat: &mut Mat, x: i32, y: i32, color: Scalar) {
-    if x < 0 || x >= mat.cols || y < 0 || y >= mat.rows {
+    if mat.layout != TensorLayout::Hwc || x < 0 || x >= mat.cols || y < 0 || y >= mat.rows {
         return;
     }
     let ch = mat.channels as usize;
@@ -1689,6 +1693,38 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn drawing_ignores_chw_matrices_without_mutation() {
+        let color = Scalar::new(255, 128, 64);
+        for channels in [1u8, 3u8] {
+            let mut chw =
+                Mat::try_new_with_layout(16, 16, channels, ElementType::U8, TensorLayout::Chw)
+                    .unwrap();
+            chw.data.fill(0x5A);
+            let before = chw.data.clone();
+
+            rectangle(&mut chw, Rect::new(1, 1, 10, 10), color, -1);
+            rectangle(&mut chw, Rect::new(2, 2, 8, 8), color, 2);
+            line(&mut chw, Point::new(0, 0), Point::new(15, 15), color, 2);
+            circle(&mut chw, Point::new(8, 8), 4, color, -1);
+            circle(&mut chw, Point::new(8, 8), 5, color, 1);
+            polylines(
+                &mut chw,
+                &[Point::new(1, 1), Point::new(14, 1), Point::new(8, 14)],
+                true,
+                color,
+                1,
+            );
+            put_text(&mut chw, "CHW", Point::new(1, 10), 1.0, color);
+            set_pixel(&mut chw, 3, 3, color);
+
+            assert_eq!(
+                chw.data, before,
+                "drawing mutated a {channels}-channel CHW Mat"
+            );
         }
     }
 }
