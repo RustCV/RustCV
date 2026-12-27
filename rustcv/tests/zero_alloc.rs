@@ -303,6 +303,8 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
 
         // v0.5.0 Stage 5: Fused AI / VLA blob preprocessing (CHW F32 + F16, Letterbox + Resize)
         blob_from_image_into(&strided_bgr, &mut blob_dst, &yolov8_cfg).unwrap();
+        let dl_view = blob_dst.as_dlpack_view(true).unwrap();
+        std::hint::black_box(dl_view.as_dl_tensor());
         blob_from_image_into(&strided_bgr, &mut blob_dst, &clip_f16_cfg).unwrap();
         blob_from_image_into(&strided_gray, &mut blob_dst, &yolov8_cfg).unwrap();
 
