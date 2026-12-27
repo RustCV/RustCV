@@ -1,6 +1,6 @@
 //! Power-of-two aligned heap byte buffer ([`AlignedBuf`]) for SIMD and DMA workloads.
 
-use std::alloc::{alloc_zeroed, dealloc, handle_alloc_error, Layout};
+use std::alloc::{alloc, alloc_zeroed, dealloc, handle_alloc_error, Layout};
 use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
@@ -28,13 +28,12 @@ unsafe impl Send for AlignedBuf {}
 unsafe impl Sync for AlignedBuf {}
 
 fn validate_alignment(align: usize) -> Result<()> {
-    if !align.is_power_of_two() {
+    if !align.is_power_of_two() || align > isize::MAX as usize {
         return Err(RustCvError::InvalidDimensions(format!(
-            "alignment must be a power of two, got {align}"
+            "alignment must be a power of two <= isize::MAX, got {align}"
         )));
     }
-    // Verify `Layout` accepts this alignment with a zero size (guards against `align > isize::MAX`).
-    Layout::from_size_align(0, align).map_err(|_| {
+    Layout::from_size_align(1, align).map_err(|_| {
         RustCvError::InvalidDimensions(format!("alignment {align} exceeds allocator maximum"))
     })?;
     Ok(())
@@ -169,15 +168,17 @@ impl AlignedBuf {
                 std::ptr::copy_nonoverlapping(self.ptr.as_ptr(), new_ptr.as_ptr(), self.len);
             }
         }
-        if self.cap > 0 {
-            let old_layout = Layout::from_size_align(self.cap, self.align)
-                .expect("existing allocation layout is always valid");
-            // SAFETY: `self.ptr` was allocated by `alloc_zeroed` with `old_layout`.
-            unsafe { dealloc(self.ptr.as_ptr(), old_layout) };
-        }
+        let old_ptr = self.ptr;
+        let old_cap = self.cap;
         self.ptr = new_ptr;
         self.cap = new_len;
         self.len = new_len;
+        if old_cap > 0 {
+            let old_layout = Layout::from_size_align(old_cap, self.align)
+                .expect("existing allocation layout is always valid");
+            // SAFETY: `old_ptr` was allocated by the global allocator with `old_layout`.
+            unsafe { dealloc(old_ptr.as_ptr(), old_layout) };
+        }
         Ok(())
     }
 
@@ -210,13 +211,24 @@ impl Clone for AlignedBuf {
                 align: self.align,
             };
         }
-        let Ok(mut out) = Self::zeroed(self.len, self.align) else {
-            let layout = Layout::from_size_align(self.len, self.align)
-                .expect("cloned length and alignment are already valid");
+        let layout = Layout::from_size_align(self.len, self.align)
+            .expect("cloned length and alignment are already valid");
+        // SAFETY: `layout.size() == self.len > 0` and `self.align` is a valid power of two.
+        let raw = unsafe { alloc(layout) };
+        let Some(ptr) = NonNull::new(raw) else {
             handle_alloc_error(layout);
         };
-        out.as_mut_slice().copy_from_slice(self.as_slice());
-        out
+        // SAFETY: `self.ptr` has `self.len` initialized bytes and `ptr` is a fresh non-overlapping
+        // allocation of `self.len` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.ptr.as_ptr(), ptr.as_ptr(), self.len);
+        }
+        Self {
+            ptr,
+            len: self.len,
+            cap: self.len,
+            align: self.align,
+        }
     }
 }
 
@@ -257,21 +269,25 @@ mod tests {
             AlignedBuf::new(48),
             Err(RustCvError::InvalidDimensions(_))
         ));
+        assert!(matches!(
+            AlignedBuf::new(1usize << (usize::BITS - 1)),
+            Err(RustCvError::InvalidDimensions(_))
+        ));
 
         let empty = AlignedBuf::new(SIMD_ALIGN).unwrap();
         assert_eq!(empty.len(), 0);
         assert_eq!(empty.capacity(), 0);
         assert_eq!(empty.alignment(), SIMD_ALIGN);
-        assert_eq!(empty.as_ptr() as usize % SIMD_ALIGN, 0);
+        assert_eq!(empty.as_ptr().addr() % SIMD_ALIGN, 0);
         assert!(empty.as_slice().is_empty());
 
         let simd = AlignedBuf::simd_zeroed(1024).unwrap();
         assert_eq!(simd.len(), 1024);
-        assert_eq!(simd.as_ptr() as usize % SIMD_ALIGN, 0);
+        assert_eq!(simd.as_ptr().addr() % SIMD_ALIGN, 0);
         assert!(simd.iter().all(|&b| b == 0));
 
         let page = AlignedBuf::zeroed(128, PAGE_ALIGN).unwrap();
-        assert_eq!(page.as_ptr() as usize % PAGE_ALIGN, 0);
+        assert_eq!(page.as_ptr().addr() % PAGE_ALIGN, 0);
         assert_eq!(page.len(), 128);
     }
 
@@ -292,13 +308,13 @@ mod tests {
 
         // Growing past capacity preserves prefix and alignment.
         buf.try_resize(1024).unwrap();
-        assert_eq!(buf.as_ptr() as usize % SIMD_ALIGN, 0);
+        assert_eq!(buf.as_ptr().addr() % SIMD_ALIGN, 0);
         assert_eq!(&buf[..4], &[1, 2, 3, 4]);
         assert!(buf[128..1024].iter().all(|&b| b == 0));
 
         // Clone preserves data and alignment.
         let cloned = buf.clone();
-        assert_eq!(cloned.as_ptr() as usize % SIMD_ALIGN, 0);
+        assert_eq!(cloned.as_ptr().addr() % SIMD_ALIGN, 0);
         assert_eq!(cloned.as_slice(), buf.as_slice());
 
         // Extreme size fails cleanly without corrupting existing buffer.
