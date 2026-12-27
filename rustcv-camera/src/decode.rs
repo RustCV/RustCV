@@ -10,6 +10,10 @@
 //!   quantization ranges, propagating output colorimetry onto [`Mat`].
 
 use std::borrow::Cow;
+use std::cell::Cell;
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+use std::sync::Arc;
+use std::sync::{OnceLock, RwLock};
 
 use crate::config::FrameDecodeLimits;
 use crate::error::{CameraError, Result};
@@ -18,6 +22,368 @@ use crate::hal::{ColorRange, ColorSpace};
 use crate::mat::Mat;
 use crate::pixel_format::PixelFormat;
 use crate::simd::{nv12_row_to_bgr, yuyv_row_to_bgr, YuvCoeffs};
+
+// ─── Controllable Decode Parallelism ────────────────────────────────────────
+
+/// Default minimum pixel count (`640 × 480 = 307_200`) before large-frame YUV decoding
+/// dispatches row stripes across worker threads under `--features parallel`.
+pub const DEFAULT_DECODE_MIN_PARALLEL_PIXELS: usize = 640 * 480;
+
+/// Default minimum number of rows per parallel decode stripe.
+pub const DEFAULT_DECODE_MIN_ROWS_PER_CHUNK: usize = 16;
+
+/// Runtime configuration controlling multi-core row-striped YUV decoding in `rustcv-camera`.
+///
+/// When used through the top-level `rustcv` crate, `rustcv::set_parallel_config` and
+/// `rustcv::ParallelPool::install` automatically synchronize this configuration and share the
+/// exact same bounded worker pool (zero duplicate OS threads).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecodeParallelConfig {
+    /// Maximum worker threads:
+    /// - `0`: Use Rayon's default hardware concurrency.
+    /// - `1`: Force strictly single-threaded decoding (never touches Rayon).
+    /// - `N >= 2`: Execute inside a bounded `N`-thread pool.
+    pub num_threads: usize,
+    /// Minimum frame pixel count (`width * height`) required for parallel decode dispatch.
+    pub min_pixels: usize,
+    /// Minimum rows processed per worker stripe (clamped to at least `1`).
+    pub min_rows_per_chunk: usize,
+}
+
+impl Default for DecodeParallelConfig {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DecodeParallelConfig {
+    /// Create a default [`DecodeParallelConfig`] (`num_threads = 0`, `min_pixels = 640 * 480`,
+    /// `min_rows_per_chunk = 16`).
+    pub const fn new() -> Self {
+        Self {
+            num_threads: 0,
+            min_pixels: DEFAULT_DECODE_MIN_PARALLEL_PIXELS,
+            min_rows_per_chunk: DEFAULT_DECODE_MIN_ROWS_PER_CHUNK,
+        }
+    }
+
+    /// Cap the worker thread count (`0` = auto, `1` = single-threaded, `N >= 2` = bounded pool).
+    pub const fn with_num_threads(mut self, num_threads: usize) -> Self {
+        self.num_threads = num_threads;
+        self
+    }
+
+    /// Set the minimum image pixel count (`width * height`) required for parallel decode dispatch.
+    pub const fn with_min_pixels(mut self, min_pixels: usize) -> Self {
+        self.min_pixels = min_pixels;
+        self
+    }
+
+    /// Set the minimum number of rows per parallel decode stripe.
+    pub const fn with_min_rows_per_chunk(mut self, min_rows_per_chunk: usize) -> Self {
+        self.min_rows_per_chunk = min_rows_per_chunk;
+        self
+    }
+
+    /// Returns `true` if a `(rows, cols)` decode workload should dispatch across worker threads.
+    #[inline]
+    pub const fn should_parallelize(self, rows: usize, cols: usize) -> bool {
+        if !cfg!(all(feature = "parallel", not(target_arch = "wasm32"))) || self.num_threads == 1 {
+            return false;
+        }
+        let min_chunk = if self.min_rows_per_chunk == 0 {
+            1
+        } else {
+            self.min_rows_per_chunk
+        };
+        if rows < min_chunk.saturating_mul(2) {
+            return false;
+        }
+        rows.saturating_mul(cols) >= self.min_pixels
+    }
+
+    /// Computes the row stripe height for a decode workload with `total_rows` rows.
+    #[inline]
+    pub const fn chunk_rows(self, total_rows: usize) -> usize {
+        if total_rows == 0 {
+            return 1;
+        }
+        let min_chunk = if self.min_rows_per_chunk == 0 {
+            1
+        } else {
+            self.min_rows_per_chunk
+        };
+        let target_chunks = if self.num_threads >= 2 {
+            self.num_threads.saturating_mul(2)
+        } else {
+            8
+        };
+        let balanced = total_rows.div_ceil(target_chunks);
+        let raw = if balanced > min_chunk {
+            balanced
+        } else {
+            min_chunk
+        };
+        if raw > total_rows {
+            total_rows
+        } else {
+            raw
+        }
+    }
+}
+
+thread_local! {
+    static SCOPED_DECODE_CONFIG: Cell<Option<DecodeParallelConfig>> = const { Cell::new(None) };
+    static WORKER_DECODE_CONFIG: Cell<Option<DecodeParallelConfig>> = const { Cell::new(None) };
+    static IN_DECODE_POOL: Cell<bool> = const { Cell::new(false) };
+}
+
+struct GlobalDecodeParallelState {
+    config: DecodeParallelConfig,
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    pool: Option<Arc<rayon::ThreadPool>>,
+}
+
+static GLOBAL_DECODE_PARALLEL: OnceLock<RwLock<GlobalDecodeParallelState>> = OnceLock::new();
+
+fn global_decode_state() -> &'static RwLock<GlobalDecodeParallelState> {
+    GLOBAL_DECODE_PARALLEL.get_or_init(|| {
+        RwLock::new(GlobalDecodeParallelState {
+            config: DecodeParallelConfig::new(),
+            #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+            pool: None,
+        })
+    })
+}
+
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+fn build_decode_rayon_pool(num_threads: usize) -> Result<Arc<rayon::ThreadPool>> {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(num_threads)
+        .thread_name(|idx| format!("rustcv-decode-{idx}"))
+        .start_handler(|_| {
+            IN_DECODE_POOL.with(|flag| flag.set(true));
+        })
+        .build()
+        .map(Arc::new)
+        .map_err(|err| {
+            CameraError::Io(std::io::Error::other(format!(
+                "failed to create decode thread pool ({num_threads} threads): {err}"
+            )))
+        })?;
+    let actual_threads = pool.current_num_threads();
+    if actual_threads >= 2 {
+        fn prime_workers(n: usize, barrier: &std::sync::Barrier) {
+            if n <= 1 {
+                barrier.wait();
+            } else {
+                let mid = n / 2;
+                rayon::join(
+                    || prime_workers(mid, barrier),
+                    || prime_workers(n - mid, barrier),
+                );
+            }
+        }
+        let barrier = std::sync::Barrier::new(actual_threads);
+        pool.install(|| prime_workers(actual_threads, &barrier));
+    } else {
+        pool.broadcast(|_| {});
+    }
+    Ok(pool)
+}
+
+/// Returns the active [`DecodeParallelConfig`] (respecting scoped/worker overrides before the
+/// process-wide setting).
+#[inline]
+pub fn decode_parallel_config() -> DecodeParallelConfig {
+    if let Some(scoped) = SCOPED_DECODE_CONFIG.with(Cell::get) {
+        return scoped;
+    }
+    if let Some(worker) = WORKER_DECODE_CONFIG.with(Cell::get) {
+        return worker;
+    }
+    global_decode_state()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .config
+}
+
+/// Updates the process-wide [`DecodeParallelConfig`], creating or releasing the bounded worker
+/// pool when `num_threads >= 2`.
+pub fn set_decode_parallel_config(config: DecodeParallelConfig) -> Result<()> {
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    {
+        let lock = global_decode_state();
+        let mut built_pool: Option<Arc<rayon::ThreadPool>> = None;
+
+        let old_pool = loop {
+            if config.num_threads >= 2 && built_pool.is_none() {
+                let already_matches = {
+                    let read = lock.read().unwrap_or_else(|e| e.into_inner());
+                    read.pool.is_some() && read.config.num_threads == config.num_threads
+                };
+                if !already_matches {
+                    built_pool = Some(build_decode_rayon_pool(config.num_threads)?);
+                }
+            }
+
+            let mut write = lock.write().unwrap_or_else(|e| e.into_inner());
+            if config.num_threads >= 2 {
+                if write.pool.is_some() && write.config.num_threads == config.num_threads {
+                    write.config = config;
+                    break built_pool;
+                }
+                if let Some(pool) = built_pool.take() {
+                    let replaced = write.pool.replace(pool);
+                    write.config = config;
+                    break replaced;
+                }
+                drop(write);
+                continue;
+            }
+
+            let replaced = write.pool.take();
+            write.config = config;
+            break replaced;
+        };
+        drop(old_pool);
+    }
+
+    #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
+    {
+        let mut write = global_decode_state()
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        write.config = config;
+    }
+
+    Ok(())
+}
+
+/// Synchronize `rustcv-camera`'s decode parallel policy and shared bounded pool from `rustcv`.
+///
+/// Returns any previously installed pool so the caller can drop it outside all locks.
+#[doc(hidden)]
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+pub fn sync_decode_parallel_pool(
+    config: DecodeParallelConfig,
+    pool: Option<Arc<rayon::ThreadPool>>,
+) -> Option<Arc<rayon::ThreadPool>> {
+    let mut write = global_decode_state()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    write.config = config;
+    std::mem::replace(&mut write.pool, pool)
+}
+
+/// Synchronize `rustcv-camera`'s decode parallel policy from `rustcv` (non-parallel builds).
+#[doc(hidden)]
+#[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
+pub fn sync_decode_parallel_config_only(config: DecodeParallelConfig) {
+    let mut write = global_decode_state()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    write.config = config;
+}
+
+/// Enter a thread-local scoped decode parallel override, returning the previous override.
+#[doc(hidden)]
+pub fn enter_scoped_decode_config(config: DecodeParallelConfig) -> Option<DecodeParallelConfig> {
+    SCOPED_DECODE_CONFIG.with(|cell| cell.replace(Some(config)))
+}
+
+/// Restore a previous thread-local scoped decode parallel override (TLS-teardown safe).
+#[doc(hidden)]
+pub fn restore_scoped_decode_config(prev: Option<DecodeParallelConfig>) {
+    let _ = SCOPED_DECODE_CONFIG.try_with(|cell| cell.set(prev));
+}
+
+/// Configure per-worker decode parallel defaults inside a bounded worker pool `start_handler`.
+#[doc(hidden)]
+pub fn set_worker_decode_config(config: Option<DecodeParallelConfig>, in_pool: bool) {
+    let _ = WORKER_DECODE_CONFIG.try_with(|cell| cell.set(config));
+    let _ = IN_DECODE_POOL.try_with(|flag| flag.set(in_pool));
+}
+
+#[inline]
+fn for_each_decode_row_chunk_mut<F>(
+    dst: &mut [u8],
+    rows: usize,
+    cols: usize,
+    row_stride: usize,
+    row_fn: F,
+) where
+    F: Fn(usize, &mut [u8]) + Sync,
+{
+    if rows == 0 || row_stride == 0 {
+        return;
+    }
+    let Some(total_bytes) = rows.checked_mul(row_stride) else {
+        return;
+    };
+    if dst.len() < total_bytes {
+        return;
+    }
+    let active = &mut dst[..total_bytes];
+
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    {
+        let scoped = SCOPED_DECODE_CONFIG.with(Cell::get);
+        let worker = WORKER_DECODE_CONFIG.with(Cell::get);
+        let (cfg, custom_pool) = if let Some(override_cfg) = scoped.or(worker) {
+            (override_cfg, None)
+        } else {
+            let guard = global_decode_state()
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let pool = if guard.config.num_threads >= 2 {
+                guard.pool.as_ref().map(Arc::clone)
+            } else {
+                None
+            };
+            (guard.config, pool)
+        };
+
+        if cfg.should_parallelize(rows, cols) {
+            let chunk_rows = cfg.chunk_rows(rows).max(1);
+            if let Some(chunk_bytes) = chunk_rows.checked_mul(row_stride) {
+                use rayon::prelude::*;
+
+                let run_par = |slice: &mut [u8]| {
+                    slice
+                        .par_chunks_mut(chunk_bytes)
+                        .enumerate()
+                        .for_each(|(chunk_idx, chunk)| {
+                            row_fn(chunk_idx * chunk_rows, chunk);
+                        });
+                };
+
+                if IN_DECODE_POOL.with(Cell::get) {
+                    run_par(active);
+                    return;
+                }
+
+                if cfg.num_threads >= 2 {
+                    if let Some(pool) = custom_pool {
+                        pool.install(|| run_par(active));
+                        return;
+                    }
+                    // Defensive fallback: never leak to Rayon's unbounded global pool if no
+                    // bounded pool is attached for `num_threads >= 2`.
+                    row_fn(0, active);
+                    return;
+                }
+
+                // `num_threads == 0`: use Rayon's default pool (or enclosing Rayon pool).
+                run_par(active);
+                return;
+            }
+        }
+    }
+
+    let _ = cols;
+    row_fn(0, active);
+}
 
 /// Decode a [`Frame`] into a packed BGR24 [`Mat`] using default [`FrameDecodeLimits`].
 pub fn decode_frame(
@@ -563,31 +929,19 @@ fn yuyv_to_bgr_strided_coeffs(
         return;
     }
 
-    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-    if width.saturating_mul(height) >= 640 * 480 && height >= 32 {
-        use rayon::prelude::*;
-
-        let chunk_rows = (height / 8).max(16);
-        let chunk_dst_bytes = chunk_rows * dst_row_bytes;
-        dst[..min_dst]
-            .par_chunks_mut(chunk_dst_bytes)
-            .enumerate()
-            .for_each(|(chunk_idx, dst_chunk)| {
-                let y_start = chunk_idx * chunk_rows;
-                for (local_y, dst_row) in dst_chunk.chunks_exact_mut(dst_row_bytes).enumerate() {
-                    let y = y_start + local_y;
-                    let src_row = &src[y * src_stride..y * src_stride + pairs_per_row * 4];
-                    yuyv_row_to_bgr(src_row, dst_row, pairs_per_row, c);
-                }
-            });
-        return;
-    }
-
-    for y in 0..height {
-        let src_row = &src[y * src_stride..y * src_stride + pairs_per_row * 4];
-        let dst_row = &mut dst[y * dst_row_bytes..(y + 1) * dst_row_bytes];
-        yuyv_row_to_bgr(src_row, dst_row, pairs_per_row, c);
-    }
+    for_each_decode_row_chunk_mut(
+        &mut dst[..min_dst],
+        height,
+        width,
+        dst_row_bytes,
+        |y_start, dst_chunk| {
+            for (local_y, dst_row) in dst_chunk.chunks_exact_mut(dst_row_bytes).enumerate() {
+                let y = y_start + local_y;
+                let src_row = &src[y * src_stride..y * src_stride + pairs_per_row * 4];
+                yuyv_row_to_bgr(src_row, dst_row, pairs_per_row, c);
+            }
+        },
+    );
 }
 
 // ─── NV12 → BGR ─────────────────────────────────────────────────────────────
@@ -647,35 +1001,21 @@ fn nv12_to_bgr_strided_coeffs(
 
     let uv_plane = &src[y_plane_size..];
 
-    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-    if width.saturating_mul(height) >= 640 * 480 && height >= 32 {
-        use rayon::prelude::*;
-
-        let chunk_rows = (height / 8).max(16);
-        let chunk_dst_bytes = chunk_rows * dst_row_bytes;
-        dst[..min_dst]
-            .par_chunks_mut(chunk_dst_bytes)
-            .enumerate()
-            .for_each(|(chunk_idx, dst_chunk)| {
-                let y_start = chunk_idx * chunk_rows;
-                for (local_y, dst_row) in dst_chunk.chunks_exact_mut(dst_row_bytes).enumerate() {
-                    let y = y_start + local_y;
-                    let y_row = &src[y * src_stride..y * src_stride + width];
-                    let uv_off = (y / 2) * src_stride;
-                    let uv_row = &uv_plane[uv_off..uv_off + uv_row_bytes];
-                    nv12_row_to_bgr(y_row, uv_row, dst_row, width, c);
-                }
-            });
-        return;
-    }
-
-    for y in 0..height {
-        let y_row = &src[y * src_stride..y * src_stride + width];
-        let uv_off = (y / 2) * src_stride;
-        let uv_row = &uv_plane[uv_off..uv_off + uv_row_bytes];
-        let dst_row = &mut dst[y * dst_row_bytes..(y + 1) * dst_row_bytes];
-        nv12_row_to_bgr(y_row, uv_row, dst_row, width, c);
-    }
+    for_each_decode_row_chunk_mut(
+        &mut dst[..min_dst],
+        height,
+        width,
+        dst_row_bytes,
+        |y_start, dst_chunk| {
+            for (local_y, dst_row) in dst_chunk.chunks_exact_mut(dst_row_bytes).enumerate() {
+                let y = y_start + local_y;
+                let y_row = &src[y * src_stride..y * src_stride + width];
+                let uv_off = (y / 2) * src_stride;
+                let uv_row = &uv_plane[uv_off..uv_off + uv_row_bytes];
+                nv12_row_to_bgr(y_row, uv_row, dst_row, width, c);
+            }
+        },
+    );
 }
 
 // ─── BGRA32 → BGR24 ─────────────────────────────────────────────────────────
@@ -1098,6 +1438,132 @@ mod tests {
             );
             let got_row = &mat_nv12.data()[y * width * 3..(y + 1) * width * 3];
             assert_eq!(got_row, exp_row.as_slice(), "NV12 640x480 row {y} mismatch");
+        }
+    }
+
+    #[test]
+    fn odd_height_odd_chunk_and_odd_width_strided_decode_respects_policy() {
+        struct DecodePolicyReset(DecodeParallelConfig);
+        impl Drop for DecodePolicyReset {
+            fn drop(&mut self) {
+                let _ = set_decode_parallel_config(self.0);
+            }
+        }
+        let _guard = DecodePolicyReset(decode_parallel_config());
+        let coeffs = YuvCoeffs::from_colorimetry(ColorSpace::Bt601, ColorRange::Full);
+
+        // 1. Odd height (1000x313 => 313_000 px >= 640x480) with odd chunk_rows = 19 so
+        //    NV12 UV rows are shared across stripe boundaries and a remainder chunk exists.
+        let width = 1000usize;
+        let height = 313usize;
+        let nv12_stride = width + 24;
+        let uv_height = height.div_ceil(2);
+        let mut nv12 = vec![0x5Au8; (height + uv_height) * nv12_stride];
+        for y in 0..height {
+            for x in 0..width {
+                nv12[y * nv12_stride + x] = ((y * 19 + x * 7 + 11) & 0xFF) as u8;
+            }
+        }
+        let uv_base = height * nv12_stride;
+        for y in 0..uv_height {
+            for x in 0..width {
+                nv12[uv_base + y * nv12_stride + x] = ((y * 29 + x * 13 + 37) & 0xFF) as u8;
+            }
+        }
+
+        for num_threads in [1usize, 2] {
+            set_decode_parallel_config(
+                DecodeParallelConfig::new()
+                    .with_num_threads(num_threads)
+                    .with_min_pixels(1)
+                    .with_min_rows_per_chunk(19),
+            )
+            .unwrap();
+            let mut mat = Mat::new();
+            Frame::from_slice(
+                &nv12,
+                width as u32,
+                height as u32,
+                nv12_stride,
+                PixelFormat::Nv12,
+                0,
+                0,
+            )
+            .with_colorimetry(ColorSpace::Bt601, ColorRange::Full)
+            .decode_into(&mut mat)
+            .unwrap();
+
+            let mut exp_row = vec![0u8; width * 3];
+            for y in 0..height {
+                crate::simd::nv12_row_to_bgr_scalar(
+                    &nv12[y * nv12_stride..y * nv12_stride + width],
+                    &nv12[uv_base + (y / 2) * nv12_stride..uv_base + (y / 2) * nv12_stride + width],
+                    &mut exp_row,
+                    width,
+                    coeffs,
+                );
+                assert_eq!(
+                    &mat.data()[y * width * 3..(y + 1) * width * 3],
+                    exp_row.as_slice(),
+                    "NV12 1000x313 (threads={num_threads}) row {y} mismatch"
+                );
+            }
+        }
+
+        // 2. Odd-width strided NV12 (641x481, stride = 672 >= uv_row_bytes=642)
+        let odd_w = 641usize;
+        let odd_h = 481usize;
+        let uv_row_bytes = odd_w.div_ceil(2) * 2;
+        let odd_stride = uv_row_bytes + 30;
+        let odd_uv_h = odd_h.div_ceil(2);
+        let mut odd_nv12 = vec![0x3Cu8; (odd_h + odd_uv_h) * odd_stride];
+        for y in 0..odd_h {
+            for x in 0..odd_w {
+                odd_nv12[y * odd_stride + x] = ((y * 31 + x * 3 + 5) & 0xFF) as u8;
+            }
+        }
+        let odd_uv_base = odd_h * odd_stride;
+        for y in 0..odd_uv_h {
+            for x in 0..uv_row_bytes {
+                odd_nv12[odd_uv_base + y * odd_stride + x] = ((y * 17 + x * 9 + 61) & 0xFF) as u8;
+            }
+        }
+        set_decode_parallel_config(
+            DecodeParallelConfig::new()
+                .with_num_threads(2)
+                .with_min_pixels(1)
+                .with_min_rows_per_chunk(17),
+        )
+        .unwrap();
+        let mut odd_mat = Mat::new();
+        Frame::from_slice(
+            &odd_nv12,
+            odd_w as u32,
+            odd_h as u32,
+            odd_stride,
+            PixelFormat::Nv12,
+            0,
+            0,
+        )
+        .with_colorimetry(ColorSpace::Bt601, ColorRange::Full)
+        .decode_into(&mut odd_mat)
+        .unwrap();
+
+        let mut odd_exp = vec![0u8; odd_w * 3];
+        for y in 0..odd_h {
+            crate::simd::nv12_row_to_bgr_scalar(
+                &odd_nv12[y * odd_stride..y * odd_stride + odd_w],
+                &odd_nv12[odd_uv_base + (y / 2) * odd_stride
+                    ..odd_uv_base + (y / 2) * odd_stride + uv_row_bytes],
+                &mut odd_exp,
+                odd_w,
+                coeffs,
+            );
+            assert_eq!(
+                &odd_mat.data()[y * odd_w * 3..(y + 1) * odd_w * 3],
+                odd_exp.as_slice(),
+                "NV12 641x481 row {y} mismatch"
+            );
         }
     }
 }
