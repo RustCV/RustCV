@@ -11,8 +11,8 @@ use crate::core::mat::{ElementType, Mat, ScratchBuf};
 use crate::error::{Result, RustCvError};
 
 /// Validates that `src` is a non-empty `U8` interleaved (`HWC`) matrix with `1`, `3`, or `4`
-/// channels and a backing buffer covering its final scanline.
-fn validate_u8_hwc_multi_channel(src: &Mat, op: &str) -> Result<()> {
+/// channels and a non-overlapping row stride (`step >= cols * channels`).
+fn validate_u8_hwc_header(src: &Mat, op: &str) -> Result<()> {
     if src.is_empty() {
         return Err(RustCvError::InvalidDimensions(format!(
             "{op}: source Mat is empty"
@@ -31,7 +31,17 @@ fn validate_u8_hwc_multi_channel(src: &Mat, op: &str) -> Result<()> {
             actual: src.channels,
         });
     }
-    let _ = src.try_row_bytes(src.rows - 1)?;
+    let row_bytes = (src.cols as usize)
+        .checked_mul(src.pixel_bytes())
+        .ok_or_else(|| {
+            RustCvError::InvalidDimensions(format!("{op}: source row byte width overflow"))
+        })?;
+    if src.step < row_bytes {
+        return Err(RustCvError::InvalidDimensions(format!(
+            "{op}: row stride ({}) is smaller than active row width ({row_bytes})",
+            src.step
+        )));
+    }
     Ok(())
 }
 
@@ -84,7 +94,8 @@ pub fn pyr_down(src: &Mat) -> Result<Mat> {
 /// Returns an error without mutating `dst` if `src` fails validation or scratch/output sizing
 /// exceeds limits.
 pub fn pyr_down_into(src: &Mat, dst: &mut Mat, scratch: &mut ScratchBuf) -> Result<()> {
-    validate_u8_hwc_multi_channel(src, "pyr_down")?;
+    validate_u8_hwc_header(src, "pyr_down")?;
+    let _ = src.try_row_bytes(src.rows - 1)?;
 
     // Overflow-safe `(n + 1) / 2` for all positive `i32` values (including `i32::MAX`).
     let dst_rows = (src.rows / 2) + (src.rows & 1);
@@ -290,7 +301,7 @@ pub fn pyr_up(src: &Mat) -> Result<Mat> {
 /// Returns an error without mutating `dst` if `src` fails validation, doubled dimensions
 /// overflow `i32`, or scratch/output sizing exceeds limits.
 pub fn pyr_up_into(src: &Mat, dst: &mut Mat, scratch: &mut ScratchBuf) -> Result<()> {
-    validate_u8_hwc_multi_channel(src, "pyr_up")?;
+    validate_u8_hwc_header(src, "pyr_up")?;
 
     let dst_rows = src.rows.checked_mul(2).ok_or_else(|| {
         RustCvError::InvalidDimensions(format!(
@@ -304,6 +315,7 @@ pub fn pyr_up_into(src: &Mat, dst: &mut Mat, scratch: &mut ScratchBuf) -> Result
             src.cols
         ))
     })?;
+    let _ = src.try_row_bytes(src.rows - 1)?;
 
     let src_rows_u = src.rows as usize;
     let dst_cols_u = dst_cols as usize;
@@ -537,7 +549,18 @@ mod tests {
     #[test]
     fn pyr_down_matches_exact_2d_reference_across_dims_channels_and_strides() {
         for channels in [1u8, 3u8, 4u8] {
-            for (rows, cols) in [(1, 1), (1, 5), (5, 1), (2, 2), (3, 4), (5, 7), (13, 17)] {
+            for (rows, cols) in [
+                (1, 1),
+                (1, 5),
+                (5, 1),
+                (2, 2),
+                (3, 3),
+                (3, 4),
+                (4, 4),
+                (5, 7),
+                (6, 8),
+                (13, 17),
+            ] {
                 for pad in [0usize, 13usize] {
                     let src = make_pattern(rows, cols, channels, pad);
                     let got = pyr_down(&src).unwrap();
@@ -562,7 +585,7 @@ mod tests {
     #[test]
     fn pyr_up_matches_exact_2d_reference_across_dims_channels_and_strides() {
         for channels in [1u8, 3u8, 4u8] {
-            for (rows, cols) in [(1, 1), (1, 4), (4, 1), (2, 3), (5, 7), (11, 9)] {
+            for (rows, cols) in [(1, 1), (1, 4), (4, 1), (2, 2), (2, 3), (5, 7), (11, 9)] {
                 for pad in [0usize, 11usize] {
                     let src = make_pattern(rows, cols, channels, pad);
                     let got = pyr_up(&src).unwrap();
@@ -676,17 +699,68 @@ mod tests {
             Err(RustCvError::UnsupportedChannels { actual: 2, .. })
         ));
 
-        // Overflow in pyr_up doubled dimensions (crafted zero-step header to reach checked_mul(2))
-        let mut huge_hdr = Mat::empty();
-        huge_hdr.data = vec![0u8];
-        huge_hdr.rows = (i32::MAX / 2) + 1;
-        huge_hdr.cols = 1;
-        huge_hdr.channels = 1;
-        huge_hdr.step = 0;
-        huge_hdr.elem_type = ElementType::U8;
-        match pyr_up_into(&huge_hdr, &mut dst, &mut scratch) {
+        // Dirty non-zero ScratchBuf and previously CHW dst are cleanly overwritten / reset to HWC
+        scratch.try_as_mut_slice(1024).unwrap().fill(0xFE);
+        let mut chw_dst = Mat::try_new_chw(8, 8, 3, ElementType::U8).unwrap();
+        pyr_down_into(&src, &mut chw_dst, &mut scratch).unwrap();
+        assert_eq!(chw_dst.layout, TensorLayout::Hwc);
+        assert_eq!(chw_dst.data, ref_pyr_down(&src).data);
+
+        scratch.try_as_mut_slice(1024).unwrap().fill(0xFD);
+        let mut chw_dst_up = Mat::try_new_chw(8, 8, 3, ElementType::U8).unwrap();
+        pyr_up_into(&src, &mut chw_dst_up, &mut scratch).unwrap();
+        assert_eq!(chw_dst_up.layout, TensorLayout::Hwc);
+        assert_eq!(chw_dst_up.data, ref_pyr_up(&src).data);
+
+        // Aliased / undersized row stride (`step < row_byte_width`)
+        for bad_step in [0usize, 3usize] {
+            let mut bad_stride = Mat::try_new(4, 4, 1).unwrap();
+            bad_stride.step = bad_step;
+            assert!(matches!(
+                pyr_down_into(&bad_stride, &mut dst, &mut scratch),
+                Err(RustCvError::InvalidDimensions(_))
+            ));
+            assert!(matches!(
+                pyr_up_into(&bad_stride, &mut dst, &mut scratch),
+                Err(RustCvError::InvalidDimensions(_))
+            ));
+        }
+
+        // Truncated backing buffer
+        let mut truncated = Mat::try_new(4, 4, 3).unwrap();
+        truncated.data.truncate(20);
+        assert!(matches!(
+            pyr_down_into(&truncated, &mut dst, &mut scratch),
+            Err(RustCvError::InvalidDimensions(_))
+        ));
+        assert!(matches!(
+            pyr_up_into(&truncated, &mut dst, &mut scratch),
+            Err(RustCvError::InvalidDimensions(_))
+        ));
+
+        // Overflow in pyr_up doubled height and doubled width
+        let mut huge_h = Mat::empty();
+        huge_h.data = vec![0u8];
+        huge_h.rows = (i32::MAX / 2) + 1;
+        huge_h.cols = 1;
+        huge_h.channels = 1;
+        huge_h.step = 1;
+        huge_h.elem_type = ElementType::U8;
+        match pyr_up_into(&huge_h, &mut dst, &mut scratch) {
             Err(RustCvError::InvalidDimensions(msg)) => assert!(msg.contains("overflows i32")),
-            other => panic!("expected InvalidDimensions overflow error, got {other:?}"),
+            other => panic!("expected InvalidDimensions height overflow error, got {other:?}"),
+        }
+
+        let mut huge_w = Mat::empty();
+        huge_w.data = vec![0u8];
+        huge_w.rows = 1;
+        huge_w.cols = (i32::MAX / 2) + 1;
+        huge_w.channels = 1;
+        huge_w.step = ((i32::MAX / 2) + 1) as usize;
+        huge_w.elem_type = ElementType::U8;
+        match pyr_up_into(&huge_w, &mut dst, &mut scratch) {
+            Err(RustCvError::InvalidDimensions(msg)) => assert!(msg.contains("overflows i32")),
+            other => panic!("expected InvalidDimensions width overflow error, got {other:?}"),
         }
 
         // Verify strong exception safety: `dst` remained completely intact across all errors.
