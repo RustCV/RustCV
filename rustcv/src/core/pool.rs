@@ -5,7 +5,7 @@ use std::ops::{Deref, DerefMut};
 use std::sync::Mutex;
 
 use crate::core::mat::{validate_mat_params_aligned, ElementType, Mat, TensorLayout};
-use crate::error::Result;
+use crate::error::{Result, RustCvError};
 
 /// Bounded, thread-safe pool of reusable [`Mat`] buffers.
 ///
@@ -46,12 +46,13 @@ impl MatPool {
         self.len() == 0
     }
 
-    /// Drop all idle buffers currently cached in the pool.
+    /// Drop all idle buffers currently cached in the pool (deallocating outside the mutex).
     pub fn clear(&self) {
-        self.buffers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        let drained = {
+            let mut guard = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        drop(drained);
     }
 
     /// Pre-allocate `count` `Hwc` buffers (clamped to [`Self::max_pooled`]) so the first
@@ -77,20 +78,39 @@ impl MatPool {
         elem_type: ElementType,
         layout: TensorLayout,
     ) -> Result<()> {
-        let to_create = count.min(self.max_pooled);
-        let mut created = Vec::with_capacity(to_create);
+        // Always validate dimensions upfront, even if `count == 0` or `max_pooled == 0`.
+        let _ = validate_mat_params_aligned(rows, cols, channels, elem_type, layout, 1)?;
+
+        let remaining_slots = self.max_pooled.saturating_sub(self.len());
+        let to_create = count.min(remaining_slots);
+        if to_create == 0 {
+            return Ok(());
+        }
+
+        let mut created = Vec::new();
+        created.try_reserve_exact(to_create).map_err(|_| {
+            RustCvError::MemoryLimitExceeded(format!(
+                "failed to reserve {to_create} MatPool prewarm slots"
+            ))
+        })?;
         for _ in 0..to_create {
             created.push(Mat::try_new_with_layout(
                 rows, cols, channels, elem_type, layout,
             )?);
         }
-        let mut guard = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-        for mat in created {
-            if guard.len() >= self.max_pooled {
-                break;
+
+        let mut iter = created.into_iter();
+        {
+            let mut guard = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+            for mat in &mut iter {
+                if guard.len() >= self.max_pooled {
+                    break;
+                }
+                guard.push(mat);
             }
-            guard.push(mat);
         }
+        // Any excess buffers due to concurrent activity drop here, outside the mutex lock.
+        drop(iter);
         Ok(())
     }
 
@@ -132,28 +152,40 @@ impl MatPool {
         let (_, needed_bytes) =
             validate_mat_params_aligned(rows, cols, channels, elem_type, layout, row_align)?;
 
-        let mut mat = {
+        let mat = if self.max_pooled == 0 {
+            Mat::empty()
+        } else {
             let mut guard = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-            // Prefer the smallest pooled buffer whose capacity already satisfies `needed_bytes`.
-            let best_fit = guard
+            // Prefer the smallest pooled buffer whose capacity already satisfies `needed_bytes`;
+            // otherwise evict the smallest buffer so larger pooled capacities stay available.
+            let pick_idx = guard
                 .iter()
                 .enumerate()
                 .filter(|(_, m)| m.data.capacity() >= needed_bytes)
                 .min_by_key(|(_, m)| m.data.capacity())
-                .map(|(i, _)| i);
+                .map(|(i, _)| i)
+                .or_else(|| {
+                    guard
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, m)| m.data.capacity())
+                        .map(|(i, _)| i)
+                });
 
-            if let Some(idx) = best_fit {
-                guard.swap_remove(idx)
-            } else {
-                guard.pop().unwrap_or_else(Mat::empty)
+            match pick_idx {
+                Some(idx) => guard.swap_remove(idx),
+                None => Mat::empty(),
             }
         };
 
-        mat.ensure_size_aligned(rows, cols, channels, elem_type, layout, row_align)?;
-        Ok(PooledMat {
+        // Wrap in `PooledMat` BEFORE resizing so that an OOM failure returns the intact buffer
+        // to the pool instead of silently losing it.
+        let mut pooled = PooledMat {
             pool: self,
             mat: Some(mat),
-        })
+        };
+        pooled.ensure_size_aligned(rows, cols, channels, elem_type, layout, row_align)?;
+        Ok(pooled)
     }
 }
 
@@ -202,6 +234,9 @@ impl DerefMut for PooledMat<'_> {
 impl Drop for PooledMat<'_> {
     fn drop(&mut self) {
         if let Some(mat) = self.mat.take() {
+            if self.pool.max_pooled == 0 {
+                return;
+            }
             let mut guard = self.pool.buffers.lock().unwrap_or_else(|e| e.into_inner());
             if guard.len() < self.pool.max_pooled {
                 guard.push(mat);
@@ -302,5 +337,34 @@ mod tests {
         assert_eq!(picked.data.as_ptr(), small_p);
         assert_eq!(picked.data.capacity(), small_cap);
         assert_ne!(picked.data.as_ptr(), large_p);
+    }
+
+    #[test]
+    fn mat_pool_validates_prewarm_handles_zero_cap_and_huge_count_without_panicking() {
+        // `max_pooled == 0` still validates invalid prewarm dimensions and never caches on drop.
+        let zero_pool = MatPool::new(0);
+        assert!(matches!(
+            zero_pool.prewarm(0, -1, 4, 3, ElementType::U8),
+            Err(RustCvError::InvalidDimensions(_))
+        ));
+        assert!(zero_pool.prewarm(2, 4, 4, 3, ElementType::U8).is_ok());
+        assert_eq!(zero_pool.len(), 0);
+        let m = zero_pool.acquire(4, 4, 3, ElementType::U8).unwrap();
+        drop(m);
+        assert_eq!(zero_pool.len(), 0);
+
+        // Huge `count` + `max_pooled` returns `MemoryLimitExceeded` instead of panicking/aborting.
+        let huge = MatPool::new(usize::MAX);
+        assert!(matches!(
+            huge.prewarm(usize::MAX, 4, 4, 1, ElementType::U8),
+            Err(RustCvError::MemoryLimitExceeded(_))
+        ));
+
+        // Prewarming an already-full pool does not allocate redundant matrices.
+        let full = MatPool::new(2);
+        full.prewarm(2, 8, 8, 3, ElementType::U8).unwrap();
+        assert_eq!(full.len(), 2);
+        full.prewarm(2, 8, 8, 3, ElementType::U8).unwrap();
+        assert_eq!(full.len(), 2);
     }
 }
