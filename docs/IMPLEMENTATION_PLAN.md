@@ -116,12 +116,12 @@ This document details the engineering execution for **`v0.3.0`** (completed), **
 - **Strict CI Whitelist Policy**: All CI workflows (including any new `riscv64-cross` job or dedicated workflow) MUST strictly use `paths` whitelist triggers—never `paths-ignore` blacklists—so `docs/**`, `tools/**`, `scripts/**`, and website-only edits never trigger heavy Rust CI runs.
 
 ### Stage 1: Core Data Model Extensions, 64B Alignment & `MatPool` (`rustcv::core`)
-- [ ] **Zero-Dependency `F16` & `I16` (`rustcv/src/core/f16.rs`, `mat.rs`)**
+- [x] **Zero-Dependency `F16` & `I16` (`rustcv/src/core/f16.rs`, `mat.rs`)**
   - Implement `#[repr(transparent)] pub struct F16(pub u16)` with exact IEEE-754 binary16 ↔ `f32` conversion (NaN, Inf, subnormals, round-to-nearest-even).
   - Extend `#[non_exhaustive] ElementType` with `I16` and `F16` (2 bytes each) and add safe typed accessors (`at_i16`, `at_f16`, typed row slices).
-- [ ] **Tensor Layout Metadata (`rustcv/src/core/mat.rs`)**
+- [x] **Tensor Layout Metadata (`rustcv/src/core/mat.rs`)**
   - Add `pub enum TensorLayout { #[default] Hwc, Chw }` and `Mat::try_new_chw` / `with_layout` constructors to lock AI tensor layout contracts prior to `v1.0`.
-- [ ] **64-Byte Aligned Buffers & `MatPool` (`rustcv/src/core/aligned.rs`, `pool.rs`)**
+- [x] **64-Byte Aligned Buffers & `MatPool` (`rustcv/src/core/aligned.rs`, `pool.rs`)**
   - Add `AlignedBuf` (64-byte cache-line/SIMD default alignment, configurable up to 4 KB page alignment) and `Mat::try_new_aligned`.
   - Add bounded reusable `MatPool` for steady-state zero-allocation frame recycling.
 
