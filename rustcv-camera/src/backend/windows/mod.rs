@@ -144,6 +144,7 @@ fn win_err(e: windows_core::Error) -> CameraError {
 
 // ─── Pixel format GUID mapping ──────────────────────────────────────────────
 
+#[allow(non_upper_case_globals)]
 fn from_mf_guid(guid: &GUID) -> PixelFormat {
     match *guid {
         MFVideoFormat_YUY2 => PixelFormat::Yuyv,
