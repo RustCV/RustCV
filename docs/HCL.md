@@ -4,7 +4,7 @@ This living list tracks physical and virtual cameras verified with **RustCV** vi
 
 > 📊 **Full Cross-Platform Real-Machine QA Reports**: See [`docs/test-reports/v0.4.0/SUMMARY.md`](./test-reports/v0.4.0/SUMMARY.md) for Linux, macOS, and Windows soak telemetry, hot-reload counts, and USB hot-unplug/replug recovery logs.
 >
-> Want to add your camera? Run `cargo run -p rustcv-doctor --release` and open a [Hardware Compatibility Report](https://github.com/RustCV/RustCV/issues/new?template=hardware_report.yml).
+> Want to add your camera? Run `cargo install rustcv-doctor && rustcv-doctor` (or `cargo run -p rustcv-doctor --release`) and open a [Hardware Compatibility Report](https://github.com/RustCV/RustCV/issues/new?template=hardware_report.yml).
 
 ---
 

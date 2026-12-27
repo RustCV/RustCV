@@ -192,7 +192,7 @@ while let Ok(frame) = cam.next_frame() {
 
 ## 🧪 逐功能可运行示例、测试与基准
 
-每个核心模块均配有独立可运行 Example（9 个示例中有 **8 个完全无需物理摄像头**，并全部在 CI 中自动冒烟运行）：
+每个核心模块均配有独立可运行 Example（`rustcv` 中 13 个示例有 **12 个完全无硬件安全运行**，外加 `rustcv-camera` 的 `colorimetry_and_limits_demo`，并全部在 CI 中自动冒烟验证）：
 
 | 示例名称 | 运行命令 | 核心演示内容 |
 | :--- | :--- | :--- |
@@ -204,8 +204,12 @@ while let Ok(frame) = cam.next_frame() {
 | **`warp_remap_demo`** | `cargo run --example warp_remap_demo -p rustcv` | `warp_affine_into`、`warp_perspective_into`、桶形畸变 LUT `remap_into` |
 | **`filter_edges_demo`** | `cargo run --example filter_edges_demo -p rustcv` | `gaussian_blur`、`box_blur`、`sharpen`、`sobel`、`canny`、`threshold`（Otsu）、`clahe`、伪彩 |
 | **`simulation_demo`** | `cargo run --example simulation_demo -p rustcv` | 无硬件 `SimulatedCamera`（`CameraBackend`）→ `VideoCapture` 端到端采集与保存 |
+| **`custom_backend_demo`** | `cargo run --example custom_backend_demo -p rustcv` | 可插拔 `CameraBackend` HAL、`FrameSlot` 与异构 `Vec<Camera<Box<dyn CameraBackend>>>` |
+| **`cancel_timeout_rollback_demo`** | `cargo run --example cancel_timeout_rollback_demo -p rustcv` | `timeout()`、跨线程 `CancelHandle`、`StreamStats` 与热切分辨率原子回滚 |
+| **`colorimetry_and_limits_demo`** | `cargo run --example colorimetry_and_limits_demo -p rustcv-camera` | `BT.601`/`BT.709`/`BT.2020` 色彩矩阵、`FrameDecodeLimits`、MJPEG 缺 DHT 自动修复 |
 | **`list_cameras`** | `cargo run --example list_cameras -p rustcv` | 设备发现、系统相机权限检查、USB `bus_info` 拓扑与原生模式列表 |
-| **`rustcv-doctor`** | `cargo run -p rustcv-doctor --release` | 一键硬件体检与 3 秒实采帧率/抖动/丢帧诊断工具 |
+| **`camera_controls_demo`** | `cargo run --example camera_controls_demo -p rustcv` | `open_by_id()` 与同步硬件控制 `CameraControls`（曝光/增益/对焦/白平衡） |
+| **`rustcv-doctor`** | `cargo install rustcv-doctor && rustcv-doctor` | 一键硬件体检与 3 秒实采帧率/抖动/丢帧诊断工具 |
 | **`camera_demo`** | `cargo run --release --example camera_demo -p rustcv` | 真实摄像头 `max_fps()` 采集、HUD 渲染、480p ↔ 720p 热重载 |
 
 ```bash

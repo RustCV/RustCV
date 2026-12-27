@@ -193,7 +193,7 @@ while let Ok(frame) = cam.next_frame() {
 
 ## 🧪 Runnable Examples, Tests & Benchmarks
 
-Every core capability ships with a dedicated runnable example (8 of 9 are **100% hardware-free** and smoke-tested in CI):
+Every core capability ships with a dedicated runnable example (12 of 13 in `rustcv` plus `colorimetry_and_limits_demo` in `rustcv-camera` are **100% hardware-free safe** and smoke-tested in CI):
 
 | Example | Command | Focus |
 | :--- | :--- | :--- |
@@ -205,8 +205,12 @@ Every core capability ships with a dedicated runnable example (8 of 9 are **100%
 | **`warp_remap_demo`** | `cargo run --example warp_remap_demo -p rustcv` | `warp_affine_into`, `warp_perspective_into`, radial lens distortion `remap_into` |
 | **`filter_edges_demo`** | `cargo run --example filter_edges_demo -p rustcv` | `gaussian_blur`, `box_blur`, `sharpen`, `sobel`, `canny`, `threshold` (Otsu), `clahe`, colormaps |
 | **`simulation_demo`** | `cargo run --example simulation_demo -p rustcv` | Hardware-free `SimulatedCamera` (`CameraBackend`) → `VideoCapture` end-to-end capture & save |
+| **`custom_backend_demo`** | `cargo run --example custom_backend_demo -p rustcv` | Pluggable `CameraBackend` HAL, `FrameSlot`, and heterogeneous `Vec<Camera<Box<dyn CameraBackend>>>` |
+| **`cancel_timeout_rollback_demo`** | `cargo run --example cancel_timeout_rollback_demo -p rustcv` | `timeout()`, cross-thread `CancelHandle`, `StreamStats`, and atomic `set_resolution` rollback |
+| **`colorimetry_and_limits_demo`** | `cargo run --example colorimetry_and_limits_demo -p rustcv-camera` | `BT.601`/`BT.709`/`BT.2020` YUV matrices, `FrameDecodeLimits`, Annex K MJPEG DHT repair |
 | **`list_cameras`** | `cargo run --example list_cameras -p rustcv` | Device discovery, OS camera permissions, USB `bus_info` topology & native modes |
-| **`rustcv-doctor`** | `cargo run -p rustcv-doctor --release` | One-command hardware diagnostic & 3-second real capture jitter/drop profiler |
+| **`camera_controls_demo`** | `cargo run --example camera_controls_demo -p rustcv` | `open_by_id()` and synchronous `CameraControls` (exposure, gain, focus, white balance) |
+| **`rustcv-doctor`** | `cargo install rustcv-doctor && rustcv-doctor` | One-command hardware diagnostic & 3-second real capture jitter/drop profiler |
 | **`camera_demo`** | `cargo run --release --example camera_demo -p rustcv` | Live webcam capture (`max_fps()`), HUD overlay, 480p ↔ 720p hot-reload |
 
 ```bash

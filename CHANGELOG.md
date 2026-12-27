@@ -15,16 +15,17 @@ All notable changes to RustCV are documented in this file.
   - Added `Camera::list_devices()`, `Camera::open_by_id()`, `Camera::permission_status()`, and `Camera::request_permission()` (and mirrored helpers on `rustcv::VideoCapture`).
   - Added the synchronous `CameraControls` trait (`set_auto_exposure`, `auto_exposure`, `set_exposure_us`, `exposure_us`, `set_gain`, `gain`, `set_auto_focus`, `set_focus`, `set_auto_white_balance`, `set_white_balance_kelvin`) across Linux V4L2 (`VIDIOC_G_CTRL`/`S_CTRL`/`QUERYCTRL`), Windows MSMF (`IAMCameraControl`/`IAMVideoProcAmp`), and macOS AVFoundation (`AVCaptureDevice`).
   - Added optional `tracing` feature in `rustcv-camera`.
-- **Diagnostics CLI, Examples & Production CI Gates**:
-  - Added standalone workspace CLI crate `rustcv-doctor` (`cargo run -p rustcv-doctor --release`) reporting OS backend, camera permissions, USB bus topology, native modes, control availability, and a 3-second real capture jitter/drop soak probe, plus initial Hardware Compatibility List (`docs/HCL.md`).
+- **Diagnostics CLI, Examples, Dual License & Production CI Gates**:
+  - Added standalone workspace CLI crate `rustcv-doctor` (`cargo install rustcv-doctor` / `cargo run -p rustcv-doctor --release`) reporting OS backend, camera permissions, USB bus topology, native modes, control availability, and a 3-second real capture jitter/drop soak probe, plus initial Hardware Compatibility List (`docs/HCL.md`).
   - Added guided cross-platform QA harness (`tools/qa` + `scripts/qa-{linux,macos,windows}.*`) and published sanitized real-machine verification reports across Linux (V4L2), macOS (AVFoundation), and Windows (MSMF) in [`docs/test-reports/v0.4.0/SUMMARY.md`](docs/test-reports/v0.4.0/SUMMARY.md).
-  - Added `rustcv/examples/list_cameras.rs` and enabled `#![warn(missing_docs)]` on `rustcv-camera` and `rustcv-doctor`.
+  - Added 5 standalone `v0.4.0` examples (`list_cameras`, `custom_backend_demo`, `cancel_timeout_rollback_demo`, `camera_controls_demo`, and `rustcv-camera/examples/colorimetry_and_limits_demo`) and enabled `#![warn(missing_docs)]` on `rustcv-camera` and `rustcv-doctor`.
+  - Adopted Rust-standard **`MIT OR Apache-2.0`** dual licensing with `LICENSE-MIT`, `LICENSE-APACHE`, and Apache-2.0 `NOTICE`.
   - Upgraded CI with ARM64 Linux (`aarch64-unknown-linux-gnu`) cross-compile verification, real Linux V4L2 `vivid` kernel driver integration testing (`rustcv-camera/tests/vivid_v4l2.rs`), and `cargo-semver-checks`.
 
 ### Changed & Hardened
 - **Atomic `set_resolution` Rollback**: If hot-reloading a new resolution fails to open or start, `Camera::set_resolution` automatically rolls back to the previous working configuration instead of leaving the camera handle broken.
 - **Strict Colorimetry-Aware Decoders & MJPEG DHT Repair (`rustcv-camera/src/decode.rs`)**:
-  - Added `BT.601`/`BT.709` + `Limited`/`Full` YUV→BGR conversion matrices for `YUYV`/`NV12`, propagating output colorimetry all the way through `rustcv_camera::Mat` to `rustcv::Mat`.
+  - Added `BT.601`/`BT.709`/`BT.2020` + `Limited`/`Full` YUV→BGR conversion matrices for `YUYV`/`NV12`, propagating output colorimetry all the way through `rustcv_camera::Mat` to `rustcv::Mat`.
   - Added automatic ISO/IEC 10918-1 Annex K Huffman table (`DHT`) injection (`ensure_mjpeg_huffman_tables`) for UVC MJPEG streams omitting standard Huffman tables, plus pre-allocation `FrameDecodeLimits` enforcement.
 - **Linux V4L2 (`rustcv-camera/src/backend/linux/`)**: `EINTR`-safe `ioctl` retries, `O_RDWR | O_CLOEXEC`, `EACCES` → `PermissionDenied`, `poll()` timeout + `eventfd` cancellation before `VIDIOC_DQBUF`, strict `index`/`bytesused` bounds checks, V4L2 colorimetry read-back, and `// SAFETY:` invariants on all `unsafe` blocks.
 - **macOS AVFoundation (`rustcv-camera/src/backend/macos/`)**: `pthread_cond_timedwait` timeout & `avf_camera_cancel` wakeups, `AVF_ERR_PERMISSION` → `PermissionDenied`, modern deterministic `AVCaptureDeviceDiscoverySession` sorted by `uniqueID`, `avf_list_devices` FFI, and strict `kCVPixelFormatType_32BGRA` callback format validation.
