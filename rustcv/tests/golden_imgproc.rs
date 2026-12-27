@@ -818,15 +818,30 @@ fn golden_calc_hist_and_equalize_hist_match_f64_cdf_reference() {
     assert!(hist[..80].iter().all(|&c| c == 0));
     assert!(hist[141..].iter().all(|&c| c == 0));
 
-    let roi = src.roi(Rect::new(8, 4, 16, 12)).unwrap();
+    let roi_rect = Rect::new(8, 4, 16, 12);
+    let roi = src.roi(roi_rect).unwrap();
     let roi_hist = calc_hist_view(&roi).unwrap();
-    assert_eq!(roi_hist.iter().sum::<u32>(), (16 * 12) as u32);
+    let mut exp_roi_hist = [0u32; 256];
+    for r in 0..roi_rect.height {
+        let row = src.row_bytes(roi_rect.y + r);
+        for c in 0..roi_rect.width {
+            exp_roi_hist[usize::from(row[(roi_rect.x + c) as usize])] += 1;
+        }
+    }
+    assert_eq!(roi_hist, exp_roi_hist);
 
     // Multi-channel strided histogram channel selection
     let bgr = make_strided_u8(16, 24, 3, 11);
     let mut ch_hist = [0u32; 256];
     calc_hist_channel_into(&bgr, 2, &mut ch_hist).unwrap();
-    assert_eq!(ch_hist.iter().sum::<u32>(), (16 * 24) as u32);
+    let mut exp_ch_hist = [0u32; 256];
+    for r in 0..bgr.rows {
+        let row = bgr.row_bytes(r);
+        for c in 0..bgr.cols as usize {
+            exp_ch_hist[usize::from(row[c * 3 + 2])] += 1;
+        }
+    }
+    assert_eq!(ch_hist, exp_ch_hist);
 
     // Verify equalize_hist & equalize_hist_into against independent f64 CDF formula
     let eq = equalize_hist(&src).unwrap();
