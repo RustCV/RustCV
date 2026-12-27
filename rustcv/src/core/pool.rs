@@ -38,10 +38,7 @@ impl MatPool {
 
     /// Return the current number of idle buffers sitting in the pool.
     pub fn len(&self) -> usize {
-        self.buffers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .len()
+        self.buffers.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     /// Returns `true` if the pool currently holds no idle buffers.

@@ -282,7 +282,10 @@ mod tests {
         // while exact midpoint 65520.0 ties to even (0x7C00 = +inf).
         assert_eq!(F16::from_f32(65519.0).to_bits(), F16::MAX.to_bits());
         assert_eq!(F16::from_f32(65520.0).to_bits(), F16::INFINITY.to_bits());
-        assert_eq!(F16::from_f32(-65520.0).to_bits(), F16::NEG_INFINITY.to_bits());
+        assert_eq!(
+            F16::from_f32(-65520.0).to_bits(),
+            F16::NEG_INFINITY.to_bits()
+        );
         assert_eq!(F16::from_f32(1e20).to_bits(), F16::INFINITY.to_bits());
 
         // Subnormal underflow boundary: smallest subnormal is 2^-24.

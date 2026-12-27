@@ -216,27 +216,21 @@ fn validate_mat_params_with_layout(
             let step = (cols as usize)
                 .checked_mul(pixel_bytes)
                 .ok_or_else(|| RustCvError::InvalidDimensions("row stride overflow".to_string()))?;
-            let total = (rows as usize)
-                .checked_mul(step)
-                .ok_or_else(|| {
-                    RustCvError::InvalidDimensions("matrix byte size overflow".to_string())
-                })?;
+            let total = (rows as usize).checked_mul(step).ok_or_else(|| {
+                RustCvError::InvalidDimensions("matrix byte size overflow".to_string())
+            })?;
             (step, total)
         }
         TensorLayout::Chw => {
             let step = (cols as usize)
                 .checked_mul(elem_type.byte_size())
                 .ok_or_else(|| RustCvError::InvalidDimensions("row stride overflow".to_string()))?;
-            let plane = (rows as usize)
-                .checked_mul(step)
-                .ok_or_else(|| {
-                    RustCvError::InvalidDimensions("plane byte size overflow".to_string())
-                })?;
-            let total = (channels as usize)
-                .checked_mul(plane)
-                .ok_or_else(|| {
-                    RustCvError::InvalidDimensions("matrix byte size overflow".to_string())
-                })?;
+            let plane = (rows as usize).checked_mul(step).ok_or_else(|| {
+                RustCvError::InvalidDimensions("plane byte size overflow".to_string())
+            })?;
+            let total = (channels as usize).checked_mul(plane).ok_or_else(|| {
+                RustCvError::InvalidDimensions("matrix byte size overflow".to_string())
+            })?;
             (step, total)
         }
     };
@@ -263,14 +257,15 @@ pub(crate) fn validate_mat_params_aligned(
             "row alignment must be a power of two, got {row_align}"
         )));
     }
-    let (packed_row, _) =
-        validate_mat_params_with_layout(rows, cols, channels, elem_type, layout)?;
+    let (packed_row, _) = validate_mat_params_with_layout(rows, cols, channels, elem_type, layout)?;
     let step = if packed_row == 0 {
         0
     } else {
-        packed_row.checked_next_multiple_of(row_align).ok_or_else(|| {
-            RustCvError::InvalidDimensions("aligned row stride overflow".to_string())
-        })?
+        packed_row
+            .checked_next_multiple_of(row_align)
+            .ok_or_else(|| {
+                RustCvError::InvalidDimensions("aligned row stride overflow".to_string())
+            })?
     };
     let total_bytes = match layout {
         TensorLayout::Hwc => (rows as usize).checked_mul(step).ok_or_else(|| {
@@ -341,12 +336,7 @@ impl Mat {
     }
 
     /// Fallible constructor creating a zero-initialized planar (`CHW`) matrix (`[C, H, W]`).
-    pub fn try_new_chw(
-        rows: i32,
-        cols: i32,
-        channels: u8,
-        elem_type: ElementType,
-    ) -> Result<Self> {
+    pub fn try_new_chw(rows: i32, cols: i32, channels: u8, elem_type: ElementType) -> Result<Self> {
         Self::try_new_with_layout(rows, cols, channels, elem_type, TensorLayout::Chw)
     }
 
@@ -997,9 +987,9 @@ impl Mat {
         let row_off = (row as usize)
             .checked_mul(self.step)
             .ok_or_else(|| RustCvError::InvalidDimensions("row offset overflow".to_string()))?;
-        let start = plane_start
-            .checked_add(row_off)
-            .ok_or_else(|| RustCvError::InvalidDimensions("plane row start overflow".to_string()))?;
+        let start = plane_start.checked_add(row_off).ok_or_else(|| {
+            RustCvError::InvalidDimensions("plane row start overflow".to_string())
+        })?;
         let width_bytes = (self.cols as usize)
             .checked_mul(self.elem_type.byte_size())
             .ok_or_else(|| RustCvError::InvalidDimensions("row width overflow".to_string()))?;
@@ -1585,7 +1575,10 @@ mod tests {
             }
         }
         assert_eq!(chw.try_plane_bytes(0).unwrap().len(), 4 * 6 * 4);
-        assert_eq!(chw.try_plane_bytes(2).unwrap()[0..4], 200.0f32.to_ne_bytes());
+        assert_eq!(
+            chw.try_plane_bytes(2).unwrap()[0..4],
+            200.0f32.to_ne_bytes()
+        );
         assert!(matches!(
             chw.try_plane_bytes(3),
             Err(RustCvError::UnsupportedChannels { .. })
