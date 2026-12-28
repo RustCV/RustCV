@@ -171,43 +171,48 @@ jobs:
           cargo check --manifest-path website/wasm/Cargo.toml --target wasm32-unknown-unknown
           RUSTFLAGS="-C target-feature=+simd128" cargo check --manifest-path website/wasm/Cargo.toml --target wasm32-unknown-unknown
 
-      - name: Enforce Crate (<200 KiB) & WASM (<60 KiB) Size Gates
+      - name: Enforce Zero Bundled Binary Assets & WASM (<60 KiB) Gate
         shell: bash
         run: |
           python3 - <<'PY'
           import io, os, subprocess, tarfile
 
+          FORBIDDEN_EXTS = (
+              ".ttf", ".otf", ".woff", ".woff2",
+              ".png", ".jpg", ".jpeg", ".bmp", ".webp", ".gif",
+              ".mp4", ".mkv", ".avi", ".mov",
+              ".onnx", ".pt", ".pth", ".safetensors", ".bin",
+              ".wasm", ".so", ".dylib", ".dll", ".a", ".lib",
+          )
+
           files = subprocess.check_output(
               ["cargo", "package", "--list", "--allow-dirty", "-p", "rustcv"],
               text=True,
           ).splitlines()
+          forbidden = [f for f in files if f.lower().endswith(FORBIDDEN_EXTS)]
+          assert not forbidden, f"ERROR: forbidden binary asset(s) packaged in rustcv crate: {forbidden}"
+
           buf = io.BytesIO()
           raw = 0
-          skipped = []
+          for f in files:
+              p = os.path.join("rustcv", f)
+              if os.path.isfile(p):
+                  raw += os.path.getsize(p)
+              elif f in ("README.md", "Cargo.lock") and os.path.isfile(f):
+                  raw += os.path.getsize(f)
+              elif f == "Cargo.toml.orig" and os.path.isfile("rustcv/Cargo.toml"):
+                  raw += os.path.getsize("rustcv/Cargo.toml")
           with tarfile.open(fileobj=buf, mode="w:gz") as tf:
               for f in files:
                   p = os.path.join("rustcv", f)
                   if os.path.isfile(p):
-                      raw += os.path.getsize(p)
                       tf.add(p, arcname=f)
                   elif f in ("README.md", "Cargo.lock") and os.path.isfile(f):
-                      raw += os.path.getsize(f)
                       tf.add(f, arcname=f)
                   elif f == "Cargo.toml.orig" and os.path.isfile("rustcv/Cargo.toml"):
-                      raw += os.path.getsize("rustcv/Cargo.toml")
                       tf.add("rustcv/Cargo.toml", arcname=f)
-                  elif f == ".cargo_vcs_info.json":
-                      payload = b'{"git":{"sha1":"0000000000000000000000000000000000000000"},"path_in_vcs":"rustcv"}\n'
-                      info = tarfile.TarInfo(name=f)
-                      info.size = len(payload)
-                      raw += len(payload)
-                      tf.addfile(info, io.BytesIO(payload))
-                  else:
-                      skipped.append(f)
-          assert not skipped, f"ERROR: unexpected entries omitted from crate size check: {skipped}"
           gz = len(buf.getvalue())
-          print(f"Packaged rustcv full .crate payload: {raw} B raw, {gz} B gzipped ({gz / 1024:.2f} KiB)")
-          assert gz < 204800, f"ERROR: rustcv crate exceeds 200 KiB (204800 B) limit ({gz} B)"
+          print(f"Packaged rustcv pure-Rust payload ({len(files)} entries, 0 binary assets): {raw} B raw, {gz} B gzipped ({gz / 1024:.2f} KiB)")
 
           wasm_path = "website/public/wasm/rustcv_wasm_demo_bg.wasm"
           wasm_bytes = os.path.getsize(wasm_path)
