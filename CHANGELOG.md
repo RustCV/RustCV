@@ -2,7 +2,7 @@
 
 All notable changes to RustCV are documented in this file.
 
-## [Unreleased]
+## [0.5.0] - 2026-12-28
 
 ### Added
 - **Core Data Model Extensions, 64-Byte Alignment & `MatPool` (`rustcv::core`)**:
@@ -19,12 +19,20 @@ All notable changes to RustCV are documented in this file.
   - Added opt-in `parallel = ["dep:rayon", "rustcv-camera?/parallel"]` with `ParallelConfig`, `set_parallel_config`, and scoped `ParallelPool::install` (sharing one bounded `Arc<rayon::ThreadPool>` across `rustcv` and `rustcv-camera` with zero duplicate threads and worker priming).
   - Parallelized YUYV/NV12 decoding, `cvt_color_into`, `resize_into`, `letterbox_into`, `warp_affine_into`, `warp_perspective_into`, `gaussian_blur_into`, `sobel_into`, and `blob_from_image_into` with bit-exact parity (`tests/parallel_parity.rs`) and **0 steady-state heap allocations** (`tests/zero_alloc.rs --features parallel`).
 - **AI / VLA Zero-Copy Inference Bridge**:
-  - Added single-pass fused `blob_from_image` / `blob_from_image_into` (`BlobConfig::{yolov8, imagenet, vla_clip}`) fusing Letterbox/Resize + `BGR→RGB` + `(px * scale - mean) / std` + `HWC→CHW` (`F32`/`F16`) via stack-resident 256-entry LUTs (**~326 µs / 3,067 FPS** for `1280×720 → [1,3,640,640] F32` on Apple M4).
+  - Added single-pass fused `blob_from_image` / `blob_from_image_into` (`BlobConfig::{yolov8, imagenet, vla_clip}`) fusing Letterbox/Resize + `BGR→RGB` + `(px * scale - mean) / std` + `HWC→CHW` (`F32`/`F16`) via stack-resident 256-entry LUTs (**~326 µs / 3,067 FPS** for `1280×720 → [1,3,640,640] F32` on Apple M4; **38.5 µs / 44.2× faster** than Python `cv2 5.1.0` + NumPy `F16` on 24-thread AVX2 Linux).
   - Added pure-Rust zero-dependency CPU **DLPack v1.0** C ABI (`DLTensor`, `DLManagedTensor`, `DLManagedTensorVersioned`, `DlPackView`, `DlPackTensor`, `DlPackTensorVersioned`) with sound `deleter` lifecycle, zero-copy borrowed views, and validated CPU import (`as_mat_view`, `to_mat`).
   - Added opt-in `ndarray` feature (`Mat::as_array_view3`, `as_array_view_mut3`, `as_array_view4`, `as_array_view_mut4`, `from_array_view3`, plus `MatView`/`MatViewMut` ROI views).
-- **Examples, Benchmarks & Migration Guide**:
+- **Examples, Dual-Track OpenCV Benchmarks, Hardware QA & `rustcv-simulation` Publishing**:
   - Added hardware-free `pyramid_hist_demo`, `simd_parallel_demo`, and `dlpack_blob_demo` examples smoke-tested in CI.
-  - Published `v0.5` NEON & parallel Criterion benchmarks in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) and added the OpenCV migration cheat sheet in [`docs/OPENCV_MIGRATION.md`](docs/OPENCV_MIGRATION.md).
+  - Added the reproducible dual-track OpenCV `5.1.0` benchmark harness (`tools/bench-opencv`), published `v0.5.0` NEON/AVX2 & parallel benchmarks in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md), and added the OpenCV migration cheat sheet in [`docs/OPENCV_MIGRATION.md`](docs/OPENCV_MIGRATION.md).
+  - Published sanitized 4-platform real-machine `v0.5.0` hardware QA reports (`linux-x86_64`, `macos-aarch64`, `macos-x86_64`, `windows-x86_64`) in [`docs/test-reports/v0.5.0/SUMMARY.md`](docs/test-reports/v0.5.0/SUMMARY.md) and enabled crates.io publishing for `rustcv-simulation`.
+
+### Migration Guide (`v0.4` → `v0.5`)
+1. **`Mat.layout` field (`TensorLayout::{Hwc, Chw}`)**:
+   - `Mat` now carries an explicit `pub layout: TensorLayout` field (`TensorLayout::Hwc` by default; `TensorLayout::Chw` for planar AI/VLA tensors produced by `blob_from_image*` or imported via DLPack).
+   - All existing constructors (`Mat::empty`, `Mat::try_new*`, `Mat::from_raw_parts*`) default to `TensorLayout::Hwc` with **zero code changes required**. Only downstream code matching `Mat` via exhaustive struct patterns without `..` should add `layout` or `..`.
+2. **New `ElementType::{I16, F16}` variants**:
+   - `ElementType` (`#[non_exhaustive]` since `v0.3.0`) adds `I16` and `F16` while preserving existing `U8`, `U16`, and `F32` discriminants.
 
 ## [0.4.0] - 2026-12-27
 

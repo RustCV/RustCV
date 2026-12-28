@@ -1,8 +1,8 @@
 # RustCV Roadmap & Architecture Plan
 
-**Baseline:** `v0.4.0` (2026-12-27, lockstep workspace `rustcv 0.4.0` + `rustcv-camera 0.4.0` + `rustcv-doctor 0.4.0`, MSRV `1.88`)
+**Baseline:** `v0.5.0` (2026-12-28, lockstep workspace `rustcv 0.5.0` + `rustcv-camera 0.5.0` + `rustcv-doctor 0.5.0` + `rustcv-simulation 0.5.0`, MSRV `1.88`, plus official Python bindings [`rustcv-python`](https://github.com/RustCV/rustcv-python))
 
-- **4-Crate Core Workspace:** `rustcv 0.4.0` (OpenCV-compatible facade, multi-type `Mat`/`MatView` ROI, typed `RustCvError`, fine-grained feature gates, 18+ zero-alloc `*_into` `imgproc` operators, zero bundled binary assets, `wasm32`), `rustcv-camera 0.4.0` (synchronous zero-copy capture engine & pluggable `CameraBackend` HAL), `rustcv-doctor 0.4.0` (hardware diagnostics & capture soak CLI), and `rustcv-simulation` (hardware-free CI `CameraBackend` generator, `publish = false`).
+- **4-Crate Core Workspace:** `rustcv 0.5.0` (OpenCV-compatible facade, multi-type `Mat`/`MatView` ROI with `F16`/`I16` & `TensorLayout::{Hwc, Chw}`, 64-byte `AlignedBuf` & `MatPool`, cross-arch NEON/AVX2/WASM-SIMD128 + RISC-V 64 support, opt-in bounded `parallel` & `ndarray`, single-pass fused AI/VLA `blob_from_image_into`, zero-dep CPU DLPack v1.0, `wasm32`), `rustcv-camera 0.5.0` (synchronous zero-copy capture engine, SIMD YUYV/NV12 decoders & pluggable `CameraBackend` HAL), `rustcv-doctor 0.5.0` (hardware diagnostics & capture soak CLI), and `rustcv-simulation 0.5.0` (hardware-free CI `CameraBackend` generator).
 - **Cross-Platform Capture:** Direct Linux V4L2 (`ioctl` + `mmap`), macOS AVFoundation (`bridge.m` native `activeFormat` + discrete UVC FPS negotiation + Accelerate `vImage`), and pure-synchronous Windows Media Foundation—with explicit `CameraConfig::max_fps()` support and verified parity against OpenCV 5.1.0 (e.g., Orbbec Gemini 335 at 60 FPS with 0% drops).
 - **WebAssembly & Website:** `wasm32-unknown-unknown` support (~45.1 KiB `+simd128` WASM bundle) directly invoking `rustcv::imgproc::*_into` + `ScratchBuf` for all 7 live browser modes (Color + 6 `imgproc` operators) at [rustcv.org](https://rustcv.org).
 - **Production Standards & Benchmarks:** See [PRODUCTION_STANDARDS.md](./PRODUCTION_STANDARDS.md) for the 38-point commercial-grade engineering checklist and [BENCHMARKS.md](./BENCHMARKS.md) for reproducible Criterion `v0.5` SIMD/parallel & `v0.3` scalar benchmarks.
@@ -70,13 +70,13 @@ RustCV/
 │       ├── imgcodecs/             # [feature = "imgcodecs"] imread/imwrite + imdecode/imencode + EXIF orientation
 │       └── highgui/               # [feature = "highgui"]   imshow / wait_key
 │
-├── rustcv-simulation/             # Hardware-free simulated CameraBackend (publish = false)
+├── rustcv-simulation/             # Hardware-free simulated CameraBackend (published on crates.io)
 │
 ├── extensions/                    # (Added from v0.7.0+) Heavy optional crates, never core deps:
 │   ├── rustcv-gpu/                #   v0.7.0: AccelBackend HAL, wgpu compute (incl. Moore Threads Vulkan), GPU highgui
 │   ├── rustcv-robotics/           #   v0.8.0–v0.9.0: MultiCamSync, Z16/PointCloud, Calib, AprilTag, Zenoh/Dora-rs
-│   ├── rustcv-py/                 #   v0.10.0+: PyO3 zero-copy NumPy/DLPack Python bindings
 │   └── [v1.x: rustcv-ffi/, rustcv-accel-*/]  # Stable C ABI & optional vendor/domestic accelerator plugins
+│   # Note: Official PyO3 bindings live in https://github.com/RustCV/rustcv-python (`pip install rustcv`)
 │
 └── website/                       # rustcv.org (Astro + Starlight + WASM Demo)
 ```
@@ -89,14 +89,14 @@ RustCV/
 
 ```mermaid
 flowchart LR
-    M2["v0.2.1 (Released)\nUnified Engine\nmax_fps + rustcv.org"] --> M3["v0.3.0 (Current)\nMat, imgproc (*_into)\nLight Font & Gates"]
-    M3 --> M4["v0.4.0\nPluggable HAL\nHardening & doctor"]
-    M4 --> M5["v0.5.0\nNEON/AVX2 + Rayon\nDLPack & YOLO/VLA"]
+    M2["v0.2.1 (Shipped)\nUnified Engine\nmax_fps + rustcv.org"] --> M3["v0.3.0 (Shipped)\nMat, imgproc (*_into)\nLight Font & Gates"]
+    M3 --> M4["v0.4.0 (Shipped)\nPluggable HAL\nHardening & doctor"]
+    M4 --> M5["v0.5.0 (Current)\nNEON/AVX2 + Rayon\nDLPack & YOLO/VLA"]
     M5 --> M6["v0.6.0\nVideo/Dataset I/O\nUVC, Android, libcam"]
     M6 --> M7["v0.7.0\nrustcv-gpu & Accel HAL\nDMA-BUF + Vulkan"]
     M7 --> M8["v0.8.0\nMultiCamSync + Health\nZ16 Depth & 3D"]
     M8 --> M9["v0.9.0\nCalib, Fisheye, AprilTag\nZenoh / Dora / Rerun"]
-    M9 --> M10["v0.10.0\nSoak, Fuzz, Miri, SBOM\nPyO3 & API Freeze"]
+    M9 --> M10["v0.10.0\nSoak, Fuzz, Miri, SBOM\nAPI Freeze"]
     M10 --> M11["v1.0.0\nProduction LTS"]
     M11 --> M12["v1.x Ecosystem\nAscend / RGA / MUSA\nGraph / ISP / C ABI"]
 ```
@@ -104,8 +104,8 @@ flowchart LR
 | Milestone | Single Core Theme | Key Deliverables (Pre-1.0 Contract & Foundation) |
 | :--- | :--- | :--- |
 | **`v0.3.0`** *(Shipped)* | **Core `Mat`, `imgproc` & Decoupled Features** | Explicit MSRV (`1.88`, verified in CI), fine-grained `rustcv` feature gates (`camera`, `highgui`, `imgcodecs`, optional `ttf-font`), removed 8.2 MB `font.ttf` (`~152 KiB` crate + `Font::from_file`), dropped `once_cell` & aligned `image 0.25`/`minifb 0.28`, `RustCvError`, `ColorSpace`/`ColorRange` metadata, multi-type (`u8`/`u16`/`f32`)/multi-channel `Mat` + overflow safety + `MatView` ROI, `imdecode`/`imencode` + `ImageDecodeLimits` + EXIF Orientation (`1`–`8`), `highgui` close/key hardening, 15+ `imgproc` ops with **zero-alloc `*_into` + `ScratchBuf`** (`cvt_color`, `flip`, `rotate`, `resize`, `letterbox`, `warp_affine`, `warp_perspective`, `remap`, `gaussian_blur`, `box_blur`, `sharpen`, `sobel`, `canny`, `threshold`, `CLAHE`, `colormap`, drawing), counting-allocator 0-alloc CI gate, Golden Reference tests, Criterion benchmarks ([BENCHMARKS.md](./BENCHMARKS.md)), 9 examples (8 hardware-free smoke-tested in CI), unified ~42.5 KiB website WASM demo, `SECURITY.md`, `deny.toml` (`cargo-deny`), Rustdoc `-D warnings`, Issue Templates |
-| **`v0.4.0`** *(Current)* | **Pluggable Camera HAL, Diagnostics & Hardening** | Public `CameraBackend` HAL + `FrameSlot`, converge `VideoCapture::from_backend` with `CameraBackend`, dual timestamps (`sensor_timestamp_us` + `host_arrival_timestamp_us`) + `ClockDomain` + optional `FrameMetadata` (exposure/gain/readout), reserve `PixelFormat::{Y16, P010}`, `Camera::list_devices()` with USB topology/serial (`bus_info`), `open_by_id()`, `Always-Latest` mode, `StreamStats` + optional `tracing`, synchronous `CameraControls`, `CancelHandle` & per-backend timeouts, pre-flight `Camera::permission_status()` / `request_permission()` + cross-platform `PermissionDenied`, `FrameDecodeLimits`, automatic MJPEG missing-DHT Huffman repair, V4L2 `EINTR`/`O_CLOEXEC`/`bytesused`/`STEPWISE`, macOS `AVCaptureDeviceDiscoverySession` + timedwait/format checks, Windows negative-pitch & COM lifecycle fix + disconnect wake, `set_resolution` rollback, strict colorimetry-aware decoders, `rustcv-doctor` diagnostic CLI + initial HCL ([HCL.md](./HCL.md)), `vivid` real V4L2 CI, `cargo-semver-checks`, `aarch64` CI |
-| **`v0.5.0`** | **SIMD, Parallelism & AI/DLPack Bridge** | ARM64 NEON (RK3588/Ascend/Jetson/Apple) + x86 AVX2 SIMD + WASM SIMD128, documented cross-arch rounding/error bounds, optional `rayon` row-striped parallelism with thread control, `i16`/`f16` `Mat` + `HWC`/`CHW` layout metadata, `MatPool`/aligned allocators, `pyr_down`/`pyr_up` & `calc_hist`/`equalize_hist`, `ndarray` + CPU **DLPack** zero-copy tensor export, fused VLA/YOLO preprocessing, flagship YOLOv8 (`ort`) demo, OpenCV → RustCV migration cheat sheet, reproducible Benchmark suite (RustCV vs OpenCV/nokhwa) |
+| **`v0.4.0`** *(Shipped)* | **Pluggable Camera HAL, Diagnostics & Hardening** | Public `CameraBackend` HAL + `FrameSlot`, converge `VideoCapture::from_backend` with `CameraBackend`, dual timestamps (`sensor_timestamp_us` + `host_arrival_timestamp_us`) + `ClockDomain` + optional `FrameMetadata` (exposure/gain/readout), reserve `PixelFormat::{Y16, P010}`, `Camera::list_devices()` with USB topology/serial (`bus_info`), `open_by_id()`, `Always-Latest` mode, `StreamStats` + optional `tracing`, synchronous `CameraControls`, `CancelHandle` & per-backend timeouts, pre-flight `Camera::permission_status()` / `request_permission()` + cross-platform `PermissionDenied`, `FrameDecodeLimits`, automatic MJPEG missing-DHT Huffman repair, V4L2 `EINTR`/`O_CLOEXEC`/`bytesused`/`STEPWISE`, macOS `AVCaptureDeviceDiscoverySession` + timedwait/format checks, Windows negative-pitch & COM lifecycle fix + disconnect wake, `set_resolution` rollback, strict colorimetry-aware decoders, `rustcv-doctor` diagnostic CLI + initial HCL ([HCL.md](./HCL.md)), `vivid` real V4L2 CI, `cargo-semver-checks`, `aarch64` CI |
+| **`v0.5.0`** *(Current)* | **SIMD, Parallelism, RISC-V 64 & AI/DLPack Bridge** | ARM64 NEON + x86_64 AVX2 + WASM SIMD128 + RISC-V 64 (`riscv64gc` QEMU CI), bit-exact `0 LSB` SIMD parity, optional bounded `parallel` (`ParallelConfig`/`ParallelPool`) shared across `rustcv` & `rustcv-camera` with 0 steady-state heap allocs, `I16`/zero-dep `F16` `Mat` + `TensorLayout::{Hwc, Chw}`, 64-byte `AlignedBuf` & `MatPool`, `pyr_down`/`pyr_up` & `calc_hist`/`equalize_hist`, `ndarray` + zero-dep CPU **DLPack v1.0** zero-copy tensor interop, single-pass fused VLA/YOLO `blob_from_image_into`, OpenCV migration cheat sheet, dual-track OpenCV `5.1.0` benchmark suite, 4-platform hardware QA reports ([`docs/test-reports/v0.5.0/SUMMARY.md`](./test-reports/v0.5.0/SUMMARY.md)), and standalone official PyO3 bindings ([`RustCV/rustcv-python`](https://github.com/RustCV/rustcv-python)) |
 | **`v0.6.0`** | **Video/Dataset Replay & Non-V4L2 Backends** | Optional `video-io` (`VideoCapture::from_file` / `VideoWriter` + encoded passthrough), offline MCAP/LeRobot dataset replay `CameraBackend`, built-in pure-Rust `uvc` (`nusb`), `android` (Camera2 NDK), and experimental Linux `libcamera` HAL backend |
 | **`v0.7.0`** | **GPU Zero-Copy & `AccelBackend` HAL (`extensions/rustcv-gpu`)** | Public `AccelBackend` HAL + `MemoryType` abstraction, GPU **DLPack** zero-copy tensor export, native GPU handle export (`DMABUF`, `IOSurface`, `DXGI`), `wgpu` (Vulkan/Metal/DX12) 4K 60fps compute shaders (validated on NVIDIA, Apple Silicon, and **Moore Threads Vulkan**), GPU-accelerated `highgui` |
 | **`v0.8.0`** | **Multi-Camera Robotics & RGB-D (`extensions/rustcv-robotics`)** | `MultiCamSync` approximate-time monotonic frame alignment, 1-to-N zero-copy Fan-Out + `Drop-None` policy, OS hot-plug events + structured device health state machine (`Healthy → Degraded → Reconnecting → Faulted`) with backoff/circuit breaker, `Z16` (`u16`/`f32`) depth & RGB-D → 3D point cloud deprojection, unified 3D coordinate conventions |
