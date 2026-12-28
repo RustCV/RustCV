@@ -110,6 +110,24 @@ Even with pre-allocated NumPy `CHW` buffers (`0` per-frame NumPy allocations; me
 - **`sobel` (`3×3 L1`, `1280×720`)**: **8.25× faster** (`55.6 µs` vs. `458.3 µs`)
 - **`cvt_color` (`BGR → Gray`, `1280×720`)**: **1.53× faster** (`38.4 µs` vs. `58.8 µs`)
 
+### 3.3 Track 2 on Linux `x86_64` AVX2 (Intel Core Ultra 9 275HX, 24 Logical CPUs, Ubuntu 22.04)
+
+Measured via `python3 tools/bench-opencv/run_compare.py --tracks python` (`100` timed iterations after `15` warmups, `simd_backend() == "avx2"`, `--features parallel`) against `opencv-python-headless 5.1.0.95` + `NumPy 2.5.5` (CPython→`cv2` call-boundary overhead `~0.362 µs/call`):
+
+| Benchmark | Res | RustCV (1T) | Python `cv2` (1T) | 1T Ratio | RustCV (24T) | Python `cv2` (24T) | 24T Ratio |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **AI YOLOv8 `F16`** (`Letterbox+RGB+/255+CHW`) | `640×480` | **234.9 µs** | 1.69 ms | **7.21× faster** | **38.5 µs** | 1.70 ms | **44.21× faster** |
+| **AI YOLOv8 `F16`** (`Letterbox+RGB+/255+CHW`) | `1280×720` | **864.1 µs** | 1.80 ms | **2.08× faster** | **109.7 µs** | 1.81 ms | **16.47× faster** |
+| **`dnn::blobFromImage` `F32`** (`Resize 640×640+RGB+CHW`) | `640×480` | **898.1 µs** | 3.10 ms | **3.45× faster** | **101.6 µs** | 3.15 ms | **31.05× faster** |
+| **`dnn::blobFromImage` `F32`** (`Resize 640×640+RGB+CHW`) | `1280×720` | 1.11 ms | 874.8 µs | 0.79× | **111.2 µs** | 729.3 µs | **6.56× faster** |
+| **AI YOLOv8 `F32`** (`Letterbox+RGB+/255+CHW`) | `640×480` | **293.5 µs** | 475.8 µs | **1.62× faster** | **43.0 µs** | 493.2 µs | **11.48× faster** |
+| **AI YOLOv8 `F32`** (`Letterbox+RGB+/255+CHW`) | `1280×720` | 920.4 µs | 599.7 µs | 0.65× | **135.3 µs** | 555.5 µs | **4.11× faster** |
+| `sobel` (`3×3 L1 Gx+Gy Gray`) | `640×480` | **33.1 µs** | 72.3 µs | **2.19× faster** | **12.8 µs** | 79.8 µs | **6.23× faster** |
+| `sobel` (`3×3 L1 Gx+Gy Gray`) | `1280×720` | **90.5 µs** | 261.5 µs | **2.89× faster** | **18.8 µs** | 239.0 µs | **12.72× faster** |
+| `resize` (`Bilinear → 640×640`) | `640×480` | 485.1 µs | 283.2 µs | 0.58× | **57.2 µs** | 286.2 µs | **5.00× faster** |
+| `cvt_color` (`BGR → Gray`) | `640×480` | **29.7 µs** | 50.2 µs | **1.69× faster** | **13.9 µs** | 50.8 µs | **3.65× faster** |
+| `cvt_color` (`BGR → Gray`) | `1280×720` | **85.8 µs** | 144.7 µs | **1.69× faster** | **17.4 µs** | 34.4 µs | **1.98× faster** |
+
 > **Transparent Engineering Analysis**:
 > - **Where RustCV wins decisively**: Single-pass fused AI/VLA preprocessing (`YOLOv8 F32/F16` and `dnn::blobFromImage` at **1.32×–4.84× faster** than native C++ OpenCV `5.1.0`), fused `sobel_into` (**6.65×–8.46× faster** than OpenCV's multi-pass `Sobel` + `convertScaleAbs` + `add`), and 720p 1T `BGR → Gray` (**2.40× faster**), all with **0 heap allocations** and zero C++ dependencies.
 > - **Where OpenCV `5.1.0` currently leads (`v0.6` SIMD targets)**: `resize` (horizontal bilinear SIMD / KleidiCV), `warp_affine` (vectorized affine row stepper), and `pyr_down` (currently single-threaded in RustCV `v0.5.0`).
