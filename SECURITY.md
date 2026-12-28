@@ -1,14 +1,14 @@
 # Security Policy
 
-The RustCV maintainers take the security and memory safety of `rustcv`, `rustcv-camera`, `rustcv-doctor`, and associated workspace crates seriously. We appreciate responsible disclosure from security researchers and community members.
+The RustCV maintainers take the security and memory safety of `rustcv`, `rustcv-camera`, `rustcv-doctor`, `rustcv-simulation`, and associated workspace crates seriously. We appreciate responsible disclosure from security researchers and community members.
 
 ## Supported Versions
 
 | Version | Status | Security Fixes |
 | :--- | :--- | :--- |
-| `0.4.x` | Current release (supported) | Yes |
-| `0.3.x` | Maintenance | Yes (critical security fixes) |
-| `< 0.3.0` | End of life | No |
+| `0.5.x` | Current release (supported) | Yes |
+| `0.4.x` | Maintenance | Yes (critical security fixes) |
+| `< 0.4.0` | End of life | No |
 
 ## Reporting a Vulnerability
 
@@ -48,10 +48,11 @@ Security reports covering any of the following areas are explicitly in scope:
   - Unsound lifetimes, use-after-free, data races, or out-of-bounds writes when handling malformed hardware frames or USB hot-unplug events
 - **Image & MJPEG decoder DoS / decompression bombs:**
   - Crafted JPEG, PNG, BMP, or MJPEG inputs in `rustcv::imgcodecs` (`ImageDecodeLimits`) or `rustcv-camera` (`FrameDecodeLimits`, `ensure_mjpeg_huffman_tables`) that bypass decode limits or trigger excessive memory allocation, CPU exhaustion, or panics
-- **`Mat` bounds checks & integer-overflow safety:**
+- **`Mat` bounds checks, SIMD kernels, 64-byte alignment & CPU DLPack v1.0 ABI:**
   - Out-of-bounds indexing or slice panics in `Mat`, `MatView` / ROI slicing, or `imgproc` operators
   - Integer overflows in dimension, channel, or stride arithmetic (`width * height * channels`, row byte offset calculation)
   - Unsafe handling of negative, zero, or extreme image dimensions
+  - Unsoundness or out-of-bounds vector loads/stores in ARM64 NEON, x86_64 AVX2, or WASM SIMD128 `unsafe` intrinsics (`rustcv::simd`, `rustcv_camera::simd`), `AlignedBuf` (`std::alloc::Layout`) allocation/deallocation invariants, or CPU DLPack v1.0 (`DLManagedTensor` / `DLManagedTensorVersioned`) deleter lifecycle and shape/stride validation
 
 ## Supply-Chain Security
 
