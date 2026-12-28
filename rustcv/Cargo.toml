@@ -51,7 +51,7 @@ ndarray = { version = "0.16", optional = true, default-features = false, feature
 
 # --- Desktop native camera capture, windowing & optional multi-core parallelism ---
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-rustcv-camera = { version = "0.4.0", path = "../rustcv-camera", optional = true }
+rustcv-camera = { version = "0.5.0", path = "../rustcv-camera", optional = true }
 minifb = { version = "0.28", optional = true }
 rayon = { version = "1.10", optional = true }
 
