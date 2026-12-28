@@ -71,7 +71,52 @@ All measured operators execute in **steady-state zero-allocation mode** (`*_into
 
 ---
 
-## 3. Architectural Comparison vs. OpenCV (`opencv-rust`) & `nokhwa`
+## 3. Head-to-Head vs. OpenCV `5.1.0` on Apple M4 (`tools/bench-opencv`)
+
+Reproducible dual-track measurements on the same **Apple M4 (10 logical CPUs, `neon`)** using bit-identical synthetic BGR/Gray inputs, pre-allocated destination buffers, `100` timed iterations after `20` warmups, and identical thread caps (`1T` and `10T`). Ratio **`> 1.0×`** means RustCV is faster.
+
+### 3.1 Track 1 — Native C++ OpenCV `5.1.0` (`clang++ -O3`) vs. Native RustCV (Zero Python Overhead)
+
+| Benchmark | Res | RustCV (1T) | OpenCV C++ (1T) | 1T Ratio | RustCV (10T) | OpenCV C++ (10T) | MT Ratio |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `cvt_color` (`BGR → Gray`) | `640×480` | 44.6 µs | 42.3 µs | 0.95× | 26.7 µs | 20.9 µs | 0.78× |
+| `cvt_color` (`BGR → Gray`) | `1280×720` | **40.4 µs** | 96.9 µs | **2.40× faster** | 38.4 µs | 26.4 µs | 0.69× |
+| `cvt_color` (`BGR → HSV`) | `640×480` | 424.0 µs | 241.1 µs | 0.57× | 117.7 µs | 116.6 µs | 0.99× (parity) |
+| `cvt_color` (`BGR → HSV`) | `1280×720` | 952.3 µs | 638.9 µs | 0.67× | 311.5 µs | 126.2 µs | 0.41× |
+| `resize` (`Bilinear → 640×640`) | `640×480` | 420.9 µs | 107.8 µs | 0.26× | 167.7 µs | 59.2 µs | 0.35× |
+| `resize` (`Bilinear → 640×640`) | `1280×720` | 565.3 µs | 131.8 µs | 0.23× | 213.4 µs | 59.6 µs | 0.28× |
+| `warp_affine` (`25° Bilinear`) | `640×480` | 1.50 ms | 449.7 µs | 0.30× | 437.0 µs | 90.9 µs | 0.21× |
+| `warp_affine` (`25° Bilinear`) | `1280×720` | 4.37 ms | 1.29 ms | 0.29× | 988.9 µs | 231.5 µs | 0.23× |
+| `gaussian_blur` (`5×5 BGR`) | `640×480` | 107.3 µs | 98.2 µs | 0.91× | 66.2 µs | 34.6 µs | 0.52× |
+| `gaussian_blur` (`5×5 BGR`) | `1280×720` | 320.6 µs | 280.9 µs | 0.88× | 131.2 µs | 80.7 µs | 0.62× |
+| `sobel` (`3×3 L1 Gx+Gy Gray`) | `640×480` | **45.1 µs** | 173.5 µs | **3.85× faster** | **27.0 µs** | 179.8 µs | **6.65× faster** |
+| `sobel` (`3×3 L1 Gx+Gy Gray`) | `1280×720` | **132.5 µs** | 459.4 µs | **3.47× faster** | **55.6 µs** | 470.4 µs | **8.46× faster** |
+| `pyr_down` (`5×5 BGR`) | `640×480` | 223.3 µs | 65.2 µs | 0.29× | 222.4 µs | 28.9 µs | 0.13× |
+| `pyr_down` (`5×5 BGR`) | `1280×720` | 680.6 µs | 188.0 µs | 0.28× | 683.8 µs | 54.3 µs | 0.08× |
+| `equalize_hist` (`Gray`) | `640×480` | 253.2 µs | 163.0 µs | 0.64× | **254.1 µs** | 387.0 µs | **1.52× faster** |
+| `equalize_hist` (`Gray`) | `1280×720` | 752.1 µs | 487.1 µs | 0.65× | 770.4 µs | 549.9 µs | 0.71× |
+| **AI YOLOv8 `F32`** (`Letterbox+RGB+/255+CHW`) | `640×480` | **218.9 µs** | 343.9 µs | **1.57× faster** | **95.0 µs** | 296.5 µs | **3.12× faster** |
+| **AI YOLOv8 `F16`** (`Letterbox+RGB+/255+CHW`) | `640×480` | **202.4 µs** | 390.3 µs | **1.93× faster** | **82.9 µs** | 401.4 µs | **4.84× faster** |
+| **AI YOLOv8 `F32`** (`Letterbox+RGB+/255+CHW`) | `1280×720` | 802.2 µs | 342.5 µs | 0.43× | **262.3 µs** | 347.3 µs | **1.32× faster** |
+| **AI YOLOv8 `F16`** (`Letterbox+RGB+/255+CHW`) | `1280×720` | 786.1 µs | 355.2 µs | 0.45× | **253.1 µs** | 399.0 µs | **1.58× faster** |
+| **`dnn::blobFromImage` `F32`** (`Resize 640×640+RGB+CHW`) | `640×480` | 777.4 µs | 596.4 µs | 0.77× | **257.5 µs** | 574.9 µs | **2.23× faster** |
+| **`dnn::blobFromImage` `F32`** (`Resize 640×640+RGB+CHW`) | `1280×720` | 953.8 µs | 624.1 µs | 0.65× | **305.8 µs** | 572.9 µs | **1.87× faster** |
+
+### 3.2 Track 2 Highlights — Python `cv2 5.1.0` + `NumPy 2.5.5` vs. Native RustCV
+
+Even with pre-allocated NumPy `CHW` buffers (`0` per-frame NumPy allocations; measured CPython→`cv2` boundary overhead `~0.333 µs/call`), RustCV `10T` outperforms Python `cv2 + NumPy` (`10T`) by:
+- **YOLOv8 `F16` (`640×480` / `1280×720`)**: **5.69× faster** (`82.9 µs` vs. `471.6 µs`) / **2.04× faster** (`253.1 µs` vs. `515.8 µs`)
+- **YOLOv8 `F32` (`640×480` / `1280×720`)**: **4.32× faster** (`95.0 µs` vs. `410.2 µs`) / **1.70× faster** (`262.3 µs` vs. `445.6 µs`)
+- **`sobel` (`3×3 L1`, `1280×720`)**: **8.25× faster** (`55.6 µs` vs. `458.3 µs`)
+- **`cvt_color` (`BGR → Gray`, `1280×720`)**: **1.53× faster** (`38.4 µs` vs. `58.8 µs`)
+
+> **Transparent Engineering Analysis**:
+> - **Where RustCV wins decisively**: Single-pass fused AI/VLA preprocessing (`YOLOv8 F32/F16` and `dnn::blobFromImage` at **1.32×–4.84× faster** than native C++ OpenCV `5.1.0`), fused `sobel_into` (**6.65×–8.46× faster** than OpenCV's multi-pass `Sobel` + `convertScaleAbs` + `add`), and 720p 1T `BGR → Gray` (**2.40× faster**), all with **0 heap allocations** and zero C++ dependencies.
+> - **Where OpenCV `5.1.0` currently leads (`v0.6` SIMD targets)**: `resize` (horizontal bilinear SIMD / KleidiCV), `warp_affine` (vectorized affine row stepper), and `pyr_down` (currently single-threaded in RustCV `v0.5.0`).
+
+---
+
+## 4. Architectural Comparison vs. OpenCV (`opencv-rust`) & `nokhwa`
 
 | Dimension | **RustCV (`v0.5.0`)** | **OpenCV (`opencv-rust` C++ FFI)** | **`nokhwa`** |
 | :--- | :--- | :--- | :--- |
@@ -83,7 +128,7 @@ All measured operators execute in **steady-state zero-allocation mode** (`*_into
 
 ---
 
-## 4. Artifact Footprint & Runtime Guarantees
+## 5. Artifact Footprint & Runtime Guarantees
 
 | Metric | `v0.5.0` Measurement | Policy Gate |
 | :--- | :---: | :---: |
@@ -93,7 +138,7 @@ All measured operators execute in **steady-state zero-allocation mode** (`*_into
 
 ---
 
-## 5. Reproducing Locally
+## 6. Reproducing Locally
 
 ```bash
 # Single-threaded SIMD benchmark (NEON on ARM64, AVX2 on x86_64, scalar on RISC-V)
@@ -101,6 +146,9 @@ cargo bench -p rustcv --bench imgproc -- --warm-up-time 0.5 --measurement-time 1
 
 # Multi-core SIMD + Rayon benchmark
 cargo bench -p rustcv --features parallel --bench imgproc -- --warm-up-time 0.5 --measurement-time 1.0 --sample-size 20
+
+# Dual-track head-to-head vs. OpenCV (Track 1: Native C++ OpenCV 4/5 + Track 2: Python cv2 + NumPy)
+python3 tools/bench-opencv/run_compare.py --iters 100 --warmup 20
 
 # Verify 0 steady-state heap allocations (default, core-only, and parallel+ndarray)
 cargo test -p rustcv --test zero_alloc
