@@ -32,12 +32,12 @@ pub enum ElementType {
     U8,
     /// 16-bit unsigned integer (e.g., Z16 depth maps, 16-bit grayscale).
     U16,
+    /// 32-bit IEEE 754 floating-point (e.g., normalized AI tensors, depth in meters).
+    F32,
     /// 16-bit signed integer (e.g., Sobel/Scharr gradients, disparity maps).
     I16,
     /// 16-bit IEEE-754 binary16 half-precision float (e.g., FP16 AI inference tensors).
     F16,
-    /// 32-bit IEEE 754 floating-point (e.g., normalized AI tensors, depth in meters).
-    F32,
 }
 
 impl ElementType {
