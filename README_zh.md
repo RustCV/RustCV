@@ -33,7 +33,7 @@
 - **对标 OpenCV 与强类型错误**：提供经典的 `VideoCapture`、`Mat`/`MatView`、`imgproc`、`imgcodecs`、`highgui` API，公开接口统一返回结构化 `rustcv::Result<T>`（`RustCvError`）。
 - **稳态零堆分配算子**：所有核心 `imgproc` 算子均成对提供易用封装与 `*_into` + `&mut ScratchBuf` 零分配复用接口，并由自定义计数分配器测试（`rustcv/tests/zero_alloc.rs`）在 CI 中强制守门。
 - **零开销同步采集引擎**：底层直接基于 `rustcv-camera`，无隐藏异步运行时或后台通道拷贝。
-- **模块化超轻量打包**：通过精细化 Cargo Feature 裁剪，发布包体积保持在 **< 200 KiB**（约 192 KiB，CI 门禁），官网 [rustcv.org](https://rustcv.org/zh/) 的 7 算子浏览器实时 SIMD128 WASM 模块仅 **~45.1 KiB**。
+- **模块化轻量化裁剪**：通过精细化 Cargo Feature 裁剪与**零内置二进制字体/资源**（纯 Rust 源码打包，彻底告别 `v0.2.1` 8.3 MB 内嵌字体），官网 [rustcv.org](https://rustcv.org/zh/) 的 7 算子浏览器实时 SIMD128 WASM 模块仅 **~45.1 KiB**。
 
 ## ✨ 核心特性 (Key Features)
 

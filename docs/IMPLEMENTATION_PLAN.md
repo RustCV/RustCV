@@ -108,7 +108,7 @@ This document details the engineering execution for **`v0.3.0`** (completed), **
 | **WebAssembly** | `wasm32-unknown-unknown` | Browser live CV (`rustcv.org`), edge sandboxes | Compile-time `#[cfg(target_feature = "simd128")]` **WASM SIMD128** | `wasm32` build + `< 60 KiB` WASM size gate |
 
 ### Feature & Footprint Policy
-- **Default features unchanged**: `default = ["camera", "highgui", "imgcodecs"]`; `--no-default-features` remains zero heavy dependencies, enforcing `< 200 KiB` packaged `rustcv` `.crate` gate.
+- **Default features unchanged**: `default = ["camera", "highgui", "imgcodecs"]`; `--no-default-features` remains zero heavy dependencies, and CI enforces zero bundled binary assets in the published `rustcv` crate (without capping pure-Rust source code or thorough documentation).
 - **Two new opt-in features** (both `MIT OR Apache-2.0`, compliant with `deny.toml`):
   - `parallel` (`dep:rayon`, forwarded to `rustcv-camera/parallel`): row-striped multi-core parallelism with configurable thread-pool limits.
   - `ndarray` (`dep:ndarray`): zero-copy `Mat` ↔ `ndarray::ArrayView3` / `ArrayView4` interop.
@@ -178,7 +178,7 @@ This document details the engineering execution for **`v0.3.0`** (completed), **
 - [x] **Benchmarks, Migration Cheat Sheet & Website Sync**:
   - Publish `v0.5.0` (`NEON` / `AVX2` / `Rayon`) vs. `v0.3.0` scalar vs. OpenCV / `nokhwa` reproducible benchmarks in [BENCHMARKS.md](./BENCHMARKS.md).
   - Add `docs/OPENCV_MIGRATION.md` + bilingual website guides (`rustcv.org`) and announce official **x86_64 + ARM64 + RISC-V 64 + WASM32** support.
-- [x] **Pre-Release Automated & Swarm Quality Gates**: Per-stage strictly read-only `/swarm` review across Stages 1–7 (`0 Critical / 0 High / 0 Medium`), `cargo-deny` audit, full `< 200 KiB` `.crate` (`196,953 B`) & `< 60 KiB` `+simd128` WASM (`46,182 B`) gates, and `0` steady-state heap allocations (`tests/zero_alloc.rs` sequential & parallel).
+- [x] **Pre-Release Automated & Swarm Quality Gates**: Per-stage strictly read-only `/swarm` review across Stages 1–7 (`0 Critical / 0 High / 0 Medium`), `cargo-deny` audit, zero-bundled-binary-assets `.crate` & `< 60 KiB` `+simd128` WASM (`46,182 B`) gates, and `0` steady-state heap allocations (`tests/zero_alloc.rs` sequential & parallel).
 - [ ] **3-Platform Physical Hardware QA & User-Approved Release**: Run 3-platform `tools/qa` physical camera verification (Linux V4L2, macOS AVFoundation, Windows MSMF) and cut `v0.5.0` release only upon explicit user approval.
 
 ---

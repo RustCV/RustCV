@@ -33,7 +33,7 @@ It provides a unified Facade layer, allowing you to enjoy Rust's memory safety, 
 - **OpenCV Parity & Typed Errors**: Familiar `VideoCapture`, `Mat`/`MatView`, `imgproc`, `imgcodecs`, and `highgui` APIs backed by structured `rustcv::Result<T>` (`RustCvError`).
 - **Zero-Allocation Hot Paths**: Every core `imgproc` operator pairs an ergonomic wrapper with a `*_into` + `&mut ScratchBuf` steady-state counterpart—verified to perform **0 heap allocations** in CI (`rustcv/tests/zero_alloc.rs`).
 - **Zero-Overhead Synchronous Capture**: Powered directly by `rustcv-camera` with compile-time lifetime zero-copy frame access—no hidden async runtime or background channel copies.
-- **Modular & Ultra-Lightweight**: Fine-grained feature gates keep the published `rustcv` crate under **200 KiB** (~192 KiB CI-enforced) and power the live 7-operator browser demo at [rustcv.org](https://rustcv.org) in **~45.1 KiB of SIMD128 WebAssembly**.
+- **Modular & Ultra-Lightweight**: Fine-grained feature gates ship **zero bundled binary assets** (pure Rust source only, down from 8.3 MB in `v0.2.1`) and power the live 7-operator browser demo at [rustcv.org](https://rustcv.org) in **~45.1 KiB of SIMD128 WebAssembly**.
 
 ## ✨ Key Features
 
