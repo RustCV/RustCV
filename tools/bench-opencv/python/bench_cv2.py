@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Track 2: Python OpenCV (cv2) + NumPy steady-state benchmark.
 
-Runs zero-pollution via `uv run --with opencv-python-headless --with numpy python3 bench_cv2.py`
+Runs zero-pollution via `uv run --with opencv-python-headless --with numpy python bench_cv2.py`
 and emits the exact same JSON schema as `rustcv-runner` and `cpp/bench_opencv.cpp`.
 
-Note: Python cv2 invocations incur a small (~1-3 us) CPython C-API + GIL transition boundary
+Note: Python cv2 invocations incur a small (~0.5-3 us) CPython C-API + GIL transition boundary
 overhead. This script also measures and records that empty call-boundary overhead transparently
 so micro-kernels (<20 us) can be interpreted accurately alongside Track 1 (native C++).
+All operators except `cv2.dnn.blobFromImage` (whose Python binding lacks a `dst` parameter)
+reuse pre-allocated destination arrays for 0-allocation steady-state parity.
 """
 
 from __future__ import annotations
@@ -86,6 +88,10 @@ def main() -> None:
     parser.add_argument("--warmup", type=int, default=15)
     parser.add_argument("--iters", type=int, default=100)
     args = parser.parse_args()
+    if args.warmup < 0:
+        parser.error("--warmup must be >= 0")
+    if args.iters < 1:
+        parser.error("--iters must be >= 1")
 
     threads = os.cpu_count() or 1 if args.threads == "auto" else max(1, int(args.threads))
     cv2.setNumThreads(threads)
@@ -221,6 +227,9 @@ def main() -> None:
         resized_buf = np.empty((rh, rw, 3), dtype=np.uint8)
         lb_buf = np.empty((640, 640, 3), dtype=np.uint8)
         rgb_buf = np.empty((640, 640, 3), dtype=np.uint8)
+        chw_f32 = np.empty((3, 640, 640), dtype=np.float32)
+        chw_f16 = np.empty((3, 640, 640), dtype=np.float16)
+        inv_255 = np.float32(1.0 / 255.0)
 
         def run_yolov8_f32() -> None:
             if rw == w and rh == h:
@@ -233,13 +242,13 @@ def main() -> None:
                     resized_buf, pad_y, pad_b, pad_x, pad_r, cv2.BORDER_CONSTANT, dst=lb_buf, value=(114, 114, 114)
                 )
             cv2.cvtColor(lb_buf, cv2.COLOR_BGR2RGB, dst=rgb_buf)
-            _ = np.ascontiguousarray(rgb_buf.transpose(2, 0, 1), dtype=np.float32) * (1.0 / 255.0)
+            np.multiply(rgb_buf.transpose(2, 0, 1), inv_255, out=chw_f32)
 
         results.append(
             measure("yolov8_preprocess_f32", res_label, args.warmup, args.iters, run_yolov8_f32)
         )
 
-        # 10. Idiomatic Python YOLOv8 F16 pipeline
+        # 10. Idiomatic Python YOLOv8 F16 pipeline (pre-allocated CHW F16 destination)
         def run_yolov8_f16() -> None:
             if rw == w and rh == h:
                 cv2.copyMakeBorder(
@@ -251,15 +260,14 @@ def main() -> None:
                     resized_buf, pad_y, pad_b, pad_x, pad_r, cv2.BORDER_CONSTANT, dst=lb_buf, value=(114, 114, 114)
                 )
             cv2.cvtColor(lb_buf, cv2.COLOR_BGR2RGB, dst=rgb_buf)
-            _ = (np.ascontiguousarray(rgb_buf.transpose(2, 0, 1), dtype=np.float32) * (1.0 / 255.0)).astype(
-                np.float16
-            )
+            np.multiply(rgb_buf.transpose(2, 0, 1), inv_255, out=chw_f32)
+            np.copyto(chw_f16, chw_f32)
 
         results.append(
             measure("yolov8_preprocess_f16", res_label, args.warmup, args.iters, run_yolov8_f16)
         )
 
-        # 11. OpenCV `cv2.dnn.blobFromImage` (stretch resize 640x640, swapRB, /255, CHW F32)
+        # 11. OpenCV `cv2.dnn.blobFromImage` (note: Python cv2 lacks a `dst` arg and allocates per call)
         results.append(
             measure(
                 "dnn_blob_resize_f32",

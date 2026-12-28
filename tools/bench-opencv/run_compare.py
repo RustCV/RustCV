@@ -55,21 +55,27 @@ def build_rustcv_runner() -> Path:
     print(f"[BUILD] {' '.join(cmd)}", file=sys.stderr)
     subprocess.check_call(cmd)
     exe = "rustcv-bench-runner.exe" if os.name == "nt" else "rustcv-bench-runner"
-    return ROOT / "rustcv-runner" / "target" / "release" / exe
+    target_dir = Path(os.environ["CARGO_TARGET_DIR"]) if os.environ.get("CARGO_TARGET_DIR") else (ROOT / "rustcv-runner" / "target")
+    return target_dir / "release" / exe
 
 
 def try_build_cpp_opencv() -> Path | None:
     if not shutil.which("pkg-config"):
         print("[SKIP Track 1] pkg-config not found in PATH.", file=sys.stderr)
         return None
-    pkg = subprocess.run(
-        ["pkg-config", "--cflags", "--libs", "opencv4"],
-        capture_output=True,
-        text=True,
-    )
-    if pkg.returncode != 0:
+    pkg = None
+    for pkg_name in ("opencv4", "opencv5"):
+        cand = subprocess.run(
+            ["pkg-config", "--cflags", "--libs", pkg_name],
+            capture_output=True,
+            text=True,
+        )
+        if cand.returncode == 0:
+            pkg = cand
+            break
+    if pkg is None:
         print(
-            "[SKIP Track 1] OpenCV 4 C++ headers not found (`pkg-config opencv4` failed).\n"
+            "[SKIP Track 1] OpenCV C++ headers not found (`pkg-config opencv4/opencv5` failed).\n"
             "  Install manually:\n"
             "    macOS : brew install opencv pkg-config\n"
             "    Ubuntu: sudo apt-get install -y libopencv-dev pkg-config",
@@ -84,7 +90,8 @@ def try_build_cpp_opencv() -> Path | None:
 
     BUILD_DIR.mkdir(parents=True, exist_ok=True)
     out_bin = BUILD_DIR / ("bench_opencv.exe" if os.name == "nt" else "bench_opencv")
-    flags = shlex.split(pkg.stdout.strip())
+    raw_flags = shlex.split(pkg.stdout.strip(), posix=(os.name != "nt"))
+    flags = [tok.strip('"') if os.name == "nt" else tok for tok in raw_flags]
     cmd = [cxx, "-O3", "-std=c++17", str(CPP_SRC), "-o", str(out_bin), *flags]
     print(f"[BUILD] {' '.join(cmd)}", file=sys.stderr)
     subprocess.check_call(cmd)
@@ -93,6 +100,7 @@ def try_build_cpp_opencv() -> Path | None:
 
 def build_python_cv2_cmd(threads: str, warmup: int, iters: int) -> list[str] | None:
     # Prefer `uv run` for zero-pollution isolated opencv-python-headless + numpy execution.
+    # Use `python` (not `python3`) so the command works identically on Windows, macOS, and Linux.
     if shutil.which("uv"):
         return [
             "uv",
@@ -102,7 +110,7 @@ def build_python_cv2_cmd(threads: str, warmup: int, iters: int) -> list[str] | N
             "opencv-python-headless",
             "--with",
             "numpy",
-            "python3",
+            "python",
             str(PY_SCRIPT),
             "--threads",
             threads,
@@ -140,6 +148,8 @@ def fmt_us(us: float) -> str:
 
 
 def fmt_ratio(opencv_us: float, rustcv_us: float) -> str:
+    if rustcv_us <= 0.0 or opencv_us <= 0.0:
+        return "N/A"
     ratio = opencv_us / rustcv_us
     if ratio >= 1.05:
         return f"**{ratio:.2f}× faster**"
@@ -196,6 +206,10 @@ def main() -> None:
     parser.add_argument("--iters", type=int, default=100)
     parser.add_argument("--tracks", choices=["all", "cpp", "python"], default="all")
     args = parser.parse_args()
+    if args.warmup < 0:
+        parser.error("--warmup must be >= 0")
+    if args.iters < 1:
+        parser.error("--iters must be >= 1")
 
     rc_bin = build_rustcv_runner()
     rc_1t = run_json([str(rc_bin), "--threads", "1", "--warmup", str(args.warmup), "--iters", str(args.iters)])
@@ -249,7 +263,7 @@ def main() -> None:
             md_sections.append(
                 render_table(
                     f"Track 2 — Python `cv2` `{ocv_py_1t['opencv_version']}` + NumPy `{ocv_py_1t['numpy_version']}` vs. Native RustCV",
-                    f"> Real-world Python AI/CV workflow benchmark. Measured CPython→`cv2` C-API call-boundary overhead: **~{ocv_py_1t['python_boundary_overhead_us']} µs/call** (material for `< 20 µs` micro-kernels; `< 1%` for `> 200 µs` kernels and AI preprocessing pipelines). Ratio `> 1.0×` means RustCV is faster.",
+                    f"> Real-world Python AI/CV workflow benchmark (pre-allocated `dst` buffers for all operators except `cv2.dnn.blobFromImage`, whose Python binding lacks a `dst` argument). Measured CPython→`cv2` C-API call-boundary overhead: **~{ocv_py_1t['python_boundary_overhead_us']} µs/call** (material for `< 20 µs` micro-kernels; `< 1%` for `> 200 µs` kernels and AI preprocessing pipelines). Ratio `> 1.0×` means RustCV is faster.",
                     rc_1t,
                     rc_mt,
                     ocv_py_1t,

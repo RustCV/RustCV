@@ -16,6 +16,7 @@
 #include <numeric>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <opencv2/core.hpp>
@@ -89,6 +90,22 @@ BenchEntry measure(const std::string& id, const std::string& res, int warmup, in
     const double min_v = samples.front();
     const double fps = (median > 0.0) ? (1e6 / median) : 0.0;
     return BenchEntry{id, res, median, mean, min_v, fps};
+}
+
+std::string json_escape(const std::string& input) {
+    std::string out;
+    out.reserve(input.size());
+    for (char ch : input) {
+        switch (ch) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default: out.push_back(ch); break;
+        }
+    }
+    return out;
 }
 
 }  // namespace
@@ -248,6 +265,9 @@ int main(int argc, char** argv) {
         }
 
         // 10. Idiomatic OpenCV C++ YOLOv8 F16 pipeline (CV_16F CHW planes)
+        // Note: OpenCV 4.x `splitTab[CV_16F]` is null (`CV_Assert(func != 0)`), so we convert
+        // `f32_hwc -> CV_16FC3` into `f16_hwc_buf` and deinterleave the raw 16-bit elements
+        // via `CV_16UC3 -> CV_16UC1` `cv::split` (bit-identical FP16 copy via `hal::split16u`).
         {
             const double scale = std::min(640.0 / w, 640.0 / h);
             const int rw = std::max(1, static_cast<int>(std::round(w * scale)));
@@ -261,12 +281,14 @@ int main(int argc, char** argv) {
             cv::Mat letterboxed(640, 640, CV_8UC3);
             cv::Mat rgb(640, 640, CV_8UC3);
             cv::Mat f32_hwc(640, 640, CV_32FC3);
-            cv::Mat f16_hwc(640, 640, CV_16FC3);
+            std::vector<std::uint16_t> f16_hwc_buf(3 * 640 * 640);
+            cv::Mat f16_hwc(640, 640, CV_16FC3, f16_hwc_buf.data());
+            cv::Mat f16_hwc_u16(640, 640, CV_16UC3, f16_hwc_buf.data());
             std::vector<std::uint16_t> chw_buf(3 * 640 * 640);
             cv::Mat planes[3] = {
-                cv::Mat(640, 640, CV_16FC1, chw_buf.data()),
-                cv::Mat(640, 640, CV_16FC1, chw_buf.data() + 640 * 640),
-                cv::Mat(640, 640, CV_16FC1, chw_buf.data() + 2 * 640 * 640),
+                cv::Mat(640, 640, CV_16UC1, chw_buf.data()),
+                cv::Mat(640, 640, CV_16UC1, chw_buf.data() + 640 * 640),
+                cv::Mat(640, 640, CV_16UC1, chw_buf.data() + 2 * 640 * 640),
             };
 
             results.push_back(measure("yolov8_preprocess_f16", res_label, warmup, iters, [&]() {
@@ -281,7 +303,7 @@ int main(int argc, char** argv) {
                 cv::cvtColor(letterboxed, rgb, cv::COLOR_BGR2RGB);
                 rgb.convertTo(f32_hwc, CV_32FC3, 1.0 / 255.0);
                 f32_hwc.convertTo(f16_hwc, CV_16FC3);
-                cv::split(f16_hwc, planes);
+                cv::split(f16_hwc_u16, planes);
                 do_not_optimize(planes[0]);
             }));
         }
@@ -303,7 +325,7 @@ int main(int argc, char** argv) {
     std::cout << "{\n";
     std::cout << "  \"engine\": \"opencv-cpp\",\n";
     std::cout << "  \"track\": \"native-cpp\",\n";
-    std::cout << "  \"opencv_version\": \"" << CV_VERSION << "\",\n";
+    std::cout << "  \"opencv_version\": \"" << json_escape(CV_VERSION) << "\",\n";
     std::cout << "  \"threads\": " << active_threads << ",\n";
     std::cout << "  \"warmup\": " << warmup << ",\n";
     std::cout << "  \"iters\": " << iters << ",\n";
