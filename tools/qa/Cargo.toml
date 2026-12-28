@@ -9,5 +9,5 @@ publish = false
 description = "Interactive cross-platform QA harness and public test report generator for RustCV."
 
 [dependencies]
-rustcv = { path = "../../rustcv" }
-rustcv-camera = { path = "../../rustcv-camera" }
+rustcv = { path = "../../rustcv", features = ["parallel"] }
+rustcv-camera = { path = "../../rustcv-camera", features = ["parallel"] }

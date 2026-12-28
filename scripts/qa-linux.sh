@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # RustCV Guided QA Runner for Linux (V4L2)
-# Usage: ./scripts/qa-linux.sh [--version v0.4.0] [--skip-baseline] [--merge]
+# Usage: ./scripts/qa-linux.sh [--version v0.5.0] [--skip-baseline] [--merge]
 
 set -euo pipefail
 

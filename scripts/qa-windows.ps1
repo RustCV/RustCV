@@ -1,6 +1,6 @@
 # RustCV Guided QA Runner for Windows (MediaFoundation / MSMF)
-# Usage: .\scripts\qa-windows.ps1 [-Version v0.4.0] [extra args passed to rustcv-qa]
-# Example: .\scripts\qa-windows.ps1 --version v0.4.0
+# Usage: .\scripts\qa-windows.ps1 [--version v0.5.0] [--skip-baseline] [--merge]
+# Example: .\scripts\qa-windows.ps1 --version v0.5.0
 #          .\scripts\qa-windows.ps1 --skip-baseline
 #          .\scripts\qa-windows.ps1 --merge
 

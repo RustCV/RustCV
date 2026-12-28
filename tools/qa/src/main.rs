@@ -33,7 +33,7 @@ struct CliArgs {
 impl Default for CliArgs {
     fn default() -> Self {
         Self {
-            release_version: "v0.4.0".to_string(),
+            release_version: "v0.5.0".to_string(),
             output_dir: None,
             non_interactive: false,
             skip_baseline: false,
@@ -56,7 +56,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--version" => {
                 args.release_version = it
                     .next()
-                    .ok_or_else(|| "--version requires a value (e.g., v0.4.0)".to_string())?;
+                    .ok_or_else(|| "--version requires a value (e.g., v0.5.0)".to_string())?;
             }
             "--output-dir" => {
                 let p = it
@@ -109,7 +109,7 @@ fn print_help() {
          USAGE:\n\
            cargo run --release --manifest-path tools/qa/Cargo.toml -- [OPTIONS]\n\n\
          OPTIONS:\n\
-           --version <VER>      Release label for report headers (default: v0.4.0)\n\
+           --version <VER>      Release label for report headers (default: v0.5.0)\n\
            --output-dir <DIR>   Output directory (default: docs/test-reports/<VER>)\n\
            --non-interactive    Run automated baseline & non-interactive hardware probes only\n\
            --skip-baseline      Skip Stage 1 cargo test/check/doc baseline and jump to hardware QA\n\
@@ -197,6 +197,10 @@ fn main() -> ExitCode {
     println!("RustCV {} Cross-Platform QA Harness", env_info.release_version);
     println!("Platform : {} ({})", env_info.platform_slug, env_info.os_pretty);
     println!("CPU      : {}", env_info.cpu);
+    println!(
+        "SIMD     : {} ({} logical CPUs)",
+        env_info.simd_backend, env_info.logical_cpus
+    );
     println!("Rustc    : {}", env_info.rustc_version);
     println!("Commit   : {}", env_info.git_commit);
     println!("Output   : {}", out_dir.display());
@@ -304,13 +308,18 @@ fn main() -> ExitCode {
         let mut doc_hd = run_command_check(
             &repo_root,
             "Stage 2: Hardware Probes",
-            &format!("rustcv-doctor 720p --max-fps 5s soak ({})", primary.name),
+            &format!(
+                "rustcv-doctor 720p --max-fps parallel 5s soak ({})",
+                primary.name
+            ),
             "cargo",
             &[
                 "run",
                 "-p",
                 "rustcv-doctor",
                 "--release",
+                "--features",
+                "rustcv-camera/parallel",
                 "--",
                 "--device",
                 &primary.id,
@@ -429,7 +438,7 @@ fn run_stage1_baseline(repo_root: &Path, checks: &mut Vec<CheckResult>, non_inte
     checks.push(run_command_check(
         repo_root,
         stage,
-        "Workspace unit, Golden Reference & zero-alloc tests",
+        "Workspace unit, Golden Reference, SIMD & zero-alloc tests",
         "cargo",
         &["test", "--workspace"],
         &[],
@@ -438,9 +447,9 @@ fn run_stage1_baseline(repo_root: &Path, checks: &mut Vec<CheckResult>, non_inte
     checks.push(run_command_check(
         repo_root,
         stage,
-        "Feature check: --no-default-features",
+        "Feature test: --no-default-features (pure core)",
         "cargo",
-        &["check", "-p", "rustcv", "--no-default-features"],
+        &["test", "-p", "rustcv", "--no-default-features"],
         &[],
     ));
 
@@ -456,9 +465,96 @@ fn run_stage1_baseline(repo_root: &Path, checks: &mut Vec<CheckResult>, non_inte
     checks.push(run_command_check(
         repo_root,
         stage,
-        "Feature check: --features ttf-font,tracing",
+        "Feature test: --no-default-features --features parallel,ndarray",
         "cargo",
-        &["check", "-p", "rustcv", "--features", "ttf-font,tracing"],
+        &[
+            "test",
+            "-p",
+            "rustcv",
+            "--no-default-features",
+            "--features",
+            "parallel,ndarray",
+        ],
+        &[],
+    ));
+
+    checks.push(run_command_check(
+        repo_root,
+        stage,
+        "SIMD bit-exact parity (rustcv::simd)",
+        "cargo",
+        &["test", "-p", "rustcv", "--test", "simd_parity"],
+        &[],
+    ));
+
+    checks.push(run_command_check(
+        repo_root,
+        stage,
+        "SIMD bit-exact parity (rustcv_camera::simd)",
+        "cargo",
+        &["test", "-p", "rustcv-camera", "simd::tests"],
+        &[],
+    ));
+
+    checks.push(run_command_check(
+        repo_root,
+        stage,
+        "Parallel bit-exact parity & 0-alloc gate (parallel,ndarray)",
+        "cargo",
+        &[
+            "test",
+            "-p",
+            "rustcv",
+            "--features",
+            "parallel,ndarray",
+            "--test",
+            "parallel_parity",
+            "--test",
+            "zero_alloc",
+        ],
+        &[],
+    ));
+
+    checks.push(run_command_check(
+        repo_root,
+        stage,
+        "Feature test: rustcv-camera --features parallel",
+        "cargo",
+        &["test", "-p", "rustcv-camera", "--features", "parallel"],
+        &[],
+    ));
+
+    checks.push(run_command_check(
+        repo_root,
+        stage,
+        "Feature test: --no-default-features --features ttf-font",
+        "cargo",
+        &[
+            "test",
+            "-p",
+            "rustcv",
+            "--no-default-features",
+            "--features",
+            "ttf-font",
+            "--lib",
+            "--test",
+            "drawing_unit",
+        ],
+        &[],
+    ));
+
+    checks.push(run_command_check(
+        repo_root,
+        stage,
+        "Feature check: --features ttf-font,tracing,parallel,ndarray",
+        "cargo",
+        &[
+            "check",
+            "-p",
+            "rustcv",
+            "--features",
+            "ttf-font,tracing,parallel,ndarray",
+        ],
         &[],
     ));
 
@@ -482,6 +578,58 @@ fn run_stage1_baseline(repo_root: &Path, checks: &mut Vec<CheckResult>, non_inte
             log_excerpt: String::new(),
         });
     }
+
+    checks.push(run_command_check(
+        repo_root,
+        stage,
+        "Example: pyramid_hist_demo",
+        "cargo",
+        &[
+            "run",
+            "-p",
+            "rustcv",
+            "--no-default-features",
+            "--example",
+            "pyramid_hist_demo",
+        ],
+        &[],
+    ));
+
+    checks.push(run_command_check(
+        repo_root,
+        stage,
+        "Example: simd_parallel_demo (--features parallel)",
+        "cargo",
+        &[
+            "run",
+            "-p",
+            "rustcv",
+            "--no-default-features",
+            "--features",
+            "parallel",
+            "--example",
+            "simd_parallel_demo",
+        ],
+        &[],
+    ));
+
+    checks.push(run_command_check(
+        repo_root,
+        stage,
+        "Example: dlpack_blob_demo (--features parallel,ndarray)",
+        "cargo",
+        &[
+            "run",
+            "-p",
+            "rustcv",
+            "--no-default-features",
+            "--features",
+            "parallel,ndarray",
+            "--example",
+            "dlpack_blob_demo",
+        ],
+        &[],
+    ));
 
     for (label, pkg, ex) in [
         ("Example: custom_backend_demo", "rustcv", "custom_backend_demo"),
@@ -507,6 +655,67 @@ fn run_stage1_baseline(repo_root: &Path, checks: &mut Vec<CheckResult>, non_inte
         &["doc", "--workspace", "--no-deps"],
         &[("RUSTDOCFLAGS", "-D warnings")],
     ));
+
+    // Pure-Rust compiled WASM bundle size check (< 60 KiB, zero Python dependency).
+    let wasm_path = repo_root.join("website/public/wasm/rustcv_wasm_demo_bg.wasm");
+    let wasm_check = match fs::metadata(&wasm_path) {
+        Ok(meta) => {
+            let bytes = meta.len();
+            let kib = bytes as f64 / 1024.0;
+            if bytes < 61_440 {
+                CheckResult {
+                    stage: stage.to_string(),
+                    name: "Website WASM (+simd128) size gate (< 60 KiB)".to_string(),
+                    command: "stat website/public/wasm/rustcv_wasm_demo_bg.wasm".to_string(),
+                    status: CheckStatus::Pass,
+                    duration_secs: 0.0,
+                    summary: format!("{bytes} B ({kib:.2} KiB) < 61,440 B"),
+                    log_excerpt: format!("path: website/public/wasm/rustcv_wasm_demo_bg.wasm\nsize_bytes: {bytes}"),
+                }
+            } else {
+                CheckResult {
+                    stage: stage.to_string(),
+                    name: "Website WASM (+simd128) size gate (< 60 KiB)".to_string(),
+                    command: "stat website/public/wasm/rustcv_wasm_demo_bg.wasm".to_string(),
+                    status: CheckStatus::Fail,
+                    duration_secs: 0.0,
+                    summary: format!("{bytes} B ({kib:.2} KiB) exceeds 61,440 B limit"),
+                    log_excerpt: format!("path: website/public/wasm/rustcv_wasm_demo_bg.wasm\nsize_bytes: {bytes}"),
+                }
+            }
+        }
+        Err(err) => CheckResult {
+            stage: stage.to_string(),
+            name: "Website WASM (+simd128) size gate (< 60 KiB)".to_string(),
+            command: "stat website/public/wasm/rustcv_wasm_demo_bg.wasm".to_string(),
+            status: CheckStatus::Fail,
+            duration_secs: 0.0,
+            summary: format!("Failed to read WASM bundle: {err}"),
+            log_excerpt: String::new(),
+        },
+    };
+    checks.push(wasm_check);
+
+    if command_exists("cargo-deny") {
+        checks.push(run_command_check(
+            repo_root,
+            stage,
+            "Supply-chain & license audit (cargo deny)",
+            "cargo",
+            &["deny", "check"],
+            &[],
+        ));
+    } else {
+        checks.push(CheckResult {
+            stage: stage.to_string(),
+            name: "Supply-chain & license audit (cargo deny)".to_string(),
+            command: "cargo deny check".to_string(),
+            status: CheckStatus::Skip,
+            duration_secs: 0.0,
+            summary: "cargo-deny not installed in PATH".to_string(),
+            log_excerpt: String::new(),
+        });
+    }
 
     #[cfg(target_os = "linux")]
     {

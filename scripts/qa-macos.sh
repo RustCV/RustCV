@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # RustCV Guided QA Runner for macOS (AVFoundation)
-# Usage: ./scripts/qa-macos.sh [--version v0.4.0] [--skip-baseline] [--merge]
+# Usage: ./scripts/qa-macos.sh [--version v0.5.0] [--skip-baseline] [--merge]
 
 set -euo pipefail
 

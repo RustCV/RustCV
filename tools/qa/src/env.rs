@@ -11,6 +11,8 @@ pub struct EnvInfo {
     pub os_pretty: String,
     pub arch: String,
     pub cpu: String,
+    pub simd_backend: String,
+    pub logical_cpus: usize,
     pub rustc_version: String,
     pub git_commit: String,
     pub git_dirty: bool,
@@ -27,6 +29,10 @@ pub fn collect_env(repo_root: &Path, release_version: &str) -> EnvInfo {
 
     let os_pretty = detect_os_pretty();
     let cpu = detect_cpu();
+    let simd_backend = rustcv::simd_backend().to_string();
+    let logical_cpus = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1);
     let rustc_version = run_trim("rustc", &["--version"]).unwrap_or_else(|| "unknown".to_string());
     let git_commit = run_trim_in(repo_root, "git", &["rev-parse", "--short", "HEAD"])
         .unwrap_or_else(|| "unknown".to_string());
@@ -39,6 +45,8 @@ pub fn collect_env(repo_root: &Path, release_version: &str) -> EnvInfo {
         os_pretty,
         arch,
         cpu,
+        simd_backend,
+        logical_cpus,
         rustc_version,
         git_commit,
         git_dirty,
