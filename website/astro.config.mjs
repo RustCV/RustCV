@@ -26,6 +26,7 @@ const structuredData = {
       logo: 'https://rustcv.org/apple-touch-icon.png',
       sameAs: [
         'https://github.com/RustCV/RustCV',
+        'https://github.com/RustCV/rustcv-python',
         'https://crates.io/crates/rustcv',
         'https://discord.gg/HkskXFgWAE',
       ],
@@ -34,8 +35,8 @@ const structuredData = {
       '@type': 'SoftwareSourceCode',
       '@id': 'https://rustcv.org/#software',
       name: 'RustCV',
-      alternateName: ['rustcv', 'rustcv-camera', 'rustcv-doctor'],
-      version: '0.4.0',
+      alternateName: ['rustcv', 'rustcv-camera', 'rustcv-doctor', 'rustcv-simulation'],
+      version: '0.5.0',
       description:
         'Pure-Rust, zero-copy, cross-platform computer vision library with zero-allocation imgproc operators and native camera capture compatible with OpenCV workflows.',
       codeRepository: 'https://github.com/RustCV/RustCV',

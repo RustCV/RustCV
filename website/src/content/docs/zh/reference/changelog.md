@@ -3,6 +3,30 @@ title: 更新日志
 description: RustCV 版本演进、架构里程碑与升级迁移指南。
 ---
 
+## 0.5.0 (2026-12-28)
+
+`rustcv`（`0.5.0`）、`rustcv-camera`（`0.5.0`）、`rustcv-doctor`（`0.5.0`）与 `rustcv-simulation`（`0.5.0`，现已开启 crates.io 发布）同步发布，并推出官方 Python 绑定独立仓库 [`RustCV/rustcv-python`](https://github.com/RustCV/rustcv-python)。
+
+### 新增功能
+- **核心数据模型扩展、64 字节对齐与 `MatPool`（`rustcv::core`）**：
+  - 新增零依赖 IEEE-754 半精度浮点 `F16`、`ElementType::{I16, F16}` 以及 `Mat` 上的显式通道优先布局 `TensorLayout::{Hwc, Chw}`。
+  - 新增 `AlignedBuf`（`SIMD_ALIGN = 64`、`PAGE_ALIGN = 4096`）、`Mat::try_new_aligned` / `ensure_size_aligned` 与最佳匹配回收池 `MatPool` / `PooledMat`（验证稳态 **0 堆分配**）。
+- **图像金字塔与直方图（`rustcv::imgproc::{pyramid, hist}`）**：
+  - 新增可分离 5×5 高斯金字塔（`pyr_down`/`pyr_down_into`、`pyr_up`/`pyr_up_into`）及栈驻留零分配直方图与直方图均衡化（`calc_hist*`、`calc_hist_view*`、`equalize_hist*`）。
+- **跨架构 SIMD 引擎与 RISC-V 64 官方支持（`simd_backend`）**：
+  - 新增比特级一致（`0 LSB`）的 ARM64 NEON、x86_64 AVX2、WASM SIMD128 与面向 RISC-V 友好的无分支标量内核，覆盖 YUYV/NV12 解码、色彩转换、双线性纵向混合、高斯模糊、Q24 精确均值模糊与 Sobel 梯度。
+  - 官网浏览器实时演示启用 `+simd128` 重构，成品仅 **46,182 字节（约 45.1 KiB，Gzip 约 20.2 KiB）**（`< 60 KiB` 门禁）；CI 新增 **RISC-V 64（`riscv64gc-unknown-linux-gnu`）** 交叉编译与 `qemu-riscv64` 实测。
+- **可控多核并行（`parallel` 特性）**：
+  - 新增可选 `parallel` 特性，提供 `ParallelConfig`、`set_parallel_config` 与作用域隔离 `ParallelPool::install`（`rustcv` 与 `rustcv-camera` 共享同一受限线程池且保持稳态 **0 堆分配**）。
+- **AI / VLA 零拷贝推理桥接**：
+  - 新增单遍融合预处理 `blob_from_image` / `blob_from_image_into`（内置 `BlobConfig::{yolov8, imagenet, vla_clip}`），单次扫描完成 `Letterbox/Resize + BGR→RGB + 归一化 + HWC→CHW`（`F32`/`F16`）（Apple M4 上约 `326 µs / 3,067 FPS`；24 线程 AVX2 Linux 上 `F16` 达 `38.5 µs`，比 Python `cv2 5.1.0` + NumPy 快 **44.2 倍**）。
+  - 新增纯 Rust 零依赖 CPU **DLPack v1.0** C ABI（`DlPackView`、`DlPackTensor`、`DlPackTensorVersioned`）及可选 `ndarray` 3D/4D 零拷贝视图。
+- **新示例、OpenCV 双轨基准与四平台真机 QA 报告**：
+  - 新增 `pyramid_hist_demo`、`simd_parallel_demo`、`dlpack_blob_demo` 示例、双轨 OpenCV `5.1.0` 对比基准套件（`tools/bench-opencv` 与 [`docs/BENCHMARKS.md`](https://github.com/RustCV/RustCV/blob/main/docs/BENCHMARKS.md)）、OpenCV 迁移速查表（[`docs/OPENCV_MIGRATION.md`](https://github.com/RustCV/RustCV/blob/main/docs/OPENCV_MIGRATION.md)），以及四平台 0 失败真机 QA 报告（`linux-x86_64`、`macos-aarch64`、`macos-x86_64`、`windows-x86_64`）：[`docs/test-reports/v0.5.0/SUMMARY.md`](https://github.com/RustCV/RustCV/blob/main/docs/test-reports/v0.5.0/SUMMARY.md)。
+
+### `v0.4 → v0.5` 迁移说明
+- `Mat` 新增 `pub layout: TensorLayout` 字段（默认 `TensorLayout::Hwc`）。所有常规构造函数默认初始化为 `TensorLayout::Hwc`，**无需修改业务代码**；仅在下游对 `Mat` 做不含 `..` 的穷举结构体模式匹配时补充 `layout` 或 `..`。
+
 ## 0.4.0 (2026-12-27)
 
 `rustcv`（`0.4.0`）、`rustcv-camera`（`0.4.0`）与全新硬件诊断工具 `rustcv-doctor`（`0.4.0`）同步发布。

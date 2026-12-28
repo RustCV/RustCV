@@ -3,7 +3,7 @@ title: 仿真与无硬件测试
 description: 使用 rustcv-simulation、Linux vivid 内核虚拟驱动与 rustcv-doctor 在无物理摄像头环境中跑通完整端到端测试。
 ---
 
-`rustcv-simulation` 提供纯 Rust 编写的虚拟 `CameraBackend` 帧源 `SimulatedCamera`，支持生成 `BGR24`、`RGB24`、`BGRA32`、`YUYV`、`NV12` 五种像素格式，并可注入任意行尾填充字节（`row_padding`）以测试 `stride` 处理正确性。
+`rustcv-simulation`（crates.io `rustcv-simulation = "0.5"`）提供纯 Rust 编写的虚拟 `CameraBackend` 帧源 `SimulatedCamera`，支持生成 `BGR24`、`RGB24`、`BGRA32`、`RGBA32`、`Gray8`、`YUYV`、`NV12` 七种像素格式，并可注入任意行尾填充字节（`row_padding`）以测试 `stride` 处理正确性。
 
 ## 结合 `VideoCapture` 做端到端测试
 

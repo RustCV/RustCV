@@ -3,7 +3,7 @@ title: Simulation & Testing
 description: Test your entire RustCV pipeline in headless CI without physical camera hardware, and validate real V4L2 drivers with vivid and rustcv-doctor.
 ---
 
-`rustcv-simulation` provides `SimulatedCamera`, a pure-Rust synthetic `CameraBackend` supporting `BGR24`, `RGB24`, `BGRA32`, `YUYV`, and `NV12`—including configurable trailing row padding (`row_padding`) to verify stride handling.
+`rustcv-simulation` (`rustcv-simulation = "0.5"` on crates.io) provides `SimulatedCamera`, a pure-Rust synthetic `CameraBackend` supporting `BGR24`, `RGB24`, `BGRA32`, `RGBA32`, `Gray8`, `YUYV`, and `NV12`—including configurable trailing row padding (`row_padding`) to verify stride handling.
 
 ## Using `SimulatedCamera` with `VideoCapture`
 

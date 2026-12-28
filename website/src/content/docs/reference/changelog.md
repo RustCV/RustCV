@@ -3,6 +3,30 @@ title: Changelog
 description: Release notes, architecture milestones, and migration guides for RustCV.
 ---
 
+## 0.5.0 (2026-12-28)
+
+Lockstep release of `rustcv` (`0.5.0`), `rustcv-camera` (`0.5.0`), `rustcv-doctor` (`0.5.0`), and `rustcv-simulation` (`0.5.0`, now published on crates.io), paired with the official Python bindings repository [`RustCV/rustcv-python`](https://github.com/RustCV/rustcv-python).
+
+### Added
+- **Core Data Model Extensions, 64-Byte Alignment & `MatPool` (`rustcv::core`)**:
+  - Added zero-dependency IEEE-754 half-precision `F16` (`#[repr(transparent)]` over `u16` with round-to-nearest-ties-to-even `f32` conversion), `ElementType::{I16, F16}`, and explicit `TensorLayout::{Hwc, Chw}` planar layout on `Mat`.
+  - Added `AlignedBuf` (`SIMD_ALIGN = 64`, `PAGE_ALIGN = 4096`), `Mat::try_new_aligned` / `ensure_size_aligned`, and best-fit recycling `MatPool` / `PooledMat` verified to perform **0 steady-state heap allocations**.
+- **Image Pyramids & Histograms (`rustcv::imgproc::{pyramid, hist}`)**:
+  - Added separable 5×5 Gaussian pyramids (`pyr_down`/`pyr_down_into`, `pyr_up`/`pyr_up_into`) and zero-allocation stack histograms / equalization (`calc_hist*`, `calc_hist_view*`, `equalize_hist*`).
+- **Cross-Architecture SIMD Engine & RISC-V 64 Support (`simd_backend`)**:
+  - Added bit-exact (`0 LSB`) ARM64 NEON, x86_64 AVX2, WASM SIMD128, and branchless RISC-V-friendly scalar kernels across YUYV/NV12 decoding, color conversion, bilinear resize vertical blending, Gaussian blur, exact Q24 reciprocal box blur, and Sobel gradients.
+  - Rebuilt the website live demo with `-C target-feature=+simd128` at **46,182 bytes (~45.1 KiB; ~20.2 KiB gzip)** (`< 60 KiB` gate) and added official **RISC-V 64 (`riscv64gc-unknown-linux-gnu`)** QEMU runtime testing in CI.
+- **Controllable Multi-Core Parallelism (`parallel` Feature)**:
+  - Added opt-in `parallel` feature with `ParallelConfig`, `set_parallel_config`, and scoped `ParallelPool::install` (sharing one bounded Rayon thread pool across `rustcv` and `rustcv-camera` with **0 steady-state heap allocations**).
+- **AI / VLA Zero-Copy Inference Bridge**:
+  - Added single-pass fused `blob_from_image` / `blob_from_image_into` (`BlobConfig::{yolov8, imagenet, vla_clip}`) fusing `Letterbox/Resize + BGR→RGB + Normalize + HWC→CHW` (`F32`/`F16`) (**~326 µs / 3,067 FPS** on Apple M4; **38.5 µs / 44.2× faster** than Python `cv2 5.1.0` + NumPy `F16` on 24-thread AVX2 Linux).
+  - Added pure-Rust zero-dependency CPU **DLPack v1.0** C ABI (`DlPackView`, `DlPackTensor`, `DlPackTensorVersioned`) plus opt-in `ndarray` 3D/4D zero-copy views.
+- **Examples, Dual-Track OpenCV Benchmarks & 4-Platform Hardware QA**:
+  - Added `pyramid_hist_demo`, `simd_parallel_demo`, and `dlpack_blob_demo`, the reproducible dual-track OpenCV `5.1.0` benchmark suite (`tools/bench-opencv` & [`docs/BENCHMARKS.md`](https://github.com/RustCV/RustCV/blob/main/docs/BENCHMARKS.md)), the OpenCV migration guide ([`docs/OPENCV_MIGRATION.md`](https://github.com/RustCV/RustCV/blob/main/docs/OPENCV_MIGRATION.md)), and sanitized 4-platform hardware QA reports (0 failures across `linux-x86_64`, `macos-aarch64`, `macos-x86_64`, `windows-x86_64`): [`docs/test-reports/v0.5.0/SUMMARY.md`](https://github.com/RustCV/RustCV/blob/main/docs/test-reports/v0.5.0/SUMMARY.md).
+
+### `v0.4 → v0.5` Migration Guide
+- `Mat` now carries `pub layout: TensorLayout` (`TensorLayout::Hwc` by default). All constructors default to `TensorLayout::Hwc` with **zero code changes required**; only exhaustive struct destructuring patterns without `..` need `layout` or `..`.
+
 ## 0.4.0 (2026-12-27)
 
 Lockstep release of `rustcv` (`0.4.0`), `rustcv-camera` (`0.4.0`), and the new `rustcv-doctor` diagnostic CLI (`0.4.0`).

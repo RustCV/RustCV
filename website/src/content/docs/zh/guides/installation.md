@@ -8,11 +8,11 @@ description: 在 Cargo 项目中引入 rustcv 或 rustcv-camera，配置精细 F
 
 ## 引入 `rustcv`
 
-在 `Cargo.toml` 中添加 `rustcv` `0.4`（默认开启 `camera`、`highgui`、`imgcodecs`）：
+在 `Cargo.toml` 中添加 `rustcv` `0.5`（默认开启 `camera`、`highgui`、`imgcodecs`）：
 
 ```toml
 [dependencies]
-rustcv = "0.4"
+rustcv = "0.5"
 ```
 
 ### Cargo 特性开关（Feature Flags）
@@ -30,25 +30,25 @@ rustcv = "0.4"
 
 ### 常见裁剪配置
 
-**桌面端开启 SIMD 加速 TurboJPEG 解码：**
+**桌面端开启多核并行、`ndarray` 互通与 SIMD TurboJPEG 解码：**
 
 ```toml
 [dependencies]
-rustcv = { version = "0.4", features = ["turbojpeg"] }
+rustcv = { version = "0.5", features = ["parallel", "ndarray", "turbojpeg"] }
 ```
 
 **桌面端开启自定义 TrueType 字体渲染（`put_text_with_font`）：**
 
 ```toml
 [dependencies]
-rustcv = { version = "0.4", features = ["ttf-font"] }
+rustcv = { version = "0.5", features = ["ttf-font"] }
 ```
 
 **无头边缘设备 / 机器人部署（仅采集 + `Mat` + `imgproc`，不引入 GUI 与图像编解码）：**
 
 ```toml
 [dependencies]
-rustcv = { version = "0.4", default-features = false, features = ["camera"] }
+rustcv = { version = "0.5", default-features = false, features = ["camera"] }
 ```
 
 **极简 WebAssembly（`wasm32-unknown-unknown`）（仅 `core` + `imgproc`）：**
@@ -57,17 +57,29 @@ rustcv = { version = "0.4", default-features = false, features = ["camera"] }
 
 ```toml
 [dependencies]
-rustcv = { version = "0.4", default-features = false }
+rustcv = { version = "0.5", default-features = false }
 ```
 
-## 单独使用 `rustcv-camera` 与 `rustcv-doctor` 诊断工具
+## 单独使用 `rustcv-camera`、`rustcv-simulation` 与 `rustcv-doctor` 诊断工具
 
 如果只需要底层零拷贝摄像头采集与可插拔 `CameraBackend` HAL（无需 `Mat`、`imgproc`、窗口显示或图像编解码）：
 
 ```toml
 [dependencies]
-rustcv-camera = "0.4"
-# 可选：rustcv-camera = { version = "0.4", features = ["turbojpeg", "tracing"] }
+rustcv-camera = "0.5"
+# 可选：rustcv-camera = { version = "0.5", features = ["parallel", "turbojpeg", "tracing"] }
+
+[dev-dependencies]
+# 无物理摄像头环境下用于单元测试与无头 CI 的确定性虚拟相机后端
+rustcv-simulation = "0.5"
+```
+
+## 官方 Python 绑定（`rustcv-python`）
+
+如需在 Python 中使用 RustCV（提供零拷贝 PEP 3118 NumPy 与 CPU DLPack v1.0 互通，以及一行替换 `import rustcv.cv2 as cv2` 的 OpenCV 兼容迁移层），详见 [`RustCV/rustcv-python`](https://github.com/RustCV/rustcv-python)：
+
+```bash
+pip install rustcv
 ```
 
 运行一键硬件体检工具（查看权限、USB 拓扑、原生支持模式并进行 3 秒实采抖动与丢帧检测）：

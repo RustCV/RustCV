@@ -100,7 +100,7 @@ imgproc::polylines(
     Scalar::new(0, 200, 255),
     2,
 );
-imgproc::put_text(&mut mat, "RustCV 0.4", Point::new(50, 40), 1.0, Scalar::new(0, 0, 255));
+imgproc::put_text(&mut mat, "RustCV 0.5", Point::new(50, 40), 1.0, Scalar::new(0, 0, 255));
 ```
 
 - **Default (`put_text`)**: Uses a built-in 95-character printable ASCII 5×7 bitmap renderer with **zero bundled font payload** (pure Rust source only, keeping `+simd128` WASM builds `~45.1 KiB`).

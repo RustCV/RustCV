@@ -8,11 +8,11 @@ The published `rustcv` crate ships **zero bundled binary or font assets** (enfor
 
 ## Adding `rustcv`
 
-Add `rustcv` `0.4` to your `Cargo.toml` (enables `camera`, `highgui`, and `imgcodecs` by default):
+Add `rustcv` `0.5` to your `Cargo.toml` (enables `camera`, `highgui`, and `imgcodecs` by default):
 
 ```toml
 [dependencies]
-rustcv = "0.4"
+rustcv = "0.5"
 ```
 
 ### Cargo Feature Flags
@@ -30,25 +30,25 @@ rustcv = "0.4"
 
 ### Common Build Profiles
 
-**Desktop with SIMD-accelerated TurboJPEG MJPEG decoding:**
+**Desktop with multi-core parallelism, `ndarray` interop & SIMD-accelerated TurboJPEG:**
 
 ```toml
 [dependencies]
-rustcv = { version = "0.4", features = ["turbojpeg"] }
+rustcv = { version = "0.5", features = ["parallel", "ndarray", "turbojpeg"] }
 ```
 
 **Desktop with custom TrueType font rendering (`put_text_with_font`):**
 
 ```toml
 [dependencies]
-rustcv = { version = "0.4", features = ["ttf-font"] }
+rustcv = { version = "0.5", features = ["ttf-font"] }
 ```
 
 **Headless edge / robotics (capture + `Mat` + `imgproc`, no GUI or image codecs):**
 
 ```toml
 [dependencies]
-rustcv = { version = "0.4", default-features = false, features = ["camera"] }
+rustcv = { version = "0.5", default-features = false, features = ["camera"] }
 ```
 
 **Compact WebAssembly (`wasm32-unknown-unknown`) (`core` + `imgproc` only):**
@@ -57,17 +57,29 @@ Pulls zero `image`, `minifb`, `ab_glyph`, or `rustcv-camera` dependencies (the l
 
 ```toml
 [dependencies]
-rustcv = { version = "0.4", default-features = false }
+rustcv = { version = "0.5", default-features = false }
 ```
 
-## Using `rustcv-camera` Directly & `rustcv-doctor` CLI
+## Using `rustcv-camera`, `rustcv-simulation` & `rustcv-doctor` CLI
 
 If you only need low-level, zero-copy camera capture and the pluggable `CameraBackend` HAL without `Mat` / `imgproc` / GUI / codecs:
 
 ```toml
 [dependencies]
-rustcv-camera = "0.4"
-# Optional: rustcv-camera = { version = "0.4", features = ["turbojpeg", "tracing"] }
+rustcv-camera = "0.5"
+# Optional: rustcv-camera = { version = "0.5", features = ["parallel", "turbojpeg", "tracing"] }
+
+[dev-dependencies]
+# Deterministic hardware-free CameraBackend for unit tests & headless CI
+rustcv-simulation = "0.5"
+```
+
+## Official Python Bindings (`rustcv-python`)
+
+To use RustCV from Python with zero-copy PEP 3118 NumPy & CPU DLPack v1.0 interop plus a drop-in `import rustcv.cv2 as cv2` OpenCV migration shim, see [`RustCV/rustcv-python`](https://github.com/RustCV/rustcv-python):
+
+```bash
+pip install rustcv
 ```
 
 To inspect attached cameras, OS permissions, USB topology, and run a 3-second real capture jitter/drop check:
