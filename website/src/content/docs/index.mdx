@@ -91,7 +91,7 @@ fn main() -> rustcv::Result<()> {
     Powered by <code>rustcv-camera</code> with compile-time lifetime safety, multi-type <code>Mat</code> (<code>U8</code>/<code>U16</code>/<code>I16</code>/<code>F16</code>/<code>F32</code>, <code>HWC</code>/<code>CHW</code>), <code>MatPool</code>, and 18+ SIMD-accelerated <code>imgproc::*_into</code> operators (including single-pass YOLOv8/VLA <code>blob_from_image_into</code> &amp; CPU DLPack v1.0).
   </Card>
   <Card title="Cross-Arch Native &amp; RISC-V 64 Support" icon="laptop">
-    Compile-time OS selection builds direct Linux V4L2 (<code>x86_64</code>, <code>aarch64</code>, <code>riscv64gc</code>), macOS AVFoundation, and synchronous Windows Media Foundation—with ARM64 NEON, x86_64 AVX2, bounded Rayon parallelism, and a &lt; 200 KiB crate (~192 KiB).
+    Compile-time OS selection builds direct Linux V4L2 (<code>x86_64</code>, <code>aarch64</code>, <code>riscv64gc</code>), macOS AVFoundation, and synchronous Windows Media Foundation—with ARM64 NEON, x86_64 AVX2, bounded Rayon parallelism, and zero bundled binary assets.
   </Card>
   <Card title="Stride-Aware Codecs & Hardened I/O" icon="setting">
     Handles padded hardware strides across <code>YUYV</code>, <code>NV12</code>, <code>BGRA32</code>, <code>RGB24</code>, <code>BGR24</code>, and <code>MJPEG</code>, plus hardened <code>imgcodecs</code> (EXIF orientation, decompression-bomb limits) and <code>highgui</code>.

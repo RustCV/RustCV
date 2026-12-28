@@ -7,10 +7,10 @@ description: RustCV 的定位、设计理念以及与 OpenCV C++ 绑定的核心
 
 ## 设计理念
 
-- **OpenCV 风格门面（`rustcv`）**：提供熟悉的 `VideoCapture`、多类型 `Mat` 与零拷贝 `MatView` ROI、15+ 零分配 `imgproc::*_into` 算子、加固版 `imgcodecs`（`imread`/`imwrite`/`imdecode`/`imencode`，含 EXIF 与炸弹防护）、`highgui::imshow` 及结构化 `RustCvError`。
+- **OpenCV 风格门面（`rustcv`）**：提供熟悉的 `VideoCapture`、多类型 `Mat` 与零拷贝 `MatView` ROI、18+ 零分配 `imgproc::*_into` 算子、加固版 `imgcodecs`（`imread`/`imwrite`/`imdecode`/`imencode`，含 EXIF 与炸弹防护）、`highgui::imshow` 及结构化 `RustCvError`。
 - **零拷贝同步采集引擎（`rustcv-camera`）**：纯同步操作系统原生采集，利用 Rust 借用检查器提供编译期零拷贝安全（`Frame<'a>`），首帧之后零堆分配，解码器全面感知 `stride`。
-- **零配置跨平台与精细 Feature 裁剪**：编译期按 `target_os` 自动构建对应原生后端（Linux V4L2 覆盖 `x86_64`/`aarch64`/`riscv64gc`、macOS AVFoundation、Windows MSMF），`rustcv` 打包保持 `< 200 KiB`（约 192 KiB）；关闭默认特性后可将 `Mat` + `ScratchBuf` + `imgproc` 编译为约 45.1 KiB 的 `+simd128` `wasm32` 模块。
-- **无硬件仿真测试（`rustcv-simulation`）**：内置程序化模拟帧源、12+ 无硬件示例与 `CountingAllocator` 零分配门禁测试，在无摄像头 CI 环境中可靠验证完整视觉管线。
+- **零配置跨平台与精细 Feature 裁剪**：编译期按 `target_os` 自动构建对应原生后端（Linux V4L2 覆盖 `x86_64`/`aarch64`/`riscv64gc`、macOS AVFoundation、Windows MSMF），零内置二进制资源；关闭默认特性后可将 `Mat` + `ScratchBuf` + `imgproc` 编译为约 45.1 KiB 的 `+simd128` `wasm32` 模块。
+- **无硬件仿真测试（`rustcv-simulation`）**：内置程序化模拟帧源、15+ 无硬件示例与 `CountingAllocator` 零分配门禁测试，在无摄像头 CI 环境中可靠验证完整视觉管线。
 
 ## 与 `opencv-rust` 的差异
 

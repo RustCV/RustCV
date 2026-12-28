@@ -4,7 +4,7 @@ description: 在 Cargo 项目中引入 rustcv 或 rustcv-camera，配置精细 F
 ---
 
 **最低支持 Rust 版本（MSRV）：** Rust **1.88**（由 CI 门禁持续验证）。  
-`rustcv` 打包体积由 CI 强制控制在 `< 200 KiB`（约 192 KiB），不包含任何大体积内置字体文件。
+`rustcv` 发布包由 CI 强制保障**零内置二进制字体或资源文件**（纯 Rust 源码打包）。
 
 ## 引入 `rustcv`
 

@@ -4,7 +4,7 @@ description: Add RustCV or rustcv-camera to your Rust project and configure Carg
 ---
 
 **Minimum Supported Rust Version (MSRV):** Rust **1.88** (enforced in CI).  
-The packaged `rustcv` crate stays under **200 KiB** (~192 KiB CI-enforced) with zero bundled font assets.
+The published `rustcv` crate ships **zero bundled binary or font assets** (enforced in CI).
 
 ## Adding `rustcv`
 

@@ -91,7 +91,7 @@ fn main() -> rustcv::Result<()> {
     基于 <code>rustcv-camera</code> 编译期借用安全，结合多类型 <code>Mat</code>（<code>U8</code>/<code>U16</code>/<code>I16</code>/<code>F16</code>/<code>F32</code>、<code>HWC</code>/<code>CHW</code>）、<code>MatPool</code> 与 18+ SIMD 加速 <code>imgproc::*_into</code> 算子（含单遍 YOLOv8/VLA <code>blob_from_image_into</code> 与 CPU DLPack v1.0）。
   </Card>
   <Card title="跨架构原生驱动与 RISC-V 64 支持" icon="laptop">
-    编译期按 <code>target_os</code> 自动构建 Linux V4L2（<code>x86_64</code>/<code>aarch64</code>/<code>riscv64gc</code>）、macOS AVFoundation 与 Windows 纯同步 MSMF；内置 ARM64 NEON、x86_64 AVX2、受控 Rayon 并行，打包保持 &lt; 200 KiB（约 192 KiB）。
+    编译期按 <code>target_os</code> 自动构建 Linux V4L2（<code>x86_64</code>/<code>aarch64</code>/<code>riscv64gc</code>）、macOS AVFoundation 与 Windows 纯同步 MSMF；内置 ARM64 NEON、x86_64 AVX2、受控 Rayon 并行，且零内置二进制资源。
   </Card>
   <Card title="Stride 感知解码与安全编解码" icon="setting">
     完整处理硬件行对齐填充，覆盖 <code>YUYV</code>、<code>NV12</code>、<code>BGRA32</code>、<code>RGB24</code>、<code>BGR24</code>、<code>MJPEG</code>，并提供加固版 <code>imgcodecs</code>（EXIF 自动校正、解压缩炸弹防护）与 <code>highgui</code>。
