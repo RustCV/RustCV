@@ -388,6 +388,10 @@ struct NormLut {
 }
 
 impl NormLut {
+    /// Precompute per-channel normalized `F32` or `F16` byte patterns for all 256 `u8` inputs.
+    ///
+    /// Runs *before* resizing `dst` so overflow in `f32` or `F16` (e.g., `|norm| >= 65520.0`
+    /// rounding to `±inf` in binary16) fails cleanly with strong exception safety.
     fn build(config: &BlobConfig, channels: u8) -> Result<Self> {
         let mut f32_bytes = [[[0u8; 4]; 256]; 3];
         let mut f16_bytes = [[[0u8; 2]; 256]; 3];
@@ -406,6 +410,8 @@ impl NormLut {
                     ElementType::F32 => f32_bytes[c][v] = norm.to_ne_bytes(),
                     ElementType::F16 => {
                         let half = F16::from_f32(norm);
+                        // Guard against values finite in `f32` (`>= 65520.0`) overflowing to
+                        // `±Infinity` in IEEE-754 binary16.
                         if !half.is_finite() {
                             return Err(RustCvError::InvalidDimensions(format!(
                                 "blob_from_image F16 normalization overflowed for channel {c} value {v}"
@@ -517,6 +523,11 @@ fn build_nearest_x_lut(
     }
 }
 
+/// Precompute OpenCV pixel-center bilinear x-indices (`(dx + 0.5) * scale_x - 0.5`) and Q12
+/// horizontal weights (`0..=4096`) for a horizontal tile of width `tile_w <= X_TILE`.
+///
+/// Matches `imgproc::resize` bit-for-bit so fused `blob_from_image_into` produces zero pixel
+/// drift relative to chaining `letterbox_into` + `cvt_color_into` + normalize + transpose.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn build_bilinear_x_lut(
@@ -573,6 +584,14 @@ fn nearest_y_coord(dy: usize, src_h: usize, region_h: usize) -> usize {
 
 /// Resample a single horizontal tile of width `tile_w` into `tile_out[..tile_w * C]` using
 /// cached horizontal Q12 blends and SIMD-accelerated vertical blending.
+///
+/// ## 2-Slot Row Cache
+///
+/// As output scanlines advance vertically down a tile, consecutive destination rows frequently
+/// share `y0` or `y1` (especially when upscaling or near 1:1). Caching the two most recent
+/// horizontally blended rows (`row_buf0`, `row_buf1`, indexed by `cached_y`) avoids recomputing
+/// the horizontal Q12 blend on cache hits, then delegates the vertical Q24 blend
+/// `((top * (4096 - wy) + bot * wy + 2^23) >> 24)` to [`crate::simd::resize_bilinear_vert_row`].
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn compute_bilinear_tile_row<const C: usize>(
@@ -696,6 +715,13 @@ fn scatter_1ch_tile<O: OutputElem>(
     }
 }
 
+/// Single-pass 3-channel `HWC -> CHW` fused kernel (the hot path for YOLOv8 / ImageNet / CLIP).
+///
+/// Splits the contiguous CHW output buffer into 3 disjoint mutable channel planes (`p0`, `p1`,
+/// `p2`) via safe `split_at_mut`, then dispatches row stripes across workers via
+/// [`for_each_planar3_row_chunk_mut`]. Each worker operates exclusively on stack-allocated
+/// `X_TILE = 128` pixel buffers (~6 KiB total), guaranteeing L1 cache residency and **0 heap
+/// allocations** both sequentially and under `--features parallel`.
 fn fused_3ch_chw<O: OutputElem>(src: &Mat, dst: &mut Mat, p: &FusedParams, lut: &NormLut) {
     let row_bytes = dst.step;
     let plane_bytes = p.dst_h * row_bytes;
@@ -708,6 +734,8 @@ fn fused_3ch_chw<O: OutputElem>(src: &Mat, dst: &mut Mat, p: &FusedParams, lut: 
     let pad0 = p.pad_channel_src_val(0);
     let pad1 = p.pad_channel_src_val(1);
     let pad2 = p.pad_channel_src_val(2);
+    // Identity fast path (e.g., 640x480 -> 640x640 letterbox where `scale == 1.0`) skips
+    // resampling altogether and scatters source rows directly through `NormLut`.
     let is_identity = p.is_identity_region(src);
     let src_w = src.cols as usize;
     let src_h = src.rows as usize;

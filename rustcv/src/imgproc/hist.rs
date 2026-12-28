@@ -2,9 +2,18 @@
 //! [`calc_hist_into`], [`calc_hist_channel_into`], [`calc_hist_view`], [`calc_hist_view_into`],
 //! [`calc_hist_view_channel_into`], [`equalize_hist`], [`equalize_hist_into`]).
 //!
-//! All operators execute with **zero heap allocations** in `*_into` paths (the 256-bin histogram
-//! and 256-entry CDF lookup table live on the stack) and respect arbitrary row-stride padding
-//! as well as zero-copy [`MatView`] ROIs.
+//! ## Design & Implementation Notes
+//!
+//! - **Stack-only zero-allocation workspace**: Both the `[u32; 256]` histogram (`1 KiB`) and the
+//!   `[u64; 256]` / `[u8; 256]` equalization tables (`2.25 KiB`) live entirely on the stack,
+//!   requiring no [`crate::ScratchBuf`] and performing **0 heap allocations** in `*_into` paths.
+//! - **Strong exception safety**: Every `*_into` entry point completes all dimension, channel,
+//!   layout, stride, and buffer-length checks before zeroing `hist` or resizing `dst`.
+//! - **Exact OpenCV `cv::equalizeHist` parity**: Uses exact integer half-up rounding in `u128`
+//!   (`((cdf[i] - cdf_min) * 255 + denom / 2) / denom`) so high-resolution images never overflow,
+//!   and preserves uniform/constant images untouched (`cdf_min == total`).
+//! - **Stride & ROI awareness**: Iterates row-by-row over active pixels (`0..cols`), safely
+//!   ignoring trailing row padding on strided [`Mat`] and zero-copy [`MatView`] ROIs.
 
 use crate::core::mat::{ElementType, Mat, MatView};
 use crate::error::{Result, RustCvError};
@@ -139,6 +148,8 @@ pub fn calc_hist_channel_into(src: &Mat, channel: u8, hist: &mut [u32; 256]) -> 
     }
     let _ = src.try_row_bytes(src.rows - 1)?;
 
+    // All input validation has passed; safe to clear `hist` and accumulate row-by-row
+    // over only the active columns (ignoring any trailing stride padding).
     hist.fill(0);
     for r in 0..src.rows {
         let row = src.try_row_bytes(r)?;
@@ -317,6 +328,7 @@ pub fn equalize_hist_into(src: &Mat, dst: &mut Mat) -> Result<()> {
     dst.color_space = src.color_space;
     dst.color_range = src.color_range;
 
+    // Pass 1: accumulate a 64-bit histogram on the stack (handles >4 GP images without overflow).
     let mut hist = [0u64; 256];
     for r in 0..src.rows {
         for &px in src.try_row_bytes(r)? {
@@ -324,6 +336,7 @@ pub fn equalize_hist_into(src: &Mat, dst: &mut Mat) -> Result<()> {
         }
     }
 
+    // Locate the minimum occupied intensity `first_idx` so `cdf_min = cdf[first_idx]` maps to 0.
     let total = (src.rows as u64).saturating_mul(src.cols as u64);
     let Some(first_idx) = hist.iter().position(|&cnt| cnt > 0) else {
         return Ok(());
@@ -337,6 +350,8 @@ pub fn equalize_hist_into(src: &Mat, dst: &mut Mat) -> Result<()> {
         return Ok(());
     }
 
+    // Pass 2: build the 256-entry intensity remap LUT using exact half-up integer division in
+    // `u128` (`(cdf - cdf_min) * 255 / (total - cdf_min)`), avoiding floating-point drift.
     let denom = u128::from(total - cdf_min);
     let half = denom / 2;
     let mut lut = [0u8; 256];
@@ -347,6 +362,7 @@ pub fn equalize_hist_into(src: &Mat, dst: &mut Mat) -> Result<()> {
         lut[bin] = scaled.min(255) as u8;
     }
 
+    // Pass 3: remap active pixels through `lut` into tightly packed `dst`.
     for r in 0..src.rows {
         let src_row = src.try_row_bytes(r)?;
         let dst_row = dst.try_row_bytes_mut(r)?;
