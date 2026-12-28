@@ -8,12 +8,12 @@
 //! - `BGR -> Gray`: `vld3q_u8` de-interleaves 16 pixels into `(B, G, R)` planes; `vmull_u8` /
 //!   `vmlal_u8` accumulate `29*B + 150*G + 77*R <= 65_280 <= u16::MAX`, and `vrshrn_n_u16::<8>`
 //!   computes exact `(sum + 128) >> 8`.
-//! - `resize` vertical blend: processes 4 `u32` channels per lane via `vmlal`/`vaddq` in Q24
-//!   (`(top * inv_wy + bot * wy + (1 << 23)) >> 24`).
+//! - `resize` vertical blend: processes 4 `u32` lanes per vector (16 elements / iter) via
+//!   `vmulq_u32` / `vmlaq_u32` + `vshrq_n_u32::<24>` in Q24 (`peak 4,286,578,688 <= u32::MAX`).
 //! - `gaussian_blur` (`3×3` & `5×5`): exact `[1, 2, 1] / 4` (`vrshrn::<2>`) and
 //!   `[1, 4, 6, 4, 1] / 16` (`vrshrn::<4>`) in widened `u16` lanes.
-//! - `box_blur`: replaces integer division with `u32 -> u64` widening multiply by
-//!   `box_blur_u32_recip(k)` (`>> 24`) for `k <= 255`.
+//! - `box_blur`: replaces integer division with 32-bit `vmulq_u32` by `box_blur_u32_recip(k)`
+//!   and logical `vshrq_n_u32::<24>` (`peak 4,286,610,688 <= u32::MAX`) for `k <= 255`.
 //! - `sobel`: widened signed 16-bit `Gx` / `Gy` (`[-1020, +1020]`) with saturating `|Gx| + |Gy|`
 //!   clamped to `[0, 255]` via `vqmovun_s16`.
 //!

@@ -10,8 +10,9 @@
 //!   pack/unpack 16 pixels per iteration with zero branch mispredictions.
 //! - `BGR -> Gray`: extracts 16 pixels into `u16` lanes, accumulates `29*B + 150*G + 77*R + 128`,
 //!   shifts right by 8, and packs to `u8` via `_mm_packus_epi16`.
-//! - `resize` vertical blend & `box_blur` reciprocal: uses `_mm256_mul_epu32` (64-bit unsigned
-//!   widening products on even/odd lane pairs) to compute exact Q24 shifts without 32-bit overflow.
+//! - `resize` vertical blend & `box_blur` reciprocal: uses 32-bit `_mm256_mullo_epi32` +
+//!   logical `_mm256_srli_epi32::<24>` across 8 `u32` lanes per vector (both peak products stay
+//!   `<= 4,286,610,688 <= u32::MAX`, matching scalar `u32` arithmetic identically).
 //! - `gaussian_blur` (`3×3`/`5×5`) & `sobel`: operates on 16 widened `u16`/`i16` lanes per cycle
 //!   with exact half-up rounding and saturating pack to `u8`.
 

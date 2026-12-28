@@ -11,8 +11,9 @@
 //!   networks process 16 pixels per iteration with unaligned `v128_load` / `v128_store`.
 //! - `BGR -> Gray`, `gaussian_blur`, `sobel`: widen to `u16x8` / `i16x8` lanes (`u16x8_extend_*`)
 //!   with identical rounding bias and saturating narrow (`u8x16_narrow_i16x8`).
-//! - `resize` vertical blend & `box_blur` reciprocal: use `u64x2_extmul_low/high_u32x4` for
-//!   overflow-free Q24 shifts matching NEON, AVX2, and scalar outputs identically.
+//! - `resize` vertical blend & `box_blur` reciprocal: use 32-bit `i32x4_mul` + logical
+//!   `u32x4_shr(..., 24)` across 4 `u32` lanes per vector (both peak products stay
+//!   `<= 4,286,610,688 <= u32::MAX`), matching NEON, AVX2, and scalar outputs identically.
 
 use core::arch::wasm32::*;
 

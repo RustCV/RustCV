@@ -40,7 +40,7 @@ impl NeonYuvCoeffs {
 }
 
 /// Convert 4 pixels `(y, u, v)` stored as unsigned 0..=255 values inside `int32x4_t` lanes into
-/// signed 16-bit `(b, g, r)` lanes (values in `[-293, 552]`, ready for saturating `vqmovun_s16`).
+/// signed 16-bit `(b, g, r)` lanes (values in `[-293, 550]`, ready for saturating `vqmovun_s16`).
 ///
 /// SAFETY: Caller is executing on `aarch64` with NEON enabled.
 #[inline(always)]
