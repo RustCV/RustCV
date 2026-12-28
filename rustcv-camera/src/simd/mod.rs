@@ -20,6 +20,23 @@ mod avx2;
 mod neon;
 
 /// Fixed-point Q8 YUV→BGR matrix coefficients shared across scalar, NEON, and AVX2 kernels.
+///
+/// ## Integer Matrix Formula (Q8, scale = 256)
+///
+/// For each pixel `(Y, U, V)` in `0..=255`:
+/// ```text
+/// y' = (Y - y_offset) * y_scale
+/// u' = U - 128
+/// v' = V - 128
+/// B  = clamp((y' + u' * u_to_b                  + 128) >> 8, 0, 255)
+/// G  = clamp((y' - u' * u_to_g - v' * v_to_g    + 128) >> 8, 0, 255)
+/// R  = clamp((y' + v' * v_to_r                  + 128) >> 8, 0, 255)
+/// ```
+///
+/// Note that for limited-range matrices (`y_scale = 298`, `y_offset = 16`), peak `y'` reaches
+/// `(255 - 16) * 298 = 71,222 > i16::MAX (32,767)`. Both NEON and AVX2 kernels therefore widen
+/// intermediate sums to `i32` lanes before arithmetic right-shifting by 8 and saturating to `u8`,
+/// guaranteeing **0-LSB bit-exact parity** with the scalar path across all 6 colorimetries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct YuvCoeffs {
     pub(crate) y_offset: i32,

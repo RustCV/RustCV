@@ -1,8 +1,18 @@
 //! WebAssembly SIMD128 (`target_feature = "simd128"`) hot-path `imgproc` kernels
 //! (`cvt_color`, `resize`, `gaussian_blur`, `box_blur`, `sobel`).
 //!
-//! All kernels preserve exact (`0 LSB`) integer parity with the scalar reference implementations
-//! while staying compact for the `< 60 KiB` browser WASM size gate.
+//! ## Fixed-Point Design & Browser Bundle Constraints
+//!
+//! Enabled statically when compiling `wasm32-unknown-unknown` with
+//! `-C target-feature=+simd128`. Every kernel mirrors the scalar reference **bit-for-bit
+//! (`0 LSB`)** while keeping generated WebAssembly bytecode compact (`< 60 KiB` for the live
+//! 7-mode demo on `rustcv.org`):
+//! - `BGR <-> RGB` / `BGRA <-> BGR`: 128-bit `i8x16_shuffle` + `u8x16_swizzle` 3-register
+//!   networks process 16 pixels per iteration with unaligned `v128_load` / `v128_store`.
+//! - `BGR -> Gray`, `gaussian_blur`, `sobel`: widen to `u16x8` / `i16x8` lanes (`u16x8_extend_*`)
+//!   with identical rounding bias and saturating narrow (`u8x16_narrow_i16x8`).
+//! - `resize` vertical blend & `box_blur` reciprocal: use `u64x2_extmul_low/high_u32x4` for
+//!   overflow-free Q24 shifts matching NEON, AVX2, and scalar outputs identically.
 
 use core::arch::wasm32::*;
 

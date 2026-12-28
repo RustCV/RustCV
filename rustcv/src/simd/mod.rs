@@ -59,6 +59,15 @@ pub fn simd_backend() -> &'static str {
 
 /// Exact Q24 reciprocal multiplier `ceil(2^24 / k)` for integer box-blur division
 /// `((sum + k / 2) / k)` across all odd `3 <= k <= 255` (`0 LSB` exact for all `sum <= 255 * k`).
+///
+/// ## Correctness Proof
+///
+/// Let `m = ceil(2^24 / k) = (2^24 + k - 1) / k`. Then `m * k = 2^24 + r` with `0 <= r < k`.
+/// For any `n = sum + k / 2 <= 255 * 255 + 127 = 65_152`, the rounding error
+/// `n * r / (k * 2^24) <= 65_152 / 2^24 < 0.0039 < 1 / k` (since `k <= 255` implies
+/// `1 / k >= 0.00392`). Therefore `floor(n * m / 2^24) == floor(n / k)` holds for **every**
+/// valid pixel sum, allowing SIMD kernels to replace slow 32-bit integer division with a single
+/// widening multiply + right shift.
 #[inline]
 pub(crate) const fn box_blur_u32_recip(k: u32) -> u32 {
     (1u32 << 24).div_ceil(k)

@@ -1,7 +1,19 @@
 //! x86_64 AVX2 hot-path `imgproc` kernels (`cvt_color`, `resize`, `gaussian_blur`, `box_blur`,
 //! `sobel`), dispatched at runtime via `std::arch::is_x86_feature_detected!("avx2")`.
 //!
-//! All kernels preserve exact (`0 LSB`) integer parity with the scalar reference implementations.
+//! ## Fixed-Point Design & 0-LSB Parity
+//!
+//! All kernels are compiled with `#[target_feature(enable = "avx2")]` (never requiring global
+//! `-C target-cpu=native`, keeping portable binaries safe on non-AVX2 CPUs via scalar fallback)
+//! and match the scalar reference **bit-for-bit (`0 LSB`)**:
+//! - `BGR <-> RGB` / `BGRA <-> BGR`: 3-register (48 B / 64 B) `pshufb` shuffle networks swap or
+//!   pack/unpack 16 pixels per iteration with zero branch mispredictions.
+//! - `BGR -> Gray`: extracts 16 pixels into `u16` lanes, accumulates `29*B + 150*G + 77*R + 128`,
+//!   shifts right by 8, and packs to `u8` via `_mm_packus_epi16`.
+//! - `resize` vertical blend & `box_blur` reciprocal: uses `_mm256_mul_epu32` (64-bit unsigned
+//!   widening products on even/odd lane pairs) to compute exact Q24 shifts without 32-bit overflow.
+//! - `gaussian_blur` (`3×3`/`5×5`) & `sobel`: operates on 16 widened `u16`/`i16` lanes per cycle
+//!   with exact half-up rounding and saturating pack to `u8`.
 
 use std::arch::x86_64::*;
 

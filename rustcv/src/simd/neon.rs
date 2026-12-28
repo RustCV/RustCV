@@ -1,7 +1,23 @@
 //! ARM64 NEON hot-path `imgproc` kernels (`cvt_color`, `resize`, `gaussian_blur`, `box_blur`,
 //! `sobel`).
 //!
-//! All kernels preserve exact (`0 LSB`) integer parity with the scalar reference implementations.
+//! ## Fixed-Point Design & 0-LSB Parity
+//!
+//! Every kernel matches the scalar reference **bit-for-bit (`0 LSB`)** by preserving identical
+//! integer widths and rounding biases:
+//! - `BGR -> Gray`: `vld3q_u8` de-interleaves 16 pixels into `(B, G, R)` planes; `vmull_u8` /
+//!   `vmlal_u8` accumulate `29*B + 150*G + 77*R <= 65_280 <= u16::MAX`, and `vrshrn_n_u16::<8>`
+//!   computes exact `(sum + 128) >> 8`.
+//! - `resize` vertical blend: processes 4 `u32` channels per lane via `vmlal`/`vaddq` in Q24
+//!   (`(top * inv_wy + bot * wy + (1 << 23)) >> 24`).
+//! - `gaussian_blur` (`3×3` & `5×5`): exact `[1, 2, 1] / 4` (`vrshrn::<2>`) and
+//!   `[1, 4, 6, 4, 1] / 16` (`vrshrn::<4>`) in widened `u16` lanes.
+//! - `box_blur`: replaces integer division with `u32 -> u64` widening multiply by
+//!   `box_blur_u32_recip(k)` (`>> 24`) for `k <= 255`.
+//! - `sobel`: widened signed 16-bit `Gx` / `Gy` (`[-1020, +1020]`) with saturating `|Gx| + |Gy|`
+//!   clamped to `[0, 255]` via `vqmovun_s16`.
+//!
+//! Any trailing tail shorter than one SIMD vector falls through to the matching scalar function.
 
 use std::arch::aarch64::*;
 
