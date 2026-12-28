@@ -102,16 +102,16 @@ All integer SIMD kernels in `rustcv::simd` and `rustcv_camera::simd` preserve **
 
 1. **BT.601 Luma (`BGR -> Gray`)**:
    - Formula: `((29 * B + 150 * G + 77 * R + 128) >> 8)`.
-   - Peak sum `256 * 255 = 65_280 <= u16::MAX (65_535)`, enabling 16-bit widening accumulation (`vrshrn_n_u16::<8>` on NEON, `_mm256_srli_epi16::<8>` on AVX2, `u16x8_shr::<8>` on WASM SIMD128) with zero overflow.
+   - Peak weighted sum is `256 * 255 = 65_280` (`+ 128 = 65_408 <= u16::MAX`), enabling 16-bit accumulation without overflow: NEON uses 17-bit rounding shift `vrshrn_n_u16::<8>`, AVX2 adds `+ 128` and shifts via `_mm256_srli_epi16::<8>`, and WASM SIMD128 adds `+ 128` and shifts via `u16x8_shr(..., 8)`.
 2. **YUV → BGR24 Decode (`BT.601`/`BT.709`/`BT.2020` × `Limited`/`Full`)**:
    - Formula (Q8): `B = clamp(((Y - y_off) * y_scale + (U - 128) * u_to_b + 128) >> 8, 0, 255)`.
    - Because limited-range `y_scale = 298` yields `(255 - 16) * 298 = 71,222 > i16::MAX`, both NEON (`int32x4_t`) and AVX2 (`__m256i` 32-bit lanes) intentionally widen to 32-bit signed integers before shifting right by 8 and saturating to `u8`.
 3. **Bilinear Resize Vertical Blend (Q12 × Q12 → Q24)**:
    - Formula: `((top * (4096 - wy) + bot * wy + (1 << 23)) >> 24)`.
-   - Widening `u32 × u32 -> u64` products (`vmull` / `_mm256_mul_epu32` / `u64x2_extmul`) avoid 32-bit overflow while matching scalar `u64` arithmetic identically.
+   - Peak value `255 * 4096^2 + 2^23 = 4,286,578,688 <= u32::MAX (4,294,967,295)`, so every backend runs pure 32-bit unsigned multiply-add + logical `>> 24` (`wrapping_mul` in scalar, `vmulq_u32`/`vmlaq_u32` + `vshrq_n_u32::<24>` in NEON, `_mm256_mullo_epi32` + `_mm256_srli_epi32::<24>` in AVX2, and `i32x4_mul` + `u32x4_shr(..., 24)` in WASM SIMD128) with exact `0 LSB` parity.
 4. **Exact Q24 Reciprocal Box Blur (`3 <= k <= 255`)**:
-   - Replaces slow SIMD integer division `((sum + k / 2) / k)` with widening multiplication by `m = ceil(2^24 / k)` followed by `>> 24`.
-   - Since `m * k = 2^24 + r` (`0 <= r < k`) and `sum + k / 2 <= 65_152`, the relative error `n * r / (k * 2^24) < 0.0039 < 1 / k` for all `k <= 255`, proving `floor(n * m / 2^24) == floor(n / k)` for every valid input (exhaustively tested in unit tests).
+   - Replaces slow SIMD integer division `((sum + k / 2) / k)` with 32-bit `u32` multiplication by `m = ceil(2^24 / k)` followed by logical `>> 24` (`vmulq_u32` / `_mm256_mullo_epi32` / `i32x4_mul`).
+   - Since `m * k = 2^24 + r` (`0 <= r < k`), `n = sum + k / 2 <= 65_152`, and `n * m <= 4,286,610,688 <= u32::MAX`, the relative error `n * r / (k * 2^24) < 0.0039 < 1 / k` for all `k <= 255`, proving `(n * m) >> 24 == floor(n / k)` identically across all 4 ISAs (exhaustively tested in unit tests).
 
 ---
 
@@ -123,8 +123,8 @@ Real-time robotics and edge systems cannot allow an unbounded global vision thre
 - **Scoped Per-Pipeline Isolation**: `ParallelPool::new(cfg)?.install(|| { ... })` runs a closure inside an isolated bounded worker pool without mutating global configuration.
 - **Adaptive Dispatch Thresholds**: Operations below `min_pixels` (default `640 × 480 = 307,200 px`) or with fewer rows than `min_rows_per_chunk * 2` automatically execute sequentially, avoiding thread-wakeup overhead on small frames and ROIs.
 - **Worker Priming & Zero Steady-State Allocations**:
-  - Newly built Rayon pools run a deadlock-free barrier prime (`prime_workers`) that wakes every worker thread once and lets workers park before steady-state execution.
-  - On macOS, `rayon_core::sleep::Sleep::sleep` lazily heap-boxes `pthread_mutex_t` / `pthread_cond_t` on a worker's first idle park; priming workers upfront ensures **0 heap allocations** during steady-state parallel loops (verified by `tests/zero_alloc.rs --features parallel`).
+  - Newly built Rayon pools run a deadlock-free barrier prime (`prime_workers` in `parallel.rs`) that boots every worker thread and initializes per-worker `crossbeam_epoch` TLS upfront.
+  - On macOS, `rayon_core::sleep::Sleep::sleep` lazily heap-boxes `pthread_mutex_t` / `pthread_cond_t` on a worker's first idle park; `tests/zero_alloc.rs` therefore waits briefly (`25 ms`) after priming before arming `CountingAllocator`, confirming **0 heap allocations** during steady-state parallel loops (`cargo test -p rustcv --features parallel,ndarray --test zero_alloc`).
 - **Bit-Exact Determinism**: Every parallelized kernel (`YUYV/NV12` decode, `cvt_color`, `resize`, `letterbox`, `warp_affine`, `warp_perspective`, `gaussian_blur`, `sobel`, `blob_from_image`) partitions destination rows into disjoint mutable stripes with zero cross-stripe data races and is verified to match 1-thread output **bit-for-bit (`0 LSB`)** in `tests/parallel_parity.rs`.
 
 ---
@@ -156,10 +156,10 @@ flowchart LR
 Implements the official C ABI (`DLPackVersion::V1_0`, `DLDevice`, `DLDataType`, `DLTensor`, `DLManagedTensor`, `DLManagedTensorVersioned`) directly in Rust with zero external crates:
 - **Zero-Allocation Borrowed Export (`Mat::as_dlpack_view`)**: Stack-resident `DlPackView<'a>` carrying shape `[1, C, H, W]`, `[C, H, W]`, or `[H, W, C]` and element strides derived directly from `Mat::step`.
 - **Owning C-ABI Export (`Mat::into_dlpack` / `into_dlpack_versioned`)**: Moves `Mat` into a heap-boxed `DLManagedTensor*` with a sound `extern "C" fn deleter(...)` that reclaims both the `Mat` and its shape/stride metadata cleanly when the downstream consumer (PyTorch, ONNX Runtime, JAX, C/C++ FFI) finishes with the tensor.
-- **Validated CPU Import (`as_mat_view` / `to_mat`)**: Strictly checks `kDLCPU`, `dtype`, `ndim` (`3` or `4` with `N == 1`), `byte_offset`, non-negative element strides, alignment, and `isize::MAX` bounds before constructing a borrowed `MatView` or owned `Mat`.
+- **Validated CPU Import (`as_mat_view` / `to_mat`)**: Strictly checks `kDLCPU`, `dtype`, `ndim` (`2`, `3`, or `4` with `N == 1`), `byte_offset`, non-negative element strides, alignment, and `isize::MAX` bounds before constructing a borrowed `MatView` or owned `Mat`.
 
 ### 6.3 Opt-In `ndarray` Interop (`rustcv/src/core/ndarray_interop.rs`)
-Under `features = ["ndarray"]`, `MatElement` (`u8`, `u16`, `i16`, `F16`, `f32`) exposes zero-copy 3D (`[H, W, C]` or `[C, H, W]`) and 4D (`[1, ...]`) `ArrayView` / `ArrayViewMut` across both owned `Mat` and `MatView`/`MatViewMut` ROIs, validating element alignment, `step % size_of::<T>() == 0`, and `<= isize::MAX` stride bounds before calling `ndarray::ArrayView*::from_shape_ptr`.
+Under `features = ["ndarray"]`, `MatElement` (`u8`, `u16`, `i16`, `F16`, `f32`) exposes zero-copy 3D (`[H, W, C]` or `[C, H, W]`) and 4D (`[1, ...]`) `ArrayView` / `ArrayViewMut` on owned `Mat`, plus 3D `ArrayView3` / `ArrayViewMut3` on borrowed `MatView` / `MatViewMut` ROIs. Every view validates element alignment, `step % size_of::<T>() == 0`, and `<= isize::MAX` stride bounds before reinterpreting the slice via `std::slice::from_raw_parts(_mut)` and constructing the view through safe `ArrayView{3,4}::from_shape` / `ArrayViewMut{3,4}::from_shape`.
 
 ---
 
