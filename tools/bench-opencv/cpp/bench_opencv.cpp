@@ -140,7 +140,9 @@ int main(int argc, char** argv) {
 
     std::vector<BenchEntry> results;
 
-    for (const auto& [res_label, sz] : resolutions) {
+    for (const auto& entry : resolutions) {
+        const std::string& res_label = entry.first;
+        const cv::Size sz = entry.second;
         const int w = sz.width;
         const int h = sz.height;
         cv::Mat src_bgr = make_pattern_bgr(w, h);
@@ -175,8 +177,22 @@ int main(int argc, char** argv) {
         }
 
         // 4. warpAffine 25 deg Bilinear, BORDER_CONSTANT(0)
+        // Compute the standard OpenCV 2x3 rotation matrix directly (identical to
+        // `cv::getRotationMatrix2D`, portable across OpenCV 4.x `<imgproc.hpp>` and
+        // OpenCV 5.x `<geometry.hpp>`).
         {
-            cv::Mat m = cv::getRotationMatrix2D(cv::Point2f(w * 0.5f, h * 0.5f), 25.0, 1.0);
+            const double cx = w * 0.5;
+            const double cy = h * 0.5;
+            const double rad = 25.0 * (3.14159265358979323846 / 180.0);
+            const double alpha = std::cos(rad);
+            const double beta = std::sin(rad);
+            cv::Mat m(2, 3, CV_64FC1);
+            m.at<double>(0, 0) = alpha;
+            m.at<double>(0, 1) = beta;
+            m.at<double>(0, 2) = (1.0 - alpha) * cx - beta * cy;
+            m.at<double>(1, 0) = -beta;
+            m.at<double>(1, 1) = alpha;
+            m.at<double>(1, 2) = beta * cx + (1.0 - alpha) * cy;
             cv::Mat dst(h, w, CV_8UC3);
             results.push_back(measure("warp_affine_25deg", res_label, warmup, iters, [&]() {
                 cv::warpAffine(src_bgr, dst, m, sz, cv::INTER_LINEAR, cv::BORDER_CONSTANT,

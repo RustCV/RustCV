@@ -11,14 +11,14 @@ This standalone directory benchmarks **RustCV (`v0.5.0` architecture)** directly
    - Runs zero-pollution via `uv run --with opencv-python-headless --with numpy` across macOS, Linux, and Windows.
    - Measures both individual operators (explicitly reporting measured CPython→`cv2` call-boundary overhead in µs) and real-world **AI/VLA YOLOv8 preprocessing** (`Letterbox + BGR→RGB + F32/F16 normalize + HWC→CHW` and `cv2.dnn.blobFromImage`).
 
-## Prerequisites for Track 1 (Native C++ OpenCV)
+## Prerequisites for Track 1 (Native C++ OpenCV 4.x / 5.x)
 
-- **macOS (Homebrew)**:
+- **macOS (Homebrew — ships OpenCV 5.x `opencv5.pc`)**:
   ```bash
   brew install opencv pkg-config
-  pkg-config --modversion opencv4
+  pkg-config --modversion opencv5 || pkg-config --modversion opencv4
   ```
-- **Ubuntu / Debian**:
+- **Ubuntu / Debian (ships OpenCV 4.x `opencv4.pc`)**:
   ```bash
   sudo apt-get update && sudo apt-get install -y libopencv-dev pkg-config g++
   pkg-config --modversion opencv4
