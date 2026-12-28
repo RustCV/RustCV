@@ -1,0 +1,19 @@
+[workspace]
+
+[package]
+name = "rustcv-bench-runner"
+version = "0.4.0"
+edition = "2021"
+rust-version = "1.88"
+authors = ["Leon Li <leon@leonrust.com>"]
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Standalone RustCV steady-state benchmark runner for apples-to-apples OpenCV comparisons."
+
+[dependencies]
+rustcv = { path = "../../../rustcv", default-features = false, features = ["parallel"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
