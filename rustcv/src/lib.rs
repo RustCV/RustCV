@@ -20,13 +20,13 @@
 //! For minimal headless edge builds, disable defaults and pick only what you need:
 //!
 //! ```toml
-//! rustcv = { version = "0.4", default-features = false, features = ["camera"] }
+//! rustcv = { version = "0.5", default-features = false, features = ["camera"] }
 //! ```
 //!
 //! For compact WebAssembly (`wasm32-unknown-unknown`) builds (`core` + `imgproc` only):
 //!
 //! ```toml
-//! rustcv = { version = "0.4", default-features = false }
+//! rustcv = { version = "0.5", default-features = false }
 //! ```
 
 #![warn(missing_docs)]

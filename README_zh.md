@@ -74,17 +74,19 @@
 ```toml
 [dependencies]
 # 默认桌面完整配置（camera + highgui + imgcodecs）
-rustcv = "0.4"
+rustcv = "0.5"
 
-# 可选：启用 SIMD TurboJPEG 解码或自定义 TrueType 字体渲染
-# rustcv = { version = "0.4", features = ["turbojpeg", "ttf-font"] }
+# 可选：启用多核并行、ndarray 视图、SIMD TurboJPEG 解码或自定义 TrueType 字体渲染
+# rustcv = { version = "0.5", features = ["parallel", "ndarray", "turbojpeg", "ttf-font"] }
 
 # 极简无头边缘设备采集（无 GUI、无图像编解码依赖）
-# rustcv = { version = "0.4", default-features = false, features = ["camera"] }
+# rustcv = { version = "0.5", default-features = false, features = ["camera"] }
 
 # 超轻量 WebAssembly / 纯核心算法模式（零额外重量级依赖）
-# rustcv = { version = "0.4", default-features = false }
+# rustcv = { version = "0.5", default-features = false }
 ```
+
+> 🐍 **官方 Python 绑定（`rustcv-python`）**：现已支持通过 `pip install rustcv` 在 Python 中调用 RustCV，提供零拷贝 PEP 3118 NumPy 与 CPU DLPack v1.0 互通及一行替换 `import rustcv.cv2 as cv2` 的 OpenCV 兼容层，详见 [`RustCV/rustcv-python`](https://github.com/RustCV/rustcv-python)。
 
 | Feature | 默认开启 | 说明 |
 | :--- | :---: | :--- |
@@ -97,7 +99,7 @@ rustcv = "0.4"
 | `turbojpeg` | 否 | 可选 `libjpeg-turbo` SIMD 加速 MJPEG 解码（自动启用 `camera`）。 |
 | `tracing` | 否 | 可选结构化 `tracing` 诊断日志转发至 `rustcv-camera`（自动启用 `camera`）。 |
 
-> 从 `v0.2.x` 升级请查阅 [`v0.2 → v0.3` 迁移指南](https://github.com/RustCV/RustCV/blob/main/CHANGELOG.md#migration-guide-v02--v03)。
+> 从旧版本升级请查阅 [`v0.4 → v0.5` 迁移指南](https://github.com/RustCV/RustCV/blob/main/CHANGELOG.md#migration-guide-v04--v05) 与 [`v0.2 → v0.3` 迁移指南](https://github.com/RustCV/RustCV/blob/main/CHANGELOG.md#migration-guide-v02--v03)。
 
 ## 🚀 快速开始 (Quick Start)
 
@@ -236,11 +238,12 @@ cargo bench -p rustcv --bench imgproc
 RustCV 采用**门面模式 (Facade Pattern)**，底层由 `rustcv-camera` 驱动，正面向通用视觉、具身智能机器人与异构边缘算力演进双插件化 HAL（`CameraBackend` + `AccelBackend`）。
 
 - **架构与核心设计文档（`v0.5`）**：[`docs/ARCHITECTURE.md`](https://github.com/RustCV/RustCV/blob/main/docs/ARCHITECTURE.md)（内存模型、定点 SIMD 推导、共享线程池、融合 AI 预处理与 DLPack v1.0 架构详述）
+- **官方 Python 绑定（`rustcv-python`）**：[`github.com/RustCV/rustcv-python`](https://github.com/RustCV/rustcv-python)（零拷贝 NumPy / CPU DLPack v1.0 互通与 `rustcv.cv2` OpenCV 兼容层）
 - **硬件兼容清单（HCL）**：[`docs/HCL.md`](https://github.com/RustCV/RustCV/blob/main/docs/HCL.md)
-- **跨平台真机测试报告（`v0.4.0`）**：[`docs/test-reports/v0.4.0/SUMMARY.md`](https://github.com/RustCV/RustCV/blob/main/docs/test-reports/v0.4.0/SUMMARY.md)（Linux / macOS / Windows 三端实机压测与热插拔恢复报告）
-- **性能基准（`v0.5` SIMD 与并行 vs. `v0.3` 标量基线）**：[`docs/BENCHMARKS.md`](https://github.com/RustCV/RustCV/blob/main/docs/BENCHMARKS.md)
+- **跨平台真机测试报告（`v0.5.0`）**：[`docs/test-reports/v0.5.0/SUMMARY.md`](https://github.com/RustCV/RustCV/blob/main/docs/test-reports/v0.5.0/SUMMARY.md)（Linux `x86_64`、macOS `aarch64`/`x86_64`、Windows `x86_64` 四平台实机压测与热插拔恢复报告；历史归档：[`v0.4.0`](https://github.com/RustCV/RustCV/blob/main/docs/test-reports/v0.4.0/SUMMARY.md)）
+- **性能基准（`v0.5` SIMD 与并行 vs. OpenCV `5.1` 及 `v0.3` 标量基线）**：[`docs/BENCHMARKS.md`](https://github.com/RustCV/RustCV/blob/main/docs/BENCHMARKS.md)
 - **OpenCV → RustCV 迁移速查表**：[`docs/OPENCV_MIGRATION.md`](https://github.com/RustCV/RustCV/blob/main/docs/OPENCV_MIGRATION.md)
-- **演进路线图（`v0.4.0` → `v1.0.0` LTS）**：[`docs/ROADMAP.md`](https://github.com/RustCV/RustCV/blob/main/docs/ROADMAP.md)
+- **演进路线图（`v0.5.0` → `v1.0.0` LTS）**：[`docs/ROADMAP.md`](https://github.com/RustCV/RustCV/blob/main/docs/ROADMAP.md)
 - **38 项商业/产品级工程标准**：[`docs/PRODUCTION_STANDARDS.md`](https://github.com/RustCV/RustCV/blob/main/docs/PRODUCTION_STANDARDS.md)
 - **近期迭代实施计划**：[`docs/IMPLEMENTATION_PLAN.md`](https://github.com/RustCV/RustCV/blob/main/docs/IMPLEMENTATION_PLAN.md)
 - **更新日志与迁移指南**：[`CHANGELOG.md`](https://github.com/RustCV/RustCV/blob/main/CHANGELOG.md)

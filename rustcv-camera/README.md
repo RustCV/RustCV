@@ -2,8 +2,9 @@
 
 Cross-platform, synchronous, zero-copy camera capture engine and pluggable `CameraBackend` HAL powering [RustCV](https://github.com/RustCV/RustCV) ([rustcv.org](https://rustcv.org)).
 
-## Features (`v0.4.0`)
+## Features (`v0.5.0`)
 
+- **Cross-Architecture SIMD & Bounded Parallel Decoding**: Bit-exact (`0 LSB`) ARM64 NEON, x86_64 AVX2, and RISC-V 64 branchless scalar `YUYV`/`NV12` decoders (`rustcv_camera::simd_backend()`), plus optional `parallel` feature sharing a bounded Rayon pool with `rustcv`.
 - **Pluggable Zero-Cost Camera HAL (`hal::CameraBackend`)**: `Camera<B: CameraBackend = PlatformBackend>` delivers zero-overhead static dispatch for native OS drivers while `impl CameraBackend for Box<dyn CameraBackend>` enables heterogeneous multi-camera containers and external vendor SDK crates (RealSense, Orbbec, ZED, GigE/GenICam, custom RTOS BSPs).
 - **Device Discovery, Platform IDs & Pre-Flight Permissions**: `Camera::list_devices()` enumerates capture devices with `id`, USB `bus_info` topology, and native `CameraMode` lists; `Camera::open_by_id()` opens by platform ID (macOS `uniqueID`, Windows symbolic link, or Linux `/dev/videoN` and persistent `/dev/v4l/by-id/*` symlinks); `Camera::permission_status()` / `request_permission()` provide non-blocking privacy checks with distinct `CameraError::PermissionDenied`.
 - **Timeouts, Graceful Cancellation & Disconnect Safety**: `CameraConfig::timeout(Duration)` and cross-thread `CancelHandle` unblock `next_frame()` / `read_decoded()` cleanly via Linux `poll + eventfd`, macOS `pthread_cond_timedwait`, and Windows `FrameSlot` (`hrstatus` USB disconnect detection).
@@ -70,11 +71,11 @@ fn main() -> rustcv_camera::Result<()> {
 
 ```toml
 [dependencies]
-# Default: pure-Rust JPEG fallback, zero C library dependencies on Linux
-rustcv-camera = "0.4"
+# Default: pure-Rust JPEG fallback + native NEON/AVX2 YUV SIMD, zero C library dependencies on Linux
+rustcv-camera = "0.5"
 
-# Optional: SIMD-accelerated TurboJPEG MJPEG decoding and/or tracing instrumentation
-# rustcv-camera = { version = "0.4", features = ["turbojpeg", "tracing"] }
+# Optional: multi-core Rayon decode, SIMD TurboJPEG MJPEG decoding, and/or tracing instrumentation
+# rustcv-camera = { version = "0.5", features = ["parallel", "turbojpeg", "tracing"] }
 ```
 
 ## Diagnostics, Examples & Tests

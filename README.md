@@ -74,17 +74,19 @@ Requires **Rust 1.88+** (MSRV verified in CI). Add `rustcv` to your `Cargo.toml`
 ```toml
 [dependencies]
 # Default desktop configuration (camera + highgui + imgcodecs)
-rustcv = "0.4"
+rustcv = "0.5"
 
-# Optional: SIMD TurboJPEG decoding or custom TrueType fonts
-# rustcv = { version = "0.4", features = ["turbojpeg", "ttf-font"] }
+# Optional: multi-core parallelism, ndarray views, SIMD TurboJPEG, or custom TrueType fonts
+# rustcv = { version = "0.5", features = ["parallel", "ndarray", "turbojpeg", "ttf-font"] }
 
 # Minimal headless edge capture (no GUI, no image codecs)
-# rustcv = { version = "0.4", default-features = false, features = ["camera"] }
+# rustcv = { version = "0.5", default-features = false, features = ["camera"] }
 
 # Compact WebAssembly / pure core + imgproc (zero extra deps)
-# rustcv = { version = "0.4", default-features = false }
+# rustcv = { version = "0.5", default-features = false }
 ```
+
+> 🐍 **Official Python Bindings (`rustcv-python`)**: Use RustCV from Python (`pip install rustcv`) with zero-copy PEP 3118 NumPy & CPU DLPack v1.0 interop plus a drop-in `import rustcv.cv2 as cv2` OpenCV migration shim — see [`RustCV/rustcv-python`](https://github.com/RustCV/rustcv-python).
 
 | Feature | Default | Description |
 | :--- | :---: | :--- |
@@ -97,7 +99,7 @@ rustcv = "0.4"
 | `turbojpeg` | No | Optional SIMD-accelerated MJPEG decoding via `libjpeg-turbo` (enables `camera`). |
 | `tracing` | No | Optional structured `tracing` diagnostics forwarded to `rustcv-camera` (enables `camera`). |
 
-> Upgrading from `v0.2.x`? See the [`v0.2 → v0.3` Migration Guide](https://github.com/RustCV/RustCV/blob/main/CHANGELOG.md#migration-guide-v02--v03).
+> Upgrading from an earlier release? See the [`v0.4 → v0.5` Migration Guide](https://github.com/RustCV/RustCV/blob/main/CHANGELOG.md#migration-guide-v04--v05) and [`v0.2 → v0.3` Migration Guide](https://github.com/RustCV/RustCV/blob/main/CHANGELOG.md#migration-guide-v02--v03).
 
 ## 🚀 Quick Start
 
@@ -237,11 +239,12 @@ cargo bench -p rustcv --bench imgproc
 RustCV is designed around the **Facade Pattern** backed by `rustcv-camera`, and is evolving toward dual pluggable HALs (`CameraBackend` + `AccelBackend`) for general computer vision, embodied AI robotics, and heterogeneous edge compute.
 
 - **Architecture & Engineering Design (`v0.5`)**: [`docs/ARCHITECTURE.md`](https://github.com/RustCV/RustCV/blob/main/docs/ARCHITECTURE.md) (memory model, fixed-point SIMD proofs, parallel pooling, fused AI blob & DLPack v1.0)
+- **Official Python Bindings (`rustcv-python`)**: [`github.com/RustCV/rustcv-python`](https://github.com/RustCV/rustcv-python) (zero-copy NumPy & CPU DLPack v1.0 + `rustcv.cv2` OpenCV compatibility shim)
 - **Hardware Compatibility List (HCL)**: [`docs/HCL.md`](https://github.com/RustCV/RustCV/blob/main/docs/HCL.md)
-- **Cross-Platform Hardware QA Reports (`v0.4.0`)**: [`docs/test-reports/v0.4.0/SUMMARY.md`](https://github.com/RustCV/RustCV/blob/main/docs/test-reports/v0.4.0/SUMMARY.md) (Linux, macOS & Windows real-machine verification)
-- **Benchmarks (`v0.5` SIMD & Parallel vs. `v0.3` Scalar)**: [`docs/BENCHMARKS.md`](https://github.com/RustCV/RustCV/blob/main/docs/BENCHMARKS.md)
+- **Cross-Platform Hardware QA Reports (`v0.5.0`)**: [`docs/test-reports/v0.5.0/SUMMARY.md`](https://github.com/RustCV/RustCV/blob/main/docs/test-reports/v0.5.0/SUMMARY.md) (Linux `x86_64`, macOS `aarch64` & `x86_64`, and Windows `x86_64` real-machine verification; previous: [`v0.4.0`](https://github.com/RustCV/RustCV/blob/main/docs/test-reports/v0.4.0/SUMMARY.md))
+- **Benchmarks (`v0.5` SIMD & Parallel vs. OpenCV `5.1` & `v0.3` Scalar)**: [`docs/BENCHMARKS.md`](https://github.com/RustCV/RustCV/blob/main/docs/BENCHMARKS.md)
 - **OpenCV → RustCV Migration Guide**: [`docs/OPENCV_MIGRATION.md`](https://github.com/RustCV/RustCV/blob/main/docs/OPENCV_MIGRATION.md)
-- **Roadmap (`v0.4.0` → `v1.0.0` LTS)**: [`docs/ROADMAP.md`](https://github.com/RustCV/RustCV/blob/main/docs/ROADMAP.md)
+- **Roadmap (`v0.5.0` → `v1.0.0` LTS)**: [`docs/ROADMAP.md`](https://github.com/RustCV/RustCV/blob/main/docs/ROADMAP.md)
 - **38-Point Production Standards**: [`docs/PRODUCTION_STANDARDS.md`](https://github.com/RustCV/RustCV/blob/main/docs/PRODUCTION_STANDARDS.md)
 - **Near-Term Implementation Plan**: [`docs/IMPLEMENTATION_PLAN.md`](https://github.com/RustCV/RustCV/blob/main/docs/IMPLEMENTATION_PLAN.md)
 - **Changelog & Migration Guide**: [`CHANGELOG.md`](https://github.com/RustCV/RustCV/blob/main/CHANGELOG.md)
