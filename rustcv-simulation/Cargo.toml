@@ -3,7 +3,6 @@ name = "rustcv-simulation"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-publish = false
 authors.workspace = true
 description = "Synthetic camera frame generator for hardware-free RustCV testing and CI"
 license.workspace = true
@@ -11,6 +10,7 @@ repository.workspace = true
 homepage.workspace = true
 keywords = ["camera", "video", "simulation", "testing", "computer-vision"]
 categories = ["hardware-support", "multimedia::video", "science::robotics"]
+readme = "README.md"
 
 [dependencies]
 rustcv-camera = { version = "0.5.0", path = "../rustcv-camera" }
