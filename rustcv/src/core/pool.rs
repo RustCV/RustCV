@@ -1,4 +1,24 @@
 //! Thread-safe reusable [`MatPool`] and RAII [`PooledMat`] guard for zero-allocation pipelines.
+//!
+//! ## Design Rationale
+//!
+//! Real-time camera and inference pipelines frequently allocate temporary [`Mat`] frames across
+//! pipeline stages or hot-reload resolutions (`480p <-> 720p <-> 1080p`). Rather than relying on
+//! an unbounded global allocator cache or a complex slab allocator, [`MatPool`] implements a
+//! **bounded best-fit recycling pool**:
+//!
+//! 1. **Bounded memory ceiling (`max_pooled`)**: caps peak idle RAM so bursts or resolution
+//!    switches cannot leak memory indefinitely.
+//! 2. **Best-fit capacity selection (`O(N)` over a small bounded vector)**: on [`MatPool::acquire`],
+//!    picks the *smallest* cached `Mat` whose `Vec<u8>::capacity()` already satisfies the request.
+//!    This avoids wasting a 1080p buffer on a 224×224 thumbnail while keeping larger buffers ready
+//!    for full-resolution frames. If no cached buffer is large enough, the smallest buffer is
+//!    reused and grown (preserving larger buffers for future large requests).
+//! 3. **Minimal lock contention**: [`MatPool::prewarm`] allocates buffers *before* acquiring the
+//!    mutex, and [`MatPool::clear`] drains and deallocates *outside* the mutex lock.
+//! 4. **Exception-safe RAII recycling**: [`PooledMat`] wraps the checked-out `Mat` before sizing
+//!    so an OOM error returns a previously pooled buffer intact without leaking empty placeholders
+//!    into the pool. Call [`PooledMat::into_inner`] to detach a buffer permanently.
 
 use std::fmt;
 use std::ops::{Deref, DerefMut};
@@ -87,6 +107,8 @@ impl MatPool {
             return Ok(());
         }
 
+        // Allocate outside the mutex so concurrent threads acquiring or returning buffers are
+        // never blocked on OS page allocation or zero-initialization.
         let mut created = Vec::new();
         created.try_reserve_exact(to_create).map_err(|_| {
             RustCvError::MemoryLimitExceeded(format!(
@@ -156,8 +178,11 @@ impl MatPool {
             (Mat::empty(), false)
         } else {
             let mut guard = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-            // Prefer the smallest pooled buffer whose capacity already satisfies `needed_bytes`;
-            // otherwise evict the smallest buffer so larger pooled capacities stay available.
+            // Best-fit selection:
+            // 1. Prefer the smallest pooled buffer with `capacity >= needed_bytes` (0 reallocs,
+            //    minimizes wasted headroom).
+            // 2. Otherwise evict the smallest pooled buffer to grow in place, keeping larger
+            //    buffers intact for upcoming high-resolution acquisitions.
             let pick_idx = guard
                 .iter()
                 .enumerate()

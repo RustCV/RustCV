@@ -1,4 +1,22 @@
 //! Power-of-two aligned heap byte buffer ([`AlignedBuf`]) for SIMD and DMA workloads.
+//!
+//! ## Design Rationale
+//!
+//! Rust's standard `Vec<u8>` only guarantees 1-byte base-pointer alignment. While row-stride
+//! padding (`Mat::try_new_aligned`) aligns *relative* offsets between scanlines, aligned SIMD
+//! loads/stores (`vld*`, AVX2/AVX-512 aligned ops, cache-line prefetching) and hardware DMA /
+//! GPU staging engines also require a guaranteed **base-pointer alignment** (`64 B` or `4096 B`).
+//!
+//! [`AlignedBuf`] provides a minimal, zero-dependency owned byte buffer with:
+//! - **Power-of-two alignment enforcement** (`SIMD_ALIGN = 64`, `PAGE_ALIGN = 4096`, or any
+//!   valid allocator power of two up to `isize::MAX`).
+//! - **Strict provenance zero-capacity representation**: empty buffers store an aligned dangling
+//!   pointer created via `std::ptr::without_provenance_mut(align)` rather than allocating on the
+//!   heap, preserving Rust slice validity requirements (`NonNull` + aligned) at zero cost.
+//! - **Strong exception safety on growth**: [`AlignedBuf::try_resize`] allocates the new buffer
+//!   before copying or deallocating the old buffer, leaving `self` intact if allocation fails.
+//! - **Steady-state zero-allocation reuse**: shrinking and growing within `capacity()` never
+//!   reallocates and zeroes any newly exposed tail bytes deterministically.
 
 use std::alloc::{alloc, alloc_zeroed, dealloc, handle_alloc_error, Layout};
 use std::fmt;
@@ -147,6 +165,9 @@ impl AlignedBuf {
     /// Fallibly resize the buffer to `new_len` bytes, zero-initializing any newly exposed bytes
     /// and reusing existing capacity without reallocation whenever `new_len <= capacity()`.
     pub fn try_resize(&mut self, new_len: usize) -> Result<()> {
+        // Fast path: reuse existing allocation when `new_len` fits inside `self.cap`.
+        // When growing within capacity, zero-fill `[self.len..new_len]` so callers never observe
+        // stale bytes left over from a prior larger logical length.
         if new_len <= self.cap {
             if new_len > self.len {
                 // SAFETY: `self.len < new_len <= self.cap`, so `[self.len..new_len]` lies

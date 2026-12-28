@@ -1,8 +1,25 @@
 //! Zero-dependency IEEE-754 binary16 (`f16`) floating-point type.
 //!
-//! Stores a half-precision floating-point value in 16 bits (`#[repr(transparent)]` over `u16`)
-//! and provides exact IEEE-754 round-to-nearest-ties-to-even conversion to and from `f32`,
-//! with deterministic behavior across `x86_64`, `aarch64`, `riscv64`, and `wasm32`.
+//! ## Bit Layout & Design Rationale
+//!
+//! Rust's primitive `f16` is still unstable on `MSRV 1.88`, and external crates add supply-chain
+//! dependencies for a straightforward 16-bit storage format required by FP16 neural inference
+//! (`blob_from_image_into`, CPU DLPack v1.0, `ndarray`). [`F16`] provides a pure-Rust,
+//! zero-dependency `#[repr(transparent)]` wrapper over `u16` matching the exact IEEE-754-2008
+//! binary16 layout:
+//!
+//! ```text
+//! bit:    15 | 14 13 12 11 10 | 9 8 7 6 5 4 3 2 1 0
+//! field:  S  |   exponent(5)  |     mantissa(10)
+//! ```
+//!
+//! - **Exponent bias**: `15` (compared to `127` in `f32`, shift delta = `112`).
+//! - **Finite normal range**: `±[2^-14 (6.1035e-5), 65504.0]`; values with `|x| >= 65520.0`
+//!   round to `±Infinity` under IEEE-754 round-to-nearest-ties-to-even (RNTE).
+//! - **Subnormal range**: `±[2^-24 (5.9605e-8), 2^-14 - 2^-24]`.
+//! - **Determinism**: Uses pure integer bit manipulation (no target-specific FP16 instructions),
+//!   guaranteeing bit-identical results across `x86_64`, `aarch64`, `riscv64`, and `wasm32`,
+//!   verified exhaustively across all `65,536` bit patterns in unit tests.
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -114,17 +131,23 @@ impl F16 {
             return Self(sign | 0x7E00 | ((mant >> 13) as u16));
         }
 
+        // Re-bias f32 exponent (bias 127) to binary16 exponent (bias 15).
         let half_exp = exp - 127 + 15;
 
+        // Exponent >= 31 overflows binary16 finite range -> signed Infinity (`0x7C00`).
         if half_exp >= 31 {
             return Self(sign | 0x7C00);
         }
 
         if half_exp <= 0 {
+            // Magnitude < 2^-25 is strictly below half of the smallest subnormal (2^-24 / 2),
+            // so RNTE always underflows to signed zero (`±0.0`).
             if half_exp < -10 {
                 return Self(sign);
             }
-            // Subnormal or underflow-rounding range (`-10 <= half_exp <= 0`).
+            // Subnormal / underflow-rounding range (`-10 <= half_exp <= 0`):
+            // Restore the implicit leading `1` bit (`0x0080_0000`) and shift right by
+            // `14 - half_exp` (`14..=24`), applying exact RNTE on the discarded `shift` bits.
             let sig = mant | 0x0080_0000;
             let shift = (14 - half_exp) as u32;
             let shifted = sig >> shift;
@@ -136,11 +159,14 @@ impl F16 {
             return Self(sign | (result as u16));
         }
 
-        // Normal binary16 range (`1 <= half_exp <= 30`).
+        // Normal binary16 range (`1 <= half_exp <= 30`):
+        // Truncate f32's 23-bit mantissa to 10 bits (`>> 13`) and apply RNTE on the lower 13 bits
+        // (`0x1000` is the exact midpoint `1 << 12`).
         let base = ((half_exp as u32) << 10) | (mant >> 13);
         let rem = mant & 0x1FFF;
         let round_up = rem > 0x1000 || (rem == 0x1000 && (base & 1) != 0);
-        // Carry out of `0x7BFF` (`MAX`) naturally produces `0x7C00` (`INFINITY`).
+        // Carry out of `0x7BFF` (`MAX = 65504.0`, triggered at `>= 65520.0`) naturally produces
+        // `0x7C00` (`INFINITY`).
         let result = base + u32::from(round_up);
         Self(sign | (result as u16))
     }
@@ -154,9 +180,12 @@ impl F16 {
 
         if exp == 0 {
             if mant == 0 {
+                // Preserve signed zero (`+0.0` / `-0.0`).
                 return f32::from_bits(sign);
             }
-            // Subnormal: normalize leading 1 into bit 10 (`0x0400`).
+            // Binary16 subnormal (`mant * 2^-24`): every binary16 subnormal is an exact *normal*
+            // `f32`. Shift the highest set bit into bit 10 (`leading_zeros() - 21` yields
+            // `1..=10` for 10-bit `mant`), strip the implicit bit, and adjust the f32 exponent.
             let shift = mant.leading_zeros() - 21;
             let norm_mant = (mant << shift) & 0x03FF;
             let f32_exp = (127 - 14 - shift) << 23;
@@ -165,11 +194,14 @@ impl F16 {
 
         if exp == 0x1F {
             if mant == 0 {
+                // Signed Infinity.
                 return f32::from_bits(sign | 0x7F80_0000);
             }
+            // Quiet NaN: force quiet bit (`0x0040_0000`) and shift 10-bit payload into top bits.
             return f32::from_bits(sign | 0x7FC0_0000 | (mant << 13));
         }
 
+        // Normal binary16: re-bias exponent (`+112`) and left-align 10-bit mantissa into 23 bits.
         let f32_exp = (exp + (127 - 15)) << 23;
         f32::from_bits(sign | f32_exp | (mant << 13))
     }
