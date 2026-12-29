@@ -419,7 +419,7 @@ int avf_permission_status(void)
     }
 }
 
-int avf_request_permission(void)
+int avf_request_permission_timeout(uint64_t timeout_ms)
 {
     @autoreleasepool {
         @try {
@@ -427,13 +427,27 @@ int avf_request_permission(void)
                 [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
 
             if (status == AVAuthorizationStatusNotDetermined) {
+                if (timeout_ms == 0) {
+                    return AVF_PERM_NOT_DETERMINED;
+                }
+
                 dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+                if (!sem) {
+                    return AVF_PERM_NOT_DETERMINED;
+                }
+
+                const uint64_t max_ms = (uint64_t)(INT64_MAX / (int64_t)NSEC_PER_MSEC);
+                int64_t delta_ns = (timeout_ms >= max_ms)
+                    ? INT64_MAX
+                    : (int64_t)(timeout_ms * (uint64_t)NSEC_PER_MSEC);
+                dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, delta_ns);
+
                 [AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo
                                        completionHandler:^(BOOL granted) {
                     (void)granted;
                     dispatch_semaphore_signal(sem);
                 }];
-                dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+                dispatch_semaphore_wait(sem, deadline);
                 status = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
             }
 
@@ -443,6 +457,11 @@ int avf_request_permission(void)
             return AVF_PERM_DENIED;
         }
     }
+}
+
+int avf_request_permission(void)
+{
+    return avf_request_permission_timeout(AVF_PERMISSION_TIMEOUT_MS);
 }
 
 int avf_should_pump_discovery_runloop(int is_main_thread)
@@ -851,18 +870,18 @@ int avf_camera_open_by_id(const char *device_id,
         struct AvfCameraOpaque *cam = NULL;
 
         @try {
-            if (avf_request_permission() != AVF_PERM_GRANTED) {
-                return AVF_ERR_PERMISSION;
-            }
-
+            // Look up the requested device before prompting for camera permission so
+            // nonexistent devices fail fast without triggering TCC permission prompts.
             NSArray<AVCaptureDevice *> *devices = enumerate_video_devices();
 
             // First try matching exact `uniqueID`; if not found, parse as numeric index.
             NSString *reqId = [NSString stringWithUTF8String:device_id];
-            for (AVCaptureDevice *cand in devices) {
-                if ([cand.uniqueID isEqualToString:reqId]) {
-                    device = cand;
-                    break;
+            if (reqId) {
+                for (AVCaptureDevice *cand in devices) {
+                    if ([cand.uniqueID isEqualToString:reqId]) {
+                        device = cand;
+                        break;
+                    }
                 }
             }
             if (!device) {
@@ -874,6 +893,10 @@ int avf_camera_open_by_id(const char *device_id,
             }
             if (!device) {
                 return AVF_ERR_DEVICE_NOT_FOUND;
+            }
+
+            if (avf_request_permission() != AVF_PERM_GRANTED) {
+                return AVF_ERR_PERMISSION;
             }
 
             session = [[AVCaptureSession alloc] init];

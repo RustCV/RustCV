@@ -58,6 +58,8 @@ mod sys {
     extern "C" {
         pub fn avf_permission_status() -> c_int;
         pub fn avf_request_permission() -> c_int;
+        #[allow(dead_code)]
+        pub fn avf_request_permission_timeout(timeout_ms: u64) -> c_int;
         pub fn avf_list_devices(out_list: *mut AvfDeviceList) -> c_int;
         pub fn avf_free_device_list(list: *mut AvfDeviceList);
 
@@ -131,9 +133,11 @@ pub(crate) fn permission_status() -> PermissionStatus {
     map_perm(unsafe { sys::avf_permission_status() })
 }
 
-/// Request macOS camera privacy authorization if currently undetermined.
+/// Request macOS camera privacy authorization if currently undetermined, waiting up to the
+/// bridge's bounded timeout (`AVF_PERMISSION_TIMEOUT_MS`).
 pub(crate) fn request_permission() -> PermissionStatus {
-    // SAFETY: `avf_request_permission` blocks on a dispatch semaphore until macOS responds.
+    // SAFETY: `avf_request_permission` delegates to `avf_request_permission_timeout` with a
+    // bounded dispatch semaphore wait, returning the current status on response or timeout.
     map_perm(unsafe { sys::avf_request_permission() })
 }
 
