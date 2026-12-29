@@ -24,6 +24,7 @@ use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::sync::Mutex;
 
+use crate::core::aligned::{validate_alignment, AlignedMat, SIMD_ALIGN};
 use crate::core::mat::{validate_mat_params_aligned, ElementType, Mat, TensorLayout};
 use crate::error::{Result, RustCvError};
 
@@ -161,6 +162,13 @@ impl MatPool {
 
     /// Acquire a row-stride-aligned [`PooledMat`] where each row stride is rounded up to
     /// `row_align` bytes (must be a power of two).
+    ///
+    /// # Alignment Contract (Row-Stride Only)
+    ///
+    /// Because [`Mat::data`] is backed by `Vec<u8>` (1-byte allocator `Layout`), this method
+    /// guarantees **row-stride (`step`) alignment only**, **not** base-pointer alignment. Callers
+    /// requiring guaranteed base-pointer alignment (e.g., [`SIMD_ALIGN`], [`crate::PAGE_ALIGN`],
+    /// or `elem_type.byte_size()` on 1-byte-exact allocators) should use [`AlignedMatPool`].
     pub fn acquire_aligned(
         &self,
         rows: i32,
@@ -281,6 +289,254 @@ impl Drop for PooledMat<'_> {
 impl fmt::Debug for PooledMat<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("PooledMat").field(self.deref()).finish()
+    }
+}
+
+/// Bounded, thread-safe pool of reusable [`AlignedMat`] buffers backed by [`crate::AlignedBuf`].
+///
+/// Every acquired [`PooledAlignedMat`] guarantees:
+/// - `as_ptr() as usize % base_align == 0`
+/// - `as_ptr() as usize % elem_type.byte_size() == 0`
+/// - `step() % row_align == 0`
+///
+/// Recycled [`crate::AlignedBuf`] capacity is reused across acquisitions on [`Drop`] without
+/// heap reallocation whenever capacity and alignment already suffice.
+pub struct AlignedMatPool {
+    buffers: Mutex<Vec<AlignedMat>>,
+    max_pooled: usize,
+    base_align: usize,
+}
+
+impl AlignedMatPool {
+    /// Create an empty pool holding up to `max_pooled` recycled [`AlignedMat`] buffers with
+    /// guaranteed minimum base-pointer alignment `base_align` (must be a power of two `<= isize::MAX`).
+    pub fn new(max_pooled: usize, base_align: usize) -> Result<Self> {
+        validate_alignment(base_align)?;
+        Ok(Self {
+            buffers: Mutex::new(Vec::with_capacity(max_pooled.min(64))),
+            max_pooled,
+            base_align,
+        })
+    }
+
+    /// Return the configured upper bound on cached buffers.
+    pub fn max_pooled(&self) -> usize {
+        self.max_pooled
+    }
+
+    /// Return the configured base-pointer alignment in bytes.
+    pub fn alignment(&self) -> usize {
+        self.base_align
+    }
+
+    /// Return the current number of idle buffers sitting in the pool.
+    pub fn len(&self) -> usize {
+        self.buffers.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// Returns `true` if the pool currently holds no idle buffers.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Drop all idle buffers currently cached in the pool (deallocating outside the mutex).
+    pub fn clear(&self) {
+        let drained = {
+            let mut guard = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        drop(drained);
+    }
+
+    /// Pre-allocate `count` [`AlignedMat`] buffers (clamped to [`Self::max_pooled`]) so the first
+    /// steady-state acquisitions perform zero heap allocations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prewarm(
+        &self,
+        count: usize,
+        rows: i32,
+        cols: i32,
+        channels: u8,
+        elem_type: ElementType,
+        layout: TensorLayout,
+        row_align: usize,
+    ) -> Result<()> {
+        let _ = validate_mat_params_aligned(rows, cols, channels, elem_type, layout, row_align)?;
+
+        let remaining_slots = self.max_pooled.saturating_sub(self.len());
+        let to_create = count.min(remaining_slots);
+        if to_create == 0 {
+            return Ok(());
+        }
+
+        let mut created = Vec::new();
+        created.try_reserve_exact(to_create).map_err(|_| {
+            RustCvError::MemoryLimitExceeded(format!(
+                "failed to reserve {to_create} AlignedMatPool prewarm slots"
+            ))
+        })?;
+        for _ in 0..to_create {
+            created.push(AlignedMat::try_new_aligned(
+                rows,
+                cols,
+                channels,
+                elem_type,
+                layout,
+                self.base_align,
+                row_align,
+            )?);
+        }
+
+        let mut iter = created.into_iter();
+        {
+            let mut guard = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+            while guard.len() < self.max_pooled {
+                let Some(mat) = iter.next() else {
+                    break;
+                };
+                guard.push(mat);
+            }
+        }
+        drop(iter);
+        Ok(())
+    }
+
+    /// Acquire a [`PooledAlignedMat`] whose base pointer is aligned to at least
+    /// `self.alignment().max(elem_type.byte_size())` and whose row stride is rounded up to
+    /// `row_align` bytes.
+    pub fn acquire_aligned(
+        &self,
+        rows: i32,
+        cols: i32,
+        channels: u8,
+        elem_type: ElementType,
+        layout: TensorLayout,
+        row_align: usize,
+    ) -> Result<PooledAlignedMat<'_>> {
+        let (_, needed_bytes) =
+            validate_mat_params_aligned(rows, cols, channels, elem_type, layout, row_align)?;
+        let needed_align = self.base_align.max(elem_type.byte_size());
+
+        let (mat, from_pool) = if self.max_pooled == 0 {
+            (AlignedMat::empty(needed_align)?, false)
+        } else {
+            let mut guard = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+            let pick_idx = guard
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| {
+                    m.alignment() >= needed_align && m.as_buf().capacity() >= needed_bytes
+                })
+                .min_by_key(|(_, m)| m.as_buf().capacity())
+                .map(|(i, _)| i)
+                .or_else(|| {
+                    guard
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, m)| m.alignment() >= needed_align)
+                        .min_by_key(|(_, m)| m.as_buf().capacity())
+                        .map(|(i, _)| i)
+                });
+
+            match pick_idx {
+                Some(idx) => (guard.swap_remove(idx), true),
+                None => (AlignedMat::empty(needed_align)?, false),
+            }
+        };
+
+        let mut pooled = PooledAlignedMat {
+            pool: self,
+            mat: Some(mat),
+        };
+        if let Err(err) =
+            pooled.try_resize_aligned(rows, cols, channels, elem_type, layout, row_align)
+        {
+            if !from_pool {
+                let _ = pooled.into_inner();
+            }
+            return Err(err);
+        }
+        Ok(pooled)
+    }
+
+    /// Acquire a [`PooledAlignedMat`] with [`SIMD_ALIGN`] (64-byte) row-stride alignment and at
+    /// least `self.alignment().max(elem_type.byte_size())` base-pointer alignment.
+    pub fn acquire_simd(
+        &self,
+        rows: i32,
+        cols: i32,
+        channels: u8,
+        elem_type: ElementType,
+        layout: TensorLayout,
+    ) -> Result<PooledAlignedMat<'_>> {
+        self.acquire_aligned(rows, cols, channels, elem_type, layout, SIMD_ALIGN)
+    }
+}
+
+impl fmt::Debug for AlignedMatPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AlignedMatPool")
+            .field("idle", &self.len())
+            .field("max_pooled", &self.max_pooled)
+            .field("base_align", &self.base_align)
+            .finish()
+    }
+}
+
+/// RAII handle to an [`AlignedMat`] checked out from an [`AlignedMatPool`].
+///
+/// Automatically returns the backing [`AlignedMat`] to its pool when dropped unless detached via
+/// [`Self::into_inner`].
+pub struct PooledAlignedMat<'a> {
+    pool: &'a AlignedMatPool,
+    mat: Option<AlignedMat>,
+}
+
+impl<'a> PooledAlignedMat<'a> {
+    /// Detach the inner [`AlignedMat`] from the pool so it will not be recycled on drop.
+    pub fn into_inner(mut self) -> AlignedMat {
+        self.mat.take().unwrap_or_else(|| {
+            AlignedMat::empty(self.pool.base_align).expect("pool base_align is validated")
+        })
+    }
+}
+
+impl Deref for PooledAlignedMat<'_> {
+    type Target = AlignedMat;
+    fn deref(&self) -> &Self::Target {
+        self.mat
+            .as_ref()
+            .expect("PooledAlignedMat always holds an AlignedMat until drop")
+    }
+}
+
+impl DerefMut for PooledAlignedMat<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.mat
+            .as_mut()
+            .expect("PooledAlignedMat always holds an AlignedMat until drop")
+    }
+}
+
+impl Drop for PooledAlignedMat<'_> {
+    fn drop(&mut self) {
+        if let Some(mat) = self.mat.take() {
+            if self.pool.max_pooled == 0 {
+                return;
+            }
+            let mut guard = self.pool.buffers.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.len() < self.pool.max_pooled {
+                guard.push(mat);
+            }
+        }
+    }
+}
+
+impl fmt::Debug for PooledAlignedMat<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("PooledAlignedMat")
+            .field(self.deref())
+            .finish()
     }
 }
 

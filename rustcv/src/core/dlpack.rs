@@ -31,6 +31,7 @@ use std::mem::ManuallyDrop;
 use std::ptr::{self, NonNull};
 use std::slice;
 
+use crate::core::aligned::{AlignedBuf, AlignedMat};
 use crate::core::mat::{ElementType, Mat, MatView, TensorLayout};
 use crate::error::{Result, RustCvError};
 
@@ -266,9 +267,24 @@ pub struct DLManagedTensorVersioned {
     pub dl_tensor: DLTensor,
 }
 
+/// Backing buffer ownership for RustCV-exported DLPack tensors.
+enum OwnedDlPackStorage {
+    Vec(Vec<u8>),
+    Aligned(AlignedBuf),
+}
+
+impl OwnedDlPackStorage {
+    fn as_mut_ptr(&mut self) -> *mut u8 {
+        match self {
+            Self::Vec(v) => v.as_mut_ptr(),
+            Self::Aligned(b) => b.as_mut_ptr(),
+        }
+    }
+}
+
 /// Heap context pinned behind `manager_ctx` for RustCV-exported DLPack tensors.
 struct OwnedMatDlPackCtx {
-    data: Vec<u8>,
+    storage: OwnedDlPackStorage,
     shape: [i64; 4],
     strides: [i64; 4],
 }
@@ -310,46 +326,69 @@ struct ExportSpec {
     strides: [i64; 4],
 }
 
-fn validate_mat_for_dlpack_export(mat: &Mat, batched: bool) -> Result<ExportSpec> {
-    if mat.is_empty() || mat.rows <= 0 || mat.cols <= 0 || mat.channels == 0 {
+#[allow(clippy::too_many_arguments)]
+fn validate_buffer_for_dlpack_export(
+    data_ptr: *const u8,
+    data_len: usize,
+    rows: i32,
+    cols: i32,
+    step: usize,
+    channels: u8,
+    elem_type: ElementType,
+    layout: TensorLayout,
+    batched: bool,
+) -> Result<ExportSpec> {
+    if data_len == 0 || rows <= 0 || cols <= 0 || channels == 0 {
         return Err(RustCvError::InvalidDimensions(
-            "DLPack export requires a non-empty Mat".to_string(),
+            "DLPack export requires a non-empty matrix".to_string(),
         ));
     }
-    let elem_size = mat.elem_type.byte_size();
-    let packed_row = mat.row_byte_width();
-    if mat.step < packed_row {
+    if !matches!(channels, 1 | 3 | 4) {
+        return Err(RustCvError::UnsupportedChannels {
+            expected: "1, 3, or 4".to_string(),
+            actual: channels,
+        });
+    }
+    let elem_size = elem_type.byte_size();
+    let packed_row = match layout {
+        TensorLayout::Hwc => (cols as usize)
+            .checked_mul(usize::from(channels))
+            .and_then(|v| v.checked_mul(elem_size)),
+        TensorLayout::Chw => (cols as usize).checked_mul(elem_size),
+    }
+    .ok_or_else(|| {
+        RustCvError::InvalidDimensions("DLPack export: row byte width overflow".to_string())
+    })?;
+    if step < packed_row {
         return Err(RustCvError::InvalidDimensions(format!(
-            "DLPack export: Mat step ({}) is smaller than packed row width ({packed_row})",
-            mat.step
+            "DLPack export: Mat step ({step}) is smaller than packed row width ({packed_row})"
         )));
     }
-    if !mat.step.is_multiple_of(elem_size) {
+    if !step.is_multiple_of(elem_size) {
         return Err(RustCvError::InvalidDimensions(format!(
-            "DLPack export: Mat byte step ({}) is not a multiple of element size ({elem_size})",
-            mat.step
+            "DLPack export: Mat byte step ({step}) is not a multiple of element size ({elem_size})"
         )));
     }
-    let ptr_addr = mat.data.as_ptr() as usize;
+    let ptr_addr = data_ptr as usize;
     if !ptr_addr.is_multiple_of(elem_size) {
         return Err(RustCvError::InvalidDimensions(format!(
             "DLPack export: Mat data pointer (0x{ptr_addr:x}) is not aligned to {elem_size} bytes"
         )));
     }
 
-    let rows = mat.rows as usize;
-    let channels = usize::from(mat.channels);
-    let required_bytes = match mat.layout {
-        TensorLayout::Hwc => (rows - 1)
-            .checked_mul(mat.step)
+    let rows_u = rows as usize;
+    let ch_u = usize::from(channels);
+    let required_bytes = match layout {
+        TensorLayout::Hwc => (rows_u - 1)
+            .checked_mul(step)
             .and_then(|v| v.checked_add(packed_row)),
         TensorLayout::Chw => {
-            let plane = rows.checked_mul(mat.step);
+            let plane = rows_u.checked_mul(step);
             plane
-                .and_then(|p| (channels - 1).checked_mul(p))
+                .and_then(|p| (ch_u - 1).checked_mul(p))
                 .and_then(|base| {
-                    (rows - 1)
-                        .checked_mul(mat.step)
+                    (rows_u - 1)
+                        .checked_mul(step)
                         .and_then(|r| base.checked_add(r))
                 })
                 .and_then(|v| v.checked_add(packed_row))
@@ -358,24 +397,23 @@ fn validate_mat_for_dlpack_export(mat: &Mat, batched: bool) -> Result<ExportSpec
     .ok_or_else(|| {
         RustCvError::InvalidDimensions("DLPack export: matrix footprint overflow".to_string())
     })?;
-    if mat.data.len() < required_bytes {
+    if data_len < required_bytes {
         return Err(RustCvError::InvalidDimensions(format!(
-            "DLPack export: Mat buffer too small (got {} bytes, need at least {required_bytes})",
-            mat.data.len()
+            "DLPack export: Mat buffer too small (got {data_len} bytes, need at least {required_bytes})"
         )));
     }
 
-    let row_elem_stride = i64::try_from(mat.step / elem_size).map_err(|_| {
+    let row_elem_stride = i64::try_from(step / elem_size).map_err(|_| {
         RustCvError::InvalidDimensions("DLPack export: row stride exceeds i64::MAX".to_string())
     })?;
-    let h = i64::from(mat.rows);
-    let w = i64::from(mat.cols);
-    let c = i64::from(mat.channels);
+    let h = i64::from(rows);
+    let w = i64::from(cols);
+    let c = i64::from(channels);
     let plane_elem_stride = h.checked_mul(row_elem_stride).ok_or_else(|| {
         RustCvError::InvalidDimensions("DLPack export: plane stride overflow".to_string())
     })?;
 
-    let (ndim, shape, strides) = match (mat.layout, batched) {
+    let (ndim, shape, strides) = match (layout, batched) {
         (TensorLayout::Hwc, false) => (3, [h, w, c, 0], [row_elem_stride, c, 1, 0]),
         (TensorLayout::Hwc, true) => (4, [1, h, w, c], [plane_elem_stride, row_elem_stride, c, 1]),
         (TensorLayout::Chw, false) => (3, [c, h, w, 0], [plane_elem_stride, row_elem_stride, 1, 0]),
@@ -393,16 +431,114 @@ fn validate_mat_for_dlpack_export(mat: &Mat, batched: bool) -> Result<ExportSpec
 
     Ok(ExportSpec {
         ndim,
-        dtype: DLDataType::from_element_type(mat.elem_type),
+        dtype: DLDataType::from_element_type(elem_type),
         shape,
         strides,
     })
 }
 
-/// Stack-only, zero-allocation borrowed DLPack view over a [`Mat`].
+fn validate_mat_for_dlpack_export(mat: &Mat, batched: bool) -> Result<ExportSpec> {
+    validate_buffer_for_dlpack_export(
+        mat.data.as_ptr(),
+        mat.data.len(),
+        mat.rows,
+        mat.cols,
+        mat.step,
+        mat.channels,
+        mat.elem_type,
+        mat.layout,
+        batched,
+    )
+}
+
+fn validate_aligned_mat_for_dlpack_export(mat: &AlignedMat, batched: bool) -> Result<ExportSpec> {
+    validate_buffer_for_dlpack_export(
+        mat.as_ptr(),
+        mat.as_slice().len(),
+        mat.rows(),
+        mat.cols(),
+        mat.step(),
+        mat.channels(),
+        mat.elem_type(),
+        mat.layout(),
+        batched,
+    )
+}
+
+fn build_owned_dlpack(storage: OwnedDlPackStorage, spec: ExportSpec) -> DlPackTensor {
+    let ctx_ptr = Box::into_raw(Box::new(OwnedMatDlPackCtx {
+        storage,
+        shape: spec.shape,
+        strides: spec.strides,
+    }));
+    // SAFETY: `ctx_ptr` was just allocated by `Box::into_raw`, is never moved, and raw
+    // field pointers remain valid until `mat_dlpack_deleter` frees `ctx_ptr`.
+    let (data_ptr, shape_ptr, strides_ptr) = unsafe {
+        let data_ptr = (*ctx_ptr).storage.as_mut_ptr().cast::<c_void>();
+        let shape_ptr = ptr::addr_of_mut!((*ctx_ptr).shape).cast::<i64>();
+        let strides_ptr = ptr::addr_of_mut!((*ctx_ptr).strides).cast::<i64>();
+        (data_ptr, shape_ptr, strides_ptr)
+    };
+    let managed = Box::into_raw(Box::new(DLManagedTensor {
+        dl_tensor: DLTensor {
+            data: data_ptr,
+            device: DLDevice::cpu(),
+            ndim: spec.ndim,
+            dtype: spec.dtype,
+            shape: shape_ptr,
+            strides: strides_ptr,
+            byte_offset: 0,
+        },
+        manager_ctx: ctx_ptr.cast::<c_void>(),
+        deleter: Some(mat_dlpack_deleter),
+    }));
+    DlPackTensor {
+        // SAFETY: `Box::into_raw` always returns a non-null pointer.
+        ptr: unsafe { NonNull::new_unchecked(managed) },
+    }
+}
+
+fn build_owned_dlpack_versioned(
+    storage: OwnedDlPackStorage,
+    spec: ExportSpec,
+) -> DlPackTensorVersioned {
+    let ctx_ptr = Box::into_raw(Box::new(OwnedMatDlPackCtx {
+        storage,
+        shape: spec.shape,
+        strides: spec.strides,
+    }));
+    // SAFETY: `ctx_ptr` is uniquely owned and pinned on the heap until `deleter` runs.
+    let (data_ptr, shape_ptr, strides_ptr) = unsafe {
+        let data_ptr = (*ctx_ptr).storage.as_mut_ptr().cast::<c_void>();
+        let shape_ptr = ptr::addr_of_mut!((*ctx_ptr).shape).cast::<i64>();
+        let strides_ptr = ptr::addr_of_mut!((*ctx_ptr).strides).cast::<i64>();
+        (data_ptr, shape_ptr, strides_ptr)
+    };
+    let managed = Box::into_raw(Box::new(DLManagedTensorVersioned {
+        version: DLPackVersion::V1_0,
+        manager_ctx: ctx_ptr.cast::<c_void>(),
+        deleter: Some(mat_dlpack_versioned_deleter),
+        flags: 0,
+        dl_tensor: DLTensor {
+            data: data_ptr,
+            device: DLDevice::cpu(),
+            ndim: spec.ndim,
+            dtype: spec.dtype,
+            shape: shape_ptr,
+            strides: strides_ptr,
+            byte_offset: 0,
+        },
+    }));
+    DlPackTensorVersioned {
+        // SAFETY: `Box::into_raw` always returns a non-null pointer.
+        ptr: unsafe { NonNull::new_unchecked(managed) },
+    }
+}
+
+/// Stack-only, zero-allocation borrowed DLPack view over a [`Mat`] or [`AlignedMat`].
 ///
 /// Call [`Self::as_dl_tensor`] to obtain a read-only [`DLTensor`] pointing directly into the
-/// borrowed [`Mat`] with zero heap allocations and zero copies.
+/// borrowed pixel buffer with zero heap allocations and zero copies.
 #[derive(Debug)]
 pub struct DlPackView<'a> {
     data: *const u8,
@@ -410,7 +546,7 @@ pub struct DlPackView<'a> {
     dtype: DLDataType,
     shape: [i64; 4],
     strides: [i64; 4],
-    _marker: PhantomData<&'a Mat>,
+    _marker: PhantomData<&'a [u8]>,
 }
 
 impl<'a> DlPackView<'a> {
@@ -1126,73 +1262,68 @@ impl Mat {
     /// - `batched == true`: `[1, H, W, C]` (`Hwc`) or `[1, C, H, W]` (`Chw`).
     pub fn into_dlpack(self, batched: bool) -> Result<DlPackTensor> {
         let spec = validate_mat_for_dlpack_export(&self, batched)?;
-        let ctx_ptr = Box::into_raw(Box::new(OwnedMatDlPackCtx {
-            data: self.data,
-            shape: spec.shape,
-            strides: spec.strides,
-        }));
-        // SAFETY: `ctx_ptr` was just allocated by `Box::into_raw`, is never moved, and raw
-        // field pointers remain valid until `mat_dlpack_deleter` frees `ctx_ptr`.
-        let (data_ptr, shape_ptr, strides_ptr) = unsafe {
-            let data_ptr = (*ctx_ptr).data.as_mut_ptr().cast::<c_void>();
-            let shape_ptr = ptr::addr_of_mut!((*ctx_ptr).shape).cast::<i64>();
-            let strides_ptr = ptr::addr_of_mut!((*ctx_ptr).strides).cast::<i64>();
-            (data_ptr, shape_ptr, strides_ptr)
-        };
-        let managed = Box::into_raw(Box::new(DLManagedTensor {
-            dl_tensor: DLTensor {
-                data: data_ptr,
-                device: DLDevice::cpu(),
-                ndim: spec.ndim,
-                dtype: spec.dtype,
-                shape: shape_ptr,
-                strides: strides_ptr,
-                byte_offset: 0,
-            },
-            manager_ctx: ctx_ptr.cast::<c_void>(),
-            deleter: Some(mat_dlpack_deleter),
-        }));
-        Ok(DlPackTensor {
-            // SAFETY: `Box::into_raw` always returns a non-null pointer.
-            ptr: unsafe { NonNull::new_unchecked(managed) },
-        })
+        Ok(build_owned_dlpack(OwnedDlPackStorage::Vec(self.data), spec))
     }
 
     /// Consume this [`Mat`] and export it as a zero-copy owned DLPack v1.0
     /// [`DlPackTensorVersioned`] (`DLManagedTensorVersioned` with [`DLPackVersion::V1_0`]).
     pub fn into_dlpack_versioned(self, batched: bool) -> Result<DlPackTensorVersioned> {
         let spec = validate_mat_for_dlpack_export(&self, batched)?;
-        let ctx_ptr = Box::into_raw(Box::new(OwnedMatDlPackCtx {
-            data: self.data,
+        Ok(build_owned_dlpack_versioned(
+            OwnedDlPackStorage::Vec(self.data),
+            spec,
+        ))
+    }
+}
+
+impl AlignedMat {
+    /// Borrow this [`AlignedMat`] as a zero-copy, zero-allocation 3D CPU DLPack view
+    /// (`[H, W, C]` for `Hwc` or `[C, H, W]` for `Chw`).
+    pub fn as_dlpack_view(&self) -> Result<DlPackView<'_>> {
+        let spec = validate_aligned_mat_for_dlpack_export(self, false)?;
+        Ok(DlPackView {
+            data: self.as_ptr(),
+            ndim: spec.ndim,
+            dtype: spec.dtype,
             shape: spec.shape,
             strides: spec.strides,
-        }));
-        // SAFETY: `ctx_ptr` is uniquely owned and pinned on the heap until `deleter` runs.
-        let (data_ptr, shape_ptr, strides_ptr) = unsafe {
-            let data_ptr = (*ctx_ptr).data.as_mut_ptr().cast::<c_void>();
-            let shape_ptr = ptr::addr_of_mut!((*ctx_ptr).shape).cast::<i64>();
-            let strides_ptr = ptr::addr_of_mut!((*ctx_ptr).strides).cast::<i64>();
-            (data_ptr, shape_ptr, strides_ptr)
-        };
-        let managed = Box::into_raw(Box::new(DLManagedTensorVersioned {
-            version: DLPackVersion::V1_0,
-            manager_ctx: ctx_ptr.cast::<c_void>(),
-            deleter: Some(mat_dlpack_versioned_deleter),
-            flags: 0,
-            dl_tensor: DLTensor {
-                data: data_ptr,
-                device: DLDevice::cpu(),
-                ndim: spec.ndim,
-                dtype: spec.dtype,
-                shape: shape_ptr,
-                strides: strides_ptr,
-                byte_offset: 0,
-            },
-        }));
-        Ok(DlPackTensorVersioned {
-            // SAFETY: `Box::into_raw` always returns a non-null pointer.
-            ptr: unsafe { NonNull::new_unchecked(managed) },
+            _marker: PhantomData,
         })
+    }
+
+    /// Borrow this [`AlignedMat`] as a zero-copy, zero-allocation 4D batched CPU DLPack view
+    /// (`[1, H, W, C]` for `Hwc` or `[1, C, H, W]` for `Chw`).
+    pub fn as_dlpack_view_4d(&self) -> Result<DlPackView<'_>> {
+        let spec = validate_aligned_mat_for_dlpack_export(self, true)?;
+        Ok(DlPackView {
+            data: self.as_ptr(),
+            ndim: spec.ndim,
+            dtype: spec.dtype,
+            shape: spec.shape,
+            strides: spec.strides,
+            _marker: PhantomData,
+        })
+    }
+
+    /// Consume this [`AlignedMat`] and export it as a zero-copy owned [`DlPackTensor`]
+    /// (`DLManagedTensor`), preserving the backing [`AlignedBuf`] alignment and deleter.
+    pub fn into_dlpack(self) -> Result<DlPackTensor> {
+        let spec = validate_aligned_mat_for_dlpack_export(&self, false)?;
+        Ok(build_owned_dlpack(
+            OwnedDlPackStorage::Aligned(self.into_buf()),
+            spec,
+        ))
+    }
+
+    /// Consume this [`AlignedMat`] and export it as a zero-copy owned DLPack v1.0
+    /// [`DlPackTensorVersioned`] (`DLManagedTensorVersioned` with [`DLPackVersion::V1_0`]),
+    /// preserving the backing [`AlignedBuf`] alignment and deleter.
+    pub fn into_dlpack_versioned(self) -> Result<DlPackTensorVersioned> {
+        let spec = validate_aligned_mat_for_dlpack_export(&self, false)?;
+        Ok(build_owned_dlpack_versioned(
+            OwnedDlPackStorage::Aligned(self.into_buf()),
+            spec,
+        ))
     }
 }
 

@@ -15,6 +15,7 @@ use std::slice;
 
 use ndarray::{ArrayView3, ArrayView4, ArrayViewMut3, ArrayViewMut4, ShapeBuilder};
 
+use crate::core::aligned::AlignedMat;
 use crate::core::f16::F16;
 use crate::core::mat::{ElementType, Mat, MatView, MatViewMut, TensorLayout};
 use crate::error::{Result, RustCvError};
@@ -348,6 +349,186 @@ impl Mat {
             TensorLayout::Hwc => {
                 for r in 0..rows_u {
                     let row = out.row_bytes_mut(r as i32);
+                    for x in 0..cols_u {
+                        for c in 0..ch_u {
+                            let off = (x * ch_u + c) * elem_size;
+                            view[[r, x, c]].write_ne_bytes(&mut row[off..off + elem_size]);
+                        }
+                    }
+                }
+            }
+            TensorLayout::Chw => {
+                for c in 0..ch_u {
+                    for r in 0..rows_u {
+                        let row = out.try_plane_row_bytes_mut(c as u8, r as i32)?;
+                        for x in 0..cols_u {
+                            let off = x * elem_size;
+                            view[[c, r, x]].write_ne_bytes(&mut row[off..off + elem_size]);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn validate_array_view3_dims<T: MatElement>(
+    view: ArrayView3<'_, T>,
+    layout: TensorLayout,
+) -> Result<(usize, usize, usize)> {
+    let (d0, d1, d2) = view.dim();
+    let (rows_u, cols_u, ch_u) = match layout {
+        TensorLayout::Hwc => (d0, d1, d2),
+        TensorLayout::Chw => (d1, d2, d0),
+    };
+    if rows_u == 0 || cols_u == 0 || rows_u > i32::MAX as usize || cols_u > i32::MAX as usize {
+        return Err(RustCvError::InvalidDimensions(format!(
+            "ndarray dimensions {rows_u}x{cols_u} must be in 1..=i32::MAX"
+        )));
+    }
+    if !matches!(ch_u, 1 | 3 | 4) {
+        return Err(RustCvError::UnsupportedChannels {
+            expected: "1, 3, or 4".to_string(),
+            actual: u8::try_from(ch_u).unwrap_or(u8::MAX),
+        });
+    }
+    Ok((rows_u, cols_u, ch_u))
+}
+
+impl AlignedMat {
+    /// Borrow this [`AlignedMat`] as a zero-copy 3D [`ndarray::ArrayView3`] respecting row `step`
+    /// and [`TensorLayout`] (`(H, W, C)` for `Hwc`, `(C, H, W)` for `Chw`).
+    pub fn as_array_view3<T: MatElement>(&self) -> Result<ArrayView3<'_, T>> {
+        let slice = self.as_slice();
+        let info = validate_ndarray_layout::<T>(
+            slice.as_ptr(),
+            slice.len(),
+            self.rows(),
+            self.cols(),
+            self.step(),
+            self.channels(),
+            self.elem_type(),
+            self.layout(),
+        )?;
+        // SAFETY: `validate_ndarray_layout` verified non-null aligned pointer,
+        // `total_elems * size_of::<T>() <= slice.len()`, and `T` has no invalid bit patterns.
+        let typed = unsafe { slice::from_raw_parts(slice.as_ptr().cast::<T>(), info.total_elems) };
+        ArrayView3::from_shape(info.shape.strides(info.strides), typed)
+            .map_err(|e| RustCvError::InvalidDimensions(format!("ndarray view3 error: {e}")))
+    }
+
+    /// Borrow this [`AlignedMat`] as a zero-copy mutable 3D [`ndarray::ArrayViewMut3`] respecting
+    /// row `step` and [`TensorLayout`] (`(H, W, C)` for `Hwc`, `(C, H, W)` for `Chw`).
+    pub fn as_array_view_mut3<T: MatElement>(&mut self) -> Result<ArrayViewMut3<'_, T>> {
+        let rows = self.rows();
+        let cols = self.cols();
+        let step = self.step();
+        let channels = self.channels();
+        let elem_type = self.elem_type();
+        let layout = self.layout();
+        let slice = self.as_mut_slice();
+        let info = validate_ndarray_layout::<T>(
+            slice.as_ptr(),
+            slice.len(),
+            rows,
+            cols,
+            step,
+            channels,
+            elem_type,
+            layout,
+        )?;
+        // SAFETY: Same verified alignment, bounds, non-overlapping rows, and unique `&mut`.
+        let typed =
+            unsafe { slice::from_raw_parts_mut(slice.as_mut_ptr().cast::<T>(), info.total_elems) };
+        ArrayViewMut3::from_shape(info.shape.strides(info.strides), typed)
+            .map_err(|e| RustCvError::InvalidDimensions(format!("ndarray view_mut3 error: {e}")))
+    }
+
+    /// Borrow this [`AlignedMat`] as a zero-copy batched 4D [`ndarray::ArrayView4`] (`(1, H, W, C)`
+    /// for `Hwc`, `(1, C, H, W)` for `Chw`).
+    pub fn as_array_view4<T: MatElement>(&self) -> Result<ArrayView4<'_, T>> {
+        let slice = self.as_slice();
+        let info = validate_ndarray_layout::<T>(
+            slice.as_ptr(),
+            slice.len(),
+            self.rows(),
+            self.cols(),
+            self.step(),
+            self.channels(),
+            self.elem_type(),
+            self.layout(),
+        )?;
+        // SAFETY: Same verified invariants as `as_array_view3`.
+        let typed = unsafe { slice::from_raw_parts(slice.as_ptr().cast::<T>(), info.total_elems) };
+        let shape4 = (1, info.shape.0, info.shape.1, info.shape.2);
+        let strides4 = (
+            info.batch_stride,
+            info.strides.0,
+            info.strides.1,
+            info.strides.2,
+        );
+        ArrayView4::from_shape(shape4.strides(strides4), typed)
+            .map_err(|e| RustCvError::InvalidDimensions(format!("ndarray view4 error: {e}")))
+    }
+
+    /// Borrow this [`AlignedMat`] as a zero-copy mutable batched 4D [`ndarray::ArrayViewMut4`].
+    pub fn as_array_view_mut4<T: MatElement>(&mut self) -> Result<ArrayViewMut4<'_, T>> {
+        let rows = self.rows();
+        let cols = self.cols();
+        let step = self.step();
+        let channels = self.channels();
+        let elem_type = self.elem_type();
+        let layout = self.layout();
+        let slice = self.as_mut_slice();
+        let info = validate_ndarray_layout::<T>(
+            slice.as_ptr(),
+            slice.len(),
+            rows,
+            cols,
+            step,
+            channels,
+            elem_type,
+            layout,
+        )?;
+        // SAFETY: Same verified invariants as `as_array_view_mut3`.
+        let typed =
+            unsafe { slice::from_raw_parts_mut(slice.as_mut_ptr().cast::<T>(), info.total_elems) };
+        let shape4 = (1, info.shape.0, info.shape.1, info.shape.2);
+        let strides4 = (
+            info.batch_stride,
+            info.strides.0,
+            info.strides.1,
+            info.strides.2,
+        );
+        ArrayViewMut4::from_shape(shape4.strides(strides4), typed)
+            .map_err(|e| RustCvError::InvalidDimensions(format!("ndarray view_mut4 error: {e}")))
+    }
+
+    /// Copy any 3D [`ndarray::ArrayView3`] (including non-contiguous or transposed views) into an
+    /// owned [`AlignedMat`] with base-pointer alignment `base_align.max(size_of::<T>())` and
+    /// row-stride alignment `row_align`.
+    pub fn from_array_view3<T: MatElement>(
+        view: ArrayView3<'_, T>,
+        layout: TensorLayout,
+        base_align: usize,
+        row_align: usize,
+    ) -> Result<Self> {
+        let (rows_u, cols_u, ch_u) = validate_array_view3_dims(view, layout)?;
+        let elem_size = size_of::<T>();
+        let mut out = Self::try_new_aligned(
+            rows_u as i32,
+            cols_u as i32,
+            ch_u as u8,
+            T::ELEM_TYPE,
+            layout,
+            base_align,
+            row_align,
+        )?;
+        match layout {
+            TensorLayout::Hwc => {
+                for r in 0..rows_u {
+                    let row = out.try_row_bytes_mut(r as i32)?;
                     for x in 0..cols_u {
                         for c in 0..ch_u {
                             let off = (x * ch_u + c) * elem_size;

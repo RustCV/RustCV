@@ -13,7 +13,7 @@ pub mod tick_meter;
 pub mod types;
 
 pub use crate::simd::simd_backend;
-pub use aligned::{AlignedBuf, PAGE_ALIGN, SIMD_ALIGN};
+pub use aligned::{AlignedBuf, AlignedMat, PAGE_ALIGN, SIMD_ALIGN};
 pub use dlpack::{
     DLDataType, DLDataTypeCode, DLDevice, DLDeviceType, DLManagedTensor, DLManagedTensorVersioned,
     DLPackVersion, DLTensor, DlPackTensor, DlPackTensorVersioned, DlPackView,
@@ -30,7 +30,7 @@ pub use parallel::{
     parallel_config, parallel_enabled, set_parallel_config, ParallelConfig, ParallelPool,
     DEFAULT_MIN_PARALLEL_PIXELS, DEFAULT_MIN_ROWS_PER_CHUNK,
 };
-pub use pool::{MatPool, PooledMat};
+pub use pool::{AlignedMatPool, MatPool, PooledAlignedMat, PooledMat};
 #[cfg(not(target_arch = "wasm32"))]
 pub use tick_meter::TickMeter;
 pub use types::{Point, Rect, Scalar};

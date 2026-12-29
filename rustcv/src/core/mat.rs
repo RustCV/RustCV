@@ -19,6 +19,7 @@
 
 use std::fmt;
 
+use crate::core::aligned::{AlignedBuf, AlignedMat};
 use crate::core::f16::F16;
 use crate::core::types::Rect;
 use crate::error::{Result, RustCvError};
@@ -189,7 +190,7 @@ impl ScratchBuf {
 /// total byte size exceeding `isize::MAX` because Rust's `Vec` / slice invariants forbid
 /// single allocations larger than `isize::MAX` bytes (which would otherwise panic inside
 /// `RawVec` with `capacity overflow` on 64-bit targets for e.g. `i32::MAX * i32::MAX * 4`).
-fn validate_mat_params_with_layout(
+pub(crate) fn validate_mat_params_with_layout(
     rows: i32,
     cols: i32,
     channels: u8,
@@ -375,6 +376,16 @@ impl Mat {
 
     /// Fallible constructor creating a zero-initialized matrix whose row stride (`step`) is
     /// rounded up to a multiple of `row_align` bytes (must be a power of two, e.g. `64`).
+    ///
+    /// # Alignment Contract (Row-Stride Only)
+    ///
+    /// Because [`Mat::data`] is backed by `Vec<u8>`, the global allocator only receives a 1-byte
+    /// alignment `Layout`. This constructor therefore guarantees **row-stride (`step`) alignment
+    /// only** (`step % row_align == 0`), **not** base-pointer alignment (`data.as_ptr()`).
+    /// Callers requiring guaranteed base-pointer alignment (e.g., [`crate::SIMD_ALIGN`],
+    /// [`crate::PAGE_ALIGN`], or `elem_type.byte_size()` on 1-byte-exact allocators such as
+    /// `lol_alloc` on `wasm32`) should use [`AlignedMat`], [`crate::AlignedMatPool`], or
+    /// [`AlignedBuf`].
     pub fn try_new_aligned(
         rows: i32,
         cols: i32,
@@ -544,6 +555,13 @@ impl Mat {
 
     /// Reconfigure and resize this `Mat` in-place with an explicit [`TensorLayout`] and
     /// power-of-two `row_align` stride alignment, reusing existing capacity whenever possible.
+    ///
+    /// # Alignment Contract (Row-Stride Only)
+    ///
+    /// Because [`Mat::data`] is backed by `Vec<u8>`, this method guarantees **row-stride (`step`)
+    /// alignment only**, **not** base-pointer alignment (`data.as_ptr()`). Callers requiring
+    /// guaranteed base-pointer alignment should use [`AlignedMat::try_resize_aligned`] or
+    /// [`crate::AlignedMatPool`].
     pub fn ensure_size_aligned(
         &mut self,
         rows: i32,
@@ -576,6 +594,80 @@ impl Mat {
         self.color_range = ColorRange::default();
         self.layout = layout;
         Ok(())
+    }
+
+    /// Returns `true` if [`Self::data`]'s base pointer is aligned to `align` bytes.
+    ///
+    /// Returns `false` if `align` is zero, not a power of two, or exceeds `isize::MAX`.
+    pub fn has_pointer_alignment(&self, align: usize) -> bool {
+        if !align.is_power_of_two() || align > isize::MAX as usize {
+            return false;
+        }
+        (self.data.as_ptr() as usize).is_multiple_of(align)
+    }
+
+    /// Copy this [`Mat`] into an [`AlignedMat`] whose base pointer is aligned to at least
+    /// `base_align.max(self.elem_type.byte_size())` and whose row stride (`step`) is rounded up
+    /// to `row_align` bytes.
+    pub fn to_aligned_mat(&self, base_align: usize, row_align: usize) -> Result<AlignedMat> {
+        AlignedMat::from_mat(self, base_align, row_align)
+    }
+
+    /// Construct a [`Mat`] by copying bytes from an [`AlignedBuf`], validating dimensions, stride,
+    /// and buffer length.
+    ///
+    /// Note that the resulting [`Mat`] stores its copy in a standard `Vec<u8>` (1-byte allocator
+    /// `Layout`). To retain guaranteed base-pointer alignment without copying, use
+    /// [`AlignedMat::from_buf`] instead.
+    pub fn from_aligned_buf(
+        buf: &AlignedBuf,
+        rows: i32,
+        cols: i32,
+        step: usize,
+        channels: u8,
+        elem_type: ElementType,
+        layout: TensorLayout,
+    ) -> Result<Self> {
+        let (packed_row, _) =
+            validate_mat_params_with_layout(rows, cols, channels, elem_type, layout)?;
+        if rows > 0 && cols > 0 {
+            if step < packed_row {
+                return Err(RustCvError::InvalidDimensions(format!(
+                    "step ({step}) is smaller than packed row bytes ({packed_row})"
+                )));
+            }
+            let min_bytes = match layout {
+                TensorLayout::Hwc => ((rows as usize) - 1)
+                    .checked_mul(step)
+                    .and_then(|v| v.checked_add(packed_row))
+                    .ok_or_else(|| {
+                        RustCvError::InvalidDimensions("strided buffer size overflow".to_string())
+                    })?,
+                TensorLayout::Chw => (rows as usize)
+                    .checked_mul(step)
+                    .and_then(|plane| plane.checked_mul(channels as usize))
+                    .ok_or_else(|| {
+                        RustCvError::InvalidDimensions(
+                            "strided planar buffer size overflow".to_string(),
+                        )
+                    })?,
+            };
+            if buf.len() < min_bytes {
+                return Err(RustCvError::InvalidDimensions(format!(
+                    "AlignedBuf too small: got {} bytes, need at least {min_bytes}",
+                    buf.len()
+                )));
+            }
+        }
+        let mut data = Vec::new();
+        data.try_reserve_exact(buf.len()).map_err(|_| {
+            RustCvError::MemoryLimitExceeded(format!(
+                "failed to allocate {} bytes for Mat::from_aligned_buf",
+                buf.len()
+            ))
+        })?;
+        data.extend_from_slice(buf.as_slice());
+        Self::from_raw_parts_with_layout(data, rows, cols, step, channels, elem_type, layout)
     }
 
     /// Bytes occupied by one channel plane (`rows * step`) for [`TensorLayout::Chw`] matrices,
@@ -1139,6 +1231,30 @@ impl<'a> MatView<'a> {
         channels: u8,
         elem_type: ElementType,
     ) -> Self {
+        Self::from_validated_slice_with_color(
+            data,
+            rows,
+            cols,
+            step,
+            channels,
+            elem_type,
+            ColorSpace::Srgb,
+            ColorRange::Full,
+        )
+    }
+
+    /// Construct a [`MatView`] from pre-validated slice, HWC geometry, and colorimetry metadata.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_validated_slice_with_color(
+        data: &'a [u8],
+        rows: i32,
+        cols: i32,
+        step: usize,
+        channels: u8,
+        elem_type: ElementType,
+        color_space: ColorSpace,
+        color_range: ColorRange,
+    ) -> Self {
         Self {
             data,
             rows,
@@ -1146,8 +1262,8 @@ impl<'a> MatView<'a> {
             step,
             channels,
             elem_type,
-            color_space: ColorSpace::Srgb,
-            color_range: ColorRange::Full,
+            color_space,
+            color_range,
         }
     }
 
@@ -1254,6 +1370,30 @@ pub struct MatViewMut<'a> {
 }
 
 impl<'a> MatViewMut<'a> {
+    /// Construct a [`MatViewMut`] from pre-validated slice, HWC geometry, and colorimetry metadata.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_validated_slice_with_color(
+        data: &'a mut [u8],
+        rows: i32,
+        cols: i32,
+        step: usize,
+        channels: u8,
+        elem_type: ElementType,
+        color_space: ColorSpace,
+        color_range: ColorRange,
+    ) -> Self {
+        Self {
+            data,
+            rows,
+            cols,
+            step,
+            channels,
+            elem_type,
+            color_space,
+            color_range,
+        }
+    }
+
     /// Raw mutable backing byte slice starting at pixel `(0, 0)` of this view.
     #[cfg(feature = "ndarray")]
     pub(crate) fn raw_data_mut(&mut self) -> &mut [u8] {

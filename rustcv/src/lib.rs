@@ -43,7 +43,7 @@ pub(crate) mod simd;
 pub mod videoio;
 
 // Re-export core types and structured error API.
-pub use core::aligned::{AlignedBuf, PAGE_ALIGN, SIMD_ALIGN};
+pub use core::aligned::{AlignedBuf, AlignedMat, PAGE_ALIGN, SIMD_ALIGN};
 pub use core::dlpack::{
     DLDataType, DLDataTypeCode, DLDevice, DLDeviceType, DLManagedTensor, DLManagedTensorVersioned,
     DLPackVersion, DLTensor, DlPackTensor, DlPackTensorVersioned, DlPackView,
@@ -58,7 +58,7 @@ pub use core::parallel::{
     parallel_config, parallel_enabled, set_parallel_config, ParallelConfig, ParallelPool,
     DEFAULT_MIN_PARALLEL_PIXELS, DEFAULT_MIN_ROWS_PER_CHUNK,
 };
-pub use core::pool::{MatPool, PooledMat};
+pub use core::pool::{AlignedMatPool, MatPool, PooledAlignedMat, PooledMat};
 pub use core::simd_backend;
 pub use core::types::{Point, Rect, Scalar};
 pub use error::{Result, RustCvError};
@@ -74,7 +74,7 @@ pub use videoio::{CameraExt, FrameDecodeExt, VideoCapture};
 
 /// Convenience prelude (`use rustcv::prelude::*;`).
 pub mod prelude {
-    pub use crate::core::aligned::{AlignedBuf, PAGE_ALIGN, SIMD_ALIGN};
+    pub use crate::core::aligned::{AlignedBuf, AlignedMat, PAGE_ALIGN, SIMD_ALIGN};
     pub use crate::core::dlpack::{DlPackTensor, DlPackTensorVersioned, DlPackView};
     pub use crate::core::f16::F16;
     pub use crate::core::mat::{
@@ -83,7 +83,7 @@ pub mod prelude {
     pub use crate::core::parallel::{
         parallel_config, parallel_enabled, set_parallel_config, ParallelConfig, ParallelPool,
     };
-    pub use crate::core::pool::{MatPool, PooledMat};
+    pub use crate::core::pool::{AlignedMatPool, MatPool, PooledAlignedMat, PooledMat};
     pub use crate::core::simd_backend;
     #[cfg(not(target_arch = "wasm32"))]
     pub use crate::core::tick_meter::TickMeter;
