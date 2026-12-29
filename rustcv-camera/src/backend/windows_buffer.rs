@@ -1,12 +1,42 @@
-//! Platform-agnostic Windows Media Foundation (MSMF) stride resolution and
-//! frame-buffer copy helpers.
+//! Platform-agnostic Windows Media Foundation (MSMF) stride resolution,
+//! frame-buffer copy, and stream-selection helpers.
 //!
 //! Extracted from `backend::windows` so all stride resolution, 2D bounded copy
-//! (`IMF2DBuffer2` / `IMF2DBuffer`), and flat strided / bottom-up DIB copy
-//! (`IMFMediaBuffer::Lock`) logic is thoroughly unit-tested on every host OS.
+//! (`IMF2DBuffer2` / `IMF2DBuffer`), flat strided / bottom-up DIB copy
+//! (`IMFMediaBuffer::Lock`), and first-video-stream selection logic is thoroughly
+//! unit-tested on every host OS.
 
 use crate::error::{CameraError, Result};
 use crate::pixel_format::PixelFormat;
+
+/// Result of probing a single Media Foundation presentation stream descriptor.
+pub(crate) enum StreamProbe<H> {
+    /// Stream reports major type `MFMediaType_Video` and yields its media-type handler.
+    Video(H),
+    /// Stream is valid but non-video (e.g., audio, metadata, or still-image stream).
+    NonVideo,
+    /// Stream descriptor or its media-type handler could not be inspected.
+    Unavailable,
+}
+
+/// Select the lowest-index video stream from `0..stream_count`, matching
+/// `MF_SOURCE_READER_FIRST_VIDEO_STREAM`.
+///
+/// Short-circuits on the first [`StreamProbe::Video`] or fatal `Err` from `probe`,
+/// skips [`StreamProbe::NonVideo`] and [`StreamProbe::Unavailable`], and returns
+/// [`CameraError::FormatNotSupported`] when `stream_count == 0` or no video stream exists.
+pub(crate) fn select_first_video_stream<H>(
+    stream_count: u32,
+    mut probe: impl FnMut(u32) -> Result<StreamProbe<H>>,
+) -> Result<(u32, H)> {
+    for idx in 0..stream_count {
+        match probe(idx)? {
+            StreamProbe::Video(handler) => return Ok((idx, handler)),
+            StreamProbe::NonVideo | StreamProbe::Unavailable => continue,
+        }
+    }
+    Err(CameraError::FormatNotSupported)
+}
 
 /// Compute tightly packed `(row_stride_bytes, total_frame_bytes)` for a video frame.
 ///
@@ -340,3 +370,8 @@ pub(crate) unsafe fn copy_flat_buffer_strided(
 #[allow(clippy::type_complexity)]
 #[path = "windows_buffer_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[allow(clippy::type_complexity)]
+#[path = "windows_stream_tests.rs"]
+mod stream_tests;

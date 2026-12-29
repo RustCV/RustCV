@@ -31,6 +31,7 @@ use windows_core::{implement, Interface, GUID, HSTRING};
 
 use crate::backend::windows_buffer::{
     calculate_buffer_size, copy_2d_rows_bounded, copy_flat_buffer_strided, resolve_default_stride,
+    select_first_video_stream, StreamProbe,
 };
 use crate::backend::windows_com::{
     run_in_mta, ComInitStatus, ComOps, MfRuntime, MtaActor, ScopedCom,
@@ -193,14 +194,50 @@ unsafe fn enumerate_device_infos() -> Result<Vec<DeviceInfo>> {
     Ok(out)
 }
 
-unsafe fn enumerate_modes_for_source(source: &IMFMediaSource) -> Result<Vec<CameraMode>> {
+unsafe fn find_first_video_stream_handler(source: &IMFMediaSource) -> Result<IMFMediaTypeHandler> {
     let pd = source.CreatePresentationDescriptor().map_err(win_err)?;
-    let mut selected = false.into();
-    let mut sd = None;
-    pd.GetStreamDescriptorByIndex(0, &mut selected, &mut sd)
-        .map_err(win_err)?;
-    let sd = sd.ok_or_else(|| CameraError::Io(std::io::Error::other("no video stream")))?;
-    let handler = sd.GetMediaTypeHandler().map_err(win_err)?;
+    let stream_count = pd.GetStreamDescriptorCount().map_err(win_err)?;
+    let (_idx, handler) = select_first_video_stream(stream_count, |idx| {
+        // SAFETY: `pd` is a valid `IMFPresentationDescriptor` owned by this function,
+        // `idx < stream_count`, and Media Foundation is active on this thread.
+        unsafe {
+            let mut selected = false.into();
+            let mut sd = None;
+            if pd
+                .GetStreamDescriptorByIndex(idx, &mut selected, &mut sd)
+                .is_err()
+            {
+                return Ok(StreamProbe::Unavailable);
+            }
+            let Some(sd) = sd else {
+                return Ok(StreamProbe::Unavailable);
+            };
+            let Ok(handler) = sd.GetMediaTypeHandler() else {
+                return Ok(StreamProbe::Unavailable);
+            };
+            match handler.GetMajorType() {
+                Ok(major) if major == MFMediaType_Video => Ok(StreamProbe::Video(handler)),
+                Ok(_) => Ok(StreamProbe::NonVideo),
+                Err(_) => {
+                    let type_count = handler.GetMediaTypeCount().unwrap_or(0);
+                    for type_idx in 0..type_count {
+                        let Ok(mt) = handler.GetMediaTypeByIndex(type_idx) else {
+                            continue;
+                        };
+                        if mt.GetGUID(&MF_MT_MAJOR_TYPE).ok() == Some(MFMediaType_Video) {
+                            return Ok(StreamProbe::Video(handler));
+                        }
+                    }
+                    Ok(StreamProbe::NonVideo)
+                }
+            }
+        }
+    })?;
+    Ok(handler)
+}
+
+unsafe fn enumerate_modes_for_source(source: &IMFMediaSource) -> Result<Vec<CameraMode>> {
+    let handler = find_first_video_stream_handler(source)?;
     let count = handler.GetMediaTypeCount().map_err(win_err)?;
 
     let mut modes = Vec::new();
@@ -1368,14 +1405,7 @@ unsafe fn parse_mf_frame_rate(mt: &IMFMediaType) -> Option<FrameRate> {
 fn negotiate_format(source: &IMFMediaSource, config: &CameraConfig) -> Result<NegotiatedFormat> {
     // SAFETY: `source` is an active Media Foundation `IMFMediaSource` owned by the caller.
     unsafe {
-        let pd = source.CreatePresentationDescriptor().map_err(win_err)?;
-        let mut selected = false.into();
-        let mut sd = None;
-        pd.GetStreamDescriptorByIndex(0, &mut selected, &mut sd)
-            .map_err(win_err)?;
-        let sd =
-            sd.ok_or_else(|| CameraError::Io(std::io::Error::other("No video stream found")))?;
-        let handler = sd.GetMediaTypeHandler().map_err(win_err)?;
+        let handler = find_first_video_stream_handler(source)?;
         let count = handler.GetMediaTypeCount().map_err(win_err)?;
         if count == 0 {
             return Err(CameraError::FormatNotSupported);
