@@ -62,9 +62,12 @@ unsafe fn yuv8_to_bgr24_store(
         v_128,
     ));
 
-    let bs = pack_i32x8_to_u8x8(b32);
-    let gs = pack_i32x8_to_u8x8(g32);
-    let rs = pack_i32x8_to_u8x8(r32);
+    // SAFETY: Caller guarantees AVX2 is enabled on the current CPU.
+    let bs = unsafe { pack_i32x8_to_u8x8(b32) };
+    // SAFETY: Caller guarantees AVX2 is enabled on the current CPU.
+    let gs = unsafe { pack_i32x8_to_u8x8(g32) };
+    // SAFETY: Caller guarantees AVX2 is enabled on the current CPU.
+    let rs = unsafe { pack_i32x8_to_u8x8(r32) };
 
     let (px_out, _) = dst[..24].as_chunks_mut::<3>();
     for i in 0..8 {
@@ -101,7 +104,11 @@ pub(crate) unsafe fn yuyv_row_to_bgr_avx2(
             let v = _mm256_cvtepu8_epi32(_mm_shuffle_epi8(raw, v_mask));
 
             let di = pair_idx * 6;
-            yuv8_to_bgr24_store(y, u, v, c, &mut dst_row[di..di + 24]);
+            // SAFETY: AVX2 is enabled by `#[target_feature(enable = "avx2")]`, and
+            // `pair_idx + 4 <= safe_pairs <= dst_row.len() / 6` guarantees `di + 24 <= dst_row.len()`.
+            unsafe {
+                yuv8_to_bgr24_store(y, u, v, c, &mut dst_row[di..di + 24]);
+            }
             pair_idx += 4;
         }
     }
@@ -148,7 +155,11 @@ pub(crate) unsafe fn nv12_row_to_bgr_avx2(
             let v = _mm256_cvtepu8_epi32(_mm_shuffle_epi8(uv8, v_mask));
 
             let di = x * 3;
-            yuv8_to_bgr24_store(y, u, v, c, &mut dst_row[di..di + 24]);
+            // SAFETY: AVX2 is enabled by `#[target_feature(enable = "avx2")]`, and
+            // `x + 8 <= simd_limit <= safe_width <= dst_row.len() / 3` guarantees `di + 24 <= dst_row.len()`.
+            unsafe {
+                yuv8_to_bgr24_store(y, u, v, c, &mut dst_row[di..di + 24]);
+            }
             x += 8;
         }
     }
