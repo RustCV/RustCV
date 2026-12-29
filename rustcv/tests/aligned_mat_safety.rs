@@ -4,7 +4,7 @@
 
 use rustcv::{
     AlignedBuf, AlignedMat, AlignedMatPool, ColorRange, ColorSpace, DLPackVersion, ElementType,
-    Mat, RustCvError, TensorLayout, F16, PAGE_ALIGN, SIMD_ALIGN,
+    Mat, MatPool, RustCvError, TensorLayout, F16, PAGE_ALIGN, SIMD_ALIGN,
 };
 
 #[cfg(feature = "ndarray")]
@@ -903,4 +903,212 @@ fn aligned_mat_pool_enforces_alignment_bounds_and_zero_alloc_reuse() {
     pool.clear();
     assert!(pool.is_empty());
     assert_eq!(pool.len(), 0);
+}
+
+#[cfg(target_pointer_width = "64")]
+const fn pointer_width_oom_dims() -> (i32, i32) {
+    (1_000_000_000, 1_000_000_000)
+}
+
+#[cfg(target_pointer_width = "32")]
+const fn pointer_width_oom_dims() -> (i32, i32) {
+    (32_768, 16_384)
+}
+
+#[test]
+fn mat_pool_and_aligned_pool_oom_and_overflow_preserve_buffers_across_pointer_widths() {
+    // Verify the 32-bit `u32` arithmetic invariant on every host (including 64-bit CI):
+    // - (32_768, 16_384, F32) == 2 GiB == (i32::MAX as u32) + 1: fits in 32-bit `usize`
+    //   without overflowing, yet exceeds `isize::MAX` so allocation rejects it as OOM.
+    // - (1_000_000_000, 1_000_000_000, F32) overflows 32-bit `usize` (`u32`), which would
+    //   yield `InvalidDimensions` instead of `MemoryLimitExceeded` on 32-bit targets.
+    let bytes_32bit_oom = 32_768u32
+        .checked_mul(16_384u32)
+        .and_then(|elems| elems.checked_mul(ElementType::F32.byte_size() as u32));
+    assert_eq!(bytes_32bit_oom, Some((i32::MAX as u32) + 1));
+    assert!(bytes_32bit_oom.unwrap() > i32::MAX as u32);
+    assert_eq!(1_000_000_000u32.checked_mul(4_000_000_000u32), None);
+
+    let (oom_rows, oom_cols) = pointer_width_oom_dims();
+
+    // 1. Empty MatPool: OOM returns MemoryLimitExceeded, overflow returns InvalidDimensions,
+    //    and neither pollutes the pool with a dummy buffer.
+    let empty_mat_pool = MatPool::new(4);
+    assert!(matches!(
+        empty_mat_pool.acquire(oom_rows, oom_cols, 1, ElementType::F32),
+        Err(RustCvError::MemoryLimitExceeded(_))
+    ));
+    assert!(empty_mat_pool.is_empty());
+    assert_eq!(empty_mat_pool.len(), 0);
+
+    assert!(matches!(
+        empty_mat_pool.acquire_aligned(
+            oom_rows,
+            oom_cols,
+            1,
+            ElementType::F32,
+            TensorLayout::Chw,
+            SIMD_ALIGN,
+        ),
+        Err(RustCvError::MemoryLimitExceeded(_))
+    ));
+    assert!(empty_mat_pool.is_empty());
+
+    assert!(matches!(
+        empty_mat_pool.acquire(i32::MAX, i32::MAX, 4, ElementType::F32),
+        Err(RustCvError::InvalidDimensions(_))
+    ));
+    assert!(empty_mat_pool.is_empty());
+
+    // 2. Populated MatPool: both OOM and dimension overflow preserve len() and exact buffer ptr.
+    let pop_mat_pool = MatPool::new(4);
+    let mat_orig_ptr = {
+        let m = pop_mat_pool.acquire(8, 8, 3, ElementType::U8).unwrap();
+        m.data.as_ptr()
+    };
+    assert_eq!(pop_mat_pool.len(), 1);
+
+    assert!(matches!(
+        pop_mat_pool.acquire(oom_rows, oom_cols, 1, ElementType::F32),
+        Err(RustCvError::MemoryLimitExceeded(_))
+    ));
+    assert_eq!(pop_mat_pool.len(), 1);
+
+    assert!(matches!(
+        pop_mat_pool.acquire(i32::MAX, i32::MAX, 4, ElementType::F32),
+        Err(RustCvError::InvalidDimensions(_))
+    ));
+    assert_eq!(pop_mat_pool.len(), 1);
+
+    let recovered_mat = pop_mat_pool.acquire(8, 8, 3, ElementType::U8).unwrap();
+    assert_eq!(recovered_mat.data.as_ptr(), mat_orig_ptr);
+
+    // 3. Empty AlignedMatPool: OOM returns MemoryLimitExceeded, overflow returns InvalidDimensions.
+    let empty_aligned_pool = AlignedMatPool::new(4, SIMD_ALIGN).unwrap();
+    assert!(matches!(
+        empty_aligned_pool.acquire_aligned(
+            oom_rows,
+            oom_cols,
+            1,
+            ElementType::F32,
+            TensorLayout::Hwc,
+            SIMD_ALIGN,
+        ),
+        Err(RustCvError::MemoryLimitExceeded(_))
+    ));
+    assert!(empty_aligned_pool.is_empty());
+    assert_eq!(empty_aligned_pool.len(), 0);
+
+    assert!(matches!(
+        empty_aligned_pool.acquire_simd(oom_rows, oom_cols, 1, ElementType::F32, TensorLayout::Chw),
+        Err(RustCvError::MemoryLimitExceeded(_))
+    ));
+    assert!(empty_aligned_pool.is_empty());
+
+    assert!(matches!(
+        empty_aligned_pool.acquire_aligned(
+            i32::MAX,
+            i32::MAX,
+            4,
+            ElementType::F32,
+            TensorLayout::Hwc,
+            SIMD_ALIGN,
+        ),
+        Err(RustCvError::InvalidDimensions(_))
+    ));
+    assert!(empty_aligned_pool.is_empty());
+
+    // 4. Populated AlignedMatPool: both OOM and overflow preserve len() and exact aligned ptr.
+    let pop_aligned_pool = AlignedMatPool::new(4, SIMD_ALIGN).unwrap();
+    let aligned_orig_ptr = {
+        let m = pop_aligned_pool
+            .acquire_simd(8, 8, 3, ElementType::U8, TensorLayout::Hwc)
+            .unwrap();
+        check_base_and_rows_aligned(&m, SIMD_ALIGN, SIMD_ALIGN);
+        m.as_ptr()
+    };
+    assert_eq!(pop_aligned_pool.len(), 1);
+
+    assert!(matches!(
+        pop_aligned_pool.acquire_aligned(
+            oom_rows,
+            oom_cols,
+            1,
+            ElementType::F32,
+            TensorLayout::Hwc,
+            SIMD_ALIGN,
+        ),
+        Err(RustCvError::MemoryLimitExceeded(_))
+    ));
+    assert_eq!(pop_aligned_pool.len(), 1);
+
+    assert!(matches!(
+        pop_aligned_pool.acquire_aligned(
+            i32::MAX,
+            i32::MAX,
+            4,
+            ElementType::F32,
+            TensorLayout::Hwc,
+            SIMD_ALIGN,
+        ),
+        Err(RustCvError::InvalidDimensions(_))
+    ));
+    assert_eq!(pop_aligned_pool.len(), 1);
+
+    let recovered_aligned = pop_aligned_pool
+        .acquire_simd(8, 8, 3, ElementType::U8, TensorLayout::Hwc)
+        .unwrap();
+    assert_eq!(recovered_aligned.as_ptr(), aligned_orig_ptr);
+    check_base_and_rows_aligned(&recovered_aligned, SIMD_ALIGN, SIMD_ALIGN);
+}
+
+#[test]
+fn pool_test_uses_pointer_width_safe_oom_dims() {
+    let pool_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/core/pool.rs");
+    if !pool_path.exists() {
+        return;
+    }
+    let src = std::fs::read_to_string(&pool_path).expect("read src/core/pool.rs");
+    let (_, tests_section) = src
+        .split_once("#[cfg(test)]")
+        .expect("pool.rs must contain #[cfg(test)] unit tests");
+
+    let fn_marker =
+        "fn mat_pool_validates_prewarm_handles_zero_cap_and_huge_count_without_panicking";
+    let fn_start = tests_section
+        .find(fn_marker)
+        .expect("pool.rs must contain mat_pool_validates_prewarm_handles_zero_cap_and_huge_count_without_panicking");
+    let after_sig = &tests_section[fn_start..];
+    let body_start = after_sig.find('{').expect("test fn opening brace");
+    let mut depth = 0usize;
+    let mut body_end = after_sig.len();
+    for (idx, ch) in after_sig[body_start..].char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    body_end = body_start + idx + 1;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let test_body = &after_sig[..body_end];
+
+    assert!(
+        tests_section.contains("target_pointer_width = \"64\""),
+        "pool.rs unit tests must guard (1_000_000_000, 1_000_000_000) behind #[cfg(target_pointer_width = \"64\")] so 32-bit targets do not hit usize overflow"
+    );
+    assert!(
+        tests_section.contains("32_768") && tests_section.contains("16_384"),
+        "pool.rs unit tests must provide 32-bit pointer-width-safe OOM dimensions (32_768, 16_384)"
+    );
+    if !test_body.contains("target_pointer_width") {
+        assert!(
+            !test_body.contains("1_000_000_000"),
+            "mat_pool_validates_prewarm_handles_zero_cap_and_huge_count_without_panicking must not pass hardcoded 1_000_000_000 unconditionally across 32-bit targets"
+        );
+    }
 }
