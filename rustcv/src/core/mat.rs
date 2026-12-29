@@ -1058,6 +1058,9 @@ impl Mat {
                 self.cols, self.rows
             )));
         }
+        if self.rows == 0 || self.cols == 0 {
+            return Ok((0, 0));
+        }
         let width_bytes = (self.cols as usize)
             .checked_mul(self.elem_type.byte_size())
             .ok_or_else(|| RustCvError::InvalidDimensions("row width overflow".to_string()))?;
@@ -1086,6 +1089,9 @@ impl Mat {
                 "row {} out of bounds for height {}",
                 row, self.rows
             )));
+        }
+        if self.cols == 0 {
+            return Ok((0, 0));
         }
         let row_off = (row as usize)
             .checked_mul(self.step)
@@ -1120,6 +1126,9 @@ impl Mat {
                 "row {} out of bounds for height {}",
                 row, self.rows
             )));
+        }
+        if self.cols == 0 {
+            return Ok((0, 0));
         }
         let start = (row as usize)
             .checked_mul(self.step)
