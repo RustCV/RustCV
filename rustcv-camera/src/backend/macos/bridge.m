@@ -87,6 +87,119 @@ struct AvfCameraOpaque {
     uint64_t  exposure_us;
 };
 
+// ─── CoreVideo Pixel Buffer Copy Helper ──────────────────────────────────────
+
+typedef int32_t (*AvfPixelBufferLockFn)(void *pixel_buffer, uint64_t flags);
+
+static int32_t avf_cv_lock_adapter(void *buf, uint64_t flags)
+{
+    return (int32_t)CVPixelBufferLockBaseAddress((CVPixelBufferRef)buf, (CVOptionFlags)flags);
+}
+
+static int32_t avf_cv_unlock_adapter(void *buf, uint64_t flags)
+{
+    return (int32_t)CVPixelBufferUnlockBaseAddress((CVPixelBufferRef)buf, (CVOptionFlags)flags);
+}
+
+int avf_copy_cv_pixel_buffer_bgra(void *img_buf_ptr,
+                                  uint32_t target_w,
+                                  uint32_t target_h,
+                                  uint8_t **io_buf,
+                                  uint32_t *io_cap,
+                                  uint32_t *out_len,
+                                  AvfPixelBufferLockFn lock_fn,
+                                  AvfPixelBufferLockFn unlock_fn)
+{
+    uint64_t px_count = (uint64_t)target_w * (uint64_t)target_h;
+    if (!img_buf_ptr || !io_buf || !io_cap || !out_len || !lock_fn || !unlock_fn ||
+        px_count == 0 || px_count > (uint64_t)(UINT32_MAX / 4U)) {
+        return AVF_ERR_SESSION;
+    }
+    uint64_t out_cap64 = px_count * 4ULL;
+
+    CVImageBufferRef imgBuf = (CVImageBufferRef)img_buf_ptr;
+    // Verify CoreVideo delivered the expected BGRA32 pixel format before locking.
+    OSType pixFmt = CVPixelBufferGetPixelFormatType(imgBuf);
+    if (pixFmt != kCVPixelFormatType_32BGRA) {
+        return AVF_ERR_SESSION;
+    }
+
+    int32_t lock_rc = lock_fn(img_buf_ptr, (uint64_t)kCVPixelBufferLock_ReadOnly);
+    if (lock_rc != kCVReturnSuccess) {
+        return AVF_ERR_SESSION;
+    }
+
+    BOOL pixel_locked = YES;
+    @try {
+        void *base = CVPixelBufferGetBaseAddress(imgBuf);
+        if (!base) {
+            return AVF_ERR_SESSION;
+        }
+
+        size_t hw_w_sz   = CVPixelBufferGetWidth(imgBuf);
+        size_t hw_h_sz   = CVPixelBufferGetHeight(imgBuf);
+        size_t row_bytes = CVPixelBufferGetBytesPerRow(imgBuf);
+        if (hw_w_sz == 0 || hw_h_sz == 0 ||
+            hw_w_sz > UINT32_MAX || hw_h_sz > UINT32_MAX ||
+            row_bytes < hw_w_sz * 4) {
+            return AVF_ERR_SESSION;
+        }
+        uint32_t hw_w = (uint32_t)hw_w_sz;
+        uint32_t hw_h = (uint32_t)hw_h_sz;
+
+        uint32_t out_cap = (uint32_t)out_cap64;
+        if (out_cap > *io_cap || !*io_buf) {
+            uint8_t *grown = (uint8_t *)realloc(*io_buf, out_cap);
+            if (!grown) {
+                return AVF_ERR_SESSION;
+            }
+            *io_buf = grown;
+            *io_cap = out_cap;
+        }
+
+        if (hw_w != target_w || hw_h != target_h) {
+            vImage_Buffer src = {
+                .data     = base,
+                .height   = hw_h,
+                .width    = hw_w,
+                .rowBytes = row_bytes,
+            };
+            vImage_Buffer dst = {
+                .data     = *io_buf,
+                .height   = target_h,
+                .width    = target_w,
+                .rowBytes = (size_t)target_w * 4,
+            };
+            vImage_Error vErr = vImageScale_ARGB8888(&src, &dst, NULL, kvImageNoFlags);
+            if (vErr != kvImageNoError) {
+                return AVF_ERR_SESSION;
+            }
+        } else {
+            size_t dst_row_bytes = (size_t)target_w * 4;
+            if (row_bytes == dst_row_bytes) {
+                memcpy(*io_buf, base, out_cap);
+            } else {
+                const uint8_t *src_ptr = (const uint8_t *)base;
+                for (uint32_t y = 0; y < target_h; y++) {
+                    memcpy(*io_buf + (size_t)y * dst_row_bytes,
+                           src_ptr + (size_t)y * row_bytes,
+                           dst_row_bytes);
+                }
+            }
+        }
+
+        *out_len = out_cap;
+        return AVF_OK;
+    } @catch (NSException *ex) {
+        (void)ex;
+        return AVF_ERR_SESSION;
+    } @finally {
+        if (pixel_locked) {
+            unlock_fn(img_buf_ptr, (uint64_t)kCVPixelBufferLock_ReadOnly);
+        }
+    }
+}
+
 // ─── AvfDelegate ─────────────────────────────────────────────────────────────
 
 @interface AvfDelegate : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate>
@@ -102,9 +215,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     (void)output;
     (void)connection;
     @autoreleasepool {
-        BOOL pixel_locked = NO;
         BOOL mutex_locked = NO;
-        CVImageBufferRef imgBuf = NULL;
         AvfCameraSync *sync = nil;
 
         @try {
@@ -112,14 +223,8 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
             if (!cam || !cam->sync_obj) return;
             sync = (__bridge AvfCameraSync *)cam->sync_obj;
 
-            imgBuf = CMSampleBufferGetImageBuffer(sampleBuffer);
+            CVImageBufferRef imgBuf = CMSampleBufferGetImageBuffer(sampleBuffer);
             if (!imgBuf) return;
-
-            // Verify CoreVideo delivered the expected BGRA32 pixel format before copying.
-            OSType pixFmt = CVPixelBufferGetPixelFormatType(imgBuf);
-            if (pixFmt != kCVPixelFormatType_32BGRA) {
-                return;
-            }
 
             CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
             uint64_t ts = 0ULL;
@@ -133,73 +238,29 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
             // Note: AVCaptureDevice.exposureDuration is iOS-only (API_UNAVAILABLE on macOS).
             uint64_t exp_us = 0;
 
-            CVPixelBufferLockBaseAddress(imgBuf, kCVPixelBufferLock_ReadOnly);
-            pixel_locked = YES;
-
-            void *base = CVPixelBufferGetBaseAddress(imgBuf);
-            if (!base) {
-                return;
-            }
-            uint32_t hw_w      = (uint32_t)CVPixelBufferGetWidth(imgBuf);
-            uint32_t hw_h      = (uint32_t)CVPixelBufferGetHeight(imgBuf);
-            size_t   row_bytes = CVPixelBufferGetBytesPerRow(imgBuf);
-
             pthread_mutex_lock(&sync->mutex);
             mutex_locked = YES;
             if (sync->stopped || sync->disconnected) {
                 return;
             }
 
-            uint32_t out_w   = cam->target_w;
-            uint32_t out_h   = cam->target_h;
-            uint64_t out_cap64 = (uint64_t)out_w * (uint64_t)out_h * 4ULL;
-            if (out_cap64 == 0 || out_cap64 > UINT32_MAX) {
+            uint32_t out_w = cam->target_w;
+            uint32_t out_h = cam->target_h;
+            uint32_t copied_len = 0;
+            int copy_rc = avf_copy_cv_pixel_buffer_bgra(
+                (void *)imgBuf,
+                out_w,
+                out_h,
+                &cam->frame_data,
+                &cam->frame_data_cap,
+                &copied_len,
+                avf_cv_lock_adapter,
+                avf_cv_unlock_adapter);
+            if (copy_rc != AVF_OK) {
                 return;
             }
-            uint32_t out_cap = (uint32_t)out_cap64;
 
-            if (out_cap > cam->frame_data_cap) {
-                uint8_t *grown = (uint8_t *)realloc(cam->frame_data, out_cap);
-                if (!grown) {
-                    return;
-                }
-                cam->frame_data     = grown;
-                cam->frame_data_cap = out_cap;
-            }
-
-            if (hw_w != out_w || hw_h != out_h) {
-                vImage_Buffer src = {
-                    .data     = base,
-                    .height   = hw_h,
-                    .width    = hw_w,
-                    .rowBytes = row_bytes,
-                };
-                vImage_Buffer dst = {
-                    .data     = cam->frame_data,
-                    .height   = out_h,
-                    .width    = out_w,
-                    .rowBytes = (size_t)out_w * 4,
-                };
-                vImage_Error vErr = vImageScale_ARGB8888(&src, &dst, NULL, kvImageNoFlags);
-                if (vErr != kvImageNoError) {
-                    return;
-                }
-            } else {
-                size_t dst_row_bytes = (size_t)out_w * 4;
-                if (row_bytes == dst_row_bytes) {
-                    memcpy(cam->frame_data, base, out_cap);
-                } else {
-                    size_t copy_row_bytes = row_bytes < dst_row_bytes ? row_bytes : dst_row_bytes;
-                    const uint8_t *src_ptr = (const uint8_t *)base;
-                    for (uint32_t y = 0; y < out_h; y++) {
-                        memcpy(cam->frame_data + (size_t)y * dst_row_bytes,
-                               src_ptr + (size_t)y * row_bytes,
-                               copy_row_bytes);
-                    }
-                }
-            }
-
-            cam->frame_data_len = out_cap;
+            cam->frame_data_len = copied_len;
             cam->width          = out_w;
             cam->height         = out_h;
             cam->sequence      += 1;
@@ -213,9 +274,6 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         } @finally {
             if (mutex_locked && sync) {
                 pthread_mutex_unlock(&sync->mutex);
-            }
-            if (pixel_locked && imgBuf) {
-                CVPixelBufferUnlockBaseAddress(imgBuf, kCVPixelBufferLock_ReadOnly);
             }
         }
     }
@@ -655,11 +713,12 @@ int avf_camera_open_by_id(const char *device_id,
                           uint32_t *actual_fps,
                           struct AvfCameraOpaque **out_cam)
 {
-    uint64_t buf_size64 = (uint64_t)width * (uint64_t)height * 4ULL;
-    if (buf_size64 == 0 || buf_size64 > UINT32_MAX || !device_id ||
+    uint64_t px_count = (uint64_t)width * (uint64_t)height;
+    if (px_count == 0 || px_count > (uint64_t)(UINT32_MAX / 4U) || !device_id ||
         !actual_width || !actual_height || !out_cam) {
         return AVF_ERR_SESSION;
     }
+    uint64_t buf_size64 = px_count * 4ULL;
 
     @autoreleasepool {
         AVCaptureDevice *device = nil;
