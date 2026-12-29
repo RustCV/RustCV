@@ -806,3 +806,120 @@ fn edge_cases_pre_start_idempotency_clear_reader_and_nested_callbacks() {
     no_token_sync.stop_with_flush(Duration::from_millis(5), || false);
     no_token_sync.prepare_shutdown();
 }
+
+// ─── Scenario 6: Issue #44 Lifecycle, Pre-Start Queue & Timestamp Regression ─
+
+#[test]
+fn try_begin_start_prevents_double_start_and_is_running_tracks_lifecycle() {
+    let sync: MsmfStreamSync<()> = MsmfStreamSync::new(None);
+    assert!(!sync.is_running());
+
+    // First start transitions false -> true; duplicate call is rejected.
+    assert!(sync.try_begin_start());
+    assert!(sync.is_running());
+    assert!(!sync.try_begin_start());
+    assert!(sync.is_running());
+
+    // abort_start restores is_running() == false and allows a fresh start.
+    sync.abort_start();
+    assert!(!sync.is_running());
+    assert!(sync.try_begin_start());
+    assert!(sync.is_running());
+
+    // While stopping (during flush_fn), is_running() is false and try_begin_start() rejects.
+    sync.stop_with_flush(Duration::from_millis(50), || {
+        assert!(!sync.is_running());
+        assert!(!sync.try_begin_start());
+        false
+    });
+    assert!(!sync.is_running());
+
+    // After stop_with_flush finishes, stream can be restarted cleanly.
+    assert!(sync.try_begin_start());
+    assert!(sync.is_running());
+
+    sync.stop_with_flush(Duration::from_millis(50), || false);
+    assert!(!sync.is_running());
+
+    // prepare_shutdown leaves stopping = true, preventing subsequent start.
+    sync.prepare_shutdown();
+    assert!(!sync.is_running());
+    assert!(!sync.try_begin_start());
+}
+
+#[test]
+fn closed_queue_before_start_returns_stream_not_started_without_blocking() {
+    let take_with_watchdog = |queue: &Arc<MsmfSampleQueue<u64>>| {
+        let q = Arc::clone(queue);
+        let (tx, rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let res = q.take_timeout(None);
+            let _ = tx.send(res);
+        });
+        let res = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("take_timeout(None) blocked on closed MsmfSampleQueue");
+        handle.join().expect("watchdog thread join");
+        res
+    };
+
+    let sync: MsmfStreamSync<()> = MsmfStreamSync::new(None);
+    let samples: Arc<MsmfSampleQueue<u64>> = Arc::new(MsmfSampleQueue::new());
+
+    // Simulate open(): queue starts closed until start().
+    samples.close();
+    let err = take_with_watchdog(&samples).unwrap_err();
+    assert!(matches!(err, crate::error::CameraError::StreamNotStarted));
+
+    // Simulate start(): try_begin_start() + reset() opens queue for frame delivery.
+    assert!(sync.try_begin_start());
+    samples.reset();
+    samples.push_sample(42, 1, 10_000, 1_000, None);
+    let env = take_with_watchdog(&samples).expect("frame should be delivered after start/reset");
+    assert_eq!(env.sample, 42);
+    assert_eq!(env.sequence, 1);
+
+    // Simulate failed ReadSample rollback: abort_start() + close() returns StreamNotStarted immediately.
+    sync.abort_start();
+    samples.close();
+    assert!(!sync.is_running());
+    let err = take_with_watchdog(&samples).unwrap_err();
+    assert!(matches!(err, crate::error::CameraError::StreamNotStarted));
+}
+
+#[test]
+fn normalize_stream_timestamp_skips_zero_and_anchors_first_positive_sample() {
+    use crate::hal::ClockDomain;
+
+    let mut ts_anchor: Option<(u64, u64)> = None;
+
+    // Frame 1: zero stream timestamp falls back to host arrival without anchoring.
+    let (ts1, dom1) = normalize_stream_timestamp(&mut ts_anchor, 0, 1_000);
+    assert_eq!(ts1, 1_000);
+    assert_eq!(dom1, ClockDomain::Unknown);
+    assert_eq!(ts_anchor, None);
+
+    // Frame 2: subsequent zero timestamp keeps advancing with host arrival (not frozen at 1_000).
+    let (ts2, dom2) = normalize_stream_timestamp(&mut ts_anchor, 0, 2_000);
+    assert_eq!(ts2, 2_000);
+    assert_eq!(dom2, ClockDomain::Unknown);
+    assert_eq!(ts_anchor, None);
+
+    // Frame 3: first positive stream timestamp anchors without hour-long uptime jump.
+    let (ts3, dom3) = normalize_stream_timestamp(&mut ts_anchor, 3_600_000_000, 3_000);
+    assert_eq!(ts3, 3_000);
+    assert_eq!(dom3, ClockDomain::StreamRelative);
+    assert_eq!(ts_anchor, Some((3_600_000_000, 3_000)));
+
+    // Frame 4: subsequent positive timestamp preserves stream-relative delta from anchor.
+    let (ts4, dom4) = normalize_stream_timestamp(&mut ts_anchor, 3_600_033_333, 36_000);
+    assert_eq!(ts4, 36_333);
+    assert_eq!(dom4, ClockDomain::StreamRelative);
+    assert_eq!(ts_anchor, Some((3_600_000_000, 3_000)));
+
+    // Frame 5: isolated zero timestamp after anchoring falls back to host arrival / Unknown.
+    let (ts5, dom5) = normalize_stream_timestamp(&mut ts_anchor, 0, 70_000);
+    assert_eq!(ts5, 70_000);
+    assert_eq!(dom5, ClockDomain::Unknown);
+    assert_eq!(ts_anchor, Some((3_600_000_000, 3_000)));
+}
