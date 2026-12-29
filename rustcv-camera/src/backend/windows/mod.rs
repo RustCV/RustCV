@@ -7,7 +7,7 @@
 //!   never leak onto caller threads or cross apartment boundaries),
 //! - [`FrameSlot`] push-to-pull handoff with timeouts, [`CancelHandle`] wakeups, and
 //!   `hrstatus.is_err()` USB disconnect signaling,
-//! - Correct negative-pitch (`pitch < 0`) bottom-up scanline copy order in `copy_from_2d_buffer`,
+//! - Correct negative-pitch (`pitch < 0`) and padded-stride copy via `windows_buffer`,
 //! - `E_ACCESSDENIED` → [`CameraError::PermissionDenied`] mapping,
 //! - Stream-relative timestamp normalization to the host monotonic epoch, and
 //! - Native UVC hardware controls via `IAMCameraControl` and `IAMVideoProcAmp`.
@@ -29,6 +29,9 @@ use windows::Win32::System::Com::{
 };
 use windows_core::{implement, Interface, GUID, HSTRING};
 
+use crate::backend::windows_buffer::{
+    calculate_buffer_size, copy_2d_rows_bounded, copy_flat_buffer_strided, resolve_default_stride,
+};
 use crate::backend::windows_com::{
     run_in_mta, ComInitStatus, ComOps, MfRuntime, MtaActor, ScopedCom,
 };
@@ -383,6 +386,7 @@ struct OpenOutcome {
     resolved: ResolvedConfig,
     shared: Arc<SharedState>,
     stride: usize,
+    default_stride: i32,
     total_size: usize,
     color_space: ColorSpace,
     color_range: ColorRange,
@@ -395,6 +399,7 @@ struct CopyRequest {
     width: u32,
     height: u32,
     stride: usize,
+    default_stride: i32,
     pixel_format: PixelFormat,
     color_space: ColorSpace,
     color_range: ColorRange,
@@ -405,6 +410,7 @@ struct CopyOutcome {
     width: u32,
     height: u32,
     stride: usize,
+    default_stride: i32,
     pixel_format: PixelFormat,
     color_space: ColorSpace,
     color_range: ColorRange,
@@ -416,6 +422,7 @@ struct MsmfActorState {
     reader: Option<Arc<SendableSourceReader>>,
     shared: Option<Arc<SharedState>>,
     mf_token: Option<Arc<MfSessionToken>>,
+    default_stride: i32,
 }
 
 impl MsmfActorState {
@@ -430,6 +437,7 @@ impl MsmfActorState {
             reader: None,
             shared: None,
             mf_token: Some(mf_token),
+            default_stride: 0,
         })
     }
 
@@ -441,6 +449,7 @@ impl MsmfActorState {
         self.reader = None;
         self.media_source = None;
         self.shared = None;
+        self.default_stride = 0;
     }
 
     fn open(
@@ -489,6 +498,7 @@ impl MsmfActorState {
         let mut color_range = ColorRange::Unknown;
 
         let callback: IMFSourceReaderCallback = MsmfCallback::new(shared.clone()).into();
+        let mut applied_mt_ref: Option<IMFMediaType> = None;
         // SAFETY: All COM interfaces are valid, created on this MTA thread, and owned until dropped.
         let source_reader = unsafe {
             let mut attr: Option<IMFAttributes> = None;
@@ -549,6 +559,7 @@ impl MsmfActorState {
                         _ => ColorRange::Unknown,
                     };
                 }
+                applied_mt_ref = Some(applied_mt);
             }
 
             reader
@@ -558,10 +569,14 @@ impl MsmfActorState {
         shared.sync.set_reader(&reader_arc);
 
         let (stride, total_size) = calculate_buffer_size(actual_w, actual_h, actual_fmt);
+        let stride_mt = applied_mt_ref.as_ref().unwrap_or(&negotiated.media_type);
+        // SAFETY: `stride_mt` is a valid `IMFMediaType` owned on this MTA thread.
+        let default_stride = unsafe { query_default_stride(stride_mt, actual_w, stride) };
 
         self.media_source = Some(media_source);
         self.reader = Some(reader_arc);
         self.shared = Some(Arc::clone(&shared));
+        self.default_stride = default_stride;
 
         Ok(OpenOutcome {
             resolved: ResolvedConfig {
@@ -573,6 +588,7 @@ impl MsmfActorState {
             },
             shared,
             stride,
+            default_stride,
             total_size,
             color_space,
             color_range,
@@ -619,15 +635,18 @@ impl MsmfActorState {
         }
     }
 
-    fn process_sample(&self, mut req: CopyRequest) -> (Result<CopyOutcome>, Vec<u8>) {
+    fn process_sample(&mut self, mut req: CopyRequest) -> (Result<CopyOutcome>, Vec<u8>) {
         if req.media_type_changed {
             self.refresh_current_media_type(&mut req);
+        } else {
+            req.default_stride = self.default_stride;
         }
         let res = Self::copy_sample(
             &req.sample.0,
             &mut req.buf,
             req.height,
             req.stride,
+            req.default_stride,
             req.pixel_format,
         );
         let outcome = res.map(|frame_len| CopyOutcome {
@@ -635,6 +654,7 @@ impl MsmfActorState {
             width: req.width,
             height: req.height,
             stride: req.stride,
+            default_stride: req.default_stride,
             pixel_format: req.pixel_format,
             color_space: req.color_space,
             color_range: req.color_range,
@@ -647,21 +667,64 @@ impl MsmfActorState {
         frame_buf: &mut Vec<u8>,
         height: u32,
         stride: usize,
+        default_stride: i32,
         pixel_format: PixelFormat,
     ) -> Result<usize> {
         // SAFETY: `sample` is a valid COM `IMFSample` returned by Media Foundation.
         unsafe {
-            let buffer = sample.GetBufferByIndex(0).map_err(win_err)?;
+            let buf_count = sample.GetBufferCount().map_err(win_err)?;
+            let buffer = if buf_count == 0 {
+                return Err(CameraError::DecodeError(
+                    "MSMF sample has zero buffers".into(),
+                ));
+            } else if buf_count == 1 {
+                sample.GetBufferByIndex(0).map_err(win_err)?
+            } else {
+                sample.ConvertToContiguousBuffer().map_err(win_err)?
+            };
 
             if stride > 0 && !matches!(pixel_format, PixelFormat::Mjpeg | PixelFormat::Other(_)) {
                 if let Ok(buffer2d) = buffer.cast::<IMF2DBuffer2>() {
-                    return Self::copy_from_2d_buffer(
-                        &buffer2d,
+                    let (mut scanline0, mut pitch, mut buf_start, mut buf_len) =
+                        (std::ptr::null_mut(), 0i32, std::ptr::null_mut(), 0u32);
+                    buffer2d
+                        .Lock2DSize(
+                            MF2DBuffer_LockFlags_Read,
+                            &mut scanline0,
+                            &mut pitch,
+                            &mut buf_start,
+                            &mut buf_len,
+                        )
+                        .map_err(win_err)?;
+                    let copy_res = copy_2d_rows_bounded(
+                        scanline0.cast_const(),
+                        pitch,
+                        Some((buf_start.cast_const(), buf_len as usize)),
                         frame_buf,
                         height,
                         stride,
                         pixel_format,
                     );
+                    let _ = buffer2d.Unlock2D();
+                    return copy_res;
+                }
+
+                if let Ok(buffer2d) = buffer.cast::<IMF2DBuffer>() {
+                    let (mut scanline0, mut pitch) = (std::ptr::null_mut(), 0i32);
+                    buffer2d
+                        .Lock2D(&mut scanline0, &mut pitch)
+                        .map_err(win_err)?;
+                    let copy_res = copy_2d_rows_bounded(
+                        scanline0.cast_const(),
+                        pitch,
+                        None,
+                        frame_buf,
+                        height,
+                        stride,
+                        pixel_format,
+                    );
+                    let _ = buffer2d.Unlock2D();
+                    return copy_res;
                 }
             }
 
@@ -669,138 +732,22 @@ impl MsmfActorState {
             buffer
                 .Lock(&mut ptr, None, Some(&mut len))
                 .map_err(win_err)?;
-            let len = len as usize;
-            if frame_buf.len() < len {
-                frame_buf.resize(len, 0);
-            }
-            if len > 0 && !ptr.is_null() {
-                std::ptr::copy_nonoverlapping(ptr, frame_buf.as_mut_ptr(), len);
-            }
+            let copy_res = copy_flat_buffer_strided(
+                ptr.cast_const(),
+                len as usize,
+                frame_buf,
+                height,
+                stride,
+                default_stride,
+                pixel_format,
+            );
             let _ = buffer.Unlock();
-            Ok(len)
+            copy_res
         }
     }
 
-    /// Copy from an `IMF2DBuffer2` while enforcing locked buffer bounds and respecting both
-    /// positive (top-down) and negative (bottom-up) `pitch`.
-    ///
-    /// In Media Foundation `Lock2DSize`, `scanline0` points to top row 0 and every row `r`
-    /// resides at `scanline0 + r * pitch`. Every source row span is checked against
-    /// `[buf_start, buf_start + buf_len)` before copying.
-    unsafe fn copy_from_2d_buffer(
-        buffer: &IMF2DBuffer2,
-        frame_buf: &mut Vec<u8>,
-        height: u32,
-        stride: usize,
-        pixel_format: PixelFormat,
-    ) -> Result<usize> {
-        let (mut scanline0, mut pitch, mut buf_start, mut buf_len) =
-            (std::ptr::null_mut(), 0i32, std::ptr::null_mut(), 0u32);
-        buffer
-            .Lock2DSize(
-                MF2DBuffer_LockFlags_Read,
-                &mut scanline0,
-                &mut pitch,
-                &mut buf_start,
-                &mut buf_len,
-            )
-            .map_err(win_err)?;
-
-        let copy_result = (|| -> Result<usize> {
-            if scanline0.is_null() || buf_start.is_null() || buf_len == 0 {
-                return Err(CameraError::DecodeError(
-                    "MSMF 2D buffer returned null pointer or empty buffer".to_string(),
-                ));
-            }
-            let src_pitch = pitch.unsigned_abs() as usize;
-            if stride == 0 || src_pitch < stride {
-                return Err(CameraError::DecodeError(format!(
-                    "MSMF 2D buffer pitch ({src_pitch}) smaller than expected stride ({stride})"
-                )));
-            }
-            let row_bytes = stride;
-            let h = height as usize;
-            let base_addr = buf_start as usize;
-            let end_addr = base_addr.checked_add(buf_len as usize).ok_or_else(|| {
-                CameraError::DecodeError("MSMF 2D buffer end address overflow".to_string())
-            })?;
-            let scan0_addr = scanline0 as usize;
-
-            let checked_src_row = |row_idx: usize| -> Result<*const u8> {
-                let offset = row_idx.checked_mul(src_pitch).ok_or_else(|| {
-                    CameraError::DecodeError("MSMF 2D buffer row offset overflow".to_string())
-                })?;
-                let row_addr = if pitch >= 0 {
-                    scan0_addr.checked_add(offset)
-                } else {
-                    scan0_addr.checked_sub(offset)
-                }
-                .ok_or_else(|| {
-                    CameraError::DecodeError("MSMF 2D buffer row address overflow".to_string())
-                })?;
-                let row_end = row_addr.checked_add(row_bytes).ok_or_else(|| {
-                    CameraError::DecodeError("MSMF 2D buffer row end overflow".to_string())
-                })?;
-                if row_addr < base_addr || row_end > end_addr {
-                    return Err(CameraError::DecodeError(format!(
-                        "MSMF 2D buffer row {row_idx} out of bounds (buf_len={buf_len})"
-                    )));
-                }
-                Ok(row_addr as *const u8)
-            };
-
-            if matches!(pixel_format, PixelFormat::Nv12 | PixelFormat::P010) {
-                let uv_h = h.div_ceil(2);
-                let total_h = h + uv_h;
-                let needed = stride.checked_mul(total_h).ok_or_else(|| {
-                    CameraError::DecodeError("MSMF planar buffer size overflow".to_string())
-                })?;
-                if frame_buf.len() < needed {
-                    frame_buf.resize(needed, 0);
-                }
-                for row in 0..h {
-                    let src_row = checked_src_row(row)?;
-                    std::ptr::copy_nonoverlapping(
-                        src_row,
-                        frame_buf.as_mut_ptr().add(row * stride),
-                        row_bytes,
-                    );
-                }
-                let y_size = stride * h;
-                for row in 0..uv_h {
-                    let src_row = checked_src_row(h + row)?;
-                    std::ptr::copy_nonoverlapping(
-                        src_row,
-                        frame_buf.as_mut_ptr().add(y_size + row * stride),
-                        row_bytes,
-                    );
-                }
-                Ok(needed)
-            } else {
-                let needed = stride.checked_mul(h).ok_or_else(|| {
-                    CameraError::DecodeError("MSMF packed buffer size overflow".to_string())
-                })?;
-                if frame_buf.len() < needed {
-                    frame_buf.resize(needed, 0);
-                }
-                for row in 0..h {
-                    let src_row = checked_src_row(row)?;
-                    std::ptr::copy_nonoverlapping(
-                        src_row,
-                        frame_buf.as_mut_ptr().add(row * stride),
-                        row_bytes,
-                    );
-                }
-                Ok(needed)
-            }
-        })();
-
-        let _ = buffer.Unlock2D();
-        copy_result
-    }
-
     /// Refresh active dimensions/stride/format when MSMF signals `CURRENTMEDIATYPECHANGED`.
-    fn refresh_current_media_type(&self, req: &mut CopyRequest) {
+    fn refresh_current_media_type(&mut self, req: &mut CopyRequest) {
         let Some(reader) = &self.reader else {
             return;
         };
@@ -846,6 +793,9 @@ impl MsmfActorState {
             let (stride, total_size) =
                 calculate_buffer_size(req.width, req.height, req.pixel_format);
             req.stride = stride;
+            let default_stride = query_default_stride(&mt, req.width, stride);
+            req.default_stride = default_stride;
+            self.default_stride = default_stride;
             if req.buf.len() < total_size {
                 req.buf.resize(total_size, 0);
             }
@@ -1081,6 +1031,7 @@ pub struct MsmfBackend {
     width: u32,
     height: u32,
     stride: usize,
+    default_stride: i32,
     pixel_format: PixelFormat,
     color_space: ColorSpace,
     color_range: ColorRange,
@@ -1108,6 +1059,7 @@ impl MsmfBackend {
             width: 0,
             height: 0,
             stride: 0,
+            default_stride: 0,
             pixel_format: PixelFormat::Yuyv,
             color_space: ColorSpace::Unknown,
             color_range: ColorRange::Unknown,
@@ -1122,6 +1074,7 @@ impl MsmfBackend {
         }
         self.shared = None;
         self.ts_anchor = None;
+        self.default_stride = 0;
     }
 
     fn with_actor<R: Send + 'static>(
@@ -1162,6 +1115,7 @@ impl CameraBackend for MsmfBackend {
         self.width = outcome.resolved.width;
         self.height = outcome.resolved.height;
         self.stride = outcome.stride;
+        self.default_stride = outcome.default_stride;
         self.pixel_format = outcome.resolved.pixel_format;
         self.color_space = outcome.color_space;
         self.color_range = outcome.color_range;
@@ -1205,6 +1159,7 @@ impl CameraBackend for MsmfBackend {
             width: self.width,
             height: self.height,
             stride: self.stride,
+            default_stride: self.default_stride,
             pixel_format: self.pixel_format,
             color_space: self.color_space,
             color_range: self.color_range,
@@ -1218,6 +1173,7 @@ impl CameraBackend for MsmfBackend {
         self.width = outcome.width;
         self.height = outcome.height;
         self.stride = outcome.stride;
+        self.default_stride = outcome.default_stride;
         self.pixel_format = outcome.pixel_format;
         self.color_space = outcome.color_space;
         self.color_range = outcome.color_range;
@@ -1475,15 +1431,16 @@ fn negotiate_format(source: &IMFMediaSource, config: &CameraConfig) -> Result<Ne
     }
 }
 
-fn calculate_buffer_size(width: u32, height: u32, format: PixelFormat) -> (usize, usize) {
-    let w = width as usize;
-    let h = height as usize;
-    match format {
-        PixelFormat::Nv12 => (w, w * h + w * h.div_ceil(2)),
-        PixelFormat::Yuyv | PixelFormat::Y16 => (w * 2, w * 2 * h),
-        PixelFormat::P010 => (w * 2, w * 2 * h + w * 2 * h.div_ceil(2)),
-        PixelFormat::Bgr24 | PixelFormat::Rgb24 => (w * 3, w * 3 * h),
-        PixelFormat::Bgra32 => (w * 4, w * 4 * h),
-        PixelFormat::Mjpeg | PixelFormat::Other(_) => (0, w * h * 3),
+/// Query `MF_MT_DEFAULT_STRIDE` and fall back to `MFGetStrideForBitmapInfoHeader`
+/// (when `MF_MT_SUBTYPE` is available) and `packed_stride`.
+unsafe fn query_default_stride(mt: &IMFMediaType, width: u32, packed_stride: usize) -> i32 {
+    // SAFETY: Caller guarantees `mt` is a valid `IMFMediaType` and MF is initialized.
+    unsafe {
+        let mt_default_stride = mt.GetUINT32(&MF_MT_DEFAULT_STRIDE).ok();
+        let bmi_stride = mt
+            .GetGUID(&MF_MT_SUBTYPE)
+            .ok()
+            .and_then(|subtype| MFGetStrideForBitmapInfoHeader(subtype.data1, width).ok());
+        resolve_default_stride(mt_default_stride, bmi_stride, packed_stride)
     }
 }
