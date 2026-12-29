@@ -545,6 +545,16 @@ mod tests {
     use super::*;
     use crate::core::aligned::SIMD_ALIGN;
 
+    #[cfg(target_pointer_width = "64")]
+    const fn oom_acquire_dims() -> (i32, i32) {
+        (1_000_000_000, 1_000_000_000)
+    }
+
+    #[cfg(not(target_pointer_width = "64"))]
+    const fn oom_acquire_dims() -> (i32, i32) {
+        (32_768, 16_384)
+    }
+
     #[test]
     fn mat_pool_recycles_best_fit_respects_cap_and_supports_aligned_and_chw() {
         let pool = MatPool::new(2);
@@ -657,12 +667,21 @@ mod tests {
         assert_eq!(full.len(), 2);
 
         // An OOM-failing `acquire` on an empty pool must NOT insert a 0-capacity dummy Mat.
-        // Request ~3.5 EiB (<= `isize::MAX` on 64-bit so it reaches `try_reserve_exact`, yet
-        // far above any OS virtual address space so `malloc` rejects it instantaneously).
+        // Request ~3.5 EiB (<= `isize::MAX` on 64-bit) or 2 GiB (`isize::MAX + 1` on 32-bit)
+        // so it reaches `try_reserve_exact` without overflowing `usize` and returns
+        // `MemoryLimitExceeded`.
+        let (oom_rows, oom_cols) = oom_acquire_dims();
         let empty_pool = MatPool::new(4);
         assert!(matches!(
-            empty_pool.acquire(1_000_000_000, 1_000_000_000, 1, ElementType::F32),
+            empty_pool.acquire(oom_rows, oom_cols, 1, ElementType::F32),
             Err(RustCvError::MemoryLimitExceeded(_))
+        ));
+        assert!(empty_pool.is_empty());
+
+        // Explicit `usize` overflow returns `InvalidDimensions` without polluting the pool.
+        assert!(matches!(
+            empty_pool.acquire(i32::MAX, i32::MAX, 4, ElementType::F32),
+            Err(RustCvError::InvalidDimensions(_))
         ));
         assert!(empty_pool.is_empty());
 
@@ -674,8 +693,13 @@ mod tests {
         };
         assert_eq!(populated.len(), 1);
         assert!(matches!(
-            populated.acquire(1_000_000_000, 1_000_000_000, 1, ElementType::F32),
+            populated.acquire(oom_rows, oom_cols, 1, ElementType::F32),
             Err(RustCvError::MemoryLimitExceeded(_))
+        ));
+        assert_eq!(populated.len(), 1);
+        assert!(matches!(
+            populated.acquire(i32::MAX, i32::MAX, 4, ElementType::F32),
+            Err(RustCvError::InvalidDimensions(_))
         ));
         assert_eq!(populated.len(), 1);
         let recovered = populated.acquire(8, 8, 3, ElementType::U8).unwrap();
