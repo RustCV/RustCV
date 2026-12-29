@@ -114,38 +114,44 @@ impl YuvCoeffs {
     }
 }
 
+/// Resolves the active SIMD backend identifier from architecture and feature flags,
+/// matching the YUV→BGR dispatchers (`yuyv_row_to_bgr` and `nv12_row_to_bgr`).
+#[inline]
+pub(crate) const fn resolve_simd_backend(
+    is_x86_64: bool,
+    has_avx2: bool,
+    is_aarch64_neon: bool,
+) -> &'static str {
+    if is_x86_64 {
+        if has_avx2 {
+            "avx2"
+        } else {
+            "scalar"
+        }
+    } else if is_aarch64_neon {
+        "neon"
+    } else {
+        "scalar"
+    }
+}
+
 /// Returns the active SIMD backend identifier for the current CPU/target:
 /// - `"avx2"` on `x86_64` when AVX2 is detected at runtime
 /// - `"neon"` on `aarch64` when NEON is enabled (baseline on ARM64)
-/// - `"wasm-simd128"` on `wasm32` built with `+simd128`
-/// - `"scalar"` on all other targets (including `riscv64gc` and non-SIMD `wasm32`)
+/// - `"scalar"` on all other targets (including `riscv64gc`, `wasm32`, and `x86_64` without AVX2)
 ///
-/// The identifier `"rvv"` is reserved for future stabilized RISC-V Vector 1.0 kernels.
+/// The identifier `"rvv"` is reserved for future stabilized RISC-V Vector 1.0 kernels; until
+/// those land, RISC-V targets report `"scalar"` and execute the auto-vectorizable scalar fallback.
 #[inline]
 pub fn simd_backend() -> &'static str {
+    let is_x86_64 = cfg!(target_arch = "x86_64");
     #[cfg(target_arch = "x86_64")]
-    {
-        if std::arch::is_x86_feature_detected!("avx2") {
-            return "avx2";
-        }
-        "scalar"
-    }
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-    {
-        "neon"
-    }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        "wasm-simd128"
-    }
-    #[cfg(not(any(
-        target_arch = "x86_64",
-        all(target_arch = "aarch64", target_feature = "neon"),
-        all(target_arch = "wasm32", target_feature = "simd128"),
-    )))]
-    {
-        "scalar"
-    }
+    let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let has_avx2 = false;
+    let is_aarch64_neon = cfg!(all(target_arch = "aarch64", target_feature = "neon"));
+
+    resolve_simd_backend(is_x86_64, has_avx2, is_aarch64_neon)
 }
 
 #[inline(always)]
@@ -307,15 +313,15 @@ mod tests {
     fn simd_backend_reports_valid_identifier_for_current_arch() {
         let backend = simd_backend();
         assert!(
-            matches!(backend, "avx2" | "neon" | "wasm-simd128" | "scalar" | "rvv"),
+            matches!(backend, "avx2" | "neon" | "scalar"),
             "unexpected simd_backend identifier: {backend:?}"
         );
 
         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
         assert_eq!(backend, "neon");
 
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        assert_eq!(backend, "wasm-simd128");
+        #[cfg(target_arch = "wasm32")]
+        assert_eq!(backend, "scalar");
 
         #[cfg(target_arch = "x86_64")]
         {
@@ -324,6 +330,32 @@ mod tests {
             } else {
                 assert_eq!(backend, "scalar");
             }
+        }
+    }
+
+    #[test]
+    fn resolve_simd_backend_matches_implemented_kernels() {
+        const CASES: [(bool, bool, bool, &str); 8] = [
+            // (is_x86_64, has_avx2, is_aarch64_neon, expected)
+            (true, true, false, "avx2"),
+            (true, false, false, "scalar"),
+            (false, false, true, "neon"),
+            (false, true, true, "neon"),
+            // Covers wasm32 (+simd128 or not), riscv64, non-neon aarch64, etc.
+            (false, false, false, "scalar"),
+            (false, true, false, "scalar"),
+            // Precedence when x86_64 flag is set alongside aarch64_neon
+            (true, true, true, "avx2"),
+            (true, false, true, "scalar"),
+        ];
+
+        for (is_x86_64, has_avx2, is_aarch64_neon, expected) in CASES {
+            let actual = resolve_simd_backend(is_x86_64, has_avx2, is_aarch64_neon);
+            assert_eq!(
+                actual, expected,
+                "mismatch for (is_x86_64={is_x86_64}, has_avx2={has_avx2}, is_aarch64_neon={is_aarch64_neon})"
+            );
+            assert!(matches!(actual, "avx2" | "neon" | "scalar"));
         }
     }
 
