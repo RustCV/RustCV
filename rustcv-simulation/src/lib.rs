@@ -486,4 +486,155 @@ mod tests {
         assert!(sim_a.cancel_handle().unwrap().is_cancelled());
         assert!(!sim_b.cancel_handle().unwrap().is_cancelled());
     }
+
+    #[test]
+    fn odd_width_nv12_preserves_next_uv_scanline_and_decodes_cleanly() {
+        let configs = [
+            ("new ColorBars pad=0", false, Pattern::ColorBars, 0usize),
+            ("new ColorBars pad=3", false, Pattern::ColorBars, 3usize),
+            (
+                "set_resolution Checkerboard pad=0",
+                true,
+                Pattern::Checkerboard { tile_size: 2 },
+                0usize,
+            ),
+            (
+                "set_resolution Checkerboard pad=3",
+                true,
+                Pattern::Checkerboard { tile_size: 2 },
+                3usize,
+            ),
+        ];
+
+        for (label, use_set_resolution, pattern, row_padding) in configs {
+            let mut cam = if use_set_resolution {
+                let mut c = SimulatedCamera::new(8, 8)
+                    .with_pixel_format(PixelFormat::Nv12)
+                    .with_pattern(pattern)
+                    .with_row_padding(row_padding);
+                c.set_resolution(5, 4);
+                c
+            } else {
+                SimulatedCamera::new(5, 4)
+                    .with_pixel_format(PixelFormat::Nv12)
+                    .with_pattern(pattern)
+                    .with_row_padding(row_padding)
+            };
+
+            let frame = cam.next_frame().expect(label);
+            let stride = frame.stride();
+            assert!(
+                stride >= 6 + row_padding,
+                "{label}: expected stride >= {} (even uv_row_bytes 6 + padding {row_padding}), got {stride}",
+                6 + row_padding
+            );
+
+            let y_plane_size = stride * 4;
+            let data = frame.data();
+
+            // Verify every UV sample matches the expected pixel color and does not alias
+            // across scanlines (notably UV row 0 col 4 V vs UV row 1 col 0 U).
+            for y in (0..4usize).step_by(2) {
+                for x in (0..5usize).step_by(2) {
+                    let [b, g, r] = cam.pixel_bgr(x as u32, y as u32);
+                    let (_, exp_u, exp_v) = bgr_to_yuv_bt601(b, g, r);
+                    let off = y_plane_size + (y / 2) * stride + x;
+                    assert_eq!(
+                        data[off], exp_u,
+                        "{label}: U mismatch at (x={x}, y={y}) off={off}"
+                    );
+                    assert_eq!(
+                        data[off + 1],
+                        exp_v,
+                        "{label}: V mismatch at (x={x}, y={y}) off={}",
+                        off + 1
+                    );
+                }
+            }
+
+            if matches!(pattern, Pattern::ColorBars) {
+                let [b0, g0, r0] = cam.pixel_bgr(0, 2);
+                let (_, row1_col0_u, _) = bgr_to_yuv_bt601(b0, g0, r0);
+                let [b4, g4, r4] = cam.pixel_bgr(4, 0);
+                let (_, _, row0_col4_v) = bgr_to_yuv_bt601(b4, g4, r4);
+                assert_ne!(row1_col0_u, row0_col4_v);
+                assert_eq!(data[y_plane_size + stride], row1_col0_u);
+                assert_eq!(data[y_plane_size + 5], row0_col4_v);
+            }
+
+            let mut mat = Mat::new();
+            frame
+                .as_frame()
+                .decode_into(&mut mat)
+                .unwrap_or_else(|e| panic!("{label}: decode_into failed: {e}"));
+            assert_eq!((mat.cols(), mat.rows()), (5, 4), "{label}");
+        }
+    }
+
+    #[test]
+    fn next_frame_matches_dequeue_timestamp_precision_and_overflow_safety() {
+        let mut next_cam = SimulatedCamera::new(4, 4).with_fps(30);
+        let mut backend_cam = SimulatedCamera::new(4, 4).with_fps(30);
+        backend_cam.open("sim", &CameraConfig::new()).unwrap();
+        backend_cam.start().unwrap();
+
+        for seq in 0..=60u64 {
+            let owned = next_cam.next_frame().expect("next_frame");
+            let raw = backend_cam.dequeue().expect("dequeue");
+            assert_eq!(owned.sequence(), seq);
+            assert_eq!(raw.sequence, seq);
+            assert_eq!(
+                owned.sensor_timestamp_us(),
+                raw.sensor_timestamp_us,
+                "timestamp mismatch at seq={seq}"
+            );
+            if seq == 30 {
+                assert_eq!(owned.sensor_timestamp_us(), 1_000_000);
+            } else if seq == 60 {
+                assert_eq!(owned.sensor_timestamp_us(), 2_000_000);
+            }
+        }
+
+        // fps = 0 clamps to 1 via .with_fps(0)
+        let mut zero_fps_next = SimulatedCamera::new(4, 4).with_fps(0);
+        let mut zero_fps_backend = SimulatedCamera::new(4, 4).with_fps(0);
+        zero_fps_backend.open("sim", &CameraConfig::new()).unwrap();
+        zero_fps_backend.start().unwrap();
+        for seq in 0..=3u64 {
+            let owned = zero_fps_next.next_frame().expect("next_frame fps=0");
+            let raw = zero_fps_backend.dequeue().expect("dequeue fps=0");
+            assert_eq!(owned.sensor_timestamp_us(), seq * 1_000_000);
+            assert_eq!(owned.sensor_timestamp_us(), raw.sensor_timestamp_us);
+        }
+
+        // Large sequence must not overflow in next_frame() and must match dequeue()
+        let large_seq = u64::MAX / 1_000;
+        let mut large_next = SimulatedCamera::new(4, 4).with_fps(30);
+        large_next.sequence = large_seq;
+        let mut large_backend = SimulatedCamera::new(4, 4).with_fps(30);
+        large_backend.open("sim", &CameraConfig::new()).unwrap();
+        large_backend.start().unwrap();
+        large_backend.sequence = large_seq;
+
+        let owned = large_next.next_frame().expect("large seq next_frame");
+        let raw = large_backend.dequeue().expect("large seq dequeue");
+        assert_eq!(owned.sensor_timestamp_us(), raw.sensor_timestamp_us);
+    }
+
+    #[test]
+    fn open_rejects_odd_nv12_and_zero_dimensions() {
+        let mut odd_nv12 = SimulatedCamera::new(5, 4).with_pixel_format(PixelFormat::Nv12);
+        assert!(matches!(
+            odd_nv12.open("sim", &CameraConfig::new()),
+            Err(CameraError::ResolutionNotSupported(5, 4))
+        ));
+
+        for (w, h) in [(0, 4), (4, 0), (0, 0)] {
+            let mut zero_cam = SimulatedCamera::new(w, h);
+            assert!(matches!(
+                zero_cam.open("sim", &CameraConfig::new()),
+                Err(CameraError::ResolutionNotSupported(rw, rh)) if rw == w && rh == h
+            ));
+        }
+    }
 }
