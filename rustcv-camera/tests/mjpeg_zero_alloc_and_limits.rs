@@ -733,3 +733,58 @@ fn progressive_sof2_working_set_and_decode_limits_enforced() {
         assert_eq!(mat.data(), snap_bytes.as_slice());
     }
 }
+
+#[test]
+fn oversized_dht_less_mjpeg_rejected_before_huffman_repair_without_alloc() {
+    let scope = AllocScope::new();
+
+    // Warm up Mat with a valid frame and verify it remains completely intact on rejection.
+    let valid_64 = build_solid_jpeg(64, 64, &[1, 2, 3], &[76, 85, 255], false);
+    let mut mat = Mat::new();
+    Frame::from_slice(&valid_64, 64, 64, 0, PixelFormat::Mjpeg, 1, 0)
+        .decode_into(&mut mat)
+        .expect("warmup valid frame");
+    let snap_bytes = mat.data().to_vec();
+    let snap_ptr = mat.data().as_ptr();
+    let snap_dims = (mat.rows(), mat.cols(), mat.channels(), mat.step());
+    let snap_color = (mat.color_space(), mat.color_range());
+
+    // Build a DHT-less MJPEG whose raw payload exceeds limits.max_output_bytes + 64 KiB.
+    let max_output_bytes = 64 * 1024;
+    let limits = FrameDecodeLimits::default().with_max_output_bytes(max_output_bytes);
+    let mut oversized_no_dht = Vec::with_capacity(max_output_bytes + 64 * 1024 + 512);
+    // SOI followed by three 60 KiB APP0 segments (> max_output_bytes + 64 KiB) without DHT.
+    oversized_no_dht.extend_from_slice(&[0xFF, 0xD8]);
+    for _ in 0..3 {
+        let seg_payload = 60 * 1024usize;
+        let seg_len = (seg_payload + 2) as u16;
+        oversized_no_dht.extend_from_slice(&[0xFF, 0xE0]);
+        oversized_no_dht.extend_from_slice(&seg_len.to_be_bytes());
+        oversized_no_dht.resize(oversized_no_dht.len() + seg_payload, 0x00);
+    }
+    oversized_no_dht.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x02, 0x00, 0xFF, 0xD9]); // SOS + EOI
+    assert!(oversized_no_dht.len() > max_output_bytes + 64 * 1024);
+
+    let frame = Frame::from_slice(&oversized_no_dht, 64, 64, 0, PixelFormat::Mjpeg, 2, 0);
+
+    scope.reset_and_enable();
+    let res = rustcv_camera::decode::decode_frame_with_limits(&frame, &mut mat, limits, None);
+    let (large_allocs, large_reallocs, alloc_bytes) = scope.stop_and_read();
+
+    assert!(
+        matches!(res, Err(CameraError::DecodeError(_))),
+        "expected DecodeError for oversized DHT-less MJPEG, got {res:?}"
+    );
+    assert_eq!(
+        (large_allocs, large_reallocs, alloc_bytes),
+        (0, 0, 0),
+        "oversized DHT-less MJPEG allocated before early rejection: allocs={large_allocs}, reallocs={large_reallocs}, bytes={alloc_bytes}"
+    );
+    assert_eq!(
+        (mat.rows(), mat.cols(), mat.channels(), mat.step()),
+        snap_dims
+    );
+    assert_eq!(mat.data().as_ptr(), snap_ptr);
+    assert_eq!(mat.data(), snap_bytes.as_slice());
+    assert_eq!((mat.color_space(), mat.color_range()), snap_color);
+}

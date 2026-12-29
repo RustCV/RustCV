@@ -678,4 +678,59 @@ mod tests {
         assert_eq!(clamp_stepwise_dim(4000, 320, 1920, 16), 1920);
         assert_eq!(clamp_stepwise_dim(640, 640, 640, 0), 640);
     }
+
+    #[test]
+    fn select_best_mode_handles_max_milli_fps_near_u64_max_without_overflow() {
+        let cfg_max = CameraConfig::new().resolution(1280, 720).max_fps();
+        let cfg_exact = CameraConfig::new().resolution(1280, 720).fps(u32::MAX);
+
+        for &max_milli in &[u64::MAX, u64::MAX - 500, u64::MAX - 1] {
+            let modes = vec![ModeCandidate {
+                index: 0,
+                pixel_format: PixelFormat::Yuyv,
+                width: 1280,
+                height: 720,
+                fps_caps: FpsCapability::Range {
+                    min_milli_fps: 0,
+                    max_milli_fps: max_milli,
+                },
+            }];
+
+            let sel_max = select_best_mode(&modes, &cfg_max, false).unwrap();
+            assert_eq!(sel_max.target_fps, u32::MAX);
+
+            let sel_exact = select_best_mode(&modes, &cfg_exact, false).unwrap();
+            assert_eq!(sel_exact.target_fps, u32::MAX);
+
+            let tight_modes = vec![ModeCandidate {
+                index: 0,
+                pixel_format: PixelFormat::Yuyv,
+                width: 1280,
+                height: 720,
+                fps_caps: FpsCapability::Range {
+                    min_milli_fps: max_milli,
+                    max_milli_fps: u64::MAX,
+                },
+            }];
+            let sel_tight_exact = select_best_mode(&tight_modes, &cfg_exact, false).unwrap();
+            assert_eq!(sel_tight_exact.target_fps, u32::MAX);
+        }
+
+        // Normal discrete fractional rounding (30_000/1_001 -> 30 fps) remains unchanged.
+        let ntsc = FrameRate::new(30_000, 1_001).unwrap();
+        let ntsc_modes = vec![ModeCandidate {
+            index: 0,
+            pixel_format: PixelFormat::Yuyv,
+            width: 640,
+            height: 480,
+            fps_caps: FpsCapability::Discrete(vec![ntsc]),
+        }];
+        let sel_ntsc = select_best_mode(
+            &ntsc_modes,
+            &CameraConfig::new().resolution(640, 480).max_fps(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(sel_ntsc.target_fps, 30);
+    }
 }

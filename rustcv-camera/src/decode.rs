@@ -2320,4 +2320,90 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn yuyv_to_bgr_rejects_odd_width_atomically_without_stale_tail() {
+        const SENTINEL: u8 = 0xA5;
+
+        for (width, height) in [(1usize, 1usize), (3, 2), (5, 2)] {
+            let packed_src = vec![235u8, 128, 235, 128]
+                .into_iter()
+                .cycle()
+                .take(width * 2 * height)
+                .collect::<Vec<_>>();
+            let mut dst = vec![SENTINEL; width * height * 3];
+            yuyv_to_bgr(&packed_src, &mut dst, width, height);
+            assert!(
+                dst.iter().all(|&b| b == SENTINEL),
+                "yuyv_to_bgr mutated dst for odd width {width}x{height}"
+            );
+
+            let stride = width * 2 + 8;
+            let strided_src = vec![235u8, 128, 235, 128]
+                .into_iter()
+                .cycle()
+                .take(stride * height)
+                .collect::<Vec<_>>();
+            let mut strided_dst = vec![SENTINEL; width * height * 3];
+            yuyv_to_bgr_strided(&strided_src, &mut strided_dst, width, height, stride);
+            assert!(
+                strided_dst.iter().all(|&b| b == SENTINEL),
+                "yuyv_to_bgr_strided mutated dst for odd width {width}x{height}"
+            );
+        }
+
+        // Even-width parity (2 and 4, packed and strided) converts all pixels cleanly.
+        for width in [2usize, 4] {
+            let height = 2usize;
+            let packed_src = [235u8, 128, 235, 128].repeat((width / 2) * height);
+            let mut packed_dst = vec![SENTINEL; width * height * 3];
+            yuyv_to_bgr(&packed_src, &mut packed_dst, width, height);
+            assert!(
+                packed_dst.iter().all(|&b| b > 240),
+                "packed even width {width} did not convert all pixels"
+            );
+
+            let stride = width * 2 + 6;
+            let mut strided_src = vec![0x11u8; stride * height];
+            for y in 0..height {
+                for chunk in strided_src[y * stride..y * stride + width * 2]
+                    .as_chunks_mut::<4>()
+                    .0
+                {
+                    chunk.copy_from_slice(&[235, 128, 235, 128]);
+                }
+            }
+            let mut strided_dst = vec![SENTINEL; width * height * 3];
+            yuyv_to_bgr_strided(&strided_src, &mut strided_dst, width, height, stride);
+            assert_eq!(strided_dst, packed_dst);
+        }
+    }
+
+    #[test]
+    fn ensure_mjpeg_huffman_tables_preserves_compliant_and_invalid_inputs_borrowed() {
+        let with_dht = build_solid_jpeg(8, 8, &[1, 2, 3], &[76, 85, 255], true, false);
+        assert!(matches!(
+            ensure_mjpeg_huffman_tables(&with_dht),
+            Cow::Borrowed(_)
+        ));
+
+        let without_dht = build_solid_jpeg(8, 8, &[1, 2, 3], &[76, 85, 255], false, false);
+        assert!(matches!(
+            ensure_mjpeg_huffman_tables(&without_dht),
+            Cow::Owned(_)
+        ));
+
+        for invalid in [
+            &[][..],
+            &[0xFF, 0xD8][..],
+            &[0xFF, 0xD8, 0xFF][..],
+            &[0x00, 0x01, 0x02, 0x03][..],
+            &[0xFF, 0xD8, 0x00, 0xFF, 0xDA][..],
+            &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10][..],
+        ] {
+            let res = ensure_mjpeg_huffman_tables(invalid);
+            assert!(matches!(res, Cow::Borrowed(_)));
+            assert_eq!(res.as_ref(), invalid);
+        }
+    }
 }
