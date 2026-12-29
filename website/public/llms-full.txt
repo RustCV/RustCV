@@ -149,7 +149,7 @@ All decoders in `rustcv_camera::decode` convert into tightly packed BGR24, respe
 - `PixelFormat::Bgra32` — 32-bit BGRA (macOS native, stride-aware)
 - `PixelFormat::Rgb24` — 24-bit RGB (channel swap, stride-aware)
 - `PixelFormat::Bgr24` — 24-bit BGR (row copy, stride-aware)
-- `PixelFormat::Mjpeg` — Reusable `turbojpeg::Decompressor` when `turbojpeg` feature is enabled; pure-Rust `zune-jpeg` otherwise (single-threaded decompression and optional bounded RGB-to-BGR conversion), with automatic ISO/IEC 10918-1 Annex K missing-DHT repair (`ensure_mjpeg_huffman_tables`) and `FrameDecodeLimits`.
+- `PixelFormat::Mjpeg` — Reusable `turbojpeg::Decompressor` when `turbojpeg` feature is enabled; pure-Rust `zune-jpeg` otherwise (caller-thread SIMD decompression with direct YCbCr-to-BGR output and zero-copy `Mat` handoff), with automatic ISO/IEC 10918-1 Annex K missing-DHT repair (`ensure_mjpeg_huffman_tables`) and `FrameDecodeLimits`.
 - `PixelFormat::Y16` / `P010` — 16-bit depth/grayscale and 10-bit HDR semi-planar raw capture formats (explicit selection).
 - Format negotiation follows a strict lexicographic priority (`explicit format → resolution → achievable FPS → format tie-breaker`).
 
