@@ -20,6 +20,9 @@ mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
 
+#[cfg(any(target_os = "windows", test))]
+mod windows_sync;
+
 // ─── PlatformBackend type alias ──────────────────────────────────────────────
 
 /// Default native OS camera backend for the current compilation target.

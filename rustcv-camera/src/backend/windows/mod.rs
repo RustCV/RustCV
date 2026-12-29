@@ -14,7 +14,7 @@
 use std::cell::Cell;
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use windows::Win32::Foundation::{E_ACCESSDENIED, RPC_E_CHANGED_MODE};
@@ -29,6 +29,7 @@ use windows::Win32::System::Com::{
 };
 use windows_core::{implement, Interface, GUID, HSTRING};
 
+use crate::backend::windows_sync::{MfSessionToken, MsmfStreamSync};
 use crate::config::{CameraConfig, ResolvedConfig};
 use crate::error::{CameraError, Result};
 use crate::hal::{
@@ -304,11 +305,9 @@ struct SampleEnvelope {
 
 struct SharedState {
     slot: FrameSlot<SampleEnvelope>,
-    is_running: AtomicBool,
+    sync: MsmfStreamSync<SendableSourceReader>,
     sequence: AtomicU64,
     media_type_changed: AtomicBool,
-    flushed: (Mutex<bool>, Condvar),
-    reader: RwLock<Weak<SendableSourceReader>>,
 }
 
 #[implement(IMFSourceReaderCallback)]
@@ -331,33 +330,36 @@ impl IMFSourceReaderCallback_Impl for MsmfCallback_Impl {
         lltimestamp: i64,
         psample: windows_core::Ref<'_, IMFSample>,
     ) -> windows_core::Result<()> {
-        if !self.shared.is_running.load(Ordering::Acquire) {
+        let Some(_cb_guard) = self.shared.sync.enter_read_sample() else {
             return Ok(());
-        }
+        };
 
         if hrstatus.is_err() {
             // Wake any blocked `dequeue()` immediately on USB disconnect or stream failure.
-            self.shared.is_running.store(false, Ordering::Release);
-            self.shared.slot.set_disconnected(format!(
-                "MSMF OnReadSample failed (HRESULT 0x{:08x})",
-                hrstatus.0 as u32
-            ));
+            if self.shared.sync.mark_error_if_running() {
+                self.shared.slot.set_disconnected(format!(
+                    "MSMF OnReadSample failed (HRESULT 0x{:08x})",
+                    hrstatus.0 as u32
+                ));
+            }
             return Ok(());
         }
 
         if (dwstreamflags & (MF_SOURCE_READERF_ERROR.0 as u32)) != 0 {
-            self.shared.is_running.store(false, Ordering::Release);
-            self.shared
-                .slot
-                .set_disconnected("MSMF stream reported MF_SOURCE_READERF_ERROR");
+            if self.shared.sync.mark_error_if_running() {
+                self.shared
+                    .slot
+                    .set_disconnected("MSMF stream reported MF_SOURCE_READERF_ERROR");
+            }
             return Ok(());
         }
 
         if (dwstreamflags & (MF_SOURCE_READERF_ENDOFSTREAM.0 as u32)) != 0 {
-            self.shared.is_running.store(false, Ordering::Release);
-            self.shared
-                .slot
-                .set_disconnected("MSMF stream ended unexpectedly (ENDOFSTREAM)");
+            if self.shared.sync.mark_error_if_running() {
+                self.shared
+                    .slot
+                    .set_disconnected("MSMF stream ended unexpectedly (ENDOFSTREAM)");
+            }
             return Ok(());
         }
 
@@ -378,21 +380,20 @@ impl IMFSourceReaderCallback_Impl for MsmfCallback_Impl {
             });
         }
 
-        if let Ok(reader_guard) = self.shared.reader.read() {
-            if let Some(reader) = reader_guard.upgrade() {
-                // SAFETY: `reader` is alive via upgraded `Arc`; requests the next async sample.
-                let next_res = unsafe {
-                    reader.0.ReadSample(
-                        MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
-                        0,
-                        None,
-                        None,
-                        None,
-                        None,
-                    )
-                };
-                if let Err(err) = next_res {
-                    self.shared.is_running.store(false, Ordering::Release);
+        if let Some(reader) = self.shared.sync.can_reissue_read_sample() {
+            // SAFETY: `reader` is alive via upgraded `Arc`; requests the next async sample.
+            let next_res = unsafe {
+                reader.0.ReadSample(
+                    MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
+                    0,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            };
+            if let Err(err) = next_res {
+                if self.shared.sync.mark_error_if_running() {
                     self.shared
                         .slot
                         .set_disconnected(format!("MSMF ReadSample re-issue failed: {err}"));
@@ -403,17 +404,13 @@ impl IMFSourceReaderCallback_Impl for MsmfCallback_Impl {
     }
 
     fn OnFlush(&self, _: u32) -> windows_core::Result<()> {
-        let (lock, cvar) = &self.shared.flushed;
-        let mut done = match lock.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        *done = true;
-        cvar.notify_all();
+        let _cb_guard = self.shared.sync.enter_any_callback();
+        self.shared.sync.notify_flush();
         Ok(())
     }
 
     fn OnEvent(&self, _: u32, _: windows_core::Ref<'_, IMFMediaEvent>) -> windows_core::Result<()> {
+        let _cb_guard = self.shared.sync.enter_any_callback();
         Ok(())
     }
 }
@@ -438,7 +435,7 @@ pub struct MsmfBackend {
     sequence: u64,
     /// Epoch anchor `(first_stream_us, first_host_us)` for monotonic timestamp normalization.
     ts_anchor: Option<(u64, u64)>,
-    mf_acquired: bool,
+    mf_token: Option<Arc<MfSessionToken>>,
 }
 
 // SAFETY: All COM interfaces are MTA-safe and exclusively owned by `MsmfBackend`.
@@ -469,12 +466,15 @@ impl MsmfBackend {
             color_range: ColorRange::Unknown,
             sequence: 0,
             ts_anchor: None,
-            mf_acquired: false,
+            mf_token: None,
         }
     }
 
     fn release_current(&mut self) {
         let _ = self.stop();
+        if let Some(shared) = &self.shared {
+            shared.sync.prepare_shutdown();
+        }
         self.reader = None;
         self.media_source = None;
         self.shared = None;
@@ -688,9 +688,9 @@ impl CameraBackend for MsmfBackend {
         self.cancel.reset();
         self.timeout = config.timeout_duration();
 
-        if !self.mf_acquired {
+        if self.mf_token.is_none() {
             acquire_mf()?;
-            self.mf_acquired = true;
+            self.mf_token = Some(Arc::new(MfSessionToken::new(release_mf)));
         } else {
             ensure_thread_com_initialized()?;
         }
@@ -720,11 +720,9 @@ impl CameraBackend for MsmfBackend {
 
         let shared = Arc::new(SharedState {
             slot: FrameSlot::with_cancel_handle(self.cancel.clone()),
-            is_running: AtomicBool::new(false),
+            sync: MsmfStreamSync::new(self.mf_token.clone()),
             sequence: AtomicU64::new(0),
             media_type_changed: AtomicBool::new(false),
-            flushed: (Mutex::new(false), Condvar::new()),
-            reader: RwLock::new(Weak::new()),
         });
 
         let mut actual_w = negotiated.width;
@@ -801,9 +799,7 @@ impl CameraBackend for MsmfBackend {
         };
 
         let reader_arc = Arc::new(SendableSourceReader(source_reader));
-        if let Ok(mut w) = shared.reader.write() {
-            *w = Arc::downgrade(&reader_arc);
-        }
+        shared.sync.set_reader(&reader_arc);
 
         let (stride, total_size) = calculate_buffer_size(actual_w, actual_h, actual_fmt);
 
@@ -836,7 +832,7 @@ impl CameraBackend for MsmfBackend {
 
         self.ts_anchor = None;
         shared.slot.reset();
-        shared.is_running.store(true, Ordering::Release);
+        shared.sync.begin_start();
 
         // SAFETY: `reader` is valid and async callback is attached.
         let read_res = unsafe {
@@ -850,7 +846,7 @@ impl CameraBackend for MsmfBackend {
             )
         };
         if let Err(err) = read_res {
-            shared.is_running.store(false, Ordering::Release);
+            shared.sync.abort_start();
             return Err(win_err(err));
         }
         Ok(())
@@ -858,29 +854,16 @@ impl CameraBackend for MsmfBackend {
 
     fn stop(&mut self) -> Result<()> {
         if let Some(shared) = &self.shared {
-            shared.is_running.store(false, Ordering::Release);
             shared.slot.close();
-            let (lock, _) = &shared.flushed;
-            let mut done = match lock.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
-            *done = false;
-        }
-        if let Some(reader) = &self.reader {
-            // SAFETY: Flushing cancels pending async ReadSample callbacks cleanly.
-            let flush_res = unsafe { reader.0.Flush(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32) };
-            if flush_res.is_ok() {
-                if let Some(shared) = &self.shared {
-                    let (lock, cvar) = &shared.flushed;
-                    let guard = match lock.lock() {
-                        Ok(g) => g,
-                        Err(p) => p.into_inner(),
-                    };
-                    let _ =
-                        cvar.wait_timeout_while(guard, Duration::from_millis(500), |done| !*done);
+            let reader_ref = self.reader.as_ref();
+            shared.sync.stop_with_flush(Duration::from_millis(500), || {
+                if let Some(reader) = reader_ref {
+                    // SAFETY: Flushing cancels pending async ReadSample callbacks cleanly.
+                    unsafe { reader.0.Flush(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32) }.is_ok()
+                } else {
+                    false
                 }
-            }
+            });
         }
         Ok(())
     }
@@ -1148,10 +1131,7 @@ impl CameraControls for MsmfBackend {
 impl Drop for MsmfBackend {
     fn drop(&mut self) {
         self.release_current();
-        if self.mf_acquired {
-            release_mf();
-            self.mf_acquired = false;
-        }
+        self.mf_token = None;
     }
 }
 
