@@ -61,8 +61,20 @@ impl<B: CameraBackend> VideoCapture<B> {
     }
 
     /// Read the next frame, decoded as BGR24, into the provided [`Mat`].
+    ///
+    /// On transient capture or decode errors (such as [`CameraError::Timeout`](crate::CameraError::Timeout)
+    /// or [`CameraError::DecodeError`](crate::CameraError::DecodeError)), `mat` preserves its
+    /// previous valid frame contents, metadata, and backing buffer capacity.
     pub fn read(&mut self, mat: &mut Mat) -> Result<bool> {
         self.camera.read_decoded(mat)
+    }
+
+    /// Stop the active capture stream immediately so [`is_opened()`](Self::is_opened) becomes `false`.
+    ///
+    /// Calling `release()` when already stopped is an idempotent no-op. Active streams are also
+    /// stopped automatically on [`Drop`].
+    pub fn release(&mut self) {
+        let _ = self.camera.stop();
     }
 
     /// Check if the camera stream is currently active.
