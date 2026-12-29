@@ -42,8 +42,8 @@ use crate::backend::windows_sync::{
 use crate::config::{CameraConfig, ResolvedConfig};
 use crate::error::{CameraError, Result};
 use crate::hal::{
-    monotonic_now_us, CameraBackend, CameraControls, CameraMode, CancelHandle, ClockDomain,
-    ColorRange, ColorSpace, DeviceInfo, PermissionStatus, RawFrame,
+    monotonic_now_us, CameraBackend, CameraControls, CameraMode, CancelHandle, ColorRange,
+    ColorSpace, DeviceInfo, PermissionStatus, RawFrame,
 };
 use crate::negotiate::{select_best_mode, FpsCapability, FrameRate, ModeCandidate};
 use crate::pixel_format::PixelFormat;
@@ -576,6 +576,7 @@ impl MsmfActorState {
         self.media_source = Some(media_source);
         self.reader = Some(reader_arc);
         self.shared = Some(Arc::clone(&shared));
+        shared.samples.close();
 
         Ok(OpenOutcome {
             resolved: ResolvedConfig {
@@ -594,12 +595,15 @@ impl MsmfActorState {
         })
     }
 
-    fn start(&mut self) -> Result<()> {
+    fn start(&mut self) -> Result<bool> {
         let reader = self.reader.as_ref().ok_or(CameraError::StreamNotStarted)?;
         let shared = self.shared.as_ref().ok_or(CameraError::StreamNotStarted)?;
 
+        if !shared.sync.try_begin_start() {
+            return Ok(false);
+        }
+
         shared.samples.reset();
-        shared.sync.begin_start();
 
         // SAFETY: `reader` is valid on this MTA thread and async callback is attached.
         let read_res = unsafe {
@@ -614,9 +618,10 @@ impl MsmfActorState {
         };
         if let Err(err) = read_res {
             shared.sync.abort_start();
+            shared.samples.close();
             return Err(win_err(err));
         }
-        Ok(())
+        Ok(true)
     }
 
     fn stop(&mut self) {
@@ -1151,8 +1156,10 @@ impl CameraBackend for MsmfBackend {
         if self.shared.is_none() {
             return Err(CameraError::StreamNotStarted);
         }
-        self.ts_anchor = None;
-        actor.exec(|st| st.start())?
+        if actor.exec(|st| st.start())?? {
+            self.ts_anchor = None;
+        }
+        Ok(())
     }
 
     fn stop(&mut self) -> Result<()> {
@@ -1201,11 +1208,12 @@ impl CameraBackend for MsmfBackend {
         self.sequence = env.sequence;
 
         let raw_stream_us = (env.timestamp_100ns.max(0) as u64) / 10;
-        let (anchor_stream, anchor_host) = *self
-            .ts_anchor
-            .get_or_insert((raw_stream_us, env.host_arrival_us));
-        let normalized_sensor_us =
-            anchor_host.saturating_add(raw_stream_us.saturating_sub(anchor_stream));
+        let (normalized_sensor_us, clock_domain) =
+            crate::backend::windows_sync::normalize_stream_timestamp(
+                &mut self.ts_anchor,
+                raw_stream_us,
+                env.host_arrival_us,
+            );
 
         Ok(RawFrame {
             index: 0,
@@ -1217,7 +1225,7 @@ impl CameraBackend for MsmfBackend {
             sequence: self.sequence,
             sensor_timestamp_us: normalized_sensor_us,
             host_arrival_timestamp_us: env.host_arrival_us,
-            clock_domain: ClockDomain::StreamRelative,
+            clock_domain,
             color_space: self.color_space,
             color_range: self.color_range,
             metadata: None,

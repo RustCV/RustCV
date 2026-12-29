@@ -9,7 +9,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use crate::error::Result;
-use crate::hal::{CancelHandle, ColorRange, ColorSpace, FrameSlot};
+use crate::hal::{CancelHandle, ClockDomain, ColorRange, ColorSpace, FrameSlot};
 use crate::pixel_format::PixelFormat;
 
 const CALLBACK_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -250,6 +250,7 @@ impl<R> MsmfStreamSync<R> {
     }
 
     /// Transition the stream into the running state before issuing the initial `ReadSample`.
+    #[allow(dead_code)]
     pub(crate) fn begin_start(&self) {
         let mut state = self
             .state
@@ -257,6 +258,30 @@ impl<R> MsmfStreamSync<R> {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.is_running = true;
         state.stopping = false;
+    }
+
+    /// Atomically transition the stream from idle into the running state before issuing
+    /// the initial `ReadSample`. Returns `false` if the stream is already running or stopping.
+    #[allow(dead_code)]
+    pub(crate) fn try_begin_start(&self) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.is_running || state.stopping {
+            return false;
+        }
+        state.is_running = true;
+        true
+    }
+
+    /// Return whether the stream is currently marked running.
+    #[allow(dead_code)]
+    pub(crate) fn is_running(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_running
     }
 
     /// Roll back `begin_start` when the initial `ReadSample` fails.
@@ -413,6 +438,30 @@ impl<R> MsmfStreamSync<R> {
             }
         }
         state
+    }
+}
+
+/// Normalize a stream-relative MSMF timestamp (in microseconds) onto the host monotonic
+/// epoch using the first positive sample timestamp as the anchor.
+///
+/// Zero stream timestamps (`raw_stream_us == 0`) are not anchored because some drivers
+/// emit `0` on initial frames before switching to system uptime; instead they fall back to
+/// `(host_arrival_us, ClockDomain::Unknown)`.
+#[allow(dead_code)]
+pub(crate) fn normalize_stream_timestamp(
+    ts_anchor: &mut Option<(u64, u64)>,
+    raw_stream_us: u64,
+    host_arrival_us: u64,
+) -> (u64, ClockDomain) {
+    if raw_stream_us > 0 {
+        let (anchor_stream, anchor_host) =
+            *ts_anchor.get_or_insert((raw_stream_us, host_arrival_us));
+        (
+            anchor_host.saturating_add(raw_stream_us.saturating_sub(anchor_stream)),
+            ClockDomain::StreamRelative,
+        )
+    } else {
+        (host_arrival_us, ClockDomain::Unknown)
     }
 }
 
