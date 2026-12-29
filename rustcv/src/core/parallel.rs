@@ -235,25 +235,14 @@ fn build_rayon_pool(
         })?;
 
     // Prime every worker thread so OS thread boot, `start_handler`, and `crossbeam_epoch` TLS
-    // registration (`Stealer::steal()` / `Injector::steal()`) complete before returning,
-    // guaranteeing 0 steady-state heap allocations from the very first frame.
+    // registration (`Stealer::steal()` / `Injector::steal()`) complete non-blockingly before
+    // returning, guaranteeing 0 steady-state heap allocations from the very first frame without
+    // violating Rayon's sleep/wake protocol.
+    pool.broadcast(|_| {});
     let actual_threads = pool.current_num_threads();
     if actual_threads >= 2 {
-        fn prime_workers(n: usize, barrier: &std::sync::Barrier) {
-            if n <= 1 {
-                barrier.wait();
-            } else {
-                let mid = n / 2;
-                rayon::join(
-                    || prime_workers(mid, barrier),
-                    || prime_workers(n - mid, barrier),
-                );
-            }
-        }
-        let barrier = std::sync::Barrier::new(actual_threads);
-        pool.install(|| prime_workers(actual_threads, &barrier));
-    } else {
-        pool.broadcast(|_| {});
+        use rayon::iter::{IntoParallelIterator, ParallelIterator};
+        pool.install(|| (0..actual_threads * 4).into_par_iter().for_each(|_| {}));
     }
 
     Ok(pool)

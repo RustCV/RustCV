@@ -173,23 +173,11 @@ fn build_decode_rayon_pool(num_threads: usize) -> Result<Arc<rayon::ThreadPool>>
                 "failed to create decode thread pool ({num_threads} threads): {err}"
             )))
         })?;
+    pool.broadcast(|_| {});
     let actual_threads = pool.current_num_threads();
     if actual_threads >= 2 {
-        fn prime_workers(n: usize, barrier: &std::sync::Barrier) {
-            if n <= 1 {
-                barrier.wait();
-            } else {
-                let mid = n / 2;
-                rayon::join(
-                    || prime_workers(mid, barrier),
-                    || prime_workers(n - mid, barrier),
-                );
-            }
-        }
-        let barrier = std::sync::Barrier::new(actual_threads);
-        pool.install(|| prime_workers(actual_threads, &barrier));
-    } else {
-        pool.broadcast(|_| {});
+        use rayon::iter::{IntoParallelIterator, ParallelIterator};
+        pool.install(|| (0..actual_threads * 4).into_par_iter().for_each(|_| {}));
     }
     Ok(pool)
 }
