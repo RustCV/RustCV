@@ -198,7 +198,23 @@ impl<B: CameraBackend> Camera<B> {
         prev_config: &CameraConfig,
         orig_err: crate::error::CameraError,
     ) -> Result<()> {
-        match self.backend.open(&self.device_id, prev_config) {
+        let mut rollback_config = prev_config.clone();
+        if rollback_config.requested_width().is_none()
+            || rollback_config.requested_height().is_none()
+        {
+            rollback_config = rollback_config.resolution(
+                prev_config.requested_width().unwrap_or(self.config.width),
+                prev_config.requested_height().unwrap_or(self.config.height),
+            );
+        }
+        if rollback_config.fps.is_none() {
+            rollback_config = rollback_config.fps(self.config.fps);
+        }
+        if rollback_config.requested_pixel_format().is_none() {
+            rollback_config = rollback_config.pixel_format(self.config.pixel_format);
+        }
+
+        match self.backend.open(&self.device_id, &rollback_config) {
             Ok(restored) => match self.backend.start() {
                 Ok(()) => {
                     self.config = restored;
