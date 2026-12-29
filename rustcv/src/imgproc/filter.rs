@@ -1930,6 +1930,107 @@ mod tests {
         );
     }
 
+    fn make_histogram_mat(bins: &[(u8, usize)]) -> Mat {
+        let total: usize = bins.iter().map(|&(_, n)| n).sum();
+        let mut mat = Mat::try_new(1, total as i32, 1).unwrap();
+        let row = mat.row_bytes_mut(0);
+        let mut offset = 0;
+        for &(val, count) in bins {
+            row[offset..offset + count].fill(val);
+            offset += count;
+        }
+        mat
+    }
+
+    #[test]
+    fn otsu_symmetric_trimodal_preserves_first_empty_valley_midpoint() {
+        // Table-driven symmetric equal-weight trimodal histograms `{a: 100, m: 100, b: 100}`
+        // where `m = (a + b) / 2`: two optimal valleys `[a, m - 1]` and `[m, b - 1]` tie on
+        // between-class variance and touch at populated bin `m`. Plateau extension must stop
+        // before populated `m`, selecting the first valley midpoint `(a + m) / 2` (or `+ 1` when
+        // odd, matching `(a + (m - 1)) / 2 + 1`).
+        for (label, bins, expected_thresh) in [
+            ("zero-based", [(0, 100), (100, 100), (200, 100)], 50u8),
+            ("non-zero-offset", [(20, 100), (120, 100), (220, 100)], 70u8),
+            ("narrow", [(10, 100), (12, 100), (14, 100)], 11u8),
+        ] {
+            let src = make_histogram_mat(&bins);
+            let (mask, thresh) = threshold(&src, ThresholdType::Otsu).unwrap();
+            assert_eq!(
+                thresh, expected_thresh,
+                "{label} trimodal Otsu expected {expected_thresh}, got {thresh}"
+            );
+
+            let low_val = bins[0].0;
+            let row = mask.row_bytes(0);
+            for (&s, &m) in src.row_bytes(0).iter().zip(row.iter()) {
+                let expected_px = if s == low_val { 0 } else { 255 };
+                assert_eq!(
+                    m, expected_px,
+                    "{label} trimodal mask mismatch for src={s} at thresh={thresh}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn otsu_symmetric_trimodal_strided_mat_parity() {
+        // 3 rows x 100 cols with 7 padding sentinel bytes per row (`0xA5 = 165`), verifying
+        // padding bytes are excluded from the histogram and threshold/mask match packed input.
+        let cols = 100usize;
+        let step = cols + 7;
+        let mut raw = vec![PAD_SENTINEL; 3 * step];
+        for (r, &val) in [0u8, 100u8, 200u8].iter().enumerate() {
+            raw[r * step..r * step + cols].fill(val);
+        }
+        let strided = Mat::from_raw_parts(raw, 3, cols as i32, step, 1, ElementType::U8).unwrap();
+
+        let (mask, thresh) = threshold(&strided, ThresholdType::Otsu).unwrap();
+        assert_eq!(thresh, 50);
+        assert!(mask.is_continuous());
+        assert!(mask.row_bytes(0).iter().all(|&v| v == 0));
+        assert!(mask.row_bytes(1).iter().all(|&v| v == 255));
+        assert!(mask.row_bytes(2).iter().all(|&v| v == 255));
+    }
+
+    #[test]
+    fn otsu_bimodal_uniform_and_error_paths() {
+        // Standard bimodal valley midpoint `{10: 100, 200: 100}` -> `(10 + 199) / 2 + 1 = 105`.
+        let bimodal = make_histogram_mat(&[(10, 100), (200, 100)]);
+        let (mask, thresh) = threshold(&bimodal, ThresholdType::Otsu).unwrap();
+        assert_eq!(thresh, 105);
+        assert!(mask.row_bytes(0)[..100].iter().all(|&v| v == 0));
+        assert!(mask.row_bytes(0)[100..].iter().all(|&v| v == 255));
+
+        // Uniform all-0 and all-255 images.
+        for &val in &[0u8, 255u8] {
+            let mut uniform = Mat::try_new(4, 8, 1).unwrap();
+            uniform.data.fill(val);
+            let (out, t) = threshold(&uniform, ThresholdType::Otsu).unwrap();
+            assert_eq!(t, val);
+            assert!(out.data.iter().all(|&v| v == 255));
+        }
+
+        // Error paths: empty Mat, non-U8 (U16), and multi-channel (channels == 3).
+        let empty = Mat::empty();
+        assert!(matches!(
+            threshold(&empty, ThresholdType::Otsu),
+            Err(RustCvError::InvalidDimensions(_))
+        ));
+
+        let u16_img = Mat::try_new_with_type(4, 4, 1, ElementType::U16).unwrap();
+        assert!(matches!(
+            threshold(&u16_img, ThresholdType::Otsu),
+            Err(RustCvError::UnsupportedFormat(_))
+        ));
+
+        let bgr = Mat::try_new(4, 4, 3).unwrap();
+        assert!(matches!(
+            threshold(&bgr, ThresholdType::Otsu),
+            Err(RustCvError::UnsupportedChannels { actual: 3, .. })
+        ));
+    }
+
     #[test]
     fn clahe_edge_cases_constant_oversized_grid_and_no_clip() {
         // Constant image produces uniform output with zero seams across tiles, and at
