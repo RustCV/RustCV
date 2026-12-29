@@ -144,7 +144,7 @@ impl SimulatedCamera {
 
         let seq = self.sequence;
         self.sequence += 1;
-        let ts_us = seq * (1_000_000 / self.fps as u64);
+        let ts_us = seq.saturating_mul(1_000_000) / u64::from(self.fps.max(1));
 
         let (data, stride) = self.render_raw();
         let frame = Frame::from_slice(
@@ -251,7 +251,8 @@ impl SimulatedCamera {
                 (buf, stride)
             }
             PixelFormat::Nv12 => {
-                let stride = w + self.row_padding;
+                let uv_row_bytes = w.div_ceil(2) * 2;
+                let stride = w.max(uv_row_bytes) + self.row_padding;
                 let uv_h = h.div_ceil(2);
                 let y_plane_size = stride * h;
                 let mut buf = vec![0xA5u8; y_plane_size + stride * uv_h];
