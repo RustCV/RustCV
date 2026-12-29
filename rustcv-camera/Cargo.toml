@@ -69,3 +69,6 @@ name = "resolution_bench"
 
 [[example]]
 name = "colorimetry_and_limits_demo"
+
+[[example]]
+name = "mjpeg_decode_bench"
