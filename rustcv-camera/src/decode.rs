@@ -383,6 +383,36 @@ pub fn decode_frame_with_limits(
     #[cfg(feature = "turbojpeg")] decompressor: Option<&mut turbojpeg::Decompressor>,
     #[cfg(not(feature = "turbojpeg"))] _decompressor: Option<()>,
 ) -> Result<()> {
+    #[cfg(feature = "turbojpeg")]
+    {
+        decode_frame_with_limits_inner(frame, mat, limits, decompressor)
+    }
+    #[cfg(not(feature = "turbojpeg"))]
+    {
+        decode_frame_with_limits_inner(frame, mat, limits, None)
+    }
+}
+
+/// Crate-internal variant allowing callers (such as [`crate::Camera::read_decoded`]) to supply a
+/// reusable staging buffer so even ephemeral [`Mat::from_buf`] wrappers avoid per-frame MJPEG
+/// staging allocations in steady state.
+#[cfg(not(feature = "turbojpeg"))]
+pub(crate) fn decode_frame_with_limits_scratch(
+    frame: &Frame<'_>,
+    mat: &mut Mat,
+    limits: FrameDecodeLimits,
+    scratch: Option<&mut Vec<u8>>,
+) -> Result<()> {
+    decode_frame_with_limits_inner(frame, mat, limits, scratch)
+}
+
+fn decode_frame_with_limits_inner(
+    frame: &Frame<'_>,
+    mat: &mut Mat,
+    limits: FrameDecodeLimits,
+    #[cfg(feature = "turbojpeg")] decompressor: Option<&mut turbojpeg::Decompressor>,
+    #[cfg(not(feature = "turbojpeg"))] scratch: Option<&mut Vec<u8>>,
+) -> Result<()> {
     let w = frame.width();
     let h = frame.height();
     let stride = frame.stride();
@@ -398,7 +428,7 @@ pub fn decode_frame_with_limits(
             #[cfg(feature = "turbojpeg")]
             decode_mjpeg(&repaired, mat, limits, decompressor)?;
             #[cfg(not(feature = "turbojpeg"))]
-            decode_mjpeg(&repaired, mat, limits)?;
+            decode_mjpeg(&repaired, mat, limits, scratch)?;
             // Both JPEG backends decode JFIF YCbCr into full-range sRGB/BGR.
             mat.set_colorimetry(ColorSpace::Srgb, ColorRange::Full);
         }
@@ -768,11 +798,50 @@ fn decode_mjpeg(
     Ok(())
 }
 
-/// Decode on the calling thread, including when it belongs to a bounded RustCV pool.
-/// YCbCr inputs decode directly to packed BGR24 via `zune-jpeg` SIMD and transfer ownership
-/// into `mat` without an extra RGB-to-BGR copy.
 #[cfg(not(feature = "turbojpeg"))]
-fn decode_mjpeg(src: &[u8], mat: &mut Mat, limits: FrameDecodeLimits) -> Result<()> {
+fn try_resize_vec(buf: &mut Vec<u8>, needed: usize) -> Result<()> {
+    if needed > isize::MAX as usize {
+        return Err(CameraError::DecodeError(format!(
+            "JPEG staging buffer size {needed} exceeds address space limit"
+        )));
+    }
+    if needed > buf.capacity() {
+        let additional = needed - buf.len();
+        buf.try_reserve_exact(additional).map_err(|_| {
+            CameraError::DecodeError(format!(
+                "failed to allocate {needed} bytes for JPEG staging buffer"
+            ))
+        })?;
+    }
+    if buf.len() != needed {
+        buf.resize(needed, 0);
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "turbojpeg"))]
+struct ScratchRestore<'a> {
+    slot: &'a mut Vec<u8>,
+    buf: Vec<u8>,
+}
+
+#[cfg(not(feature = "turbojpeg"))]
+impl Drop for ScratchRestore<'_> {
+    fn drop(&mut self) {
+        *self.slot = std::mem::take(&mut self.buf);
+    }
+}
+
+/// Decode on the calling thread, including when it belongs to a bounded RustCV pool.
+/// Decodes into a reusable staging buffer via `JpegDecoder::decode_into` so steady-state
+/// frames perform zero large heap allocations and truncated/corrupt scans leave `mat` untouched.
+#[cfg(not(feature = "turbojpeg"))]
+fn decode_mjpeg(
+    src: &[u8],
+    mat: &mut Mat,
+    limits: FrameDecodeLimits,
+    scratch_opt: Option<&mut Vec<u8>>,
+) -> Result<()> {
     use zune_jpeg::zune_core::{
         bytestream::ZCursor, colorspace::ColorSpace as JpegColorSpace, options::DecoderOptions,
     };
@@ -797,30 +866,104 @@ fn decode_mjpeg(src: &[u8], mat: &mut Mat, limits: FrameDecodeLimits) -> Result<
     // JPEG stores both dimensions in 16-bit SOF fields.
     let (w, h) = (width as u32, height as u32);
     validate_dims_and_limits(w, h, limits)?;
+    // validate_dims_and_limits checked the packed three-channel size for overflow.
+    let expected = width * height * 3;
+
+    // Progressive (SOF2) and multi-scan JPEGs buffer full-image `i16` DCT coefficient planes
+    // inside `zune-jpeg` in addition to the output buffer. Enforce the total working set against
+    // `limits.max_output_bytes` before allocating or decoding.
+    let info = decoder
+        .info()
+        .ok_or_else(|| CameraError::DecodeError("missing JPEG image info".into()))?;
+    let buffers_coeffs =
+        decoder.buffers_all_coefficients().unwrap_or(false) || info.sof.is_progressive();
+    if buffers_coeffs {
+        let coeff_bytes = {
+            let raw = decoder.raw_output();
+            let layout = raw.layout().ok_or_else(|| {
+                CameraError::DecodeError(format!(
+                    "JPEG coefficient layout overflow for {width}x{height}"
+                ))
+            })?;
+            let comp_count = raw
+                .num_components()
+                .unwrap_or(usize::from(info.components))
+                .min(layout.len());
+            let mut total_coeff_bytes = 0usize;
+            for plane in &layout[..comp_count] {
+                let plane_bytes = plane
+                    .byte_size
+                    .checked_mul(std::mem::size_of::<i16>())
+                    .ok_or_else(|| {
+                        CameraError::DecodeError(format!(
+                            "JPEG coefficient plane size overflow for {width}x{height}"
+                        ))
+                    })?;
+                total_coeff_bytes =
+                    total_coeff_bytes.checked_add(plane_bytes).ok_or_else(|| {
+                        CameraError::DecodeError(format!(
+                            "JPEG coefficient working-set overflow for {width}x{height}"
+                        ))
+                    })?;
+            }
+            total_coeff_bytes
+        };
+        let total_working_set = expected.checked_add(coeff_bytes).ok_or_else(|| {
+            CameraError::DecodeError(format!(
+                "JPEG working-set size overflow for {width}x{height}"
+            ))
+        })?;
+        if total_working_set > limits.max_output_bytes {
+            return Err(CameraError::DecodeError(format!(
+                "progressive/multi-scan JPEG working set ({total_working_set} bytes: \
+                 {expected} output + {coeff_bytes} coefficients) exceeds limit ({} bytes)",
+                limits.max_output_bytes
+            )));
+        }
+    }
 
     let direct_bgr = decoder.input_colorspace() == Some(JpegColorSpace::YCbCr);
     if direct_bgr {
         decoder.set_options(options.jpeg_set_out_colorspace(JpegColorSpace::BGR));
     }
-
-    // Decode before mutating `mat` so a truncated scan leaves the previous frame intact.
-    let pixels = decoder
-        .decode()
-        .map_err(|e| CameraError::DecodeError(format!("JPEG decode: {e}")))?;
-    // validate_dims_and_limits checked the packed three-channel size for overflow.
-    let expected = width * height * 3;
-    if pixels.len() != expected {
+    if decoder.output_buffer_size() != Some(expected) {
         return Err(CameraError::DecodeError(format!(
-            "decoded JPEG buffer has {} bytes, expected {expected}",
-            pixels.len()
+            "unexpected JPEG output buffer size {:?}, expected {expected}",
+            decoder.output_buffer_size()
         )));
     }
 
-    if direct_bgr {
-        mat.try_replace_bgr_buf(h, w, pixels)?;
-    } else {
+    // Decode into a reusable staging buffer before mutating `mat` so a truncated/corrupt scan
+    // leaves the previous frame (pixels, dimensions, and backing capacity) completely intact.
+    if let Some(scratch) = scratch_opt {
+        try_resize_vec(scratch, expected)?;
+        decoder
+            .decode_into(&mut scratch[..expected])
+            .map_err(|e| CameraError::DecodeError(format!("JPEG decode: {e}")))?;
+
         mat.try_resize(h, w, 3)?;
-        rgb_to_bgr(&pixels, mat.data_mut());
+        if direct_bgr {
+            mat.data.copy_from_slice(&scratch[..expected]);
+        } else {
+            rgb_to_bgr(&scratch[..expected], &mut mat.data);
+        }
+    } else {
+        let mut guard = ScratchRestore {
+            buf: std::mem::take(&mut mat.scratch),
+            slot: &mut mat.scratch,
+        };
+        try_resize_vec(&mut guard.buf, expected)?;
+        decoder
+            .decode_into(&mut guard.buf[..expected])
+            .map_err(|e| CameraError::DecodeError(format!("JPEG decode: {e}")))?;
+        drop(guard);
+
+        mat.try_resize(h, w, 3)?;
+        if direct_bgr {
+            mat.data.copy_from_slice(&mat.scratch[..expected]);
+        } else {
+            rgb_to_bgr(&mat.scratch[..expected], &mut mat.data);
+        }
     }
     Ok(())
 }

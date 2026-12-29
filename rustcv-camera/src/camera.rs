@@ -55,6 +55,11 @@ pub struct Camera<B: CameraBackend = PlatformBackend> {
     /// Reusable TurboJPEG decompressor (avoids per-frame initialization overhead).
     #[cfg(feature = "turbojpeg")]
     decompressor: Option<turbojpeg::Decompressor>,
+
+    /// Reusable staging buffer for `zune-jpeg` MJPEG decode so `Mat::from_buf` callers
+    /// avoid per-frame allocations in steady state.
+    #[cfg(not(feature = "turbojpeg"))]
+    mjpeg_scratch: Vec<u8>,
 }
 
 impl Camera<PlatformBackend> {
@@ -140,6 +145,8 @@ impl<B: CameraBackend> Camera<B> {
             streaming: true,
             #[cfg(feature = "turbojpeg")]
             decompressor: None,
+            #[cfg(not(feature = "turbojpeg"))]
+            mjpeg_scratch: Vec::new(),
         })
     }
 
@@ -308,7 +315,12 @@ impl<B: CameraBackend> Camera<B> {
         };
 
         #[cfg(not(feature = "turbojpeg"))]
-        let decode_res = crate::decode::decode_frame_with_limits(&frame, mat, limits, None);
+        let decode_res = crate::decode::decode_frame_with_limits_scratch(
+            &frame,
+            mat,
+            limits,
+            Some(&mut self.mjpeg_scratch),
+        );
 
         if let Err(err) = decode_res {
             record_frame_stats(&mut self.stats, seq, arrival_us, false);
