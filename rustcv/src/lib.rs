@@ -65,11 +65,12 @@ pub use error::{Result, RustCvError};
 #[cfg(all(feature = "camera", not(target_arch = "wasm32")))]
 pub use rustcv_camera::{
     Camera, CameraBackend, CameraConfig, CameraControls, CameraError, CameraMode, CancelHandle,
-    ClockDomain, DeviceInfo, Frame, FrameDecodeLimits, FrameMetadata, FrameSlot, OwnedFrame,
-    PermissionStatus, PixelFormat, PlatformBackend, RawFrame, ResolvedConfig, StreamStats,
+    ClockDomain, ColorRange as CameraColorRange, ColorSpace as CameraColorSpace, DeviceInfo, Frame,
+    FrameDecodeLimits, FrameMetadata, FrameSlot, Mat as CameraMat, OwnedFrame, PermissionStatus,
+    PixelFormat, PlatformBackend, RawFrame, ResolvedConfig, StreamStats,
 };
 #[cfg(all(feature = "camera", not(target_arch = "wasm32")))]
-pub use videoio::VideoCapture;
+pub use videoio::{CameraExt, FrameDecodeExt, VideoCapture};
 
 /// Convenience prelude (`use rustcv::prelude::*;`).
 pub mod prelude {
@@ -89,5 +90,9 @@ pub mod prelude {
     pub use crate::core::types::{Point, Rect, Scalar};
     pub use crate::error::{Result, RustCvError};
     #[cfg(all(feature = "camera", not(target_arch = "wasm32")))]
-    pub use crate::videoio::VideoCapture;
+    pub use crate::videoio::{CameraExt, FrameDecodeExt, VideoCapture};
+    #[cfg(all(feature = "camera", not(target_arch = "wasm32")))]
+    pub use rustcv_camera::{
+        ColorRange as CameraColorRange, ColorSpace as CameraColorSpace, Mat as CameraMat,
+    };
 }

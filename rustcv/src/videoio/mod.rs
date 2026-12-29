@@ -9,7 +9,8 @@ use crate::core::mat::{ColorRange, ColorSpace, ElementType, Mat, TensorLayout};
 use crate::error::{Result, RustCvError};
 use rustcv_camera::{
     Camera, CameraBackend, CameraConfig, CameraControls, CancelHandle, ColorRange as CamColorRange,
-    ColorSpace as CamColorSpace, DeviceInfo, OwnedFrame, PermissionStatus, StreamStats,
+    ColorSpace as CamColorSpace, DeviceInfo, Frame, FrameDecodeLimits, OwnedFrame,
+    PermissionStatus, StreamStats,
 };
 
 /// Legacy frame producer trait retained for backward compatibility with `v0.3`.
@@ -62,11 +63,78 @@ fn map_color_range(cr: CamColorRange) -> ColorRange {
     }
 }
 
+impl From<CamColorSpace> for ColorSpace {
+    fn from(cs: CamColorSpace) -> Self {
+        map_color_space(cs)
+    }
+}
+
+impl From<CamColorRange> for ColorRange {
+    fn from(cr: CamColorRange) -> Self {
+        map_color_range(cr)
+    }
+}
+
+impl TryFrom<rustcv_camera::Mat> for Mat {
+    type Error = RustCvError;
+
+    /// Convert a decoded [`rustcv_camera::Mat`] into a [`Mat`] with zero pixel copies.
+    ///
+    /// Preserves colorimetry metadata (`color_space` and `color_range`) for both empty and
+    /// non-empty matrices, validates dimensions/stride/channel counts, and transfers ownership
+    /// of the underlying `Vec<u8>` buffer via [`rustcv_camera::Mat::into_vec`].
+    fn try_from(cam_mat: rustcv_camera::Mat) -> Result<Self> {
+        let color_space = ColorSpace::from(cam_mat.color_space());
+        let color_range = ColorRange::from(cam_mat.color_range());
+
+        if cam_mat.is_empty() {
+            let mut data = cam_mat.into_vec();
+            data.clear();
+            return Ok(Mat {
+                data,
+                rows: 0,
+                cols: 0,
+                step: 0,
+                channels: 0,
+                elem_type: ElementType::U8,
+                color_space,
+                color_range,
+                layout: TensorLayout::Hwc,
+            });
+        }
+
+        let (rows, cols, channels) =
+            validate_cam_mat_dims(cam_mat.rows(), cam_mat.cols(), cam_mat.channels())?;
+        let step = cam_mat.step();
+        let data = cam_mat.into_vec();
+        let mut mat = Mat::from_raw_parts(data, rows, cols, step, channels, ElementType::U8)?;
+        mat.color_space = color_space;
+        mat.color_range = color_range;
+        Ok(mat)
+    }
+}
+
 /// Safely convert a `u32` pixel dimension to OpenCV's signed `i32` representation.
 fn dim_to_i32(value: u32, label: &str) -> Result<i32> {
     i32::try_from(value).map_err(|_| {
         RustCvError::InvalidDimensions(format!("capture {label} ({value}) exceeds i32::MAX"))
     })
+}
+
+/// Validate `rustcv_camera::Mat` dimensions and channel count for conversion to [`Mat`].
+fn validate_cam_mat_dims(
+    cam_rows: u32,
+    cam_cols: u32,
+    cam_channels: u32,
+) -> Result<(i32, i32, u8)> {
+    let rows = dim_to_i32(cam_rows, "height")?;
+    let cols = dim_to_i32(cam_cols, "width")?;
+    let channels = u8::try_from(cam_channels).map_err(|_| {
+        RustCvError::InvalidDimensions(format!(
+            "capture channel count ({cam_channels}) exceeds u8::MAX"
+        ))
+    })?;
+    Ok((rows, cols, channels))
 }
 
 /// Reset a matrix's geometric metadata to empty while keeping its backing `Vec<u8>` capacity intact.
@@ -76,6 +144,141 @@ fn clear_mat_metadata(mat: &mut Mat) {
     mat.channels = 0;
     mat.step = 0;
     mat.layout = TensorLayout::Hwc;
+}
+
+/// Extension trait adapting [`Camera`] to decode directly into [`Mat`] buffers.
+pub trait CameraExt {
+    /// Capture and decode the next frame into `dst` (packed BGR24), reusing `dst.data`
+    /// without extra copies or steady-state heap allocations.
+    ///
+    /// Returns `Ok(false)` when the backend signals end-of-stream, leaving `dst` untouched.
+    /// On capture or decode errors, `dst`'s backing buffer capacity and previous valid frame
+    /// metadata remain intact.
+    fn read_decoded_mat(&mut self, dst: &mut Mat) -> Result<bool>;
+}
+
+impl<B: CameraBackend> CameraExt for Camera<B> {
+    fn read_decoded_mat(&mut self, dst: &mut Mat) -> Result<bool> {
+        let mut cam_mat = rustcv_camera::Mat::from_buf(std::mem::take(&mut dst.data));
+        let read_res = self.read_decoded(&mut cam_mat);
+
+        let cam_rows = cam_mat.rows();
+        let cam_cols = cam_mat.cols();
+        let cam_channels = cam_mat.channels();
+        let cam_step = cam_mat.step();
+        let cam_cs = cam_mat.color_space();
+        let cam_cr = cam_mat.color_range();
+        dst.data = cam_mat.into_vec();
+
+        let has_frame = read_res?;
+        if has_frame {
+            let (rows, cols, channels) = validate_cam_mat_dims(cam_rows, cam_cols, cam_channels)?;
+            dst.rows = rows;
+            dst.cols = cols;
+            dst.channels = channels;
+            dst.step = cam_step;
+            dst.elem_type = ElementType::U8;
+            dst.layout = TensorLayout::Hwc;
+            dst.color_space = cam_cs.into();
+            dst.color_range = cam_cr.into();
+        }
+        Ok(has_frame)
+    }
+}
+
+/// Extension trait enabling [`Frame`] and [`OwnedFrame`] to decode directly into [`Mat`]
+/// and expose colorimetry as `rustcv` [`ColorSpace`] / [`ColorRange`].
+pub trait FrameDecodeExt {
+    /// Decode this frame into an existing reusable BGR24 [`Mat`] using default
+    /// [`FrameDecodeLimits`].
+    ///
+    /// Reuses `dst.data` in steady state without extra heap allocations. On decode failure,
+    /// `dst`'s backing buffer capacity and previous valid frame metadata remain intact.
+    fn decode_into_mat(&self, dst: &mut Mat) -> Result<()>;
+
+    /// Decode this frame into an existing reusable BGR24 [`Mat`] while enforcing explicit
+    /// [`FrameDecodeLimits`].
+    ///
+    /// Reuses `dst.data` in steady state without extra heap allocations. On decode or limit
+    /// failure, `dst`'s backing buffer capacity and previous valid frame metadata remain intact.
+    fn decode_into_mat_with_limits(&self, dst: &mut Mat, limits: FrameDecodeLimits) -> Result<()>;
+
+    /// Decode this frame into a newly allocated BGR24 [`Mat`].
+    fn decode_bgr_mat(&self) -> Result<Mat>;
+
+    /// Return the frame's capture driver color space mapped to [`ColorSpace`].
+    fn rustcv_color_space(&self) -> ColorSpace;
+
+    /// Return the frame's capture driver quantization range mapped to [`ColorRange`].
+    fn rustcv_color_range(&self) -> ColorRange;
+}
+
+impl FrameDecodeExt for Frame<'_> {
+    fn decode_into_mat(&self, dst: &mut Mat) -> Result<()> {
+        self.decode_into_mat_with_limits(dst, FrameDecodeLimits::default())
+    }
+
+    fn decode_into_mat_with_limits(&self, dst: &mut Mat, limits: FrameDecodeLimits) -> Result<()> {
+        let mut cam_mat = rustcv_camera::Mat::from_buf(std::mem::take(&mut dst.data));
+        let decode_res = self.decode_into_with_limits(&mut cam_mat, limits);
+
+        let cam_rows = cam_mat.rows();
+        let cam_cols = cam_mat.cols();
+        let cam_channels = cam_mat.channels();
+        let cam_step = cam_mat.step();
+        let cam_cs = cam_mat.color_space();
+        let cam_cr = cam_mat.color_range();
+        dst.data = cam_mat.into_vec();
+
+        decode_res?;
+
+        let (rows, cols, channels) = validate_cam_mat_dims(cam_rows, cam_cols, cam_channels)?;
+        dst.rows = rows;
+        dst.cols = cols;
+        dst.channels = channels;
+        dst.step = cam_step;
+        dst.elem_type = ElementType::U8;
+        dst.layout = TensorLayout::Hwc;
+        dst.color_space = cam_cs.into();
+        dst.color_range = cam_cr.into();
+        Ok(())
+    }
+
+    fn decode_bgr_mat(&self) -> Result<Mat> {
+        let mut dst = Mat::empty();
+        self.decode_into_mat(&mut dst)?;
+        Ok(dst)
+    }
+
+    fn rustcv_color_space(&self) -> ColorSpace {
+        self.color_space().into()
+    }
+
+    fn rustcv_color_range(&self) -> ColorRange {
+        self.color_range().into()
+    }
+}
+
+impl FrameDecodeExt for OwnedFrame {
+    fn decode_into_mat(&self, dst: &mut Mat) -> Result<()> {
+        self.as_frame().decode_into_mat(dst)
+    }
+
+    fn decode_into_mat_with_limits(&self, dst: &mut Mat, limits: FrameDecodeLimits) -> Result<()> {
+        self.as_frame().decode_into_mat_with_limits(dst, limits)
+    }
+
+    fn decode_bgr_mat(&self) -> Result<Mat> {
+        self.as_frame().decode_bgr_mat()
+    }
+
+    fn rustcv_color_space(&self) -> ColorSpace {
+        self.color_space().into()
+    }
+
+    fn rustcv_color_range(&self) -> ColorRange {
+        self.color_range().into()
+    }
 }
 
 /// OpenCV-style synchronous video capture device.
@@ -221,29 +424,14 @@ impl VideoCapture {
         };
 
         if has_frame {
-            let rows = match dim_to_i32(cam_rows, "height") {
-                Ok(v) => v,
-                Err(err) => {
-                    clear_mat_metadata(mat);
-                    return Err(err);
-                }
-            };
-            let cols = match dim_to_i32(cam_cols, "width") {
-                Ok(v) => v,
-                Err(err) => {
-                    clear_mat_metadata(mat);
-                    return Err(err);
-                }
-            };
-            let channels = match u8::try_from(cam_channels) {
-                Ok(v) => v,
-                Err(_) => {
-                    clear_mat_metadata(mat);
-                    return Err(RustCvError::InvalidDimensions(format!(
-                        "capture channel count ({cam_channels}) exceeds u8::MAX"
-                    )));
-                }
-            };
+            let (rows, cols, channels) =
+                match validate_cam_mat_dims(cam_rows, cam_cols, cam_channels) {
+                    Ok(dims) => dims,
+                    Err(err) => {
+                        clear_mat_metadata(mat);
+                        return Err(err);
+                    }
+                };
 
             mat.rows = rows;
             mat.cols = cols;
@@ -251,8 +439,8 @@ impl VideoCapture {
             mat.step = cam_step;
             mat.elem_type = ElementType::U8;
             mat.layout = TensorLayout::Hwc;
-            mat.color_space = map_color_space(cam_cs);
-            mat.color_range = map_color_range(cam_cr);
+            mat.color_space = cam_cs.into();
+            mat.color_range = cam_cr.into();
             self.width = cols;
             self.height = rows;
         }
