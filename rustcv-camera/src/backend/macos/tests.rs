@@ -385,6 +385,16 @@ mod objc_mock {
         &mut *ptr
     }
 
+    unsafe fn get_state_ref<'a, S>(this: Id, offset: isize) -> &'a S {
+        let slot = (this as *mut u8).offset(offset) as *const *const S;
+        let ptr = *slot;
+        assert!(
+            !ptr.is_null(),
+            "mock ObjC instance accessed after Rust guard drop"
+        );
+        &*ptr
+    }
+
     unsafe fn set_state_ptr<S>(this: Id, offset: isize, ptr: *mut S) {
         let slot = (this as *mut u8).offset(offset) as *mut *mut S;
         *slot = ptr;
@@ -468,6 +478,10 @@ mod objc_mock {
         pub fn state(&self) -> &S {
             &self.state
         }
+
+        pub fn state_mut(&mut self) -> &mut S {
+            &mut self.state
+        }
     }
 
     impl<S> Drop for MockObj<S> {
@@ -514,13 +528,47 @@ mod objc_mock {
 
     // ─── MockCaptureSession ──────────────────────────────────────────────────
 
-    #[derive(Default)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct StartRunningSnapshot {
+        pub device_lock_held: bool,
+        pub lock_count: usize,
+        pub unlock_count: usize,
+        pub active_format_ptr: *mut c_void,
+        pub set_active_format_count: usize,
+    }
+
     pub struct MockSessionState {
         pub supported_presets: Vec<String>,
         pub checked_presets: Vec<String>,
         pub chosen_preset: Option<String>,
         pub set_preset_calls: usize,
         pub throw_on_set: bool,
+        pub is_running: bool,
+        pub start_running_succeeds: bool,
+        pub throw_on_start_running: bool,
+        pub start_running_calls: usize,
+        pub stop_running_calls: usize,
+        pub linked_device_ptr: *mut c_void,
+        pub start_running_snapshots: Vec<StartRunningSnapshot>,
+    }
+
+    impl Default for MockSessionState {
+        fn default() -> Self {
+            Self {
+                supported_presets: Vec::new(),
+                checked_presets: Vec::new(),
+                chosen_preset: None,
+                set_preset_calls: 0,
+                throw_on_set: false,
+                is_running: false,
+                start_running_succeeds: true,
+                throw_on_start_running: false,
+                start_running_calls: 0,
+                stop_running_calls: 0,
+                linked_device_ptr: ptr::null_mut(),
+                start_running_snapshots: Vec::new(),
+            }
+        }
     }
 
     static SESSION_CLASS: OnceLock<MockClass> = OnceLock::new();
@@ -543,6 +591,33 @@ mod objc_mock {
                     sel(c"setSessionPreset:"),
                     mock_set_session_preset as Imp,
                     c"v@:@".as_ptr(),
+                ),
+                0
+            );
+            assert_ne!(
+                class_addMethod(
+                    cls,
+                    sel(c"startRunning"),
+                    mock_start_running as Imp,
+                    c"v@:".as_ptr(),
+                ),
+                0
+            );
+            assert_ne!(
+                class_addMethod(
+                    cls,
+                    sel(c"stopRunning"),
+                    mock_stop_running as Imp,
+                    c"v@:".as_ptr(),
+                ),
+                0
+            );
+            assert_ne!(
+                class_addMethod(
+                    cls,
+                    sel(c"isRunning"),
+                    mock_is_running as Imp,
+                    c"B@:".as_ptr(),
                 ),
                 0
             );
@@ -573,6 +648,55 @@ mod objc_mock {
         let preset_str = nsstring_to_string(preset);
         let state = get_state_mut::<MockSessionState>(this, offset);
         state.chosen_preset = Some(preset_str);
+    }
+
+    unsafe extern "C-unwind" fn mock_start_running(this: Id, _cmd: Sel) {
+        let offset = session_class().ivar_offset;
+        let (throw, succeeds, device_ptr) = {
+            let state = get_state_mut::<MockSessionState>(this, offset);
+            state.start_running_calls += 1;
+            (
+                state.throw_on_start_running,
+                state.start_running_succeeds,
+                state.linked_device_ptr,
+            )
+        };
+        let snapshot = if !device_ptr.is_null() {
+            let dev_state = get_state_ref::<MockDeviceState>(device_ptr, device_ivar_offset());
+            Some(StartRunningSnapshot {
+                device_lock_held: dev_state.lock_count > dev_state.unlock_count,
+                lock_count: dev_state.lock_count,
+                unlock_count: dev_state.unlock_count,
+                active_format_ptr: dev_state.active_format_ptr,
+                set_active_format_count: dev_state.set_active_format_count,
+            })
+        } else {
+            None
+        };
+        {
+            let state = get_state_mut::<MockSessionState>(this, offset);
+            if let Some(snap) = snapshot {
+                state.start_running_snapshots.push(snap);
+            }
+            if !throw && succeeds {
+                state.is_running = true;
+            }
+        }
+        if throw {
+            raise_invalid_argument_exception(c"mock startRunning threw NSInvalidArgumentException");
+        }
+    }
+
+    unsafe extern "C" fn mock_stop_running(this: Id, _cmd: Sel) {
+        let offset = session_class().ivar_offset;
+        let state = get_state_mut::<MockSessionState>(this, offset);
+        state.stop_running_calls += 1;
+        state.is_running = false;
+    }
+
+    unsafe extern "C" fn mock_is_running(this: Id, _cmd: Sel) -> bool {
+        let offset = session_class().ivar_offset;
+        get_state_ref::<MockSessionState>(this, offset).is_running
     }
 
     // ─── MockCaptureFormat & MockCaptureDevice ───────────────────────────────
@@ -622,6 +746,7 @@ mod objc_mock {
     }
 
     pub struct MockDeviceState {
+        pub is_connected: bool,
         pub lock_succeeds: bool,
         pub lock_count: usize,
         pub unlock_count: usize,
@@ -641,6 +766,7 @@ mod objc_mock {
     impl Default for MockDeviceState {
         fn default() -> Self {
             Self {
+                is_connected: true,
                 lock_succeeds: true,
                 lock_count: 0,
                 unlock_count: 0,
@@ -666,6 +792,15 @@ mod objc_mock {
         assert_ne!(
             class_addMethod(
                 cls,
+                sel(c"isConnected"),
+                mock_is_connected as Imp,
+                c"B@:".as_ptr(),
+            ),
+            0
+        );
+        assert_ne!(
+            class_addMethod(
+                cls,
                 sel(c"lockForConfiguration:"),
                 mock_lock_for_configuration as Imp,
                 c"B@:^@".as_ptr(),
@@ -678,6 +813,15 @@ mod objc_mock {
                 sel(c"unlockForConfiguration"),
                 mock_unlock_for_configuration as Imp,
                 c"v@:".as_ptr(),
+            ),
+            0
+        );
+        assert_ne!(
+            class_addMethod(
+                cls,
+                sel(c"activeFormat"),
+                mock_active_format as Imp,
+                c"@@:".as_ptr(),
             ),
             0
         );
@@ -765,6 +909,14 @@ mod objc_mock {
     unsafe fn device_ivar_offset() -> isize {
         // Both `MockCaptureDevice` and `MockCaptureDeviceNoVfr` have identical superclass + `_rust_state` layout.
         device_class().ivar_offset
+    }
+
+    unsafe extern "C" fn mock_is_connected(this: Id, _cmd: Sel) -> bool {
+        get_state_ref::<MockDeviceState>(this, device_ivar_offset()).is_connected
+    }
+
+    unsafe extern "C" fn mock_active_format(this: Id, _cmd: Sel) -> Id {
+        get_state_ref::<MockDeviceState>(this, device_ivar_offset()).active_format_ptr
     }
 
     unsafe extern "C" fn mock_lock_for_configuration(
@@ -1731,5 +1883,354 @@ mod corevideo_tests {
             );
             assert_eq!(out_len, 0xDEAD, "out_len must remain untouched for {label}");
         }
+    }
+}
+
+// ─── Part 4: Session Lifecycle State Machine Tests (Issue #29) ──────────────
+
+mod lifecycle_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    extern "C" {
+        fn avf_camera_start(cam: *mut sys::AvfCameraOpaque) -> c_int;
+
+        fn avf_camera_create_with_mocks(
+            session_ptr: *mut c_void,
+            device_ptr: *mut c_void,
+            format_ptr: *mut c_void,
+            has_duration: c_int,
+            dur_val: i64,
+            dur_ts: i32,
+            max_fps_mode: c_int,
+            fps: u32,
+            clamped_fps: f64,
+            width: u32,
+            height: u32,
+            config_lock_held: c_int,
+        ) -> *mut sys::AvfCameraOpaque;
+
+        fn avf_camera_mark_disconnected_for_test(cam: *mut sys::AvfCameraOpaque);
+    }
+
+    struct MockAvfCamGuard(*mut sys::AvfCameraOpaque);
+
+    impl MockAvfCamGuard {
+        fn new(ptr: *mut sys::AvfCameraOpaque) -> Self {
+            assert!(!ptr.is_null(), "avf_camera_create_with_mocks returned null");
+            Self(ptr)
+        }
+
+        fn as_ptr(&self) -> *mut sys::AvfCameraOpaque {
+            self.0
+        }
+    }
+
+    impl Drop for MockAvfCamGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was created by `avf_camera_create_with_mocks` and is freed once.
+                unsafe { sys::avf_camera_free(self.0) };
+                self.0 = ptr::null_mut();
+            }
+        }
+    }
+
+    fn create_mock_cam(
+        session: &MockObj<MockSessionState>,
+        device: &MockObj<MockDeviceState>,
+        format: &MockObj<MockFormatState>,
+        config_lock_held: c_int,
+    ) -> MockAvfCamGuard {
+        // SAFETY: `session`, `device`, and `format` are live mock ObjC objects whose Rust guards
+        // outlive the returned `MockAvfCamGuard`.
+        let cam = unsafe {
+            avf_camera_create_with_mocks(
+                session.ptr(),
+                device.ptr(),
+                format.ptr(),
+                1,
+                1,
+                30,
+                0,
+                30,
+                30.0,
+                640,
+                480,
+                config_lock_held,
+            )
+        };
+        MockAvfCamGuard::new(cam)
+    }
+
+    fn dequeue_with_watchdog(cam: *mut sys::AvfCameraOpaque) -> c_int {
+        struct SendCam(*mut sys::AvfCameraOpaque);
+        // SAFETY: Test-only wrapper; `cam` stays alive until `handle.join()` completes.
+        unsafe impl Send for SendCam {}
+
+        let send_cam = SendCam(cam);
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let send_cam = send_cam;
+            let mut buf = [0u8; 64];
+            let mut out_len: c_uint = 0;
+            let mut out_w: c_uint = 0;
+            let mut out_h: c_uint = 0;
+            let mut out_seq: u64 = 0;
+            let mut out_ts: u64 = 0;
+            let mut out_exp: u64 = 0;
+            // SAFETY: `send_cam.0` stays alive until after this thread is joined; out-pointers are valid.
+            let rc = unsafe {
+                sys::avf_camera_dequeue_timeout(
+                    send_cam.0,
+                    -1,
+                    buf.as_mut_ptr(),
+                    buf.len() as c_uint,
+                    &mut out_len,
+                    &mut out_w,
+                    &mut out_h,
+                    &mut out_seq,
+                    &mut out_ts,
+                    &mut out_exp,
+                )
+            };
+            let _ = tx.send(rc);
+        });
+
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(rc) => {
+                handle.join().expect("dequeue worker thread panicked");
+                rc
+            }
+            Err(err) => {
+                // Wake any blocked wait before joining so `cam` is never freed while in use.
+                // SAFETY: `cam` is still alive under `MockAvfCamGuard` on the caller stack.
+                unsafe { sys::avf_camera_cancel(cam) };
+                let _ = handle.join();
+                panic!("avf_camera_dequeue_timeout(cam, -1) hung past 2s watchdog: {err:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn dequeue_before_start_returns_stopped_immediately_without_hanging() {
+        let _pool = AutoreleasePool::new();
+        let fmt = MockObj::new(format_class(), MockFormatState::default());
+        let dev = MockObj::new(device_class(), MockDeviceState::default());
+        let session = MockObj::new(
+            session_class(),
+            MockSessionState {
+                linked_device_ptr: dev.ptr(),
+                ..Default::default()
+            },
+        );
+        let cam = create_mock_cam(&session, &dev, &fmt, 0);
+
+        let rc = dequeue_with_watchdog(cam.as_ptr());
+        assert_eq!(rc, AVF_ERR_STOPPED);
+        assert_eq!(session.state().start_running_calls, 0);
+    }
+
+    #[test]
+    fn start_preserves_pre_start_disconnect_notification_without_starting_session() {
+        let _pool = AutoreleasePool::new();
+        let fmt = MockObj::new(format_class(), MockFormatState::default());
+        let dev = MockObj::new(
+            device_class(),
+            MockDeviceState {
+                lock_count: 1,
+                active_format_ptr: fmt.ptr(),
+                ..Default::default()
+            },
+        );
+        let session = MockObj::new(
+            session_class(),
+            MockSessionState {
+                linked_device_ptr: dev.ptr(),
+                ..Default::default()
+            },
+        );
+        let cam = create_mock_cam(&session, &dev, &fmt, 1);
+
+        // SAFETY: `cam` is a live mock camera handle; simulates AVCaptureDeviceWasDisconnectedNotification.
+        unsafe { avf_camera_mark_disconnected_for_test(cam.as_ptr()) };
+
+        // SAFETY: `cam` is a live mock camera handle.
+        let start_rc = unsafe { avf_camera_start(cam.as_ptr()) };
+        assert_eq!(start_rc, AVF_ERR_DISCONNECTED);
+        assert_eq!(
+            session.state().start_running_calls,
+            0,
+            "must NOT invoke [session startRunning] after pre-start disconnect"
+        );
+        assert_eq!(dequeue_with_watchdog(cam.as_ptr()), AVF_ERR_DISCONNECTED);
+    }
+
+    #[test]
+    fn start_returns_disconnected_when_device_is_not_connected() {
+        let _pool = AutoreleasePool::new();
+        let fmt = MockObj::new(format_class(), MockFormatState::default());
+        let dev = MockObj::new(
+            device_class(),
+            MockDeviceState {
+                is_connected: false,
+                lock_count: 1,
+                active_format_ptr: fmt.ptr(),
+                ..Default::default()
+            },
+        );
+        let session = MockObj::new(
+            session_class(),
+            MockSessionState {
+                linked_device_ptr: dev.ptr(),
+                ..Default::default()
+            },
+        );
+        let cam = create_mock_cam(&session, &dev, &fmt, 1);
+
+        // SAFETY: `cam` is a live mock camera handle whose device reports `isConnected = NO`.
+        let start_rc = unsafe { avf_camera_start(cam.as_ptr()) };
+        assert_eq!(start_rc, AVF_ERR_DISCONNECTED);
+        assert_eq!(
+            session.state().start_running_calls,
+            0,
+            "must NOT invoke [session startRunning] when device.isConnected == NO"
+        );
+        assert_eq!(dequeue_with_watchdog(cam.as_ptr()), AVF_ERR_DISCONNECTED);
+    }
+
+    #[test]
+    fn start_returns_session_error_and_unlocks_when_session_fails_to_run_or_throws() {
+        let _pool = AutoreleasePool::new();
+
+        for (start_succeeds, throw_on_start, label) in [
+            (false, false, "session.isRunning remains NO"),
+            (true, true, "startRunning throws NSInvalidArgumentException"),
+        ] {
+            let fmt = MockObj::new(format_class(), MockFormatState::default());
+            let dev = MockObj::new(
+                device_class(),
+                MockDeviceState {
+                    lock_count: 1,
+                    active_format_ptr: fmt.ptr(),
+                    ..Default::default()
+                },
+            );
+            let session = MockObj::new(
+                session_class(),
+                MockSessionState {
+                    start_running_succeeds: start_succeeds,
+                    throw_on_start_running: throw_on_start,
+                    linked_device_ptr: dev.ptr(),
+                    ..Default::default()
+                },
+            );
+            let cam = create_mock_cam(&session, &dev, &fmt, 1);
+
+            // SAFETY: `cam` is a live mock camera handle.
+            let start_rc = unsafe { avf_camera_start(cam.as_ptr()) };
+            assert_eq!(
+                start_rc, AVF_ERR_SESSION,
+                "expected AVF_ERR_SESSION for {label}"
+            );
+            assert_eq!(
+                session.state().start_running_calls,
+                1,
+                "expected 1 startRunning attempt for {label}"
+            );
+            assert_eq!(
+                dev.state().unlock_count,
+                1,
+                "config_lock_held must be unlocked in @finally for {label}"
+            );
+            assert_eq!(
+                dequeue_with_watchdog(cam.as_ptr()),
+                AVF_ERR_STOPPED,
+                "dequeue after failed start must return AVF_ERR_STOPPED for {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn stop_then_restart_reacquires_lock_and_restores_active_format_before_start_running() {
+        let _pool = AutoreleasePool::new();
+        let mock_fmt = MockObj::new(
+            format_class(),
+            MockFormatState {
+                auto_vfr_supported: true,
+            },
+        );
+        let clobbered_fmt = MockObj::new(format_class(), MockFormatState::default());
+        let mut dev = MockObj::new(
+            device_class(),
+            MockDeviceState {
+                lock_count: 1,
+                active_format_ptr: mock_fmt.ptr(),
+                set_active_format_count: 1,
+                min_duration: CMTime::make(1, 30),
+                max_duration: CMTime::make(1, 30),
+                ..Default::default()
+            },
+        );
+        let session = MockObj::new(
+            session_class(),
+            MockSessionState {
+                linked_device_ptr: dev.ptr(),
+                ..Default::default()
+            },
+        );
+        let cam = create_mock_cam(&session, &dev, &mock_fmt, 1);
+
+        // 1. First start: config lock from open() is held during startRunning, then unlocked.
+        // SAFETY: `cam` is a live mock camera handle.
+        let rc1 = unsafe { avf_camera_start(cam.as_ptr()) };
+        assert_eq!(rc1, AVF_OK);
+        assert_eq!(session.state().start_running_calls, 1);
+        let snap1 = session.state().start_running_snapshots[0];
+        assert!(
+            snap1.device_lock_held && snap1.lock_count > snap1.unlock_count,
+            "device lock must be held during 1st startRunning: {snap1:?}"
+        );
+        assert_eq!(dev.state().lock_count, 1);
+        assert_eq!(dev.state().unlock_count, 1);
+
+        // 2. Stop session and verify dequeue returns AVF_ERR_STOPPED.
+        // SAFETY: `cam` is a live mock camera handle.
+        unsafe { sys::avf_camera_stop(cam.as_ptr()) };
+        assert_eq!(session.state().stop_running_calls, 1);
+        assert_eq!(dequeue_with_watchdog(cam.as_ptr()), AVF_ERR_STOPPED);
+
+        // 3. Simulate AVFoundation clobbering activeFormat/frame duration while unlocked.
+        dev.state_mut().active_format_ptr = clobbered_fmt.ptr();
+        dev.state_mut().min_duration = CMTime::make(1, 60);
+        dev.state_mut().max_duration = CMTime::make(1, 60);
+        let set_fmt_before_restart = dev.state().set_active_format_count;
+
+        // 4. Second start: must re-lock device, re-apply mock_fmt BEFORE startRunning, and unlock after.
+        // SAFETY: `cam` is a live mock camera handle.
+        let rc2 = unsafe { avf_camera_start(cam.as_ptr()) };
+        assert_eq!(rc2, AVF_OK);
+        assert_eq!(dev.state().lock_count, 2);
+        assert_eq!(dev.state().unlock_count, 2);
+        assert_eq!(dev.state().active_format_ptr, mock_fmt.ptr());
+        assert_eq!(dev.state().min_duration, CMTime::make(1, 30));
+        assert_eq!(dev.state().max_duration, CMTime::make(1, 30));
+        assert_eq!(session.state().start_running_calls, 2);
+
+        let snap2 = session.state().start_running_snapshots[1];
+        assert!(
+            snap2.device_lock_held && snap2.lock_count > snap2.unlock_count,
+            "device lock must be held during 2nd startRunning: {snap2:?}"
+        );
+        assert_eq!(
+            snap2.active_format_ptr,
+            mock_fmt.ptr(),
+            "activeFormat must be restored to mock_fmt BEFORE 2nd startRunning"
+        );
+        assert!(
+            snap2.set_active_format_count > set_fmt_before_restart,
+            "setActiveFormat: must have been invoked before 2nd startRunning"
+        );
     }
 }
