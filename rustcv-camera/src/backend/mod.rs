@@ -21,6 +21,9 @@ mod macos;
 mod windows;
 
 #[cfg(any(target_os = "windows", test))]
+mod windows_com;
+
+#[cfg(any(target_os = "windows", test))]
 mod windows_sync;
 
 // ─── PlatformBackend type alias ──────────────────────────────────────────────
