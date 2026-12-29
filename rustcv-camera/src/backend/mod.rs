@@ -20,6 +20,12 @@ mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
 
+#[cfg(any(
+    not(any(target_os = "linux", target_os = "macos", target_os = "windows")),
+    test
+))]
+mod unsupported;
+
 #[cfg(any(target_os = "linux", target_os = "windows", test))]
 mod control_helpers;
 
@@ -53,6 +59,10 @@ pub use macos::AvfBackend as PlatformBackend;
 #[cfg(target_os = "windows")]
 pub use windows::MsmfBackend as PlatformBackend;
 
+/// Fallback stub camera backend for targets without native camera capture support.
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+pub use unsupported::UnsupportedBackend as PlatformBackend;
+
 // ─── Platform discovery & permission hooks ───────────────────────────────────
 
 /// Enumerate all capture-capable cameras visible on the host OS.
@@ -68,6 +78,10 @@ pub(crate) fn list_devices() -> Result<Vec<DeviceInfo>> {
     #[cfg(target_os = "windows")]
     {
         windows::list_devices()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        unsupported::list_devices()
     }
 }
 
@@ -85,6 +99,10 @@ pub(crate) fn permission_status() -> PermissionStatus {
     {
         windows::permission_status()
     }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        unsupported::permission_status()
+    }
 }
 
 /// Request camera permission from the OS if undetermined and return the resulting status.
@@ -100,5 +118,9 @@ pub(crate) fn request_permission() -> PermissionStatus {
     #[cfg(target_os = "windows")]
     {
         windows::permission_status()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        unsupported::request_permission()
     }
 }

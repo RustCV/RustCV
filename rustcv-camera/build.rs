@@ -3,13 +3,11 @@
 
 fn main() {
     println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_OS");
-    #[cfg(target_os = "macos")]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         build_avf_bridge();
     }
 }
 
-#[cfg(target_os = "macos")]
 fn build_avf_bridge() {
     println!("cargo:rerun-if-changed=src/backend/macos/bridge.m");
     println!("cargo:rerun-if-changed=src/backend/macos/bridge.h");
