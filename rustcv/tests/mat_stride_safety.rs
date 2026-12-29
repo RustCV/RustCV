@@ -485,3 +485,324 @@ fn padded_stride_positive_controls_succeed() {
         assert!(!encoded.is_empty());
     }
 }
+
+#[test]
+fn empty_strided_chw_accessors_return_empty_slices() {
+    for (label, data) in [
+        ("empty_vec", Vec::new()),
+        ("non_empty_vec", vec![0xAAu8; 1024]),
+    ] {
+        let mut mat =
+            Mat::from_raw_parts_with_layout(data, 4, 0, 64, 3, ElementType::U8, TensorLayout::Chw)
+                .unwrap_or_else(|e| {
+                    panic!("{label}: failed to construct empty strided CHW Mat: {e:?}")
+                });
+
+        assert!(mat.is_empty(), "{label}: CHW 4x0 must report is_empty()");
+        assert_eq!(
+            mat.plane_bytes(),
+            0,
+            "{label}: CHW 4x0 plane_bytes() must be 0"
+        );
+        assert_eq!(
+            mat.row_byte_width(),
+            0,
+            "{label}: CHW 4x0 row_byte_width() must be 0"
+        );
+
+        for c in 0..3u8 {
+            let plane = mat
+                .try_plane_bytes(c)
+                .unwrap_or_else(|e| panic!("{label}: try_plane_bytes({c}) failed: {e:?}"));
+            assert!(
+                plane.is_empty(),
+                "{label}: try_plane_bytes({c}) must be empty, got len={}",
+                plane.len()
+            );
+
+            let plane_mut = mat
+                .try_plane_bytes_mut(c)
+                .unwrap_or_else(|e| panic!("{label}: try_plane_bytes_mut({c}) failed: {e:?}"));
+            assert!(
+                plane_mut.is_empty(),
+                "{label}: try_plane_bytes_mut({c}) must be empty, got len={}",
+                plane_mut.len()
+            );
+
+            for r in 0..4 {
+                let row = mat.try_plane_row_bytes(c, r).unwrap_or_else(|e| {
+                    panic!("{label}: try_plane_row_bytes({c}, {r}) failed: {e:?}")
+                });
+                assert!(
+                    row.is_empty(),
+                    "{label}: try_plane_row_bytes({c}, {r}) must be empty, got len={}",
+                    row.len()
+                );
+
+                let row_mut = mat.try_plane_row_bytes_mut(c, r).unwrap_or_else(|e| {
+                    panic!("{label}: try_plane_row_bytes_mut({c}, {r}) failed: {e:?}")
+                });
+                assert!(
+                    row_mut.is_empty(),
+                    "{label}: try_plane_row_bytes_mut({c}, {r}) must be empty, got len={}",
+                    row_mut.len()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn empty_strided_hwc_accessors_return_empty_slices() {
+    for (label, data) in [
+        ("empty_vec", Vec::new()),
+        ("non_empty_vec", vec![0xBBu8; 1024]),
+    ] {
+        let mut mat = Mat::from_raw_parts(data, 4, 0, 64, 3, ElementType::U8).unwrap_or_else(|e| {
+            panic!("{label}: failed to construct empty strided HWC Mat: {e:?}")
+        });
+
+        assert!(mat.is_empty(), "{label}: HWC 4x0 must report is_empty()");
+        assert_eq!(
+            mat.row_byte_width(),
+            0,
+            "{label}: HWC 4x0 row_byte_width() must be 0"
+        );
+
+        for r in 0..4 {
+            let row = mat
+                .try_row_bytes(r)
+                .unwrap_or_else(|e| panic!("{label}: try_row_bytes({r}) failed: {e:?}"));
+            assert!(
+                row.is_empty(),
+                "{label}: try_row_bytes({r}) must be empty, got len={}",
+                row.len()
+            );
+
+            let row_mut = mat
+                .try_row_bytes_mut(r)
+                .unwrap_or_else(|e| panic!("{label}: try_row_bytes_mut({r}) failed: {e:?}"));
+            assert!(
+                row_mut.is_empty(),
+                "{label}: try_row_bytes_mut({r}) must be empty, got len={}",
+                row_mut.len()
+            );
+
+            assert!(
+                mat.row_bytes(r).is_empty(),
+                "{label}: row_bytes({r}) must be empty"
+            );
+            assert!(
+                mat.row_bytes_mut(r).is_empty(),
+                "{label}: row_bytes_mut({r}) must be empty"
+            );
+        }
+    }
+}
+
+#[test]
+fn empty_strided_preserves_error_paths_and_truncated_non_empty() {
+    // CHW 4x0 error paths (both empty and non-empty backing buffers).
+    for (label, data) in [
+        ("chw_empty_vec", Vec::new()),
+        ("chw_non_empty_vec", vec![0xAAu8; 1024]),
+    ] {
+        let mut chw =
+            Mat::from_raw_parts_with_layout(data, 4, 0, 64, 3, ElementType::U8, TensorLayout::Chw)
+                .unwrap();
+
+        assert!(
+            matches!(chw.try_row_bytes(0), Err(RustCvError::UnsupportedFormat(_))),
+            "{label}: try_row_bytes must reject CHW"
+        );
+        assert!(
+            matches!(
+                chw.try_row_bytes_mut(0),
+                Err(RustCvError::UnsupportedFormat(_))
+            ),
+            "{label}: try_row_bytes_mut must reject CHW"
+        );
+
+        for bad_c in [3u8, 255] {
+            assert!(
+                matches!(
+                    chw.try_plane_bytes(bad_c),
+                    Err(RustCvError::UnsupportedChannels { .. })
+                ),
+                "{label}: try_plane_bytes({bad_c}) must fail with UnsupportedChannels"
+            );
+            assert!(
+                matches!(
+                    chw.try_plane_bytes_mut(bad_c),
+                    Err(RustCvError::UnsupportedChannels { .. })
+                ),
+                "{label}: try_plane_bytes_mut({bad_c}) must fail with UnsupportedChannels"
+            );
+            assert!(
+                matches!(
+                    chw.try_plane_row_bytes(bad_c, 0),
+                    Err(RustCvError::UnsupportedChannels { .. })
+                ),
+                "{label}: try_plane_row_bytes({bad_c}, 0) must fail with UnsupportedChannels"
+            );
+            assert!(
+                matches!(
+                    chw.try_plane_row_bytes_mut(bad_c, 0),
+                    Err(RustCvError::UnsupportedChannels { .. })
+                ),
+                "{label}: try_plane_row_bytes_mut({bad_c}, 0) must fail with UnsupportedChannels"
+            );
+        }
+
+        for bad_r in [-1, 4] {
+            assert!(
+                matches!(
+                    chw.try_plane_row_bytes(0, bad_r),
+                    Err(RustCvError::InvalidDimensions(_))
+                ),
+                "{label}: try_plane_row_bytes(0, {bad_r}) must fail with InvalidDimensions"
+            );
+            assert!(
+                matches!(
+                    chw.try_plane_row_bytes_mut(0, bad_r),
+                    Err(RustCvError::InvalidDimensions(_))
+                ),
+                "{label}: try_plane_row_bytes_mut(0, {bad_r}) must fail with InvalidDimensions"
+            );
+        }
+
+        for rect in [Rect::new(0, 0, 0, 1), Rect::new(0, 0, 1, 1)] {
+            assert!(
+                matches!(chw.roi(rect), Err(RustCvError::InvalidRoi(_))),
+                "{label}: roi({rect:?}) must fail with InvalidRoi"
+            );
+            assert!(
+                matches!(chw.roi_mut(rect), Err(RustCvError::InvalidRoi(_))),
+                "{label}: roi_mut({rect:?}) must fail with InvalidRoi"
+            );
+        }
+    }
+
+    // HWC 4x0 error paths (both empty and non-empty backing buffers).
+    for (label, data) in [
+        ("hwc_empty_vec", Vec::new()),
+        ("hwc_non_empty_vec", vec![0xBBu8; 1024]),
+    ] {
+        let mut hwc = Mat::from_raw_parts(data, 4, 0, 64, 3, ElementType::U8).unwrap();
+
+        assert!(
+            matches!(
+                hwc.try_plane_bytes(0),
+                Err(RustCvError::UnsupportedFormat(_))
+            ),
+            "{label}: try_plane_bytes must reject HWC"
+        );
+        assert!(
+            matches!(
+                hwc.try_plane_bytes_mut(0),
+                Err(RustCvError::UnsupportedFormat(_))
+            ),
+            "{label}: try_plane_bytes_mut must reject HWC"
+        );
+        assert!(
+            matches!(
+                hwc.try_plane_row_bytes(0, 0),
+                Err(RustCvError::UnsupportedFormat(_))
+            ),
+            "{label}: try_plane_row_bytes must reject HWC"
+        );
+        assert!(
+            matches!(
+                hwc.try_plane_row_bytes_mut(0, 0),
+                Err(RustCvError::UnsupportedFormat(_))
+            ),
+            "{label}: try_plane_row_bytes_mut must reject HWC"
+        );
+
+        for bad_r in [-1, 4] {
+            assert!(
+                matches!(
+                    hwc.try_row_bytes(bad_r),
+                    Err(RustCvError::InvalidDimensions(_))
+                ),
+                "{label}: try_row_bytes({bad_r}) must fail with InvalidDimensions"
+            );
+            assert!(
+                matches!(
+                    hwc.try_row_bytes_mut(bad_r),
+                    Err(RustCvError::InvalidDimensions(_))
+                ),
+                "{label}: try_row_bytes_mut({bad_r}) must fail with InvalidDimensions"
+            );
+        }
+
+        for rect in [Rect::new(0, 0, 0, 1), Rect::new(0, 0, 1, 1)] {
+            assert!(
+                matches!(hwc.roi(rect), Err(RustCvError::InvalidRoi(_))),
+                "{label}: roi({rect:?}) must fail with InvalidRoi"
+            );
+            assert!(
+                matches!(hwc.roi_mut(rect), Err(RustCvError::InvalidRoi(_))),
+                "{label}: roi_mut({rect:?}) must fail with InvalidRoi"
+            );
+        }
+    }
+
+    // Non-empty (cols > 0) truncated buffer error paths remain preserved.
+    assert!(matches!(
+        Mat::from_raw_parts(vec![0u8; 10], 4, 4, 64, 3, ElementType::U8),
+        Err(RustCvError::InvalidDimensions(_))
+    ));
+    assert!(matches!(
+        Mat::from_raw_parts_with_layout(
+            vec![0u8; 100],
+            4,
+            4,
+            64,
+            3,
+            ElementType::U8,
+            TensorLayout::Chw
+        ),
+        Err(RustCvError::InvalidDimensions(_))
+    ));
+
+    let mut trunc_hwc =
+        Mat::from_raw_parts(vec![0u8; 4 * 64], 4, 4, 64, 3, ElementType::U8).unwrap();
+    trunc_hwc.data.truncate(3 * 64 + 4);
+    assert!(matches!(
+        trunc_hwc.try_row_bytes(3),
+        Err(RustCvError::InvalidDimensions(_))
+    ));
+    assert!(matches!(
+        trunc_hwc.try_row_bytes_mut(3),
+        Err(RustCvError::InvalidDimensions(_))
+    ));
+
+    let mut trunc_chw = Mat::from_raw_parts_with_layout(
+        vec![0u8; 3 * 4 * 64],
+        4,
+        4,
+        64,
+        3,
+        ElementType::U8,
+        TensorLayout::Chw,
+    )
+    .unwrap();
+    trunc_chw.data.truncate(100);
+    assert!(matches!(
+        trunc_chw.try_plane_bytes(1),
+        Err(RustCvError::InvalidDimensions(_))
+    ));
+    assert!(matches!(
+        trunc_chw.try_plane_bytes_mut(1),
+        Err(RustCvError::InvalidDimensions(_))
+    ));
+    assert!(matches!(
+        trunc_chw.try_plane_row_bytes(1, 0),
+        Err(RustCvError::InvalidDimensions(_))
+    ));
+    assert!(matches!(
+        trunc_chw.try_plane_row_bytes_mut(1, 0),
+        Err(RustCvError::InvalidDimensions(_))
+    ));
+}
