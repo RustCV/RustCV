@@ -727,4 +727,131 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn box_blur_div_u32_row_handles_empty_k0_and_wrapping_sums_matching_simd() {
+        // 1. Empty (`n == 0`) and `k == 0` must not panic or mutate `dst`.
+        box_blur_div_u32_row_scalar(&[], &mut [], 0);
+        box_blur_div_u32_row(&[], &mut [], 0);
+        box_blur_div_u32_row_scalar(&[], &mut [], 3);
+        box_blur_div_u32_row(&[], &mut [], 3);
+
+        let short_sums = [0x11u8, 0x22, 0x33];
+        let mut sentinel_dst = [0xA5u8; 8];
+        box_blur_div_u32_row_scalar(&short_sums, &mut sentinel_dst, 0);
+        assert_eq!(sentinel_dst, [0xA5u8; 8]);
+        box_blur_div_u32_row(&short_sums, &mut sentinel_dst, 0);
+        assert_eq!(sentinel_dst, [0xA5u8; 8]);
+        box_blur_div_u32_row_scalar(&short_sums, &mut sentinel_dst, 5);
+        assert_eq!(sentinel_dst, [0xA5u8; 8]);
+        box_blur_div_u32_row(&short_sums, &mut sentinel_dst, 5);
+        assert_eq!(sentinel_dst, [0xA5u8; 8]);
+
+        let non_empty_sums = [0xFFu8; 32];
+        box_blur_div_u32_row_scalar(&non_empty_sums, &mut [], 0);
+        box_blur_div_u32_row(&non_empty_sums, &mut [], 0);
+        box_blur_div_u32_row_scalar(&non_empty_sums, &mut sentinel_dst, 0);
+        assert_eq!(sentinel_dst, [0xA5u8; 8]);
+        box_blur_div_u32_row(&non_empty_sums, &mut sentinel_dst, 0);
+        assert_eq!(sentinel_dst, [0xA5u8; 8]);
+
+        // 2. Wrapping sums near `u32::MAX` across all `TEST_LENGTHS` must match SIMD bit-for-bit.
+        for &len in TEST_LENGTHS {
+            for k in [3u32, 5, 11, 63, 255] {
+                let half_k = k / 2;
+                let candidates = [
+                    u32::MAX,
+                    u32::MAX - 1,
+                    u32::MAX - 10,
+                    u32::MAX.saturating_sub(half_k),
+                    u32::MAX.saturating_sub(half_k).saturating_add(1),
+                    0,
+                    255 * k,
+                ];
+                let mut sums = vec![0u8; len * 4];
+                for i in 0..len {
+                    let val = candidates[i % candidates.len()];
+                    sums[i * 4..(i + 1) * 4].copy_from_slice(&val.to_ne_bytes());
+                }
+
+                let mut exp = vec![0xAAu8; len];
+                let mut got = vec![0x55u8; len];
+                box_blur_div_u32_row_scalar(&sums, &mut exp, k);
+                box_blur_div_u32_row(&sums, &mut got, k);
+                assert_eq!(
+                    got, exp,
+                    "box_blur_div_u32_row wrapping parity mismatch at len={len}, k={k}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn box_blur_slide_u32_row_handles_empty_and_wrapping_u32_arithmetic_matching_simd() {
+        // 1. Empty (`n == 0`) and mismatched slices must not panic and must preserve trailing bytes.
+        box_blur_slide_u32_row_scalar(&mut [], &[], &[]);
+        box_blur_slide_u32_row(&mut [], &[], &[]);
+
+        let mut short_sums = [0xA5u8; 3];
+        box_blur_slide_u32_row_scalar(&mut short_sums, &[1, 2], &[3, 4]);
+        assert_eq!(short_sums, [0xA5u8; 3]);
+        box_blur_slide_u32_row(&mut short_sums, &[1, 2], &[3, 4]);
+        assert_eq!(short_sums, [0xA5u8; 3]);
+
+        let mut sums_a = vec![0xA5u8; 8 * 4];
+        let mut sums_b = sums_a.clone();
+        box_blur_slide_u32_row_scalar(&mut sums_a, &[], &[1, 2, 3]);
+        box_blur_slide_u32_row(&mut sums_b, &[], &[1, 2, 3]);
+        assert_eq!(sums_a, vec![0xA5u8; 8 * 4]);
+        assert_eq!(sums_b, sums_a);
+
+        let out_mismatched = [200u8, 10, 5, 99, 77];
+        let in_mismatched = [10u8, 20, 30];
+        for i in 0..8 {
+            let init = if i == 0 { 0u32 } else { u32::MAX - 5 };
+            sums_a[i * 4..(i + 1) * 4].copy_from_slice(&init.to_ne_bytes());
+            sums_b[i * 4..(i + 1) * 4].copy_from_slice(&init.to_ne_bytes());
+        }
+        box_blur_slide_u32_row_scalar(&mut sums_a, &out_mismatched, &in_mismatched);
+        box_blur_slide_u32_row(&mut sums_b, &out_mismatched, &in_mismatched);
+        assert_eq!(sums_b, sums_a, "mismatched slide parity mismatch");
+        for i in 3..8 {
+            let untouched = u32::from_ne_bytes(sums_a[i * 4..(i + 1) * 4].try_into().unwrap());
+            assert_eq!(untouched, u32::MAX - 5);
+        }
+
+        // 2. Underflow (`sum = 0, out = 200, in = 10` -> `u32::MAX - 189`) and
+        //    overflow (`sum = u32::MAX - 5, out = 0, in = 20` -> `14`) across all `TEST_LENGTHS`.
+        for &len in TEST_LENGTHS {
+            let mut scalar_sums = vec![0u8; len * 4];
+            let mut simd_sums = vec![0u8; len * 4];
+            let mut out_row = vec![0u8; len];
+            let mut in_row = vec![0u8; len];
+            let mut expected = Vec::with_capacity(len);
+
+            for i in 0..len {
+                let (init, out_v, in_v, exp_v) = if i % 2 == 0 {
+                    (0u32, 200u8, 10u8, u32::MAX - 189)
+                } else {
+                    (u32::MAX - 5, 0u8, 20u8, 14u32)
+                };
+                scalar_sums[i * 4..(i + 1) * 4].copy_from_slice(&init.to_ne_bytes());
+                simd_sums[i * 4..(i + 1) * 4].copy_from_slice(&init.to_ne_bytes());
+                out_row[i] = out_v;
+                in_row[i] = in_v;
+                expected.push(exp_v);
+            }
+
+            box_blur_slide_u32_row_scalar(&mut scalar_sums, &out_row, &in_row);
+            box_blur_slide_u32_row(&mut simd_sums, &out_row, &in_row);
+            assert_eq!(
+                simd_sums, scalar_sums,
+                "box_blur_slide_u32_row wrapping parity mismatch at len={len}"
+            );
+            for (i, &exp_v) in expected.iter().enumerate() {
+                let got_v = u32::from_ne_bytes(simd_sums[i * 4..(i + 1) * 4].try_into().unwrap());
+                assert_eq!(got_v, exp_v, "unexpected wrapped sum at len={len}, i={i}");
+            }
+        }
+    }
 }

@@ -300,3 +300,311 @@ fn simd_parity_gaussian_box_and_sobel_exact_against_scalar_reference() {
         );
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScopeKind {
+    UnsafeFn,
+    SafeFn,
+    UnsafeBlock,
+    Other,
+}
+
+fn find_unwrapped_avx2_helper_calls(source: &str, helpers: &[&str]) -> Vec<(usize, String)> {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut idx = 0usize;
+    let mut line = 1usize;
+
+    let mut scope_stack: Vec<ScopeKind> = Vec::new();
+    let mut prev_ident: Option<String> = None;
+    let mut pending_unsafe = false;
+    let mut pending_fn: Option<ScopeKind> = None;
+    let mut violations = Vec::new();
+
+    while idx < len {
+        let b = bytes[idx];
+
+        // Track newlines.
+        if b == b'\n' {
+            line += 1;
+            idx += 1;
+            continue;
+        }
+
+        // Skip whitespace.
+        if b.is_ascii_whitespace() {
+            idx += 1;
+            continue;
+        }
+
+        // Line comment `//...`
+        if b == b'/' && idx + 1 < len && bytes[idx + 1] == b'/' {
+            idx += 2;
+            while idx < len && bytes[idx] != b'\n' {
+                idx += 1;
+            }
+            continue;
+        }
+
+        // Block comment `/* ... */` (supports nesting).
+        if b == b'/' && idx + 1 < len && bytes[idx + 1] == b'*' {
+            idx += 2;
+            let mut depth = 1usize;
+            while idx < len && depth > 0 {
+                if bytes[idx] == b'\n' {
+                    line += 1;
+                    idx += 1;
+                } else if bytes[idx] == b'/' && idx + 1 < len && bytes[idx + 1] == b'*' {
+                    depth += 1;
+                    idx += 2;
+                } else if bytes[idx] == b'*' && idx + 1 < len && bytes[idx + 1] == b'/' {
+                    depth -= 1;
+                    idx += 2;
+                } else {
+                    idx += 1;
+                }
+            }
+            continue;
+        }
+
+        // String literal `"..."` (and byte string `b"..."`).
+        if b == b'"' {
+            idx += 1;
+            while idx < len {
+                if bytes[idx] == b'\\' {
+                    idx += 2;
+                } else if bytes[idx] == b'"' {
+                    idx += 1;
+                    break;
+                } else {
+                    if bytes[idx] == b'\n' {
+                        line += 1;
+                    }
+                    idx += 1;
+                }
+            }
+            prev_ident = None;
+            pending_unsafe = false;
+            continue;
+        }
+
+        // Raw string literal `r"..."` or `r#"..."#`.
+        if (b == b'r' || b == b'b')
+            && idx + 1 < len
+            && (bytes[idx + 1] == b'"' || bytes[idx + 1] == b'#')
+        {
+            let mut look = idx + 1;
+            let mut hashes = 0usize;
+            while look < len && bytes[look] == b'#' {
+                hashes += 1;
+                look += 1;
+            }
+            if look < len && bytes[look] == b'"' {
+                idx = look + 1;
+                while idx < len {
+                    if bytes[idx] == b'\n' {
+                        line += 1;
+                        idx += 1;
+                    } else if bytes[idx] == b'"' {
+                        let mut h = 0usize;
+                        while h < hashes && idx + 1 + h < len && bytes[idx + 1 + h] == b'#' {
+                            h += 1;
+                        }
+                        if h == hashes {
+                            idx += 1 + hashes;
+                            break;
+                        }
+                        idx += 1;
+                    } else {
+                        idx += 1;
+                    }
+                }
+                prev_ident = None;
+                pending_unsafe = false;
+                continue;
+            }
+        }
+
+        // Char literal `'x'` or `'\x'` (distinguished from lifetime `'a`).
+        if b == b'\'' && idx + 1 < len {
+            if bytes[idx + 1] == b'\\' {
+                idx += 2;
+                while idx < len && bytes[idx] != b'\'' && bytes[idx] != b'\n' {
+                    idx += 1;
+                }
+                if idx < len && bytes[idx] == b'\'' {
+                    idx += 1;
+                }
+                prev_ident = None;
+                pending_unsafe = false;
+                continue;
+            } else if idx + 2 < len && bytes[idx + 2] == b'\'' {
+                idx += 3;
+                prev_ident = None;
+                pending_unsafe = false;
+                continue;
+            }
+        }
+
+        // Identifiers / keywords.
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = idx;
+            let ident_line = line;
+            idx += 1;
+            while idx < len && (bytes[idx].is_ascii_alphanumeric() || bytes[idx] == b'_') {
+                idx += 1;
+            }
+            let ident = &source[start..idx];
+
+            if ident == "unsafe" {
+                pending_unsafe = true;
+                prev_ident = Some(ident.to_string());
+                continue;
+            }
+
+            if ident == "fn" {
+                pending_fn = Some(if pending_unsafe {
+                    ScopeKind::UnsafeFn
+                } else {
+                    ScopeKind::SafeFn
+                });
+                pending_unsafe = false;
+                prev_ident = Some(ident.to_string());
+                continue;
+            }
+
+            pending_unsafe = false;
+
+            if helpers.contains(&ident) && prev_ident.as_deref() != Some("fn") {
+                // Confirm this is a call expression by checking next non-ws/non-comment token is `(`.
+                let mut look = idx;
+                while look < len {
+                    let lb = bytes[look];
+                    if lb.is_ascii_whitespace() {
+                        look += 1;
+                    } else if lb == b'/' && look + 1 < len && bytes[look + 1] == b'/' {
+                        look += 2;
+                        while look < len && bytes[look] != b'\n' {
+                            look += 1;
+                        }
+                    } else if lb == b'/' && look + 1 < len && bytes[look + 1] == b'*' {
+                        look += 2;
+                        let mut depth = 1usize;
+                        while look < len && depth > 0 {
+                            if bytes[look] == b'/' && look + 1 < len && bytes[look + 1] == b'*' {
+                                depth += 1;
+                                look += 2;
+                            } else if bytes[look] == b'*'
+                                && look + 1 < len
+                                && bytes[look + 1] == b'/'
+                            {
+                                depth -= 1;
+                                look += 2;
+                            } else {
+                                look += 1;
+                            }
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if look < len && bytes[look] == b'(' {
+                    // Check if the innermost function scope is `UnsafeFn` and no `UnsafeBlock`
+                    // wraps this call inside that `UnsafeFn`.
+                    let mut inside_unsafe_block = false;
+                    let mut bare_in_unsafe_fn = false;
+                    for &kind in scope_stack.iter().rev() {
+                        match kind {
+                            ScopeKind::UnsafeBlock => {
+                                inside_unsafe_block = true;
+                            }
+                            ScopeKind::UnsafeFn => {
+                                bare_in_unsafe_fn = !inside_unsafe_block;
+                                break;
+                            }
+                            ScopeKind::SafeFn => break,
+                            ScopeKind::Other => {}
+                        }
+                    }
+                    if bare_in_unsafe_fn {
+                        violations.push((ident_line, ident.to_string()));
+                    }
+                }
+            }
+
+            prev_ident = Some(ident.to_string());
+            continue;
+        }
+
+        // Braces track lexical scope nesting.
+        if b == b'{' {
+            let kind = if let Some(fn_kind) = pending_fn.take() {
+                fn_kind
+            } else if pending_unsafe {
+                pending_unsafe = false;
+                ScopeKind::UnsafeBlock
+            } else {
+                ScopeKind::Other
+            };
+            scope_stack.push(kind);
+            prev_ident = None;
+            idx += 1;
+            continue;
+        }
+
+        if b == b'}' {
+            scope_stack.pop();
+            pending_unsafe = false;
+            prev_ident = None;
+            idx += 1;
+            continue;
+        }
+
+        pending_unsafe = false;
+        prev_ident = None;
+        idx += 1;
+    }
+
+    violations
+}
+
+#[test]
+fn avx2_helpers_wrapped_in_unsafe_blocks_for_edition_2024() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let targets = [
+        manifest_dir.join("src/simd/avx2.rs"),
+        manifest_dir.join("../rustcv-camera/src/simd/avx2.rs"),
+    ];
+    let helpers = [
+        "pack_u32x8_to_u8x8",
+        "pack_i32x8_to_u8x8",
+        "yuv8_to_bgr24_store",
+    ];
+
+    let mut checked_any = false;
+    let mut all_violations = Vec::new();
+
+    for path in &targets {
+        let Ok(source) = std::fs::read_to_string(path) else {
+            // Skip cleanly when relative source paths are absent (e.g., packaged crate tarball).
+            continue;
+        };
+        checked_any = true;
+        for (line, ident) in find_unwrapped_avx2_helper_calls(&source, &helpers) {
+            all_violations.push(format!(
+                "{}:{line}: bare call to `{ident}` outside `unsafe {{ ... }}`",
+                path.display()
+            ));
+        }
+    }
+
+    if !checked_any {
+        return;
+    }
+
+    assert!(
+        all_violations.is_empty(),
+        "Edition 2024 `unsafe_op_in_unsafe_fn` violations found:\n{}",
+        all_violations.join("\n")
+    );
+}
