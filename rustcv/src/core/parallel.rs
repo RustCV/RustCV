@@ -20,6 +20,8 @@
 use std::cell::Cell;
 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
 use std::sync::Arc;
+#[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
+use std::sync::Mutex;
 use std::sync::{OnceLock, RwLock};
 
 use crate::error::Result;
@@ -207,6 +209,30 @@ fn global_state_lock() -> &'static RwLock<GlobalParallelState> {
     })
 }
 
+#[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
+fn config_update_lock() -> &'static Mutex<()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    &LOCK
+}
+
+#[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
+fn set_parallel_config_non_parallel_with<F>(config: ParallelConfig, sync_decode: F) -> Result<()>
+where
+    F: FnOnce(ParallelConfig) -> Result<()>,
+{
+    let _update_guard = config_update_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    // Synchronize decode configuration outside `global_state_lock()` so concurrent readers
+    // never block on thread-pool creation/teardown and errors leave `GLOBAL_STATE` untouched.
+    sync_decode(config)?;
+    let mut write = global_state_lock()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    write.config = config;
+    Ok(())
+}
+
 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
 fn build_rayon_pool(
     num_threads: usize,
@@ -344,12 +370,15 @@ pub fn set_parallel_config(config: ParallelConfig) -> Result<()> {
 
     #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
     {
-        let mut write = global_state_lock()
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        #[cfg(all(feature = "camera", not(target_arch = "wasm32")))]
-        rustcv_camera::decode::set_decode_parallel_config(to_decode_parallel_config(config))?;
-        write.config = config;
+        set_parallel_config_non_parallel_with(config, |cfg| {
+            #[cfg(all(feature = "camera", not(target_arch = "wasm32")))]
+            {
+                rustcv_camera::decode::set_decode_parallel_config(to_decode_parallel_config(cfg))?;
+            }
+            #[cfg(not(all(feature = "camera", not(target_arch = "wasm32"))))]
+            let _ = cfg;
+            Ok(())
+        })?;
     }
 
     Ok(())
@@ -833,5 +862,77 @@ mod tests {
         for_each_planar3_row_chunk_mut(&mut e0, &mut e1, &mut e2, 8, 8, 0, |_, _, _, _| {
             panic!("must not execute")
         });
+    }
+
+    #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
+    #[test]
+    fn set_parallel_config_non_parallel_does_not_hold_global_state_write_lock_during_sync() {
+        use std::sync::{mpsc, Arc, Barrier};
+        use std::time::Duration;
+
+        let _test_lock = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = GlobalConfigRestore(ParallelConfig::default());
+
+        let initial_cfg = ParallelConfig::new()
+            .with_num_threads(2)
+            .with_min_pixels(12_345)
+            .with_min_rows_per_chunk(7);
+        set_parallel_config(initial_cfg).unwrap();
+        assert_eq!(parallel_config(), initial_cfg);
+
+        let next_cfg = ParallelConfig::new()
+            .with_num_threads(4)
+            .with_min_pixels(54_321)
+            .with_min_rows_per_chunk(11);
+
+        let mut observed_arg = None;
+        set_parallel_config_non_parallel_with(next_cfg, |cfg| {
+            observed_arg = Some(cfg);
+
+            // Direct reader on the calling thread must not deadlock on GLOBAL_STATE.write().
+            assert_eq!(parallel_config(), initial_cfg);
+
+            // Concurrent reader thread synchronized via barrier + 2s recv_timeout watchdog.
+            let barrier = Arc::new(Barrier::new(2));
+            let barrier_bg = Arc::clone(&barrier);
+            let (tx, rx) = mpsc::channel();
+            let handle = std::thread::spawn(move || {
+                barrier_bg.wait();
+                let cfg_read = parallel_config();
+                let _ = tx.send(cfg_read);
+            });
+
+            barrier.wait();
+            let bg_cfg = rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("background parallel_config() reader blocked while sync_decode ran");
+            assert_eq!(bg_cfg, initial_cfg);
+            handle.join().expect("background reader thread panicked");
+
+            // Prior config remains visible until sync_decode returns Ok(()).
+            assert_eq!(parallel_config(), initial_cfg);
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(observed_arg, Some(next_cfg));
+        assert_eq!(parallel_config(), next_cfg);
+
+        // Strong exception safety: Err from sync_decode preserves prior parallel_config().
+        let err_cfg = ParallelConfig::new()
+            .with_num_threads(8)
+            .with_min_pixels(99_999)
+            .with_min_rows_per_chunk(3);
+        let err = set_parallel_config_non_parallel_with(err_cfg, |_| {
+            Err(crate::error::RustCvError::Io(std::io::Error::other(
+                "simulated decode sync failure",
+            )))
+        })
+        .expect_err("expected sync_decode error to propagate");
+        assert!(matches!(err, crate::error::RustCvError::Io(_)));
+        assert_eq!(parallel_config(), next_cfg);
+
+        set_parallel_config(ParallelConfig::default()).unwrap();
+        assert_eq!(parallel_config(), ParallelConfig::default());
     }
 }
