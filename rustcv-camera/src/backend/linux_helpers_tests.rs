@@ -2,10 +2,12 @@ use super::*;
 
 use std::collections::{BTreeSet, VecDeque};
 use std::io;
+use std::time::Duration;
 
 use crate::error::CameraError;
 
 // Linux errno constants kept local so these tests remain cross-platform with zero `libc` dependency.
+const TEST_EINTR: i32 = 4;
 const TEST_EIO: i32 = 5;
 const TEST_EAGAIN: i32 = 11;
 const TEST_EBUSY: i32 = 16;
@@ -462,4 +464,272 @@ fn encode_ioc_enforces_arch_size_boundaries() {
             "size boundary check failed for size {size:#x}"
         );
     }
+}
+
+// ─── 6. Issue #41: Non-Blocking Duration::ZERO Poll & cancel_efd Guard ──────
+
+#[test]
+fn poll_readable_zero_timeout_probes_once_before_returning_timeout() {
+    let cases = [
+        (
+            "ready",
+            Some(PollProbeResult {
+                dev_ready: true,
+                dev_error: false,
+                cancel_ready: false,
+                cancel_error: false,
+            }),
+            LinuxPollOutcome::Ready,
+            0usize,
+        ),
+        (
+            "cancelled",
+            Some(PollProbeResult {
+                dev_ready: false,
+                dev_error: false,
+                cancel_ready: true,
+                cancel_error: false,
+            }),
+            LinuxPollOutcome::Cancelled,
+            1usize,
+        ),
+        (
+            "disconnected",
+            Some(PollProbeResult {
+                dev_ready: false,
+                dev_error: true,
+                cancel_ready: false,
+                cancel_error: false,
+            }),
+            LinuxPollOutcome::Disconnected,
+            0usize,
+        ),
+        ("timeout", None, LinuxPollOutcome::Timeout, 0usize),
+    ];
+
+    for (label, probe, expected_outcome, expected_drains) in cases {
+        let mut timeouts = Vec::new();
+        let mut drain_calls = 0usize;
+        let mut probe_opt = Some(probe);
+
+        let res = poll_readable_with(
+            true,
+            Some(Duration::ZERO),
+            TEST_EINTR,
+            |timeout_ms| {
+                timeouts.push(timeout_ms);
+                Ok(probe_opt
+                    .take()
+                    .expect("Duration::ZERO must probe at most once"))
+            },
+            || {
+                drain_calls += 1;
+            },
+        )
+        .unwrap_or_else(|e| panic!("{label} case failed unexpectedly: {e:?}"));
+
+        assert_eq!(res, expected_outcome, "outcome mismatch for {label}");
+        assert_eq!(
+            timeouts,
+            vec![0],
+            "{label} must invoke poll_fn exactly once with timeout_ms == 0"
+        );
+        assert_eq!(
+            drain_calls, expected_drains,
+            "drain_cancel_fn call count mismatch for {label}"
+        );
+    }
+}
+
+#[test]
+fn poll_readable_cancel_efd_error_fails_without_spinning_and_prefers_ready_cancel() {
+    // 1. cancel_error without cancel_ready under timeout == None must fail immediately (BrokenPipe).
+    let mut error_timeouts = Vec::new();
+    let mut error_drains = 0usize;
+    let err = poll_readable_with(
+        true,
+        None,
+        TEST_EINTR,
+        |timeout_ms| {
+            error_timeouts.push(timeout_ms);
+            assert_eq!(
+                error_timeouts.len(),
+                1,
+                "cancel_efd error must not busy-spin"
+            );
+            Ok(Some(PollProbeResult {
+                dev_ready: false,
+                dev_error: false,
+                cancel_ready: false,
+                cancel_error: true,
+            }))
+        },
+        || {
+            error_drains += 1;
+        },
+    )
+    .expect_err("expected BrokenPipe error when cancel_efd reports POLLERR/POLLHUP/POLLNVAL");
+
+    assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    assert_eq!(error_timeouts, vec![-1]);
+    assert_eq!(error_drains, 0);
+
+    // 2. cancel_ready takes precedence over cancel_error and drains cancel_efd.
+    let mut cancel_timeouts = Vec::new();
+    let mut cancel_drains = 0usize;
+    let cancel_res = poll_readable_with(
+        true,
+        None,
+        TEST_EINTR,
+        |timeout_ms| {
+            cancel_timeouts.push(timeout_ms);
+            Ok(Some(PollProbeResult {
+                dev_ready: true,
+                dev_error: false,
+                cancel_ready: true,
+                cancel_error: true,
+            }))
+        },
+        || {
+            cancel_drains += 1;
+        },
+    )
+    .expect("cancel_ready must take precedence over cancel_error");
+
+    assert_eq!(cancel_res, LinuxPollOutcome::Cancelled);
+    assert_eq!(cancel_timeouts, vec![-1]);
+    assert_eq!(cancel_drains, 1);
+
+    // 3. When has_cancel == false, cancel_error (and cancel_ready) must be ignored.
+    let mut no_cancel_polls = 0usize;
+    let mut no_cancel_drains = 0usize;
+    let no_cancel_res = poll_readable_with(
+        false,
+        None,
+        TEST_EINTR,
+        |timeout_ms| {
+            assert_eq!(timeout_ms, -1);
+            no_cancel_polls += 1;
+            if no_cancel_polls == 1 {
+                Ok(Some(PollProbeResult {
+                    dev_ready: false,
+                    dev_error: false,
+                    cancel_ready: true,
+                    cancel_error: true,
+                }))
+            } else {
+                Ok(Some(PollProbeResult {
+                    dev_ready: true,
+                    dev_error: false,
+                    cancel_ready: false,
+                    cancel_error: true,
+                }))
+            }
+        },
+        || {
+            no_cancel_drains += 1;
+        },
+    )
+    .expect("has_cancel == false must ignore cancel_error");
+
+    assert_eq!(no_cancel_res, LinuxPollOutcome::Ready);
+    assert_eq!(no_cancel_polls, 2);
+    assert_eq!(no_cancel_drains, 0);
+}
+
+#[test]
+fn poll_readable_handles_dev_disconnect_eintr_and_spurious_wakeup_bounds() {
+    // 1. dev_error without dev_ready -> Disconnected.
+    let mut disconnect_polls = 0usize;
+    let disconnect_res = poll_readable_with(
+        true,
+        Some(Duration::from_millis(50)),
+        TEST_EINTR,
+        |timeout_ms| {
+            assert!(timeout_ms > 0);
+            disconnect_polls += 1;
+            Ok(Some(PollProbeResult {
+                dev_ready: false,
+                dev_error: true,
+                cancel_ready: false,
+                cancel_error: false,
+            }))
+        },
+        || panic!("drain_cancel_fn must not be called on dev disconnect"),
+    )
+    .expect("dev_error without dev_ready should return Disconnected");
+    assert_eq!(disconnect_res, LinuxPollOutcome::Disconnected);
+    assert_eq!(disconnect_polls, 1);
+
+    // 2. dev_error with dev_ready -> Ready (matches existing V4L2 poll_readable contract).
+    let mut ready_with_err_polls = 0usize;
+    let ready_with_err_res = poll_readable_with(
+        true,
+        Some(Duration::from_millis(50)),
+        TEST_EINTR,
+        |_| {
+            ready_with_err_polls += 1;
+            Ok(Some(PollProbeResult {
+                dev_ready: true,
+                dev_error: true,
+                cancel_ready: false,
+                cancel_error: false,
+            }))
+        },
+        || panic!("drain_cancel_fn must not be called on dev ready"),
+    )
+    .expect("dev_error with dev_ready should return Ready");
+    assert_eq!(ready_with_err_res, LinuxPollOutcome::Ready);
+    assert_eq!(ready_with_err_polls, 1);
+
+    // 3. EINTR retries cleanly and returns Ready on subsequent poll.
+    let mut eintr_polls = 0usize;
+    let eintr_res = poll_readable_with(
+        true,
+        Some(Duration::from_millis(50)),
+        TEST_EINTR,
+        |timeout_ms| {
+            assert!(timeout_ms > 0);
+            eintr_polls += 1;
+            if eintr_polls == 1 {
+                Err(io::Error::from_raw_os_error(TEST_EINTR))
+            } else {
+                Ok(Some(PollProbeResult {
+                    dev_ready: true,
+                    dev_error: false,
+                    cancel_ready: false,
+                    cancel_error: false,
+                }))
+            }
+        },
+        || panic!("drain_cancel_fn must not be called during EINTR recovery"),
+    )
+    .expect("EINTR must retry and succeed with Ready");
+    assert_eq!(eintr_res, LinuxPollOutcome::Ready);
+    assert_eq!(eintr_polls, 2);
+
+    // 4. Spurious empty PollProbeResult under Duration::ZERO exits cleanly with Timeout (no spin).
+    let mut spurious_timeouts = Vec::new();
+    let spurious_res = poll_readable_with(
+        true,
+        Some(Duration::ZERO),
+        TEST_EINTR,
+        |timeout_ms| {
+            spurious_timeouts.push(timeout_ms);
+            assert!(
+                spurious_timeouts.len() <= 2,
+                "spurious wakeup under Duration::ZERO must not spin"
+            );
+            Ok(Some(PollProbeResult {
+                dev_ready: false,
+                dev_error: false,
+                cancel_ready: false,
+                cancel_error: false,
+            }))
+        },
+        || panic!("drain_cancel_fn must not be called on spurious wakeup"),
+    )
+    .expect("spurious wakeup under Duration::ZERO must terminate with Timeout");
+    assert_eq!(spurious_res, LinuxPollOutcome::Timeout);
+    assert_eq!(spurious_timeouts, vec![0]);
 }
