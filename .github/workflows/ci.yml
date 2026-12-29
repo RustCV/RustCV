@@ -63,6 +63,12 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
 
+      - name: Install turbojpeg Build Dependencies (cmake & nasm)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cmake nasm
+
       - name: Check Formatting
         if: matrix.os == 'ubuntu-latest'
         run: cargo fmt --all -- --check
@@ -75,12 +81,26 @@ jobs:
           cargo clippy -p rustcv-camera --features parallel --all-targets -- -D warnings
           cargo check -p rustcv --features rustcv-camera/parallel
 
+      - name: Clippy (turbojpeg)
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          cargo clippy -p rustcv-camera --features turbojpeg --all-targets -- -D warnings
+          cargo clippy -p rustcv --features turbojpeg,parallel,ndarray --all-targets -- -D warnings
+
       - name: Run Unit, Integration & Zero-Alloc Tests
         shell: bash
         run: |
           cargo test --workspace --verbose
           cargo test -p rustcv --features parallel,ndarray --verbose
           cargo test -p rustcv-camera --features parallel --verbose
+
+      - name: Run turbojpeg Unit & Integration Tests
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          cargo test -p rustcv-camera --features turbojpeg --verbose
+          cargo test -p rustcv --features turbojpeg --verbose
 
       - name: Check Rustdoc (Zero Warnings)
         if: matrix.os == 'ubuntu-latest'
@@ -242,18 +262,21 @@ jobs:
           cargo check -p rustcv-camera --features parallel --lib
 
   aarch64-cross:
-    name: ARM64 Linux Cross-Compile Check (aarch64)
+    name: ARM64 Linux Cross-Compile & QEMU Runtime Tests (aarch64)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
+    env:
+      BINDGEN_EXTRA_CLANG_ARGS_aarch64_unknown_linux_gnu: "--sysroot=/usr/aarch64-linux-gnu"
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: "aarch64-linux-gnu-gcc"
 
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Install ARM64 Linux cross-compilation headers for bindgen (v4l2-sys-mit)
+      - name: Install ARM64 Linux cross-toolchain, V4L2 headers & QEMU user emulator
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq gcc-aarch64-linux-gnu libc6-dev-arm64-cross linux-libc-dev-arm64-cross
+          sudo apt-get install -y -qq gcc-aarch64-linux-gnu libc6-dev-arm64-cross linux-libc-dev-arm64-cross qemu-user
 
       - name: Install Rust toolchain (with aarch64-unknown-linux-gnu target)
         uses: dtolnay/rust-toolchain@stable
@@ -264,13 +287,18 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Check ARM64 Linux Targets
-        env:
-          BINDGEN_EXTRA_CLANG_ARGS_aarch64_unknown_linux_gnu: "--sysroot=/usr/aarch64-linux-gnu"
         run: |
           cargo check -p rustcv-camera --target aarch64-unknown-linux-gnu
           cargo check -p rustcv-camera --features tracing,parallel --target aarch64-unknown-linux-gnu
           cargo check -p rustcv-doctor --target aarch64-unknown-linux-gnu
           cargo check -p rustcv --no-default-features --features camera,imgcodecs,ttf-font,parallel,ndarray --target aarch64-unknown-linux-gnu
+
+      - name: Run ARM64 NEON Unit, Parity & Zero-Alloc Tests under QEMU
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: "qemu-aarch64 -L /usr/aarch64-linux-gnu"
+        run: |
+          cargo test -p rustcv --no-default-features --features parallel,ndarray --target aarch64-unknown-linux-gnu --lib --tests
+          cargo test -p rustcv-camera --features parallel --target aarch64-unknown-linux-gnu --lib --tests
 
   riscv64-cross:
     name: RISC-V 64 Cross-Compile & QEMU Runtime Tests (riscv64gc)
@@ -308,6 +336,31 @@ jobs:
         env:
           CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_RUNNER: "qemu-riscv64 -L /usr/riscv64-linux-gnu"
         run: cargo test -p rustcv --no-default-features --features parallel,ndarray --target riscv64gc-unknown-linux-gnu --lib --tests
+
+  linux-32bit:
+    name: Linux 32-bit Unit & Integration Tests (i686)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install 32-bit C multilib toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-multilib libc6-dev-i386
+
+      - name: Install Rust toolchain (with i686-unknown-linux-gnu target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: i686-unknown-linux-gnu
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run 32-bit Unit & Integration Tests (i686)
+        run: cargo test -p rustcv --no-default-features --features parallel,ndarray,imgcodecs,ttf-font --target i686-unknown-linux-gnu --lib --tests
 
   linux-vivid-v4l2:
     name: Linux V4L2 Real Kernel Driver Test (vivid)

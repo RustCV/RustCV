@@ -7,6 +7,11 @@ on:
       - "rustcv-camera/src/backend/macos/**"
       - "rustcv-camera/build.rs"
       - "rustcv/src/highgui/**"
+      - "rustcv/src/simd/neon.rs"
+      - "rustcv-camera/src/simd/neon.rs"
+      - "rustcv/src/imgproc/**"
+      - "rustcv/src/core/**"
+      - "rustcv-camera/src/decode.rs"
       - ".github/workflows/macos-ci.yml"
   pull_request:
     branches: ["main"]
@@ -14,6 +19,11 @@ on:
       - "rustcv-camera/src/backend/macos/**"
       - "rustcv-camera/build.rs"
       - "rustcv/src/highgui/**"
+      - "rustcv/src/simd/neon.rs"
+      - "rustcv-camera/src/simd/neon.rs"
+      - "rustcv/src/imgproc/**"
+      - "rustcv/src/core/**"
+      - "rustcv-camera/src/decode.rs"
       - ".github/workflows/macos-ci.yml"
   schedule:
     # Weekly clean-environment macOS health check (Sundays 03:00 UTC)
@@ -45,8 +55,16 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
 
-      - name: Clippy (All Targets)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Clippy (All Targets & Opt-in Features)
+        shell: bash
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p rustcv --features parallel,ndarray --all-targets -- -D warnings
+          cargo clippy -p rustcv-camera --features parallel --all-targets -- -D warnings
 
       - name: Run Unit, Integration & Zero-Alloc Tests
-        run: cargo test --workspace --verbose
+        shell: bash
+        run: |
+          cargo test --workspace --verbose
+          cargo test -p rustcv --features parallel,ndarray --verbose
+          cargo test -p rustcv-camera --features parallel --verbose
