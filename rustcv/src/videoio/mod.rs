@@ -137,8 +137,10 @@ fn validate_cam_mat_dims(
     Ok((rows, cols, channels))
 }
 
-/// Reset a matrix's geometric metadata to empty while keeping its backing `Vec<u8>` capacity intact.
+/// Reset a matrix's geometric metadata and byte length to empty while keeping its backing
+/// `Vec<u8>` capacity intact for zero-allocation reuse.
 fn clear_mat_metadata(mat: &mut Mat) {
+    mat.data.clear();
     mat.rows = 0;
     mat.cols = 0;
     mat.channels = 0;
@@ -317,6 +319,12 @@ impl VideoCapture {
         })
     }
 
+    /// Open a hardware camera by device index (`0` = first camera) using safe defaults
+    /// (`640x480 @ 30fps`). Alias for [`Self::new`] matching [`rustcv_camera::VideoCapture::open`].
+    pub fn open(index: u32) -> Result<Self> {
+        Self::new(index)
+    }
+
     /// Open a hardware camera with an explicit [`CameraConfig`] (e.g., custom resolution,
     /// fixed FPS, [`CameraConfig::max_fps`], or [`CameraConfig::timeout`]).
     pub fn with_config(index: u32, config: CameraConfig) -> Result<Self> {
@@ -328,6 +336,12 @@ impl VideoCapture {
             width,
             height,
         })
+    }
+
+    /// Open a hardware camera with an explicit [`CameraConfig`]. Alias for [`Self::with_config`]
+    /// matching [`rustcv_camera::VideoCapture::open_with`].
+    pub fn open_with(index: u32, config: CameraConfig) -> Result<Self> {
+        Self::with_config(index, config)
     }
 
     /// Open a hardware camera by its stable platform identifier ([`DeviceInfo::id`]).
@@ -385,6 +399,14 @@ impl VideoCapture {
 
     /// Read and decode the next frame into `mat` (packed BGR24), reusing `mat.data` without
     /// extra copies or per-frame heap allocations.
+    ///
+    /// Returns `Ok(false)` at end-of-stream or after [`Self::release`].
+    ///
+    /// On capture or decode errors, `mat`'s geometric metadata and `mat.data` length are cleared
+    /// (`mat.is_empty()` and `mat.data.is_empty()` both become `true`) while preserving its heap
+    /// buffer capacity for zero-allocation reuse on subsequent calls. By contrast,
+    /// [`CameraExt::read_decoded_mat`] and [`rustcv_camera::VideoCapture::read`] leave the
+    /// previous valid frame in `mat` intact on transient errors.
     pub fn read(&mut self, mat: &mut Mat) -> Result<bool> {
         let Some(source) = self.source.as_mut() else {
             return Ok(false);
@@ -393,8 +415,28 @@ impl VideoCapture {
         let mut cam_mat = rustcv_camera::Mat::from_buf(std::mem::take(&mut mat.data));
 
         let read_res: Result<bool> = match source {
-            CaptureSource::Hardware(cam) => cam.read_decoded(&mut cam_mat).map_err(Into::into),
-            CaptureSource::Backend(cam) => cam.read_decoded(&mut cam_mat).map_err(Into::into),
+            CaptureSource::Hardware(cam) => {
+                let res = cam.read_decoded(&mut cam_mat).map_err(Into::into);
+                if let (Ok(w), Ok(h)) = (
+                    dim_to_i32(cam.width(), "width"),
+                    dim_to_i32(cam.height(), "height"),
+                ) {
+                    self.width = w;
+                    self.height = h;
+                }
+                res
+            }
+            CaptureSource::Backend(cam) => {
+                let res = cam.read_decoded(&mut cam_mat).map_err(Into::into);
+                if let (Ok(w), Ok(h)) = (
+                    dim_to_i32(cam.width(), "width"),
+                    dim_to_i32(cam.height(), "height"),
+                ) {
+                    self.width = w;
+                    self.height = h;
+                }
+                res
+            }
             #[allow(deprecated)]
             CaptureSource::LegacyCustom(src) => match src.next_frame() {
                 Ok(Some(owned)) => match owned.as_frame().decode_into(&mut cam_mat) {
@@ -448,6 +490,9 @@ impl VideoCapture {
     }
 
     /// Dynamically change the capture resolution (hot-reloading) with rollback on failure.
+    ///
+    /// Always refreshes cached dimensions from the underlying source, even when resolution
+    /// change fails and rolls back to a different resolved mode.
     pub fn set_resolution(&mut self, width: u32, height: u32) -> Result<()> {
         let Some(source) = self.source.as_mut() else {
             return Err(RustCvError::Camera(
@@ -455,24 +500,34 @@ impl VideoCapture {
             ));
         };
 
-        match source {
-            CaptureSource::Hardware(cam) => {
-                cam.set_resolution(width, height)?;
-                self.width = dim_to_i32(cam.width(), "width")?;
-                self.height = dim_to_i32(cam.height(), "height")?;
-            }
-            CaptureSource::Backend(cam) => {
-                cam.set_resolution(width, height)?;
-                self.width = dim_to_i32(cam.width(), "width")?;
-                self.height = dim_to_i32(cam.height(), "height")?;
-            }
+        let (res, raw_w, raw_h) = match source {
+            CaptureSource::Hardware(cam) => (
+                cam.set_resolution(width, height).map_err(RustCvError::from),
+                cam.width(),
+                cam.height(),
+            ),
+            CaptureSource::Backend(cam) => (
+                cam.set_resolution(width, height).map_err(RustCvError::from),
+                cam.width(),
+                cam.height(),
+            ),
             #[allow(deprecated)]
             CaptureSource::LegacyCustom(src) => {
-                src.set_resolution(width, height)?;
-                self.width = dim_to_i32(src.width(), "width")?;
-                self.height = dim_to_i32(src.height(), "height")?;
+                (src.set_resolution(width, height), src.width(), src.height())
             }
+        };
+
+        let w_res = dim_to_i32(raw_w, "width");
+        let h_res = dim_to_i32(raw_h, "height");
+        if let Ok(w) = &w_res {
+            self.width = *w;
         }
+        if let Ok(h) = &h_res {
+            self.height = *h;
+        }
+        res?;
+        w_res?;
+        h_res?;
         Ok(())
     }
 
@@ -504,9 +559,18 @@ impl VideoCapture {
         }
     }
 
-    /// Returns `true` if the underlying capture source is currently open.
+    /// Returns `true` if the underlying capture source is currently open and actively streaming.
+    ///
+    /// Transitions to `false` after [`Self::release`], end-of-stream, fatal stream errors
+    /// (`Disconnected`, `StreamNotStarted`), or a failed [`Self::set_resolution`] rollback.
     pub fn is_opened(&self) -> bool {
-        self.source.is_some()
+        match self.source.as_ref() {
+            Some(CaptureSource::Hardware(cam)) => cam.is_streaming(),
+            Some(CaptureSource::Backend(cam)) => cam.is_streaming(),
+            #[allow(deprecated)]
+            Some(CaptureSource::LegacyCustom(_)) => true,
+            None => false,
+        }
     }
 
     /// Return the negotiated capture width in pixels.
@@ -517,6 +581,18 @@ impl VideoCapture {
     /// Return the negotiated capture height in pixels.
     pub fn get_height(&self) -> i32 {
         self.height
+    }
+
+    /// Return the negotiated capture width in pixels (`u32` parity with
+    /// [`rustcv_camera::VideoCapture::width`]).
+    pub fn width(&self) -> u32 {
+        u32::try_from(self.width).unwrap_or(0)
+    }
+
+    /// Return the negotiated capture height in pixels (`u32` parity with
+    /// [`rustcv_camera::VideoCapture::height`]).
+    pub fn height(&self) -> u32 {
+        u32::try_from(self.height).unwrap_or(0)
     }
 }
 
