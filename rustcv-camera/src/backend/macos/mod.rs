@@ -72,7 +72,7 @@ mod sys {
             out_cam: *mut *mut AvfCameraOpaque,
         ) -> c_int;
 
-        pub fn avf_camera_start(cam: *mut AvfCameraOpaque);
+        pub fn avf_camera_start(cam: *mut AvfCameraOpaque) -> c_int;
         pub fn avf_camera_stop(cam: *mut AvfCameraOpaque);
         pub fn avf_camera_cancel(cam: *mut AvfCameraOpaque);
         pub fn avf_camera_reset_cancel(cam: *mut AvfCameraOpaque);
@@ -365,11 +365,19 @@ impl CameraBackend for AvfBackend {
         self.cancel.reset();
         self.ts_anchor = None;
         // SAFETY: `self.cam` is non-null and owned by `self`.
-        unsafe {
+        let rc = unsafe {
             sys::avf_camera_reset_cancel(self.cam);
-            sys::avf_camera_start(self.cam);
+            sys::avf_camera_start(self.cam)
+        };
+        match rc {
+            AVF_OK => Ok(()),
+            AVF_ERR_DISCONNECTED => Err(CameraError::Disconnected(
+                "AVFoundation camera disconnected before start".to_string(),
+            )),
+            code => Err(CameraError::Io(std::io::Error::other(format!(
+                "AVFoundation start error (code {code})"
+            )))),
         }
-        Ok(())
     }
 
     fn stop(&mut self) -> Result<()> {

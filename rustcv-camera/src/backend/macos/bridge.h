@@ -77,7 +77,7 @@ int avf_camera_open_by_id(const char *device_id,
                           AvfCameraOpaque **out_cam);
 
 /// Start the capture session (begin delivering frames).
-void avf_camera_start(AvfCameraOpaque *cam);
+int avf_camera_start(AvfCameraOpaque *cam);
 
 /// Stop the capture session and wake any blocked dequeue call.
 void avf_camera_stop(AvfCameraOpaque *cam);

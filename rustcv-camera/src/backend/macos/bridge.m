@@ -46,7 +46,7 @@
         pthread_mutex_init(&mutex, NULL);
         pthread_cond_init(&cond, NULL);
         has_frame    = 0;
-        stopped      = 0;
+        stopped      = 1;
         cancelled    = 0;
         disconnected = 0;
     }
@@ -71,6 +71,12 @@ struct AvfCameraOpaque {
     CFTypeRef sync_obj;              // AvfCameraSync * (ARC-managed mutex/cond/flags)
     CFTypeRef disconnect_observer;   // id<NSObject>
     CFTypeRef runtime_err_observer;  // id<NSObject>
+    CFTypeRef configured_format;     // AVCaptureDeviceFormat *
+    CMTime    configured_duration;
+    int       has_configured_duration;
+    int       configured_max_fps_mode;
+    uint32_t  configured_fps;
+    double    configured_clamped_fps;
     int config_lock_held;            // 1 if [device lockForConfiguration] is held until startRunning
 
     uint8_t  *frame_data;
@@ -846,8 +852,9 @@ int avf_camera_open_by_id(const char *device_id,
 
             uint32_t negotiated_fps = max_fps_mode ? 30 : fps;
             int format_ok = 0;
+            int has_duration = 0;
             if (bestFormat) {
-                int has_duration = CMTIME_IS_VALID(bestDuration) ? 1 : 0;
+                has_duration = CMTIME_IS_VALID(bestDuration) ? 1 : 0;
                 int fmt_rc = avf_configure_device_format(
                     (__bridge void *)device,
                     (__bridge void *)bestFormat,
@@ -954,6 +961,14 @@ int avf_camera_open_by_id(const char *device_id,
             cam->disconnect_observer  = CFBridgingRetain(disconnectObs);
             cam->runtime_err_observer = CFBridgingRetain(runtimeErrObs);
             cam->config_lock_held     = config_lock_held;
+            if (format_ok && bestFormat) {
+                cam->configured_format       = CFBridgingRetain(bestFormat);
+                cam->configured_duration     = bestDuration;
+                cam->has_configured_duration = has_duration;
+                cam->configured_max_fps_mode = max_fps_mode;
+                cam->configured_fps          = fps;
+                cam->configured_clamped_fps  = bestClampedFps;
+            }
 
             *actual_width  = width;
             *actual_height = height;
@@ -987,6 +1002,7 @@ int avf_camera_open_by_id(const char *device_id,
                 if (cam->session)              CFRelease(cam->session);
                 if (cam->delegate_obj)         CFRelease(cam->delegate_obj);
                 if (cam->device)               CFRelease(cam->device);
+                if (cam->configured_format)    CFRelease(cam->configured_format);
                 if (cam->sync_obj)             CFRelease(cam->sync_obj);
                 free(cam->frame_data);
                 free(cam);
@@ -996,29 +1012,85 @@ int avf_camera_open_by_id(const char *device_id,
     }
 }
 
-void avf_camera_start(struct AvfCameraOpaque *cam)
+int avf_camera_start(struct AvfCameraOpaque *cam)
 {
-    if (!cam || !cam->sync_obj) return;
+    if (!cam || !cam->sync_obj || !cam->session) {
+        return AVF_ERR_SESSION;
+    }
     @autoreleasepool {
         AvfCameraSync *sync = (__bridge AvfCameraSync *)cam->sync_obj;
+
         pthread_mutex_lock(&sync->mutex);
-        sync->has_frame    = 0;
-        sync->stopped      = 0;
-        sync->cancelled    = 0;
-        sync->disconnected = 0;
+        if (sync->disconnected) {
+            pthread_mutex_unlock(&sync->mutex);
+            return AVF_ERR_DISCONNECTED;
+        }
         pthread_mutex_unlock(&sync->mutex);
 
         @try {
-            if (cam->session) {
-                AVCaptureSession *session = (__bridge AVCaptureSession *)cam->session;
-                [session startRunning];
+            if (cam->device) {
+                AVCaptureDevice *device = (__bridge AVCaptureDevice *)cam->device;
+                if (!device.isConnected) {
+                    pthread_mutex_lock(&sync->mutex);
+                    sync->disconnected = 1;
+                    pthread_cond_broadcast(&sync->cond);
+                    pthread_mutex_unlock(&sync->mutex);
+                    return AVF_ERR_DISCONNECTED;
+                }
             }
+
+            if (!cam->config_lock_held && cam->configured_format && cam->device) {
+                AVCaptureDevice *device = (__bridge AVCaptureDevice *)cam->device;
+                AVCaptureDeviceFormat *fmt =
+                    (__bridge AVCaptureDeviceFormat *)cam->configured_format;
+                uint32_t unused_fps = 0;
+                int fmt_rc = avf_configure_device_format(
+                    (__bridge void *)device,
+                    (__bridge void *)fmt,
+                    cam->has_configured_duration,
+                    cam->has_configured_duration ? cam->configured_duration.value : 0,
+                    cam->has_configured_duration ? cam->configured_duration.timescale : 0,
+                    cam->configured_max_fps_mode,
+                    cam->configured_fps,
+                    cam->configured_clamped_fps,
+                    &cam->config_lock_held,
+                    &unused_fps);
+                if (fmt_rc != AVF_OK) {
+                    pthread_mutex_lock(&sync->mutex);
+                    sync->stopped = 1;
+                    pthread_cond_broadcast(&sync->cond);
+                    pthread_mutex_unlock(&sync->mutex);
+                    return AVF_ERR_SESSION;
+                }
+            }
+
+            pthread_mutex_lock(&sync->mutex);
+            if (sync->disconnected) {
+                pthread_mutex_unlock(&sync->mutex);
+                return AVF_ERR_DISCONNECTED;
+            }
+            sync->has_frame = 0;
+            sync->stopped   = 0;
+            sync->cancelled = 0;
+            pthread_mutex_unlock(&sync->mutex);
+
+            AVCaptureSession *session = (__bridge AVCaptureSession *)cam->session;
+            [session startRunning];
+            if (!session.isRunning) {
+                pthread_mutex_lock(&sync->mutex);
+                sync->stopped = 1;
+                pthread_cond_broadcast(&sync->cond);
+                pthread_mutex_unlock(&sync->mutex);
+                return AVF_ERR_SESSION;
+            }
+            return AVF_OK;
         } @catch (NSException *ex) {
             (void)ex;
             pthread_mutex_lock(&sync->mutex);
             sync->stopped = 1;
             pthread_cond_broadcast(&sync->cond);
             pthread_mutex_unlock(&sync->mutex);
+            return AVF_ERR_SESSION;
         } @finally {
             if (cam->config_lock_held && cam->device) {
                 AVCaptureDevice *device = (__bridge AVCaptureDevice *)cam->device;
@@ -1376,10 +1448,11 @@ void avf_camera_free(struct AvfCameraOpaque *cam)
         @try {
             if (cam->video_output)  CFRelease(cam->video_output);
             if (cam->capture_queue) CFRelease(cam->capture_queue);
-            if (cam->session)       CFRelease(cam->session);
-            if (cam->delegate_obj)  CFRelease(cam->delegate_obj);
-            if (cam->device)        CFRelease(cam->device);
-            if (cam->sync_obj)      CFRelease(cam->sync_obj);
+            if (cam->session)           CFRelease(cam->session);
+            if (cam->delegate_obj)      CFRelease(cam->delegate_obj);
+            if (cam->device)            CFRelease(cam->device);
+            if (cam->configured_format) CFRelease(cam->configured_format);
+            if (cam->sync_obj)          CFRelease(cam->sync_obj);
         } @catch (NSException *ex) {
             (void)ex;
         }
@@ -1387,4 +1460,79 @@ void avf_camera_free(struct AvfCameraOpaque *cam)
 
     free(cam->frame_data);
     free(cam);
+}
+
+// ─── Internal Test Helpers (Issue #29) ───────────────────────────────────────
+
+struct AvfCameraOpaque *avf_camera_create_with_mocks(void *session_ptr,
+                                                     void *device_ptr,
+                                                     void *format_ptr,
+                                                     int has_duration,
+                                                     int64_t dur_val,
+                                                     int32_t dur_ts,
+                                                     int max_fps_mode,
+                                                     uint32_t fps,
+                                                     double clamped_fps,
+                                                     uint32_t width,
+                                                     uint32_t height,
+                                                     int config_lock_held)
+{
+    uint64_t px_count = (uint64_t)width * (uint64_t)height;
+    if (!session_ptr || px_count == 0 || px_count > (uint64_t)(UINT32_MAX / 4U)) {
+        return NULL;
+    }
+    uint32_t buf_size = (uint32_t)(px_count * 4ULL);
+
+    @autoreleasepool {
+        struct AvfCameraOpaque *cam =
+            (struct AvfCameraOpaque *)calloc(1, sizeof(struct AvfCameraOpaque));
+        if (!cam) {
+            return NULL;
+        }
+
+        AvfCameraSync *syncObj = [[AvfCameraSync alloc] init];
+        if (!syncObj) {
+            free(cam);
+            return NULL;
+        }
+
+        cam->frame_data = (uint8_t *)malloc(buf_size);
+        if (!cam->frame_data) {
+            free(cam);
+            return NULL;
+        }
+        cam->frame_data_cap = buf_size;
+        cam->target_w       = width;
+        cam->target_h       = height;
+        cam->width          = width;
+        cam->height         = height;
+
+        cam->sync_obj = CFBridgingRetain(syncObj);
+        cam->session  = CFBridgingRetain((__bridge id)session_ptr);
+        if (device_ptr) {
+            cam->device = CFBridgingRetain((__bridge id)device_ptr);
+        }
+        if (format_ptr) {
+            cam->configured_format = CFBridgingRetain((__bridge id)format_ptr);
+        }
+        cam->has_configured_duration = has_duration ? 1 : 0;
+        cam->configured_duration =
+            has_duration ? CMTimeMake(dur_val, dur_ts) : kCMTimeInvalid;
+        cam->configured_max_fps_mode = max_fps_mode ? 1 : 0;
+        cam->configured_fps          = fps;
+        cam->configured_clamped_fps  = clamped_fps;
+        cam->config_lock_held        = config_lock_held ? 1 : 0;
+
+        return cam;
+    }
+}
+
+void avf_camera_mark_disconnected_for_test(struct AvfCameraOpaque *cam)
+{
+    if (!cam || !cam->sync_obj) return;
+    AvfCameraSync *sync = (__bridge AvfCameraSync *)cam->sync_obj;
+    pthread_mutex_lock(&sync->mutex);
+    sync->disconnected = 1;
+    pthread_cond_broadcast(&sync->cond);
+    pthread_mutex_unlock(&sync->mutex);
 }
