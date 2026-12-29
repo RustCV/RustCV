@@ -1478,13 +1478,14 @@ mod corevideo_tests {
     use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
     use std::sync::Mutex;
 
-    const K_CV_PIXEL_FORMAT_TYPE_32_BGRA: u32 = 0x4247_5241; // 'BGRA'
+    pub(super) const K_CV_PIXEL_FORMAT_TYPE_32_BGRA: u32 = 0x4247_5241; // 'BGRA'
     const K_CV_PIXEL_FORMAT_TYPE_420_VIDEO: u32 = 0x3432_3076; // '420v'
     const K_CV_RETURN_SUCCESS: i32 = 0;
     const K_CV_RETURN_ERROR: i32 = -6660;
     const K_CV_RETURN_INVALID_ARGUMENT: i32 = -6661;
 
-    type AvfPixelBufferLockFn = unsafe extern "C" fn(pixel_buffer: *mut c_void, flags: u64) -> i32;
+    pub(super) type AvfPixelBufferLockFn =
+        unsafe extern "C" fn(pixel_buffer: *mut c_void, flags: u64) -> i32;
 
     #[link(name = "CoreVideo", kind = "framework")]
     extern "C" {
@@ -1497,15 +1498,21 @@ mod corevideo_tests {
             pixel_buffer_out: *mut *mut c_void,
         ) -> i32;
         fn CVPixelBufferRelease(pixel_buffer: *mut c_void);
-        fn CVPixelBufferLockBaseAddress(pixel_buffer: *mut c_void, lock_flags: u64) -> i32;
-        fn CVPixelBufferUnlockBaseAddress(pixel_buffer: *mut c_void, unlock_flags: u64) -> i32;
+        pub(super) fn CVPixelBufferLockBaseAddress(
+            pixel_buffer: *mut c_void,
+            lock_flags: u64,
+        ) -> i32;
+        pub(super) fn CVPixelBufferUnlockBaseAddress(
+            pixel_buffer: *mut c_void,
+            unlock_flags: u64,
+        ) -> i32;
         fn CVPixelBufferGetBaseAddress(pixel_buffer: *mut c_void) -> *mut u8;
         fn CVPixelBufferGetBytesPerRow(pixel_buffer: *mut c_void) -> usize;
     }
 
     extern "C" {
         fn malloc(size: usize) -> *mut c_void;
-        fn free(ptr: *mut c_void);
+        pub(super) fn free(ptr: *mut c_void);
 
         fn avf_copy_cv_pixel_buffer_bgra(
             img_buf_ptr: *mut c_void,
@@ -1557,10 +1564,10 @@ mod corevideo_tests {
         CVPixelBufferUnlockBaseAddress(pixel_buffer, flags)
     }
 
-    struct CvPixelBufferGuard(*mut c_void);
+    pub(super) struct CvPixelBufferGuard(*mut c_void);
 
     impl CvPixelBufferGuard {
-        fn create(width: usize, height: usize, pixel_format: u32) -> Self {
+        pub(super) fn create(width: usize, height: usize, pixel_format: u32) -> Self {
             let mut buf: *mut c_void = ptr::null_mut();
             // SAFETY: Passing null allocator/attributes and a valid stack out-pointer to CoreVideo.
             let rc = unsafe {
@@ -1581,11 +1588,11 @@ mod corevideo_tests {
             Self(buf)
         }
 
-        fn as_ptr(&self) -> *mut c_void {
+        pub(super) fn as_ptr(&self) -> *mut c_void {
             self.0
         }
 
-        fn populate_bgra_rows(
+        pub(super) fn populate_bgra_rows(
             &self,
             width: usize,
             height: usize,
@@ -1631,13 +1638,13 @@ mod corevideo_tests {
         }
     }
 
-    struct CBufferGuard {
-        ptr: *mut u8,
-        cap: u32,
+    pub(super) struct CBufferGuard {
+        pub(super) ptr: *mut u8,
+        pub(super) cap: u32,
     }
 
     impl CBufferGuard {
-        fn empty() -> Self {
+        pub(super) fn empty() -> Self {
             Self {
                 ptr: ptr::null_mut(),
                 cap: 0,
@@ -1656,7 +1663,7 @@ mod corevideo_tests {
             }
         }
 
-        fn as_slice(&self, len: usize) -> &[u8] {
+        pub(super) fn as_slice(&self, len: usize) -> &[u8] {
             assert!(len <= self.cap as usize);
             if len == 0 {
                 &[]
@@ -1896,7 +1903,7 @@ mod lifecycle_tests {
     extern "C" {
         fn avf_camera_start(cam: *mut sys::AvfCameraOpaque) -> c_int;
 
-        fn avf_camera_create_with_mocks(
+        pub(super) fn avf_camera_create_with_mocks(
             session_ptr: *mut c_void,
             device_ptr: *mut c_void,
             format_ptr: *mut c_void,
@@ -1914,15 +1921,15 @@ mod lifecycle_tests {
         fn avf_camera_mark_disconnected_for_test(cam: *mut sys::AvfCameraOpaque);
     }
 
-    struct MockAvfCamGuard(*mut sys::AvfCameraOpaque);
+    pub(super) struct MockAvfCamGuard(*mut sys::AvfCameraOpaque);
 
     impl MockAvfCamGuard {
-        fn new(ptr: *mut sys::AvfCameraOpaque) -> Self {
+        pub(super) fn new(ptr: *mut sys::AvfCameraOpaque) -> Self {
             assert!(!ptr.is_null(), "avf_camera_create_with_mocks returned null");
             Self(ptr)
         }
 
-        fn as_ptr(&self) -> *mut sys::AvfCameraOpaque {
+        pub(super) fn as_ptr(&self) -> *mut sys::AvfCameraOpaque {
             self.0
         }
     }
@@ -2231,6 +2238,503 @@ mod lifecycle_tests {
         assert!(
             snap2.set_active_format_count > set_fmt_before_restart,
             "setActiveFormat: must have been invoked before 2nd startRunning"
+        );
+    }
+}
+
+// ─── Part 5: Runloop Re-Entrancy & Lock-Free vImage Staging Tests (Issue #40)
+
+mod runloop_and_staging_tests {
+    use super::*;
+    use corevideo_tests::{
+        free, AvfPixelBufferLockFn, CBufferGuard, CVPixelBufferLockBaseAddress,
+        CVPixelBufferUnlockBaseAddress, CvPixelBufferGuard, K_CV_PIXEL_FORMAT_TYPE_32_BGRA,
+    };
+    use lifecycle_tests::{avf_camera_create_with_mocks, MockAvfCamGuard};
+    use std::sync::atomic::{AtomicPtr, Ordering};
+    use std::sync::{mpsc, Mutex};
+    use std::time::Duration;
+
+    extern "C" {
+        fn avf_should_pump_discovery_runloop(is_main_thread: c_int) -> c_int;
+
+        fn avf_copy_cv_pixel_buffer_bgra_with_scratch(
+            img_buf_ptr: *mut c_void,
+            target_w: u32,
+            target_h: u32,
+            io_buf: *mut *mut u8,
+            io_cap: *mut u32,
+            out_len: *mut u32,
+            io_vimage_buf: *mut *mut c_void,
+            io_vimage_cap: *mut usize,
+            lock_fn: AvfPixelBufferLockFn,
+            unlock_fn: AvfPixelBufferLockFn,
+        ) -> c_int;
+
+        fn avf_camera_ingest_pixel_buffer_for_test(
+            cam: *mut sys::AvfCameraOpaque,
+            img_buf_ptr: *mut c_void,
+            ts_us: u64,
+            exposure_us: u64,
+            lock_fn: AvfPixelBufferLockFn,
+            unlock_fn: AvfPixelBufferLockFn,
+        ) -> c_int;
+    }
+
+    struct VimageScratchGuard {
+        buf: *mut c_void,
+        cap: usize,
+    }
+
+    impl VimageScratchGuard {
+        fn empty() -> Self {
+            Self {
+                buf: ptr::null_mut(),
+                cap: 0,
+            }
+        }
+    }
+
+    impl Drop for VimageScratchGuard {
+        fn drop(&mut self) {
+            if !self.buf.is_null() {
+                // SAFETY: `self.buf` was allocated/reallocated by C `realloc` in `bridge.m`.
+                unsafe { free(self.buf) };
+                self.buf = ptr::null_mut();
+                self.cap = 0;
+            }
+        }
+    }
+
+    static LOCK_HOOK_MUTEX: Mutex<()> = Mutex::new(());
+    static HOOK_CAM_PTR: AtomicPtr<sys::AvfCameraOpaque> = AtomicPtr::new(ptr::null_mut());
+
+    unsafe extern "C" fn cancel_during_lock_fn(pixel_buffer: *mut c_void, flags: u64) -> i32 {
+        let cam = HOOK_CAM_PTR.load(Ordering::SeqCst);
+        assert!(!cam.is_null(), "HOOK_CAM_PTR must be set before lock_fn");
+        // Invoking `avf_camera_cancel` on the SAME thread inside `lock_fn` deadlocks if
+        // `sync->mutex` is held across pixel-buffer lock + `vImageScale_ARGB8888`.
+        sys::avf_camera_cancel(cam);
+        CVPixelBufferLockBaseAddress(pixel_buffer, flags)
+    }
+
+    unsafe extern "C" fn stop_during_lock_fn(pixel_buffer: *mut c_void, flags: u64) -> i32 {
+        let cam = HOOK_CAM_PTR.load(Ordering::SeqCst);
+        assert!(!cam.is_null(), "HOOK_CAM_PTR must be set before lock_fn");
+        // Invoking `avf_camera_stop` on the SAME thread inside `lock_fn` verifies both
+        // lock-free staging and that a concurrent stop discards the in-flight frame.
+        sys::avf_camera_stop(cam);
+        CVPixelBufferLockBaseAddress(pixel_buffer, flags)
+    }
+
+    unsafe extern "C" fn real_lock_fn(pixel_buffer: *mut c_void, flags: u64) -> i32 {
+        CVPixelBufferLockBaseAddress(pixel_buffer, flags)
+    }
+
+    unsafe extern "C" fn real_unlock_fn(pixel_buffer: *mut c_void, flags: u64) -> i32 {
+        CVPixelBufferUnlockBaseAddress(pixel_buffer, flags)
+    }
+
+    fn create_started_mock_cam(
+        target_w: u32,
+        target_h: u32,
+    ) -> (
+        MockObj<MockFormatState>,
+        MockObj<MockDeviceState>,
+        MockObj<MockSessionState>,
+        MockAvfCamGuard,
+    ) {
+        let fmt = MockObj::new(format_class(), MockFormatState::default());
+        let dev = MockObj::new(
+            device_class(),
+            MockDeviceState {
+                lock_count: 1,
+                active_format_ptr: fmt.ptr(),
+                ..Default::default()
+            },
+        );
+        let session = MockObj::new(
+            session_class(),
+            MockSessionState {
+                linked_device_ptr: dev.ptr(),
+                ..Default::default()
+            },
+        );
+        // SAFETY: `session`, `dev`, and `fmt` stay alive in the returned tuple.
+        let cam_ptr = unsafe {
+            avf_camera_create_with_mocks(
+                session.ptr(),
+                dev.ptr(),
+                fmt.ptr(),
+                1,
+                1,
+                30,
+                0,
+                30,
+                30.0,
+                target_w,
+                target_h,
+                1,
+            )
+        };
+        let cam = MockAvfCamGuard::new(cam_ptr);
+        // SAFETY: `cam` is a freshly created mock camera handle.
+        let start_rc = unsafe { sys::avf_camera_start(cam.as_ptr()) };
+        assert_eq!(start_rc, AVF_OK);
+        (fmt, dev, session, cam)
+    }
+
+    fn run_ingest_with_watchdog(
+        cam: *mut sys::AvfCameraOpaque,
+        img_buf: *mut c_void,
+        ts_us: u64,
+        exposure_us: u64,
+        lock_fn: AvfPixelBufferLockFn,
+        unlock_fn: AvfPixelBufferLockFn,
+    ) -> c_int {
+        struct SendPtrs(*mut sys::AvfCameraOpaque, *mut c_void);
+        // SAFETY: Test-only wrapper; `cam` and `img_buf` stay alive until `handle.join()`.
+        unsafe impl Send for SendPtrs {}
+
+        let send = SendPtrs(cam, img_buf);
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let send = send;
+            // SAFETY: Pointers remain valid for the duration of the scoped worker.
+            let rc = unsafe {
+                avf_camera_ingest_pixel_buffer_for_test(
+                    send.0,
+                    send.1,
+                    ts_us,
+                    exposure_us,
+                    lock_fn,
+                    unlock_fn,
+                )
+            };
+            let _ = tx.send(rc);
+        });
+
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(rc) => {
+                handle.join().expect("ingest worker thread panicked");
+                rc
+            }
+            Err(err) => {
+                // Keep thread detached only after reporting deadlock clearly; process exits on panic.
+                panic!(
+                    "avf_camera_ingest_pixel_buffer_for_test deadlocked past 2s watchdog \
+                     (sync->mutex likely held across lock_fn/vImageScale): {err:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn discovery_runloop_pump_skips_main_thread_and_allows_background_threads() {
+        // SAFETY: Pure predicate taking an `int` flag.
+        unsafe {
+            assert_eq!(
+                avf_should_pump_discovery_runloop(1),
+                0,
+                "main thread must NEVER pump kCFRunLoopDefaultMode"
+            );
+            assert_eq!(
+                avf_should_pump_discovery_runloop(-1),
+                0,
+                "non-zero is_main_thread must skip runloop pump"
+            );
+            assert_eq!(
+                avf_should_pump_discovery_runloop(0),
+                1,
+                "background threads may pump kCFRunLoopDefaultMode"
+            );
+        }
+    }
+
+    #[test]
+    fn ingest_pixel_buffer_runs_copy_and_vimage_scale_outside_sync_mutex() {
+        let _pool = AutoreleasePool::new();
+        let _hook_guard = LOCK_HOOK_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        // 1. Cancel invoked on the SAME thread inside `lock_fn` while scaling 8x8 -> 4x4.
+        {
+            let (_fmt, _dev, _session, cam) = create_started_mock_cam(4, 4);
+            let cv_buf = CvPixelBufferGuard::create(8, 8, K_CV_PIXEL_FORMAT_TYPE_32_BGRA);
+            cv_buf.populate_bgra_rows(8, 8, |_, _| [0x11, 0x22, 0x33, 0xFF]);
+
+            HOOK_CAM_PTR.store(cam.as_ptr(), Ordering::SeqCst);
+            let ingest_rc = run_ingest_with_watchdog(
+                cam.as_ptr(),
+                cv_buf.as_ptr(),
+                10_000,
+                250,
+                cancel_during_lock_fn,
+                real_unlock_fn,
+            );
+            HOOK_CAM_PTR.store(ptr::null_mut(), Ordering::SeqCst);
+
+            assert_eq!(ingest_rc, AVF_OK);
+
+            let mut out_buf = [0u8; 64];
+            let mut out_len: c_uint = 0;
+            let mut out_w: c_uint = 0;
+            let mut out_h: c_uint = 0;
+            let mut out_seq: u64 = 0;
+            let mut out_ts: u64 = 0;
+            let mut out_exp: u64 = 0;
+            // SAFETY: `cam` is live and all out-pointers are valid stack locals.
+            let dq_rc = unsafe {
+                sys::avf_camera_dequeue_timeout(
+                    cam.as_ptr(),
+                    0,
+                    out_buf.as_mut_ptr(),
+                    out_buf.len() as c_uint,
+                    &mut out_len,
+                    &mut out_w,
+                    &mut out_h,
+                    &mut out_seq,
+                    &mut out_ts,
+                    &mut out_exp,
+                )
+            };
+            assert_eq!(
+                dq_rc, AVF_ERR_CANCELLED,
+                "dequeue must observe AVF_ERR_CANCELLED triggered during lock_fn"
+            );
+        }
+
+        // 2. Normal scaling ingestion (8x8 -> 4x4) delivers exact scaled pixels and metadata.
+        {
+            let (_fmt, _dev, _session, cam) = create_started_mock_cam(4, 4);
+            let cv_buf = CvPixelBufferGuard::create(8, 8, K_CV_PIXEL_FORMAT_TYPE_32_BGRA);
+            let solid = [0x24u8, 0x48, 0x6C, 0xFF];
+            cv_buf.populate_bgra_rows(8, 8, |_, _| solid);
+
+            let ingest_rc = run_ingest_with_watchdog(
+                cam.as_ptr(),
+                cv_buf.as_ptr(),
+                123_456,
+                789,
+                real_lock_fn,
+                real_unlock_fn,
+            );
+            assert_eq!(ingest_rc, AVF_OK);
+
+            let mut out_buf = [0u8; 64];
+            let mut out_len: c_uint = 0;
+            let mut out_w: c_uint = 0;
+            let mut out_h: c_uint = 0;
+            let mut out_seq: u64 = 0;
+            let mut out_ts: u64 = 0;
+            let mut out_exp: u64 = 0;
+            // SAFETY: `cam` is live and all out-pointers are valid stack locals.
+            let dq_rc = unsafe {
+                sys::avf_camera_dequeue_timeout(
+                    cam.as_ptr(),
+                    0,
+                    out_buf.as_mut_ptr(),
+                    out_buf.len() as c_uint,
+                    &mut out_len,
+                    &mut out_w,
+                    &mut out_h,
+                    &mut out_seq,
+                    &mut out_ts,
+                    &mut out_exp,
+                )
+            };
+            assert_eq!(dq_rc, AVF_OK);
+            assert_eq!(out_len, 4 * 4 * 4);
+            assert_eq!(out_w, 4);
+            assert_eq!(out_h, 4);
+            assert_eq!(out_seq, 1);
+            assert_eq!(out_ts, 123_456);
+            assert_eq!(out_exp, 789);
+            assert_eq!(out_buf.as_slice(), solid.repeat(4 * 4).as_slice());
+        }
+
+        // 3. Same-size padded ingestion (5x4 -> 5x4) copies active rows without stride leakage.
+        {
+            const W: usize = 5;
+            const H: usize = 4;
+            let (_fmt, _dev, _session, cam) = create_started_mock_cam(W as u32, H as u32);
+            let cv_buf = CvPixelBufferGuard::create(W, H, K_CV_PIXEL_FORMAT_TYPE_32_BGRA);
+
+            let mut expected = Vec::with_capacity(W * H * 4);
+            for y in 0..H {
+                for x in 0..W {
+                    expected.extend_from_slice(&[x as u8, y as u8, 0xA5, 0xFF]);
+                }
+            }
+            cv_buf.populate_bgra_rows(W, H, |x, y| [x as u8, y as u8, 0xA5, 0xFF]);
+
+            let ingest_rc = run_ingest_with_watchdog(
+                cam.as_ptr(),
+                cv_buf.as_ptr(),
+                42_000,
+                15,
+                real_lock_fn,
+                real_unlock_fn,
+            );
+            assert_eq!(ingest_rc, AVF_OK);
+
+            let mut out_buf = [0u8; W * H * 4];
+            let mut out_len: c_uint = 0;
+            let mut out_w: c_uint = 0;
+            let mut out_h: c_uint = 0;
+            let mut out_seq: u64 = 0;
+            let mut out_ts: u64 = 0;
+            let mut out_exp: u64 = 0;
+            // SAFETY: `cam` is live and all out-pointers are valid stack locals.
+            let dq_rc = unsafe {
+                sys::avf_camera_dequeue_timeout(
+                    cam.as_ptr(),
+                    0,
+                    out_buf.as_mut_ptr(),
+                    out_buf.len() as c_uint,
+                    &mut out_len,
+                    &mut out_w,
+                    &mut out_h,
+                    &mut out_seq,
+                    &mut out_ts,
+                    &mut out_exp,
+                )
+            };
+            assert_eq!(dq_rc, AVF_OK);
+            assert_eq!(out_len, (W * H * 4) as u32);
+            assert_eq!(out_w, W as u32);
+            assert_eq!(out_h, H as u32);
+            assert_eq!(out_seq, 1);
+            assert_eq!(out_buf.as_slice(), expected.as_slice());
+        }
+
+        // 4. `avf_camera_stop` invoked during `lock_fn` discards the stale frame.
+        {
+            let (_fmt, _dev, _session, cam) = create_started_mock_cam(4, 4);
+            let cv_buf = CvPixelBufferGuard::create(8, 8, K_CV_PIXEL_FORMAT_TYPE_32_BGRA);
+            cv_buf.populate_bgra_rows(8, 8, |_, _| [0x77, 0x88, 0x99, 0xFF]);
+
+            HOOK_CAM_PTR.store(cam.as_ptr(), Ordering::SeqCst);
+            let ingest_rc = run_ingest_with_watchdog(
+                cam.as_ptr(),
+                cv_buf.as_ptr(),
+                99_999,
+                100,
+                stop_during_lock_fn,
+                real_unlock_fn,
+            );
+            HOOK_CAM_PTR.store(ptr::null_mut(), Ordering::SeqCst);
+
+            assert_eq!(
+                ingest_rc, AVF_ERR_STOPPED,
+                "ingest must discard stale frame when stopped during lock/scale"
+            );
+
+            let mut out_buf = [0u8; 64];
+            let mut out_len: c_uint = 0;
+            let mut out_w: c_uint = 0;
+            let mut out_h: c_uint = 0;
+            let mut out_seq: u64 = 0;
+            let mut out_ts: u64 = 0;
+            let mut out_exp: u64 = 0;
+            // SAFETY: `cam` is live and all out-pointers are valid stack locals.
+            let dq_rc = unsafe {
+                sys::avf_camera_dequeue_timeout(
+                    cam.as_ptr(),
+                    0,
+                    out_buf.as_mut_ptr(),
+                    out_buf.len() as c_uint,
+                    &mut out_len,
+                    &mut out_w,
+                    &mut out_h,
+                    &mut out_seq,
+                    &mut out_ts,
+                    &mut out_exp,
+                )
+            };
+            assert_eq!(
+                dq_rc, AVF_ERR_STOPPED,
+                "dequeue must return AVF_ERR_STOPPED rather than delivering a stale frame"
+            );
+        }
+    }
+
+    #[test]
+    fn copy_cv_pixel_buffer_with_scratch_reuses_vimage_temp_buf_and_zeroes_tail() {
+        let cv_buf = CvPixelBufferGuard::create(16, 16, K_CV_PIXEL_FORMAT_TYPE_32_BGRA);
+        let solid = [0x33u8, 0x66, 0x99, 0xFF];
+        cv_buf.populate_bgra_rows(16, 16, |_, _| solid);
+
+        let mut io = CBufferGuard::empty();
+        let mut scratch = VimageScratchGuard::empty();
+        let mut out_len: u32 = 0;
+
+        // SAFETY: Valid 16x16 BGRA32 pixel buffer scaled down to 8x8 with persistent scratch.
+        let rc1 = unsafe {
+            avf_copy_cv_pixel_buffer_bgra_with_scratch(
+                cv_buf.as_ptr(),
+                8,
+                8,
+                &mut io.ptr,
+                &mut io.cap,
+                &mut out_len,
+                &mut scratch.buf,
+                &mut scratch.cap,
+                real_lock_fn,
+                real_unlock_fn,
+            )
+        };
+        assert_eq!(rc1, AVF_OK);
+        assert_eq!(out_len, 8 * 8 * 4);
+        assert!(io.cap >= out_len);
+        assert_eq!(
+            io.as_slice(out_len as usize),
+            solid.repeat(8 * 8).as_slice()
+        );
+
+        let first_scratch_buf = scratch.buf;
+        let first_scratch_cap = scratch.cap;
+        if first_scratch_cap > 0 {
+            assert!(
+                !first_scratch_buf.is_null(),
+                "non-zero vimage_cap must have a valid scratch pointer"
+            );
+        }
+
+        // Second frame with different pixel values reuses `io` and `scratch` without reallocating.
+        let solid2 = [0xAAu8, 0xBB, 0xCC, 0xFF];
+        cv_buf.populate_bgra_rows(16, 16, |_, _| solid2);
+        out_len = 0;
+
+        // SAFETY: Reuses `io` and `scratch` across frames.
+        let rc2 = unsafe {
+            avf_copy_cv_pixel_buffer_bgra_with_scratch(
+                cv_buf.as_ptr(),
+                8,
+                8,
+                &mut io.ptr,
+                &mut io.cap,
+                &mut out_len,
+                &mut scratch.buf,
+                &mut scratch.cap,
+                real_lock_fn,
+                real_unlock_fn,
+            )
+        };
+        assert_eq!(rc2, AVF_OK);
+        assert_eq!(out_len, 8 * 8 * 4);
+        assert_eq!(
+            io.as_slice(out_len as usize),
+            solid2.repeat(8 * 8).as_slice()
+        );
+        assert_eq!(
+            scratch.cap, first_scratch_cap,
+            "vimage_cap must stay stable across identically-sized frames"
+        );
+        assert_eq!(
+            scratch.buf, first_scratch_buf,
+            "vimage_buf pointer must be reused across frames"
         );
     }
 }
