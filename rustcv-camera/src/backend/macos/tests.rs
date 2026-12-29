@@ -49,7 +49,7 @@ fn explicit_non_bgra32_pixel_format_is_rejected_without_opening_hardware() {
 
 #[test]
 fn avf_camera_open_by_id_rejects_invalid_dimensions_and_null_device_id() {
-    let cases: [(*const c_char, c_uint, c_uint, &str); 6] = [
+    let cases: [(*const c_char, c_uint, c_uint, &str); 7] = [
         (ptr::null(), 640, 480, "null device_id"),
         (c"0".as_ptr(), 0, 480, "zero width"),
         (c"0".as_ptr(), 640, 0, "zero height"),
@@ -65,6 +65,12 @@ fn avf_camera_open_by_id_rejects_invalid_dimensions_and_null_device_id() {
             u32::MAX,
             2,
             "overflow u32::MAX x 2 x 4 > u32::MAX",
+        ),
+        (
+            c"0".as_ptr(),
+            2_147_529_989,
+            2_147_437_308,
+            "u64 wraparound 2147529989 x 2147437308 x 4",
         ),
     ];
 
@@ -1311,4 +1317,419 @@ fn configure_device_format_rejects_null_device_or_format() {
     assert_eq!(lock_held, 0);
     assert_eq!(dev.state().lock_count, 0);
     assert_eq!(dev.state().unlock_count, 0);
+}
+
+// ─── Part 3: CoreVideo Pixel Buffer Lock/Unlock & Copy Tests (Issue #28) ─────
+
+mod corevideo_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    const K_CV_PIXEL_FORMAT_TYPE_32_BGRA: u32 = 0x4247_5241; // 'BGRA'
+    const K_CV_PIXEL_FORMAT_TYPE_420_VIDEO: u32 = 0x3432_3076; // '420v'
+    const K_CV_RETURN_SUCCESS: i32 = 0;
+    const K_CV_RETURN_ERROR: i32 = -6660;
+    const K_CV_RETURN_INVALID_ARGUMENT: i32 = -6661;
+
+    type AvfPixelBufferLockFn = unsafe extern "C" fn(pixel_buffer: *mut c_void, flags: u64) -> i32;
+
+    #[link(name = "CoreVideo", kind = "framework")]
+    extern "C" {
+        fn CVPixelBufferCreate(
+            allocator: *const c_void,
+            width: usize,
+            height: usize,
+            pixel_format_type: u32,
+            pixel_buffer_attributes: *const c_void,
+            pixel_buffer_out: *mut *mut c_void,
+        ) -> i32;
+        fn CVPixelBufferRelease(pixel_buffer: *mut c_void);
+        fn CVPixelBufferLockBaseAddress(pixel_buffer: *mut c_void, lock_flags: u64) -> i32;
+        fn CVPixelBufferUnlockBaseAddress(pixel_buffer: *mut c_void, unlock_flags: u64) -> i32;
+        fn CVPixelBufferGetBaseAddress(pixel_buffer: *mut c_void) -> *mut u8;
+        fn CVPixelBufferGetBytesPerRow(pixel_buffer: *mut c_void) -> usize;
+    }
+
+    extern "C" {
+        fn malloc(size: usize) -> *mut c_void;
+        fn free(ptr: *mut c_void);
+
+        fn avf_copy_cv_pixel_buffer_bgra(
+            img_buf_ptr: *mut c_void,
+            target_w: u32,
+            target_h: u32,
+            io_buf: *mut *mut u8,
+            io_cap: *mut u32,
+            out_len: *mut u32,
+            lock_fn: AvfPixelBufferLockFn,
+            unlock_fn: AvfPixelBufferLockFn,
+        ) -> c_int;
+    }
+
+    static COUNTER_TEST_MUTEX: Mutex<()> = Mutex::new(());
+    static LOCK_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static UNLOCK_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static MOCK_LOCK_RETURN: AtomicI32 = AtomicI32::new(K_CV_RETURN_ERROR);
+
+    struct CounterGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+    impl CounterGuard {
+        fn acquire() -> Self {
+            let guard = COUNTER_TEST_MUTEX
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            LOCK_CALLS.store(0, Ordering::SeqCst);
+            UNLOCK_CALLS.store(0, Ordering::SeqCst);
+            Self(guard)
+        }
+    }
+
+    unsafe extern "C" fn failing_lock_fn(_pixel_buffer: *mut c_void, _flags: u64) -> i32 {
+        LOCK_CALLS.fetch_add(1, Ordering::SeqCst);
+        MOCK_LOCK_RETURN.load(Ordering::SeqCst)
+    }
+
+    unsafe extern "C" fn recording_noop_unlock_fn(_pixel_buffer: *mut c_void, _flags: u64) -> i32 {
+        UNLOCK_CALLS.fetch_add(1, Ordering::SeqCst);
+        K_CV_RETURN_SUCCESS
+    }
+
+    unsafe extern "C" fn counting_real_lock_fn(pixel_buffer: *mut c_void, flags: u64) -> i32 {
+        LOCK_CALLS.fetch_add(1, Ordering::SeqCst);
+        CVPixelBufferLockBaseAddress(pixel_buffer, flags)
+    }
+
+    unsafe extern "C" fn counting_real_unlock_fn(pixel_buffer: *mut c_void, flags: u64) -> i32 {
+        UNLOCK_CALLS.fetch_add(1, Ordering::SeqCst);
+        CVPixelBufferUnlockBaseAddress(pixel_buffer, flags)
+    }
+
+    struct CvPixelBufferGuard(*mut c_void);
+
+    impl CvPixelBufferGuard {
+        fn create(width: usize, height: usize, pixel_format: u32) -> Self {
+            let mut buf: *mut c_void = ptr::null_mut();
+            // SAFETY: Passing null allocator/attributes and a valid stack out-pointer to CoreVideo.
+            let rc = unsafe {
+                CVPixelBufferCreate(
+                    ptr::null(),
+                    width,
+                    height,
+                    pixel_format,
+                    ptr::null(),
+                    &mut buf,
+                )
+            };
+            assert_eq!(
+                rc, K_CV_RETURN_SUCCESS,
+                "CVPixelBufferCreate({width}x{height}, 0x{pixel_format:08x}) failed: {rc}"
+            );
+            assert!(!buf.is_null());
+            Self(buf)
+        }
+
+        fn as_ptr(&self) -> *mut c_void {
+            self.0
+        }
+
+        fn populate_bgra_rows(
+            &self,
+            width: usize,
+            height: usize,
+            mut pixel_at: impl FnMut(usize, usize) -> [u8; 4],
+        ) -> usize {
+            // SAFETY: `self.0` is a valid BGRA32 `CVPixelBufferRef`; balanced unlock follows below.
+            let lock_rc = unsafe { CVPixelBufferLockBaseAddress(self.0, 0) };
+            assert_eq!(lock_rc, K_CV_RETURN_SUCCESS);
+
+            // SAFETY: Buffer is locked for CPU access above.
+            let base = unsafe { CVPixelBufferGetBaseAddress(self.0) };
+            assert!(!base.is_null());
+            // SAFETY: Buffer is locked and non-planar BGRA32.
+            let bytes_per_row = unsafe { CVPixelBufferGetBytesPerRow(self.0) };
+            assert!(bytes_per_row >= width * 4);
+
+            for y in 0..height {
+                // SAFETY: Row `y < height` lies within `height * bytes_per_row` allocated bytes.
+                let row = unsafe {
+                    std::slice::from_raw_parts_mut(base.add(y * bytes_per_row), bytes_per_row)
+                };
+                // Fill stride padding bytes with a sentinel to catch any stride leakage.
+                row.fill(0xEE);
+                for x in 0..width {
+                    let px = pixel_at(x, y);
+                    row[x * 4..x * 4 + 4].copy_from_slice(&px);
+                }
+            }
+
+            // SAFETY: Matches the successful `CVPixelBufferLockBaseAddress(..., 0)` above.
+            let unlock_rc = unsafe { CVPixelBufferUnlockBaseAddress(self.0, 0) };
+            assert_eq!(unlock_rc, K_CV_RETURN_SUCCESS);
+            bytes_per_row
+        }
+    }
+
+    impl Drop for CvPixelBufferGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was created by `CVPixelBufferCreate` with +1 retain count.
+                unsafe { CVPixelBufferRelease(self.0) };
+            }
+        }
+    }
+
+    struct CBufferGuard {
+        ptr: *mut u8,
+        cap: u32,
+    }
+
+    impl CBufferGuard {
+        fn empty() -> Self {
+            Self {
+                ptr: ptr::null_mut(),
+                cap: 0,
+            }
+        }
+
+        fn filled(len: usize, fill: u8) -> Self {
+            // SAFETY: `malloc` allocates `len` bytes that can be reallocated/freed by C `realloc`/`free`.
+            let p = unsafe { malloc(len) as *mut u8 };
+            assert!(!p.is_null(), "malloc({len}) failed");
+            // SAFETY: `p` is valid for `len` writable bytes.
+            unsafe { ptr::write_bytes(p, fill, len) };
+            Self {
+                ptr: p,
+                cap: u32::try_from(len).expect("len fits in u32"),
+            }
+        }
+
+        fn as_slice(&self, len: usize) -> &[u8] {
+            assert!(len <= self.cap as usize);
+            if len == 0 {
+                &[]
+            } else {
+                // SAFETY: `self.ptr` points to `self.cap` valid bytes.
+                unsafe { std::slice::from_raw_parts(self.ptr, len) }
+            }
+        }
+    }
+
+    impl Drop for CBufferGuard {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() {
+                // SAFETY: `self.ptr` came from C `malloc` or `realloc` in `bridge.m`.
+                unsafe { free(self.ptr as *mut c_void) };
+                self.ptr = ptr::null_mut();
+                self.cap = 0;
+            }
+        }
+    }
+
+    #[test]
+    fn copy_cv_pixel_buffer_returns_err_without_unlock_when_lock_fails() {
+        let _guard = CounterGuard::acquire();
+        let cv_buf = CvPixelBufferGuard::create(4, 4, K_CV_PIXEL_FORMAT_TYPE_32_BGRA);
+
+        for lock_err in [K_CV_RETURN_ERROR, K_CV_RETURN_INVALID_ARGUMENT] {
+            LOCK_CALLS.store(0, Ordering::SeqCst);
+            UNLOCK_CALLS.store(0, Ordering::SeqCst);
+            MOCK_LOCK_RETURN.store(lock_err, Ordering::SeqCst);
+
+            let mut io = CBufferGuard::filled(4 * 4 * 4, 0x5A);
+            let mut out_len: u32 = 0xDEAD;
+
+            // SAFETY: `cv_buf` is a live BGRA32 `CVPixelBufferRef`; `io` and `out_len` are valid.
+            let rc = unsafe {
+                avf_copy_cv_pixel_buffer_bgra(
+                    cv_buf.as_ptr(),
+                    4,
+                    4,
+                    &mut io.ptr,
+                    &mut io.cap,
+                    &mut out_len,
+                    failing_lock_fn,
+                    recording_noop_unlock_fn,
+                )
+            };
+
+            assert_eq!(
+                rc, AVF_ERR_SESSION,
+                "expected AVF_ERR_SESSION for lock_err={lock_err}"
+            );
+            assert_eq!(LOCK_CALLS.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                UNLOCK_CALLS.load(Ordering::SeqCst),
+                0,
+                "must NOT perform unbalanced unlock when lock returns {lock_err}"
+            );
+            assert_eq!(
+                out_len, 0xDEAD,
+                "out_len must remain untouched on lock failure"
+            );
+            assert!(
+                io.as_slice(4 * 4 * 4).iter().all(|&b| b == 0x5A),
+                "io_buf sentinel bytes must remain untouched on lock failure"
+            );
+        }
+    }
+
+    #[test]
+    fn copy_cv_pixel_buffer_copies_padded_rows_with_balanced_lock_unlock() {
+        let _guard = CounterGuard::acquire();
+        const WIDTH: usize = 5;
+        const HEIGHT: usize = 4;
+        let cv_buf = CvPixelBufferGuard::create(WIDTH, HEIGHT, K_CV_PIXEL_FORMAT_TYPE_32_BGRA);
+
+        let mut expected = Vec::with_capacity(WIDTH * HEIGHT * 4);
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                expected.extend_from_slice(&[
+                    (y as u8).wrapping_mul(32).wrapping_add(x as u8),
+                    0x40 + (y as u8),
+                    0x80 + (x as u8),
+                    0xFF,
+                ]);
+            }
+        }
+
+        let bytes_per_row = cv_buf.populate_bgra_rows(WIDTH, HEIGHT, |x, y| {
+            [
+                (y as u8).wrapping_mul(32).wrapping_add(x as u8),
+                0x40 + (y as u8),
+                0x80 + (x as u8),
+                0xFF,
+            ]
+        });
+        assert!(
+            bytes_per_row > WIDTH * 4,
+            "expected CoreVideo stride padding (bytes_per_row={bytes_per_row}, dst_row_bytes={})",
+            WIDTH * 4
+        );
+
+        let mut io = CBufferGuard::empty();
+        let mut out_len: u32 = 0;
+
+        // SAFETY: `cv_buf` is a valid 5x4 BGRA32 buffer; `io` is initialized empty for `realloc`.
+        let rc = unsafe {
+            avf_copy_cv_pixel_buffer_bgra(
+                cv_buf.as_ptr(),
+                WIDTH as u32,
+                HEIGHT as u32,
+                &mut io.ptr,
+                &mut io.cap,
+                &mut out_len,
+                counting_real_lock_fn,
+                counting_real_unlock_fn,
+            )
+        };
+
+        assert_eq!(rc, AVF_OK);
+        assert_eq!(LOCK_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(UNLOCK_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(out_len, (WIDTH * HEIGHT * 4) as u32);
+        assert!(io.cap >= out_len);
+        assert_eq!(io.as_slice(out_len as usize), expected.as_slice());
+    }
+
+    #[test]
+    fn copy_cv_pixel_buffer_scales_solid_color_with_balanced_lock_unlock() {
+        let _guard = CounterGuard::acquire();
+        let cv_buf = CvPixelBufferGuard::create(8, 4, K_CV_PIXEL_FORMAT_TYPE_32_BGRA);
+        let solid = [0x11u8, 0x22, 0x33, 0xFF];
+        cv_buf.populate_bgra_rows(8, 4, |_, _| solid);
+
+        let mut io = CBufferGuard::empty();
+        let mut out_len: u32 = 0;
+
+        // SAFETY: `cv_buf` is a valid 8x4 BGRA32 buffer scaled down to 4x2 via `vImageScale_ARGB8888`.
+        let rc = unsafe {
+            avf_copy_cv_pixel_buffer_bgra(
+                cv_buf.as_ptr(),
+                4,
+                2,
+                &mut io.ptr,
+                &mut io.cap,
+                &mut out_len,
+                counting_real_lock_fn,
+                counting_real_unlock_fn,
+            )
+        };
+
+        assert_eq!(rc, AVF_OK);
+        assert_eq!(LOCK_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(UNLOCK_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(out_len, 4 * 2 * 4);
+
+        let expected: Vec<u8> = solid.repeat(4 * 2);
+        assert_eq!(io.as_slice(out_len as usize), expected.as_slice());
+    }
+
+    #[test]
+    fn copy_cv_pixel_buffer_rejects_non_bgra32_and_invalid_inputs_without_locking() {
+        let _guard = CounterGuard::acquire();
+        let bgra_buf = CvPixelBufferGuard::create(4, 4, K_CV_PIXEL_FORMAT_TYPE_32_BGRA);
+        let yuv_buf = CvPixelBufferGuard::create(8, 4, K_CV_PIXEL_FORMAT_TYPE_420_VIDEO);
+
+        let cases: [(*mut c_void, u32, u32, &str); 8] = [
+            (yuv_buf.as_ptr(), 8, 4, "non-BGRA32 420v format"),
+            (ptr::null_mut(), 4, 4, "null img_buf_ptr"),
+            (bgra_buf.as_ptr(), 0, 4, "zero target_w"),
+            (bgra_buf.as_ptr(), 4, 0, "zero target_h"),
+            (bgra_buf.as_ptr(), 0, 0, "zero target_w and target_h"),
+            (
+                bgra_buf.as_ptr(),
+                65_536,
+                65_536,
+                "overflow 65536x65536x4 > u32::MAX",
+            ),
+            (
+                bgra_buf.as_ptr(),
+                u32::MAX,
+                2,
+                "overflow u32::MAX x 2 x 4 > u32::MAX",
+            ),
+            (
+                bgra_buf.as_ptr(),
+                2_147_529_989,
+                2_147_437_308,
+                "u64 wraparound 2147529989 x 2147437308 x 4",
+            ),
+        ];
+
+        for (img_ptr, w, h, label) in cases {
+            LOCK_CALLS.store(0, Ordering::SeqCst);
+            UNLOCK_CALLS.store(0, Ordering::SeqCst);
+
+            let mut io = CBufferGuard::empty();
+            let mut out_len: u32 = 0xDEAD;
+
+            // SAFETY: Tests invalid dimensions, null buffer, and non-BGRA32 format pre-lock guards.
+            let rc = unsafe {
+                avf_copy_cv_pixel_buffer_bgra(
+                    img_ptr,
+                    w,
+                    h,
+                    &mut io.ptr,
+                    &mut io.cap,
+                    &mut out_len,
+                    counting_real_lock_fn,
+                    counting_real_unlock_fn,
+                )
+            };
+
+            assert_eq!(rc, AVF_ERR_SESSION, "expected AVF_ERR_SESSION for {label}");
+            assert_eq!(
+                LOCK_CALLS.load(Ordering::SeqCst),
+                0,
+                "must NOT lock for {label}"
+            );
+            assert_eq!(
+                UNLOCK_CALLS.load(Ordering::SeqCst),
+                0,
+                "must NOT unlock for {label}"
+            );
+            assert_eq!(out_len, 0xDEAD, "out_len must remain untouched for {label}");
+        }
+    }
 }
