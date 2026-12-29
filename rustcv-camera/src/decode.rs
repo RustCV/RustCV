@@ -25,14 +25,16 @@ use crate::simd::{nv12_row_to_bgr, yuyv_row_to_bgr, YuvCoeffs};
 
 // ─── Controllable Decode Parallelism ────────────────────────────────────────
 
-/// Default minimum pixel count (`640 × 480 = 307_200`) before large-frame YUV decoding
+/// Default minimum pixel count (`640 × 480 = 307_200`) before BGR conversion
 /// dispatches row stripes across worker threads under `--features parallel`.
 pub const DEFAULT_DECODE_MIN_PARALLEL_PIXELS: usize = 640 * 480;
 
 /// Default minimum number of rows per parallel decode stripe.
 pub const DEFAULT_DECODE_MIN_ROWS_PER_CHUNK: usize = 16;
 
-/// Runtime configuration controlling multi-core row-striped YUV decoding in `rustcv-camera`.
+/// Runtime configuration for row-striped YUV and pure-Rust MJPEG conversion to BGR.
+/// JPEG decompression runs on the caller. The final RGB-to-BGR conversion can use
+/// the existing bounded pool when `num_threads >= 2` and the size thresholds are met.
 ///
 /// When used through the top-level `rustcv` crate, `rustcv::set_parallel_config` and
 /// `rustcv::ParallelPool::install` automatically synchronize this configuration and share the
@@ -40,7 +42,7 @@ pub const DEFAULT_DECODE_MIN_ROWS_PER_CHUNK: usize = 16;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DecodeParallelConfig {
     /// Maximum worker threads:
-    /// - `0`: Use Rayon's default hardware concurrency.
+    /// - `0`: Use Rayon's default hardware concurrency for YUV. MJPEG stays on the caller.
     /// - `1`: Force strictly single-threaded decoding (never touches Rayon).
     /// - `N >= 2`: Execute inside a bounded `N`-thread pool.
     pub num_threads: usize,
@@ -300,11 +302,14 @@ fn for_each_decode_row_chunk_mut<F>(
     dst: &mut [u8],
     rows: usize,
     cols: usize,
-    row_stride: usize,
+    source_format: PixelFormat,
     row_fn: F,
 ) where
     F: Fn(usize, &mut [u8]) + Sync,
 {
+    let Some(row_stride) = cols.checked_mul(3) else {
+        return;
+    };
     if rows == 0 || row_stride == 0 {
         return;
     }
@@ -334,7 +339,10 @@ fn for_each_decode_row_chunk_mut<F>(
             (guard.config, pool)
         };
 
-        if cfg.should_parallelize(rows, cols) {
+        // MJPEG may use an explicitly sized pool, but must never initialize Rayon's
+        // global pool. Decide from the same snapshot as the worker pool above.
+        let use_pool = source_format != PixelFormat::Mjpeg || cfg.num_threads >= 2;
+        if use_pool && cfg.should_parallelize(rows, cols) {
             let chunk_rows = cfg.chunk_rows(rows).max(1);
             if let Some(chunk_bytes) = chunk_rows.checked_mul(row_stride) {
                 use rayon::prelude::*;
@@ -371,7 +379,7 @@ fn for_each_decode_row_chunk_mut<F>(
         }
     }
 
-    let _ = cols;
+    let _ = source_format;
     row_fn(0, active);
 }
 
@@ -412,7 +420,7 @@ pub fn decode_frame_with_limits(
             decode_mjpeg(&repaired, mat, limits, decompressor)?;
             #[cfg(not(feature = "turbojpeg"))]
             decode_mjpeg(&repaired, mat, limits)?;
-            // Both `jpeg-decoder` and `turbojpeg` decode JFIF YCbCr into full-range sRGB/BGR.
+            // Both JPEG backends decode JFIF YCbCr into full-range sRGB/BGR.
             mat.set_colorimetry(ColorSpace::Srgb, ColorRange::Full);
         }
         PixelFormat::Yuyv => {
@@ -781,89 +789,59 @@ fn decode_mjpeg(
     Ok(())
 }
 
-/// Pure-Rust fallback MJPEG decoder using `jpeg-decoder` with pre-decode dimension checks.
+/// Decode on the calling thread, including when it belongs to a bounded RustCV pool.
+/// Disabling Rayon in `jpeg-decoder` still spawns OS threads for large images.
 #[cfg(not(feature = "turbojpeg"))]
 fn decode_mjpeg(src: &[u8], mat: &mut Mat, limits: FrameDecodeLimits) -> Result<()> {
-    let mut decoder = jpeg_decoder::Decoder::new(src);
+    use zune_jpeg::zune_core::{
+        bytestream::ZCursor, colorspace::ColorSpace as JpegColorSpace, options::DecoderOptions,
+    };
+    use zune_jpeg::JpegDecoder;
+
+    // RGB is supported for YCbCr, grayscale, RGB and CMYK/YCCK inputs alike.
+    let options = DecoderOptions::default()
+        .set_num_threads(1)
+        .set_max_width(limits.max_width as usize)
+        .set_max_height(limits.max_height as usize)
+        .set_strict_mode(true)
+        .jpeg_set_out_colorspace(JpegColorSpace::RGB);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(src), options);
     decoder
-        .read_info()
-        .map_err(|e| CameraError::DecodeError(format!("JPEG header: {}", e)))?;
-    let info = decoder
-        .info()
+        .decode_headers()
+        .map_err(|e| CameraError::DecodeError(format!("JPEG header: {e}")))?;
+    let (width, height) = decoder
+        .dimensions()
         .ok_or_else(|| CameraError::DecodeError("missing JPEG image info".into()))?;
 
-    let w = u32::from(info.width);
-    let h = u32::from(info.height);
-    let _ = validate_dims_and_limits(w, h, limits)?;
+    // JPEG stores both dimensions in 16-bit SOF fields.
+    let (w, h) = (width as u32, height as u32);
+    validate_dims_and_limits(w, h, limits)?;
 
+    // Decode before resizing so a truncated scan leaves the previous frame intact.
     let pixels = decoder
         .decode()
-        .map_err(|e| CameraError::DecodeError(format!("JPEG decode: {}", e)))?;
-
-    let src_bpp: usize = match info.pixel_format {
-        jpeg_decoder::PixelFormat::RGB24 => 3,
-        jpeg_decoder::PixelFormat::L8 => 1,
-        jpeg_decoder::PixelFormat::CMYK32 => 4,
-        other => {
-            return Err(CameraError::DecodeError(format!(
-                "unsupported JPEG pixel format: {:?}",
-                other
-            )));
-        }
-    };
-    let expected_src = (w as usize)
-        .checked_mul(h as usize)
-        .and_then(|px| px.checked_mul(src_bpp))
-        .ok_or_else(|| {
-            CameraError::DecodeError(format!("JPEG buffer size overflow for {}x{}", w, h))
-        })?;
-    if pixels.len() < expected_src {
+        .map_err(|e| CameraError::DecodeError(format!("JPEG decode: {e}")))?;
+    // validate_dims_and_limits checked the packed three-channel size for overflow.
+    let expected = width * height * 3;
+    if pixels.len() != expected {
         return Err(CameraError::DecodeError(format!(
-            "decoded JPEG buffer too small: got {} bytes, expected {}",
-            pixels.len(),
-            expected_src
+            "decoded JPEG buffer has {} bytes, expected {expected}",
+            pixels.len()
         )));
     }
 
     mat.try_resize(h, w, 3)?;
-    let dst = mat.data_mut();
-
-    match info.pixel_format {
-        jpeg_decoder::PixelFormat::RGB24 => {
-            rgb_to_bgr(&pixels[..expected_src], dst);
-        }
-        jpeg_decoder::PixelFormat::L8 => {
-            for (&gray, d) in pixels[..expected_src]
-                .iter()
-                .zip(dst.as_chunks_mut::<3>().0.iter_mut())
-            {
-                d[0] = gray;
-                d[1] = gray;
-                d[2] = gray;
-            }
-        }
-        jpeg_decoder::PixelFormat::CMYK32 => {
-            for (cmyk, d) in pixels[..expected_src]
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .zip(dst.as_chunks_mut::<3>().0.iter_mut())
-            {
-                let c = cmyk[0] as u32;
-                let m = cmyk[1] as u32;
-                let y = cmyk[2] as u32;
-                let k = cmyk[3] as u32;
-                let r = (c * k) / 255;
-                let g = (m * k) / 255;
-                let b = (y * k) / 255;
-                d[0] = b as u8;
-                d[1] = g as u8;
-                d[2] = r as u8;
-            }
-        }
-        _ => unreachable!("JPEG pixel format already validated above"),
-    }
-
+    let row_bytes = mat.step();
+    for_each_decode_row_chunk_mut(
+        mat.data_mut(),
+        height,
+        width,
+        PixelFormat::Mjpeg,
+        |first_row, chunk| {
+            let start = first_row * row_bytes;
+            rgb_to_bgr(&pixels[start..start + chunk.len()], chunk);
+        },
+    );
     Ok(())
 }
 
@@ -923,7 +901,7 @@ fn yuyv_to_bgr_strided_coeffs(
         &mut dst[..min_dst],
         height,
         width,
-        dst_row_bytes,
+        PixelFormat::Yuyv,
         |y_start, dst_chunk| {
             for (local_y, dst_row) in dst_chunk.chunks_exact_mut(dst_row_bytes).enumerate() {
                 let y = y_start + local_y;
@@ -995,7 +973,7 @@ fn nv12_to_bgr_strided_coeffs(
         &mut dst[..min_dst],
         height,
         width,
-        dst_row_bytes,
+        PixelFormat::Nv12,
         |y_start, dst_chunk| {
             for (local_y, dst_row) in dst_chunk.chunks_exact_mut(dst_row_bytes).enumerate() {
                 let y = y_start + local_y;
@@ -1219,6 +1197,46 @@ mod tests {
         // Re-running on the repaired JPEG is a zero-copy borrow because DHT is now present.
         let second = ensure_mjpeg_huffman_tables(&repaired);
         assert!(matches!(second, Cow::Borrowed(_)));
+    }
+
+    #[test]
+    #[cfg(not(feature = "turbojpeg"))]
+    fn mjpeg_grayscale_without_dht_checks_header_limits_and_preserves_mat_on_error() {
+        // One 8x8 grayscale block with unit quantization and no Huffman tables.
+        let mut jpeg = vec![0xff, 0xd8, 0xff, 0xdb, 0, 67, 0];
+        jpeg.extend([1; 64]);
+        jpeg.extend([
+            0xff, 0xc0, 0, 11, 8, 0, 8, 0, 8, 1, 1, 0x11, 0, // SOF0
+            0xff, 0xda, 0, 8, 1, 1, 0, 0, 63, 0,    // SOS
+            0x2b, // DC difference 0, end of block, padding
+            0xff, 0xd9, // EOI
+        ]);
+        // Deliberately smaller driver dimensions. The JPEG header determines the output.
+        let frame = Frame::from_slice(&jpeg, 1, 1, 0, PixelFormat::Mjpeg, 0, 0);
+        let mut mat = frame.decode_bgr().unwrap();
+        assert_eq!((mat.cols(), mat.rows(), mat.channels()), (8, 8, 3));
+        assert_eq!(mat.data(), &[128; 8 * 8 * 3]);
+        assert_eq!(mat.color_space(), ColorSpace::Srgb);
+        assert_eq!(mat.color_range(), ColorRange::Full);
+
+        mat.data_mut().fill(42);
+        for limits in [
+            FrameDecodeLimits::default().with_max_dimensions(7, 8),
+            FrameDecodeLimits::default().with_max_output_bytes(8 * 8 * 3 - 1),
+        ] {
+            assert!(matches!(
+                frame.decode_into_with_limits(&mut mat, limits),
+                Err(CameraError::DecodeError(_))
+            ));
+        }
+        let truncated =
+            Frame::from_slice(&jpeg[..jpeg.len() - 3], 8, 8, 0, PixelFormat::Mjpeg, 0, 0);
+        assert!(matches!(
+            truncated.decode_into(&mut mat),
+            Err(CameraError::DecodeError(_))
+        ));
+        assert_eq!((mat.cols(), mat.rows(), mat.channels()), (8, 8, 3));
+        assert_eq!(mat.data(), &[42; 8 * 8 * 3]);
     }
 
     #[test]

@@ -219,11 +219,11 @@ fn main() -> ExitCode {
     println!("Capture Backend:   {}", backend_name());
     println!("SIMD Backend:      {}", rustcv_camera::simd_backend());
     println!(
-        "TurboJPEG SIMD:    {}",
+        "MJPEG Decoder:     {}",
         if cfg!(feature = "turbojpeg") {
-            "enabled"
+            "libjpeg-turbo"
         } else {
-            "disabled (pure-Rust jpeg-decoder)"
+            "zune-jpeg (pure Rust, single-threaded JPEG decompression, automatic SIMD dispatch)"
         }
     );
     let perm = Camera::permission_status();

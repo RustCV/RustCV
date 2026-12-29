@@ -20,7 +20,7 @@ parallel = ["dep:rayon"]
 
 [dependencies]
 thiserror = "2"
-jpeg-decoder = "0.3"
+zune-jpeg = { version = "0.5.19", default-features = false, features = ["std", "x86", "neon"] }
 tracing = { version = "0.1", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
