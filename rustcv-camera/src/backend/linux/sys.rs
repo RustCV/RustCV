@@ -12,36 +12,22 @@ use v4l2_sys_mit::*;
 
 // ─── V4L2 ioctl command numbers ─────────────────────────────────────────────
 
-/// Build a Linux V4L2 ioctl request code: `direction(2) | size(14) | type(8) | nr(8)`.
-const fn ioc(dir: u32, typ: u8, nr: u8, size: usize) -> u32 {
-    (dir << 30) | ((size as u32 & 0x3FFF) << 16) | ((typ as u32) << 8) | (nr as u32)
-}
-const fn ior<T>(typ: u8, nr: u8) -> u32 {
-    ioc(2, typ, nr, mem::size_of::<T>())
-}
-const fn iow<T>(typ: u8, nr: u8) -> u32 {
-    ioc(1, typ, nr, mem::size_of::<T>())
-}
-const fn iowr<T>(typ: u8, nr: u8) -> u32 {
-    ioc(3, typ, nr, mem::size_of::<T>())
-}
-
-const VIDIOC_QUERYCAP: u32 = ior::<v4l2_capability>(b'V', 0);
-const VIDIOC_ENUM_FMT: u32 = iowr::<v4l2_fmtdesc>(b'V', 2);
-const VIDIOC_S_FMT: u32 = iowr::<v4l2_format>(b'V', 5);
-const VIDIOC_REQBUFS: u32 = iowr::<v4l2_requestbuffers>(b'V', 8);
-const VIDIOC_QUERYBUF: u32 = iowr::<v4l2_buffer>(b'V', 9);
-const VIDIOC_QBUF: u32 = iowr::<v4l2_buffer>(b'V', 15);
-const VIDIOC_DQBUF: u32 = iowr::<v4l2_buffer>(b'V', 17);
-const VIDIOC_STREAMON: u32 = iow::<u32>(b'V', 18);
-const VIDIOC_STREAMOFF: u32 = iow::<u32>(b'V', 19);
-const VIDIOC_G_PARM: u32 = iowr::<v4l2_streamparm>(b'V', 21);
-const VIDIOC_S_PARM: u32 = iowr::<v4l2_streamparm>(b'V', 22);
-const VIDIOC_G_CTRL: u32 = iowr::<v4l2_control>(b'V', 27);
-const VIDIOC_S_CTRL: u32 = iowr::<v4l2_control>(b'V', 28);
-const VIDIOC_QUERYCTRL: u32 = iowr::<v4l2_queryctrl>(b'V', 36);
-const VIDIOC_ENUM_FRAMESIZES: u32 = iowr::<v4l2_frmsizeenum>(b'V', 74);
-const VIDIOC_ENUM_FRAMEINTERVALS: u32 = iowr::<v4l2_frmivalenum>(b'V', 75);
+const VIDIOC_QUERYCAP: libc::Ioctl = libc::_IOR::<v4l2_capability>(b'V' as u32, 0);
+const VIDIOC_ENUM_FMT: libc::Ioctl = libc::_IOWR::<v4l2_fmtdesc>(b'V' as u32, 2);
+const VIDIOC_S_FMT: libc::Ioctl = libc::_IOWR::<v4l2_format>(b'V' as u32, 5);
+const VIDIOC_REQBUFS: libc::Ioctl = libc::_IOWR::<v4l2_requestbuffers>(b'V' as u32, 8);
+const VIDIOC_QUERYBUF: libc::Ioctl = libc::_IOWR::<v4l2_buffer>(b'V' as u32, 9);
+const VIDIOC_QBUF: libc::Ioctl = libc::_IOWR::<v4l2_buffer>(b'V' as u32, 15);
+const VIDIOC_DQBUF: libc::Ioctl = libc::_IOWR::<v4l2_buffer>(b'V' as u32, 17);
+const VIDIOC_STREAMON: libc::Ioctl = libc::_IOW::<u32>(b'V' as u32, 18);
+const VIDIOC_STREAMOFF: libc::Ioctl = libc::_IOW::<u32>(b'V' as u32, 19);
+const VIDIOC_G_PARM: libc::Ioctl = libc::_IOWR::<v4l2_streamparm>(b'V' as u32, 21);
+const VIDIOC_S_PARM: libc::Ioctl = libc::_IOWR::<v4l2_streamparm>(b'V' as u32, 22);
+const VIDIOC_G_CTRL: libc::Ioctl = libc::_IOWR::<v4l2_control>(b'V' as u32, 27);
+const VIDIOC_S_CTRL: libc::Ioctl = libc::_IOWR::<v4l2_control>(b'V' as u32, 28);
+const VIDIOC_QUERYCTRL: libc::Ioctl = libc::_IOWR::<v4l2_queryctrl>(b'V' as u32, 36);
+const VIDIOC_ENUM_FRAMESIZES: libc::Ioctl = libc::_IOWR::<v4l2_frmsizeenum>(b'V' as u32, 74);
+const VIDIOC_ENUM_FRAMEINTERVALS: libc::Ioctl = libc::_IOWR::<v4l2_frmivalenum>(b'V' as u32, 75);
 
 const V4L2_BUF_TYPE_VIDEO_CAPTURE: u32 = 1;
 const V4L2_MEMORY_MMAP: u32 = 1;
@@ -86,10 +72,10 @@ pub const V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC: u32 = 0x0000_2000;
 ///
 /// # Safety
 /// `arg` must point to a valid, properly aligned structure matching `request`'s kernel ABI.
-unsafe fn v4l2_ioctl(fd: RawFd, request: u32, arg: *mut libc::c_void) -> io::Result<()> {
+unsafe fn v4l2_ioctl(fd: RawFd, request: libc::Ioctl, arg: *mut libc::c_void) -> io::Result<()> {
     loop {
         // SAFETY: Caller guarantees `arg` matches `request` ABI and `fd` is a valid V4L2 descriptor.
-        let ret = unsafe { libc::ioctl(fd, request as libc::Ioctl, arg) };
+        let ret = unsafe { libc::ioctl(fd, request, arg) };
         if ret != -1 {
             return Ok(());
         }
@@ -511,6 +497,26 @@ pub fn close_fd(fd: RawFd) {
 /// Memory-map a V4L2 buffer into user space (`PROT_READ | PROT_WRITE`, `MAP_SHARED`).
 pub fn mmap_buffer(fd: RawFd, length: usize, offset: u32) -> io::Result<*mut u8> {
     // SAFETY: `fd`, `length`, and `offset` come directly from `VIDIOC_QUERYBUF`.
+    // On 32-bit targets with 32-bit `off_t` (glibc/uclibc/bionic), use `mmap64` with a
+    // zero-extended 64-bit offset so V4L2 offsets `>= 0x8000_0000` are never sign-extended.
+    #[cfg(all(
+        target_pointer_width = "32",
+        not(any(target_env = "musl", target_env = "ohos", target_os = "emscripten"))
+    ))]
+    let ptr = unsafe {
+        libc::mmap64(
+            std::ptr::null_mut(),
+            length,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            fd,
+            i64::from(offset) as libc::off64_t,
+        )
+    };
+    #[cfg(not(all(
+        target_pointer_width = "32",
+        not(any(target_env = "musl", target_env = "ohos", target_os = "emscripten"))
+    )))]
     let ptr = unsafe {
         libc::mmap(
             std::ptr::null_mut(),
@@ -518,7 +524,7 @@ pub fn mmap_buffer(fd: RawFd, length: usize, offset: u32) -> io::Result<*mut u8>
             libc::PROT_READ | libc::PROT_WRITE,
             libc::MAP_SHARED,
             fd,
-            offset as libc::off_t,
+            i64::from(offset) as libc::off_t,
         )
     };
     if ptr == libc::MAP_FAILED {

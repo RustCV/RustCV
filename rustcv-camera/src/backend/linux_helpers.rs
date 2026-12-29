@@ -54,6 +54,78 @@ where
     }
 }
 
+/// Linux architecture family for `_IOC` bit-field layout.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IoctlArch {
+    /// `asm-generic/ioctl.h` layout (x86, x86_64, ARM, AArch64, RISC-V, etc.):
+    /// `dir(2)@30 | size(14)@16 | type(8)@8 | nr(8)@0`.
+    Generic,
+    /// PowerPC, MIPS, and SPARC `<asm/ioctl.h>` layout:
+    /// `dir(3)@29 | size(13)@16 | type(8)@8 | nr(8)@0` (`NONE=1, READ=2, WRITE=4`).
+    PowerPcMipsSparc,
+}
+
+/// Direction flags encoded into a Linux `_IOC` command number.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IocDir {
+    None,
+    Write,
+    Read,
+    ReadWrite,
+}
+
+/// Pure-Rust model of Linux `_IOC` encoding across generic and PowerPC/MIPS/SPARC ABIs.
+///
+/// Returns `None` if `size` exceeds the architecture's `_IOC_SIZEBITS` limit (`0x3FFF` on
+/// [`IoctlArch::Generic`], `0x1FFF` on [`IoctlArch::PowerPcMipsSparc`]) instead of silently
+/// truncating.
+#[allow(dead_code)]
+pub(crate) const fn encode_ioc(
+    arch: IoctlArch,
+    dir: IocDir,
+    typ: u8,
+    nr: u8,
+    size: usize,
+) -> Option<u32> {
+    let (max_size, dir_shift, dir_bits): (usize, u32, u32) = match arch {
+        IoctlArch::Generic => (
+            0x3FFF,
+            30,
+            match dir {
+                IocDir::None => 0,
+                IocDir::Write => 1,
+                IocDir::Read => 2,
+                IocDir::ReadWrite => 3,
+            },
+        ),
+        IoctlArch::PowerPcMipsSparc => (
+            0x1FFF,
+            29,
+            match dir {
+                IocDir::None => 1,
+                IocDir::Read => 2,
+                IocDir::Write => 4,
+                IocDir::ReadWrite => 6,
+            },
+        ),
+    };
+
+    if size > max_size {
+        return None;
+    }
+
+    Some((dir_bits << dir_shift) | ((size as u32) << 16) | ((typ as u32) << 8) | (nr as u32))
+}
+
+/// Zero-extend an unsigned 32-bit V4L2 `m.offset` into a signed 64-bit file offset (`off64_t`),
+/// preventing sign-extension of offsets `>= 0x8000_0000` on 32-bit targets.
+#[allow(dead_code)]
+pub(crate) const fn mmap_offset_to_off64(offset: u32) -> i64 {
+    offset as i64
+}
+
 #[cfg(test)]
 #[path = "linux_helpers_tests.rs"]
 mod tests;
