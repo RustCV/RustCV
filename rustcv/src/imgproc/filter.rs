@@ -914,6 +914,18 @@ pub fn canny_into(
 
     let rows = src.rows as usize;
     let cols = src.cols as usize;
+
+    // Images narrower than 3 pixels in either axis have no interior NMS neighborhood,
+    // so they need no scratch space: return before the scratch-size limits below, which
+    // would otherwise reject a long thin strip on 32-bit targets.
+    if rows < 3 || cols < 3 {
+        dst.ensure_size(src.rows, src.cols, 1, ElementType::U8)?;
+        dst.color_space = src.color_space;
+        dst.color_range = src.color_range;
+        dst.data.fill(0);
+        return Ok(());
+    }
+
     let pixels = rows
         .checked_mul(cols)
         .ok_or_else(|| RustCvError::InvalidDimensions("canny: pixel count overflow".to_string()))?;
@@ -923,15 +935,6 @@ pub fn canny_into(
         )));
     }
     let scratch_bytes = checked_scratch_bytes(pixels.checked_mul(8), "canny")?;
-
-    // Images narrower than 3 pixels in either axis have no interior NMS neighborhood.
-    if rows < 3 || cols < 3 {
-        dst.ensure_size(src.rows, src.cols, 1, ElementType::U8)?;
-        dst.color_space = src.color_space;
-        dst.color_range = src.color_range;
-        dst.data.fill(0);
-        return Ok(());
-    }
 
     let workspace = scratch.try_as_mut_slice(scratch_bytes)?;
 
