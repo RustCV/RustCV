@@ -552,22 +552,4 @@ impl Drop for AvfBackend {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn explicit_non_bgra32_pixel_format_is_rejected_without_opening_hardware() {
-        let mut backend = AvfBackend::new();
-        for unsupported in [PixelFormat::Yuyv, PixelFormat::Mjpeg, PixelFormat::Nv12] {
-            let cfg = CameraConfig::new()
-                .resolution(640, 480)
-                .fps(30)
-                .pixel_format(unsupported);
-            let err = backend.open("0", &cfg).unwrap_err();
-            assert!(
-                matches!(err, CameraError::FormatNotSupported),
-                "expected FormatNotSupported for {unsupported:?}, got {err:?}"
-            );
-        }
-    }
-}
+mod tests;
