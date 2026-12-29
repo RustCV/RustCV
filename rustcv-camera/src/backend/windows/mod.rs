@@ -752,15 +752,38 @@ impl MsmfActorState {
 
     fn set_auto_exposure(&mut self, enabled: bool) -> Result<()> {
         let ctrl = self.cam_control()?;
-        let (mut cur, mut _flags) = (0i32, 0i32);
+        let cur = crate::backend::control_helpers::resolve_windows_auto_control_value(
+            || {
+                let (mut val, mut _flags) = (0i32, 0i32);
+                // SAFETY: Valid COM interface queried from `IMFMediaSource` on the MTA actor thread.
+                unsafe { ctrl.Get(CameraControl_Exposure.0, &mut val, &mut _flags) }
+                    .map(|()| val)
+                    .map_err(|e| CameraError::ControlNotSupported(format!("auto_exposure: {e}")))
+            },
+            || {
+                let (mut lo, mut hi, mut step, mut def, mut _caps) = (0, 0, 0, 0, 0);
+                // SAFETY: Valid COM interface queried from `IMFMediaSource` on the MTA actor thread.
+                unsafe {
+                    ctrl.GetRange(
+                        CameraControl_Exposure.0,
+                        &mut lo,
+                        &mut hi,
+                        &mut step,
+                        &mut def,
+                        &mut _caps,
+                    )
+                }
+                .map(|()| (lo, hi, step, def))
+                .map_err(|e| CameraError::ControlNotSupported(format!("auto_exposure: {e}")))
+            },
+        )?;
+        let flags = if enabled {
+            CameraControl_Flags_Auto.0
+        } else {
+            CameraControl_Flags_Manual.0
+        };
         // SAFETY: Valid COM interface queried from `IMFMediaSource` on the MTA actor thread.
         unsafe {
-            let _ = ctrl.Get(CameraControl_Exposure.0, &mut cur, &mut _flags);
-            let flags = if enabled {
-                CameraControl_Flags_Auto.0
-            } else {
-                CameraControl_Flags_Manual.0
-            };
             ctrl.Set(CameraControl_Exposure.0, cur, flags)
                 .map_err(|e| CameraError::ControlNotSupported(format!("auto_exposure: {e}")))
         }
@@ -784,19 +807,24 @@ impl MsmfActorState {
         let log2_val = sec.log2().round() as i32;
         // SAFETY: `ctrl` is a valid `IAMCameraControl` COM interface; all out-pointers are valid stack locals.
         unsafe {
-            let (mut lo, mut hi, mut _step, mut _def, mut _caps) = (0, 0, 0, 0, 0);
+            let (mut lo, mut hi, mut step, mut _def, mut _caps) = (0, 0, 0, 0, 0);
             let clamped = if ctrl
                 .GetRange(
                     CameraControl_Exposure.0,
                     &mut lo,
                     &mut hi,
-                    &mut _step,
+                    &mut step,
                     &mut _def,
                     &mut _caps,
                 )
                 .is_ok()
             {
-                log2_val.clamp(lo, hi)
+                crate::backend::control_helpers::snap_clamped_control_value(
+                    i64::from(log2_val),
+                    lo,
+                    hi,
+                    step,
+                )
             } else {
                 log2_val
             };
@@ -823,22 +851,20 @@ impl MsmfActorState {
 
     fn set_gain(&mut self, gain: f32) -> Result<()> {
         let amp = self.video_proc_amp()?;
-        let (mut lo, mut hi, mut _step, mut _def, mut _caps) = (0, 0, 0, 0, 0);
+        let (mut lo, mut hi, mut step, mut _def, mut _caps) = (0, 0, 0, 0, 0);
         // SAFETY: `amp` is a valid `IAMVideoProcAmp` COM interface; all out-pointers are stack locals.
         unsafe {
             amp.GetRange(
                 VideoProcAmp_Gain.0,
                 &mut lo,
                 &mut hi,
-                &mut _step,
+                &mut step,
                 &mut _def,
                 &mut _caps,
             )
             .map_err(|e| CameraError::ControlNotSupported(format!("gain: {e}")))?;
-            let span = i64::from(hi) - i64::from(lo);
-            let raw = (i64::from(lo)
-                + (span as f64 * f64::from(gain.clamp(0.0, 1.0))).round() as i64)
-                .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+            let raw =
+                crate::backend::control_helpers::snap_normalized_control_value(gain, lo, hi, step);
             amp.Set(VideoProcAmp_Gain.0, raw, VideoProcAmp_Flags_Manual.0)
                 .map_err(|e| CameraError::ControlNotSupported(format!("gain: {e}")))
         }
@@ -869,15 +895,38 @@ impl MsmfActorState {
 
     fn set_auto_focus(&mut self, enabled: bool) -> Result<()> {
         let ctrl = self.cam_control()?;
-        let (mut cur, mut _flags) = (0, 0);
-        // SAFETY: `ctrl` is a valid `IAMCameraControl` COM interface; out-pointers are stack locals.
+        let cur = crate::backend::control_helpers::resolve_windows_auto_control_value(
+            || {
+                let (mut val, mut _flags) = (0i32, 0i32);
+                // SAFETY: `ctrl` is a valid `IAMCameraControl` COM interface; out-pointers are stack locals.
+                unsafe { ctrl.Get(CameraControl_Focus.0, &mut val, &mut _flags) }
+                    .map(|()| val)
+                    .map_err(|e| CameraError::ControlNotSupported(format!("auto_focus: {e}")))
+            },
+            || {
+                let (mut lo, mut hi, mut step, mut def, mut _caps) = (0, 0, 0, 0, 0);
+                // SAFETY: `ctrl` is a valid `IAMCameraControl` COM interface; out-pointers are stack locals.
+                unsafe {
+                    ctrl.GetRange(
+                        CameraControl_Focus.0,
+                        &mut lo,
+                        &mut hi,
+                        &mut step,
+                        &mut def,
+                        &mut _caps,
+                    )
+                }
+                .map(|()| (lo, hi, step, def))
+                .map_err(|e| CameraError::ControlNotSupported(format!("auto_focus: {e}")))
+            },
+        )?;
+        let flags = if enabled {
+            CameraControl_Flags_Auto.0
+        } else {
+            CameraControl_Flags_Manual.0
+        };
+        // SAFETY: `ctrl` is a valid `IAMCameraControl` COM interface on the MTA actor thread.
         unsafe {
-            let _ = ctrl.Get(CameraControl_Focus.0, &mut cur, &mut _flags);
-            let flags = if enabled {
-                CameraControl_Flags_Auto.0
-            } else {
-                CameraControl_Flags_Manual.0
-            };
             ctrl.Set(CameraControl_Focus.0, cur, flags)
                 .map_err(|e| CameraError::ControlNotSupported(format!("auto_focus: {e}")))
         }
@@ -885,22 +934,20 @@ impl MsmfActorState {
 
     fn set_focus(&mut self, focus: f32) -> Result<()> {
         let ctrl = self.cam_control()?;
-        let (mut lo, mut hi, mut _step, mut _def, mut _caps) = (0, 0, 0, 0, 0);
+        let (mut lo, mut hi, mut step, mut _def, mut _caps) = (0, 0, 0, 0, 0);
         // SAFETY: `ctrl` is a valid `IAMCameraControl` COM interface; all out-pointers are stack locals.
         unsafe {
             ctrl.GetRange(
                 CameraControl_Focus.0,
                 &mut lo,
                 &mut hi,
-                &mut _step,
+                &mut step,
                 &mut _def,
                 &mut _caps,
             )
             .map_err(|e| CameraError::ControlNotSupported(format!("focus: {e}")))?;
-            let span = i64::from(hi) - i64::from(lo);
-            let raw = (i64::from(lo)
-                + (span as f64 * f64::from(focus.clamp(0.0, 1.0))).round() as i64)
-                .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+            let raw =
+                crate::backend::control_helpers::snap_normalized_control_value(focus, lo, hi, step);
             ctrl.Set(CameraControl_Focus.0, raw, CameraControl_Flags_Manual.0)
                 .map_err(|e| CameraError::ControlNotSupported(format!("focus: {e}")))
         }
@@ -908,15 +955,40 @@ impl MsmfActorState {
 
     fn set_auto_white_balance(&mut self, enabled: bool) -> Result<()> {
         let amp = self.video_proc_amp()?;
-        let (mut cur, mut _flags) = (0, 0);
-        // SAFETY: `amp` is a valid `IAMVideoProcAmp` COM interface; out-pointers are stack locals.
+        let cur = crate::backend::control_helpers::resolve_windows_auto_control_value(
+            || {
+                let (mut val, mut _flags) = (0i32, 0i32);
+                // SAFETY: `amp` is a valid `IAMVideoProcAmp` COM interface; out-pointers are stack locals.
+                unsafe { amp.Get(VideoProcAmp_WhiteBalance.0, &mut val, &mut _flags) }
+                    .map(|()| val)
+                    .map_err(|e| {
+                        CameraError::ControlNotSupported(format!("auto_white_balance: {e}"))
+                    })
+            },
+            || {
+                let (mut lo, mut hi, mut step, mut def, mut _caps) = (0, 0, 0, 0, 0);
+                // SAFETY: `amp` is a valid `IAMVideoProcAmp` COM interface; out-pointers are stack locals.
+                unsafe {
+                    amp.GetRange(
+                        VideoProcAmp_WhiteBalance.0,
+                        &mut lo,
+                        &mut hi,
+                        &mut step,
+                        &mut def,
+                        &mut _caps,
+                    )
+                }
+                .map(|()| (lo, hi, step, def))
+                .map_err(|e| CameraError::ControlNotSupported(format!("auto_white_balance: {e}")))
+            },
+        )?;
+        let flags = if enabled {
+            VideoProcAmp_Flags_Auto.0
+        } else {
+            VideoProcAmp_Flags_Manual.0
+        };
+        // SAFETY: `amp` is a valid `IAMVideoProcAmp` COM interface on the MTA actor thread.
         unsafe {
-            let _ = amp.Get(VideoProcAmp_WhiteBalance.0, &mut cur, &mut _flags);
-            let flags = if enabled {
-                VideoProcAmp_Flags_Auto.0
-            } else {
-                VideoProcAmp_Flags_Manual.0
-            };
             amp.Set(VideoProcAmp_WhiteBalance.0, cur, flags)
                 .map_err(|e| CameraError::ControlNotSupported(format!("auto_white_balance: {e}")))
         }
@@ -924,11 +996,32 @@ impl MsmfActorState {
 
     fn set_white_balance_kelvin(&mut self, kelvin: u32) -> Result<()> {
         let amp = self.video_proc_amp()?;
-        // SAFETY: `amp` is a valid `IAMVideoProcAmp` COM interface.
+        // SAFETY: `amp` is a valid `IAMVideoProcAmp` COM interface; all out-pointers are stack locals.
         unsafe {
+            let (mut lo, mut hi, mut step, mut _def, mut _caps) = (0, 0, 0, 0, 0);
+            let raw = if amp
+                .GetRange(
+                    VideoProcAmp_WhiteBalance.0,
+                    &mut lo,
+                    &mut hi,
+                    &mut step,
+                    &mut _def,
+                    &mut _caps,
+                )
+                .is_ok()
+            {
+                crate::backend::control_helpers::snap_clamped_control_value(
+                    i64::from(kelvin),
+                    lo,
+                    hi,
+                    step,
+                )
+            } else {
+                kelvin.min(i32::MAX as u32) as i32
+            };
             amp.Set(
                 VideoProcAmp_WhiteBalance.0,
-                kelvin.min(i32::MAX as u32) as i32,
+                raw,
                 VideoProcAmp_Flags_Manual.0,
             )
             .map_err(|e| CameraError::ControlNotSupported(format!("white_balance_kelvin: {e}")))
