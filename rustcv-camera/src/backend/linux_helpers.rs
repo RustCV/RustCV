@@ -8,6 +8,23 @@ use std::io;
 use std::time::{Duration, Instant};
 
 use crate::error::{CameraError, Result};
+use crate::pixel_format::PixelFormat;
+
+/// V4L2 single-planar video capture capability flag (`V4L2_CAP_VIDEO_CAPTURE`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) const V4L2_CAP_VIDEO_CAPTURE: u32 = 0x0000_0001;
+/// V4L2 multi-planar video capture capability flag (`V4L2_CAP_VIDEO_CAPTURE_MPLANE`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) const V4L2_CAP_VIDEO_CAPTURE_MPLANE: u32 = 0x0000_1000;
+/// V4L2 per-device capabilities override flag (`V4L2_CAP_DEVICE_CAPS`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) const V4L2_CAP_DEVICE_CAPS: u32 = 0x8000_0000;
+/// V4L2 single-planar video capture buffer type (`V4L2_BUF_TYPE_VIDEO_CAPTURE`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) const V4L2_BUF_TYPE_VIDEO_CAPTURE: u32 = 1;
+/// V4L2 multi-planar video capture buffer type (`V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) const V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE: u32 = 9;
 
 /// Re-queue a previously dequeued V4L2 buffer index back to the driver before the
 /// next `poll()` / `VIDIOC_DQBUF`.
@@ -206,6 +223,140 @@ where
             return Ok(LinuxPollOutcome::Ready);
         }
     }
+}
+
+/// Resolve the effective V4L2 capability bitmask, honoring `V4L2_CAP_DEVICE_CAPS`
+/// when set by the driver.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) const fn effective_cap_flags(capabilities: u32, device_caps: u32) -> u32 {
+    if (capabilities & V4L2_CAP_DEVICE_CAPS) != 0 {
+        device_caps
+    } else {
+        capabilities
+    }
+}
+
+/// Determine the V4L2 capture buffer type (`VIDEO_CAPTURE` vs `VIDEO_CAPTURE_MPLANE`)
+/// for a device's capability flags, returning `None` for non-capture nodes.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) const fn capture_buf_type_for_caps(capabilities: u32, device_caps: u32) -> Option<u32> {
+    let flags = effective_cap_flags(capabilities, device_caps);
+    if (flags & V4L2_CAP_VIDEO_CAPTURE) != 0 {
+        Some(V4L2_BUF_TYPE_VIDEO_CAPTURE)
+    } else if (flags & V4L2_CAP_VIDEO_CAPTURE_MPLANE) != 0 {
+        Some(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+    } else {
+        None
+    }
+}
+
+/// Synthesize representative discrete `(width, height)` candidate modes for a V4L2
+/// `CONTINUOUS` or `STEPWISE` frame-size descriptor.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn synthesize_stepwise_resolutions(
+    min_w: u32,
+    max_w: u32,
+    step_w: u32,
+    min_h: u32,
+    max_h: u32,
+    step_h: u32,
+) -> Vec<(u32, u32)> {
+    const STANDARD_RESOLUTIONS: [(u32, u32); 7] = [
+        (320, 240),
+        (640, 480),
+        (800, 600),
+        (1280, 720),
+        (1920, 1080),
+        (2560, 1440),
+        (3840, 2160),
+    ];
+
+    if min_w == 0 || min_h == 0 || min_w > max_w || min_h > max_h {
+        return Vec::new();
+    }
+
+    let sw = step_w.max(1);
+    let sh = step_h.max(1);
+    let snap = |val: u32, min: u32, max: u32, step: u32| -> u32 {
+        let clamped = val.clamp(min, max);
+        min + ((clamped - min) / step) * step
+    };
+
+    let mut out = Vec::with_capacity(STANDARD_RESOLUTIONS.len() + 2);
+    let mut push_unique = |pair: (u32, u32)| {
+        if !out.contains(&pair) {
+            out.push(pair);
+        }
+    };
+
+    push_unique((min_w, min_h));
+    for (w, h) in STANDARD_RESOLUTIONS {
+        if (min_w..=max_w).contains(&w) && (min_h..=max_h).contains(&h) {
+            push_unique((snap(w, min_w, max_w, sw), snap(h, min_h, max_h, sh)));
+        }
+    }
+    push_unique((snap(max_w, min_w, max_w, sw), snap(max_h, min_h, max_h, sh)));
+
+    out
+}
+
+/// Retry a V4L2 `open(2)` operation when interrupted by `eintr_errno`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn open_device_with_eintr<F>(eintr_errno: i32, mut open_fn: F) -> io::Result<i32>
+where
+    F: FnMut() -> io::Result<i32>,
+{
+    loop {
+        match open_fn() {
+            Ok(fd) => return Ok(fd),
+            Err(e) if e.raw_os_error() == Some(eintr_errno) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Open a V4L2 file descriptor and validate its capture capabilities before exposing the FD,
+/// closing it via `close_fn` on capability query failure or non-capture nodes.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn open_and_query_caps_with<O, Q, C>(
+    open_fn: O,
+    query_caps_fn: Q,
+    close_fn: C,
+) -> Result<(i32, u32)>
+where
+    O: FnOnce() -> Result<i32>,
+    Q: FnOnce(i32) -> Result<Option<u32>>,
+    C: FnOnce(i32),
+{
+    let fd = open_fn()?;
+    match query_caps_fn(fd) {
+        Ok(Some(buf_type)) => Ok((fd, buf_type)),
+        Ok(None) => {
+            close_fn(fd);
+            Err(CameraError::DeviceNotFound(
+                "device does not support video capture".to_string(),
+            ))
+        }
+        Err(e) => {
+            close_fn(fd);
+            Err(e)
+        }
+    }
+}
+
+/// Verify that a driver-applied pixel format did not silently override an explicitly
+/// requested format.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn validate_applied_pixel_format(
+    requested: Option<PixelFormat>,
+    applied: PixelFormat,
+) -> Result<()> {
+    if let Some(req) = requested {
+        if req != applied {
+            return Err(CameraError::FormatNotSupported);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

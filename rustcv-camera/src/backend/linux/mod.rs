@@ -28,9 +28,6 @@ use crate::negotiate::{
 };
 use crate::pixel_format::PixelFormat;
 
-/// V4L2 `V4L2_CAP_DEVICE_CAPS` capability flag.
-const V4L2_CAP_DEVICE_CAPS: u32 = 0x8000_0000;
-
 // ─── MmapBuffer ─────────────────────────────────────────────────────────────
 
 /// A single memory-mapped kernel buffer released via `munmap()` on drop.
@@ -55,13 +52,8 @@ fn c_bytes_to_string(bytes: &[u8]) -> String {
     String::from_utf8_lossy(&bytes[..end]).trim().to_owned()
 }
 
-fn is_capture_device(caps: &v4l2_sys_mit::v4l2_capability) -> bool {
-    let flags = if (caps.capabilities & V4L2_CAP_DEVICE_CAPS) != 0 {
-        caps.device_caps
-    } else {
-        caps.capabilities
-    };
-    (flags & v4l2_sys_mit::V4L2_CAP_VIDEO_CAPTURE) != 0
+fn capture_buf_type(caps: &v4l2_sys_mit::v4l2_capability) -> Option<u32> {
+    crate::backend::linux_helpers::capture_buf_type_for_caps(caps.capabilities, caps.device_caps)
 }
 
 fn map_open_error(device: &str, err: io::Error) -> CameraError {
@@ -132,9 +124,15 @@ pub(crate) fn list_devices() -> Result<Vec<DeviceInfo>> {
         let Ok(fd) = v4l2_sys::open_device(&path) else {
             continue;
         };
-        let caps = match v4l2_sys::query_capabilities(fd) {
-            Ok(c) if is_capture_device(&c) => c,
-            _ => {
+        let (caps, buf_type) = match v4l2_sys::query_capabilities(fd) {
+            Ok(c) => match capture_buf_type(&c) {
+                Some(bt) => (c, bt),
+                None => {
+                    v4l2_sys::close_fd(fd);
+                    continue;
+                }
+            },
+            Err(_) => {
                 v4l2_sys::close_fd(fd);
                 continue;
             }
@@ -143,7 +141,7 @@ pub(crate) fn list_devices() -> Result<Vec<DeviceInfo>> {
         let name = c_bytes_to_string(&caps.card);
         let bus = c_bytes_to_string(&caps.bus_info);
         let bus_info = if bus.is_empty() { None } else { Some(bus) };
-        let supported_modes = enumerate_modes_for_fd(fd);
+        let supported_modes = enumerate_modes_for_fd(fd, buf_type);
         v4l2_sys::close_fd(fd);
 
         devices.push(DeviceInfo {
@@ -192,50 +190,79 @@ pub(crate) fn permission_status() -> PermissionStatus {
     }
 }
 
-fn enumerate_modes_for_fd(fd: RawFd) -> Vec<CameraMode> {
+fn fps_bounds_from_cap(fps_cap: &FpsCapability) -> (u32, u32) {
+    match fps_cap {
+        FpsCapability::Discrete(rates) if !rates.is_empty() => {
+            let lo = rates.iter().map(|r| r.rounded_fps()).min().unwrap_or(0);
+            let hi = rates.iter().map(|r| r.rounded_fps()).max().unwrap_or(0);
+            (lo, hi)
+        }
+        FpsCapability::Range {
+            min_milli_fps,
+            max_milli_fps,
+        } => (
+            ((min_milli_fps + 500) / 1000) as u32,
+            ((max_milli_fps + 500) / 1000) as u32,
+        ),
+        _ => (0, 0),
+    }
+}
+
+fn enumerate_modes_for_fd(fd: RawFd, buf_type: u32) -> Vec<CameraMode> {
     let mut modes = Vec::new();
     let mut fmt_idx = 0;
-    while let Ok(desc) = v4l2_sys::enum_formats(fd, fmt_idx) {
+    while let Ok(desc) = v4l2_sys::enum_formats(fd, buf_type, fmt_idx) {
         let pf = PixelFormat::from_fourcc(desc.pixelformat);
         fmt_idx += 1;
 
         let mut size_idx = 0;
         while let Ok(size) = v4l2_sys::enum_frame_sizes(fd, desc.pixelformat, size_idx) {
-            if size.type_ == 1 {
-                // SAFETY: `size.type_ == 1` selects `V4L2_FRMSIZE_TYPE_DISCRETE`.
-                let d = unsafe { &size.__bindgen_anon_1.discrete };
-                if d.width > 0 && d.height > 0 {
-                    let fps_cap = V4l2Backend::enumerate_fps_for_mode(
-                        fd,
-                        desc.pixelformat,
-                        d.width,
-                        d.height,
-                    );
-                    let (min_fps, max_fps) = match fps_cap {
-                        FpsCapability::Discrete(ref rates) if !rates.is_empty() => {
-                            let lo = rates.iter().map(|r| r.rounded_fps()).min().unwrap_or(0);
-                            let hi = rates.iter().map(|r| r.rounded_fps()).max().unwrap_or(0);
-                            (lo, hi)
-                        }
-                        FpsCapability::Range {
-                            min_milli_fps,
-                            max_milli_fps,
-                        } => (
-                            ((min_milli_fps + 500) / 1000) as u32,
-                            ((max_milli_fps + 500) / 1000) as u32,
-                        ),
-                        _ => (0, 0),
-                    };
-                    modes.push(CameraMode {
-                        width: d.width,
-                        height: d.height,
-                        min_fps,
-                        max_fps,
-                        pixel_format: pf,
-                    });
+            match size.type_ {
+                1 => {
+                    // SAFETY: `size.type_ == 1` selects `V4L2_FRMSIZE_TYPE_DISCRETE`.
+                    let d = unsafe { &size.__bindgen_anon_1.discrete };
+                    if d.width > 0 && d.height > 0 {
+                        let fps_cap = V4l2Backend::enumerate_fps_for_mode(
+                            fd,
+                            desc.pixelformat,
+                            d.width,
+                            d.height,
+                        );
+                        let (min_fps, max_fps) = fps_bounds_from_cap(&fps_cap);
+                        modes.push(CameraMode {
+                            width: d.width,
+                            height: d.height,
+                            min_fps,
+                            max_fps,
+                            pixel_format: pf,
+                        });
+                    }
                 }
-            } else {
-                break;
+                2 | 3 => {
+                    // SAFETY: `size.type_ == 2 | 3` selects `CONTINUOUS`/`STEPWISE`.
+                    let sw = unsafe { &size.__bindgen_anon_1.stepwise };
+                    for (w, h) in crate::backend::linux_helpers::synthesize_stepwise_resolutions(
+                        sw.min_width,
+                        sw.max_width,
+                        sw.step_width,
+                        sw.min_height,
+                        sw.max_height,
+                        sw.step_height,
+                    ) {
+                        let fps_cap =
+                            V4l2Backend::enumerate_fps_for_mode(fd, desc.pixelformat, w, h);
+                        let (min_fps, max_fps) = fps_bounds_from_cap(&fps_cap);
+                        modes.push(CameraMode {
+                            width: w,
+                            height: h,
+                            min_fps,
+                            max_fps,
+                            pixel_format: pf,
+                        });
+                    }
+                    break;
+                }
+                _ => break,
             }
             size_idx += 1;
         }
@@ -248,6 +275,7 @@ fn enumerate_modes_for_fd(fd: RawFd) -> Vec<CameraMode> {
 /// Linux V4L2 synchronous zero-copy capture backend.
 pub struct V4l2Backend {
     fd: RawFd,
+    buf_type: u32,
     /// Shared `eventfd` slot cleared before closing so cross-thread `CancelHandle` wakers stay safe.
     cancel_efd_slot: Arc<Mutex<Option<RawFd>>>,
     cancel_efd: RawFd,
@@ -289,6 +317,7 @@ impl V4l2Backend {
 
         Self {
             fd: -1,
+            buf_type: v4l2_sys::V4L2_BUF_TYPE_VIDEO_CAPTURE,
             cancel_efd_slot,
             cancel_efd,
             cancel,
@@ -313,10 +342,11 @@ impl V4l2Backend {
         self.buffers.clear();
         self.pending_queue = None;
         if self.fd >= 0 {
-            let _ = v4l2_sys::request_buffers(self.fd, 0);
+            let _ = v4l2_sys::request_buffers(self.fd, self.buf_type, 0);
             v4l2_sys::close_fd(self.fd);
             self.fd = -1;
         }
+        self.buf_type = v4l2_sys::V4L2_BUF_TYPE_VIDEO_CAPTURE;
     }
 
     fn enumerate_fps_for_mode(fd: RawFd, fourcc: u32, width: u32, height: u32) -> FpsCapability {
@@ -370,12 +400,13 @@ impl V4l2Backend {
         config: &CameraConfig,
     ) -> Result<(ResolvedConfig, Option<FrameRate>)> {
         let fd = self.fd;
+        let buf_type = self.buf_type;
         let target_w = config.requested_width().unwrap_or(DEFAULT_WIDTH);
         let target_h = config.requested_height().unwrap_or(DEFAULT_HEIGHT);
 
         let mut candidates = Vec::new();
         let mut fmt_idx = 0;
-        while let Ok(desc) = v4l2_sys::enum_formats(fd, fmt_idx) {
+        while let Ok(desc) = v4l2_sys::enum_formats(fd, buf_type, fmt_idx) {
             let pf = PixelFormat::from_fourcc(desc.pixelformat);
             fmt_idx += 1;
 
@@ -442,23 +473,25 @@ impl V4l2Backend {
 
         let applied = v4l2_sys::set_format(
             fd,
+            buf_type,
             selected.width,
             selected.height,
             selected.pixel_format.to_fourcc(),
         )?;
-        // SAFETY: `applied.type_` is `V4L2_BUF_TYPE_VIDEO_CAPTURE`, selecting `fmt.pix`.
-        let actual_pix = unsafe { &applied.fmt.pix };
-        self.width = actual_pix.width;
-        self.height = actual_pix.height;
-        self.bytes_per_line = actual_pix.bytesperline as usize;
-        self.pixel_format = PixelFormat::from_fourcc(actual_pix.pixelformat);
+        self.width = applied.width;
+        self.height = applied.height;
+        self.bytes_per_line = applied.bytes_per_line;
+        self.pixel_format = PixelFormat::from_fourcc(applied.pixelformat);
+        crate::backend::linux_helpers::validate_applied_pixel_format(
+            config.requested_pixel_format(),
+            self.pixel_format,
+        )?;
         let is_rgb = matches!(
             self.pixel_format,
             PixelFormat::Bgr24 | PixelFormat::Rgb24 | PixelFormat::Bgra32
         );
-        self.color_space = map_v4l2_colorspace(actual_pix.colorspace);
-        self.color_range =
-            map_v4l2_quantization(actual_pix.quantization, actual_pix.colorspace, is_rgb);
+        self.color_space = map_v4l2_colorspace(applied.colorspace);
+        self.color_range = map_v4l2_quantization(applied.quantization, applied.colorspace, is_rgb);
 
         let exact_rate = if self.width == selected.width
             && self.height == selected.height
@@ -482,7 +515,7 @@ impl V4l2Backend {
     }
 
     fn allocate_buffers(&mut self, count: u32) -> Result<()> {
-        let req = v4l2_sys::request_buffers(self.fd, count)?;
+        let req = v4l2_sys::request_buffers(self.fd, self.buf_type, count)?;
         let actual_count = req.count;
 
         if actual_count < 2 {
@@ -491,10 +524,7 @@ impl V4l2Backend {
 
         let mut buffers = Vec::with_capacity(actual_count as usize);
         for i in 0..actual_count {
-            let buf = v4l2_sys::query_buffer(self.fd, i)?;
-            let length = buf.length as usize;
-            // SAFETY: `buf.memory == V4L2_MEMORY_MMAP`, selecting `buf.m.offset`.
-            let offset = unsafe { buf.m.offset };
+            let (length, offset) = v4l2_sys::query_buffer_mmap(self.fd, self.buf_type, i)?;
             let ptr = v4l2_sys::mmap_buffer(self.fd, length, offset)?;
             buffers.push(MmapBuffer { ptr, length });
         }
@@ -517,16 +547,16 @@ impl CameraBackend for V4l2Backend {
             format!("/dev/video{device}")
         };
 
-        let fd = v4l2_sys::open_device(&path).map_err(|e| map_open_error(&path, e))?;
+        let (fd, buf_type) = crate::backend::linux_helpers::open_and_query_caps_with(
+            || v4l2_sys::open_device(&path).map_err(|e| map_open_error(&path, e)),
+            |opened_fd| {
+                let caps = v4l2_sys::query_capabilities(opened_fd)?;
+                Ok(capture_buf_type(&caps))
+            },
+            v4l2_sys::close_fd,
+        )?;
         self.fd = fd;
-
-        let caps = v4l2_sys::query_capabilities(fd)?;
-        if !is_capture_device(&caps) {
-            self.release_device();
-            return Err(CameraError::DeviceNotFound(format!(
-                "{path} does not support video capture"
-            )));
-        }
+        self.buf_type = buf_type;
 
         let (mut resolved, negotiated_rate) = match self.negotiate_format(config) {
             Ok(v) => v,
@@ -538,13 +568,13 @@ impl CameraBackend for V4l2Backend {
 
         let parm_result = if let Some(rate) = negotiated_rate {
             let (sec_num, sec_den) = rate.to_v4l2_interval();
-            v4l2_sys::set_frame_interval(fd, sec_num, sec_den)
+            v4l2_sys::set_frame_interval(fd, buf_type, sec_num, sec_den)
         } else {
-            v4l2_sys::set_fps(fd, resolved.fps)
+            v4l2_sys::set_fps(fd, buf_type, resolved.fps)
         };
-        let applied_parm = parm_result.or_else(|_| v4l2_sys::get_fps_parm(fd));
+        let applied_parm = parm_result.or_else(|_| v4l2_sys::get_fps_parm(fd, buf_type));
         if let Ok(parm) = applied_parm {
-            // SAFETY: `parm.type_` is `V4L2_BUF_TYPE_VIDEO_CAPTURE`, selecting `parm.capture`.
+            // SAFETY: `parm.type_` is a capture buffer type, selecting `parm.capture`.
             let tpf = unsafe { parm.parm.capture.timeperframe };
             if let Some(rate) = FrameRate::from_v4l2_interval(tpf.numerator, tpf.denominator) {
                 resolved.fps = rate.rounded_fps();
@@ -575,13 +605,13 @@ impl CameraBackend for V4l2Backend {
         v4l2_sys::drain_eventfd(self.cancel_efd);
 
         for i in 0..self.buffers.len() {
-            if let Err(e) = v4l2_sys::queue_buffer(self.fd, i as u32) {
-                let _ = v4l2_sys::stream_off(self.fd);
+            if let Err(e) = v4l2_sys::queue_buffer(self.fd, self.buf_type, i as u32) {
+                let _ = v4l2_sys::stream_off(self.fd, self.buf_type);
                 return Err(e.into());
             }
         }
-        if let Err(e) = v4l2_sys::stream_on(self.fd) {
-            let _ = v4l2_sys::stream_off(self.fd);
+        if let Err(e) = v4l2_sys::stream_on(self.fd, self.buf_type) {
+            let _ = v4l2_sys::stream_off(self.fd, self.buf_type);
             return Err(e.into());
         }
         self.streaming = true;
@@ -592,7 +622,7 @@ impl CameraBackend for V4l2Backend {
         if !self.streaming {
             return Ok(());
         }
-        let _ = v4l2_sys::stream_off(self.fd);
+        let _ = v4l2_sys::stream_off(self.fd, self.buf_type);
         self.streaming = false;
         self.pending_queue = None;
         Ok(())
@@ -607,11 +637,12 @@ impl CameraBackend for V4l2Backend {
         }
 
         let fd = self.fd;
+        let buf_type = self.buf_type;
         crate::backend::linux_helpers::requeue_pending_buffer(
             &mut self.pending_queue,
             &mut self.streaming,
             libc::ENODEV,
-            |idx| v4l2_sys::queue_buffer(fd, idx),
+            |idx| v4l2_sys::queue_buffer(fd, buf_type, idx),
         )?;
 
         // Poll device readability alongside cancellation eventfd and configured timeout.
@@ -627,7 +658,7 @@ impl CameraBackend for V4l2Backend {
             }
         }
 
-        let v4l2_buf = v4l2_sys::dequeue_buffer(self.fd).map_err(|e| {
+        let v4l2_buf = v4l2_sys::dequeue_buffer_info(self.fd, self.buf_type).map_err(|e| {
             if e.raw_os_error() == Some(libc::ENODEV) {
                 self.streaming = false;
                 CameraError::Disconnected("V4L2 device disconnected".to_string())
@@ -639,6 +670,7 @@ impl CameraBackend for V4l2Backend {
 
         let index = v4l2_buf.index as usize;
         let bytesused = v4l2_buf.bytesused as usize;
+        let data_offset = v4l2_buf.data_offset as usize;
         if index >= self.buffers.len() {
             return Err(CameraError::Io(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -650,8 +682,11 @@ impl CameraBackend for V4l2Backend {
         }
 
         let buf = &self.buffers[index];
-        if (v4l2_buf.flags & v4l2_sys::V4L2_BUF_FLAG_ERROR) != 0 || bytesused == 0 {
-            if let Err(e) = v4l2_sys::queue_buffer(self.fd, index as u32) {
+        if (v4l2_buf.flags & v4l2_sys::V4L2_BUF_FLAG_ERROR) != 0
+            || bytesused == 0
+            || data_offset >= bytesused
+        {
+            if let Err(e) = v4l2_sys::queue_buffer(self.fd, self.buf_type, index as u32) {
                 if e.raw_os_error() == Some(libc::ENODEV) {
                     self.streaming = false;
                     return Err(CameraError::Disconnected(
@@ -661,12 +696,12 @@ impl CameraBackend for V4l2Backend {
                 self.pending_queue = Some(index);
             }
             return Err(CameraError::DecodeError(format!(
-                "V4L2 driver flagged corrupt/empty frame (flags=0x{:x}, bytesused={bytesused})",
+                "V4L2 driver flagged corrupt/empty frame (flags=0x{:x}, bytesused={bytesused}, data_offset={data_offset})",
                 v4l2_buf.flags
             )));
         }
         if bytesused > buf.length {
-            if let Err(e) = v4l2_sys::queue_buffer(self.fd, index as u32) {
+            if let Err(e) = v4l2_sys::queue_buffer(self.fd, self.buf_type, index as u32) {
                 if e.raw_os_error() == Some(libc::ENODEV) {
                     self.streaming = false;
                     return Err(CameraError::Disconnected(
@@ -683,13 +718,15 @@ impl CameraBackend for V4l2Backend {
 
         self.pending_queue = Some(index);
 
-        // SAFETY: `index < self.buffers.len()`, `bytesused <= buf.length`, and `buf.ptr`
-        // remains mapped and exclusively owned by userspace until re-queued on next `dequeue()`.
-        let data = unsafe { std::slice::from_raw_parts(buf.ptr, bytesused) };
+        // SAFETY: `index < self.buffers.len()`, `data_offset < bytesused <= buf.length`, and
+        // `buf.ptr` remains mapped and exclusively owned by userspace until re-queued on next `dequeue()`.
+        let data = unsafe {
+            std::slice::from_raw_parts(buf.ptr.add(data_offset), bytesused - data_offset)
+        };
 
-        let raw_ts_us = (v4l2_buf.timestamp.tv_sec.max(0) as u64)
+        let raw_ts_us = (v4l2_buf.tv_sec.max(0) as u64)
             .saturating_mul(1_000_000)
-            .saturating_add(v4l2_buf.timestamp.tv_usec.max(0) as u64);
+            .saturating_add(v4l2_buf.tv_usec.max(0) as u64);
         let ts_type = v4l2_buf.flags & v4l2_sys::V4L2_BUF_FLAG_TIMESTAMP_MASK;
         let (sensor_ts_us, clock_domain) =
             if ts_type == v4l2_sys::V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC && raw_ts_us > 0 {
