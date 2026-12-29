@@ -644,7 +644,12 @@ mod tests {
                 equalize_hist_into(&bad_stride, &mut dst),
                 Err(RustCvError::InvalidDimensions(_))
             ));
-            let bad_view = bad_stride.roi(Rect::new(0, 0, 4, 4)).unwrap();
+            assert!(matches!(
+                bad_stride.roi(Rect::new(0, 0, 4, 4)),
+                Err(RustCvError::InvalidRoi(_))
+            ));
+            let bad_view =
+                MatView::from_validated_slice(&bad_stride.data, 4, 4, bad_step, 1, ElementType::U8);
             assert!(matches!(
                 calc_hist_view_into(&bad_view, &mut hist),
                 Err(RustCvError::InvalidDimensions(_))

@@ -33,13 +33,14 @@ struct Bounds64 {
 }
 
 /// Returns `true` if `mat` is a non-empty 8-bit 1-channel (grayscale) or 3-channel (BGR)
-/// interleaved ([`TensorLayout::Hwc`]) image.
+/// interleaved ([`TensorLayout::Hwc`]) image with valid row stride and backing buffer bounds.
 #[inline]
 fn is_drawable(mat: &Mat) -> bool {
     !mat.is_empty()
         && mat.layout == TensorLayout::Hwc
         && mat.elem_type == ElementType::U8
         && matches!(mat.channels, 1 | 3)
+        && mat.try_row_bytes(mat.rows - 1).is_ok()
 }
 
 /// Writes a single pixel at `(x, y)` with bounds and checked-offset guards, respecting `mat.step`.

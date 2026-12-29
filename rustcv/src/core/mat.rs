@@ -853,7 +853,7 @@ impl Mat {
 
     /// Clone into a tightly packed `Mat` (stripping any trailing row padding while preserving [`Self::layout`]).
     pub fn clone_packed(&self) -> Self {
-        if self.is_empty() {
+        if self.is_empty() || self.step < self.row_byte_width() {
             return Self::empty();
         }
         let Ok(mut out) = Self::try_new_with_layout(
@@ -966,6 +966,15 @@ impl Mat {
                 self.cols, self.rows
             )));
         }
+        let width_bytes = (self.cols as usize)
+            .checked_mul(self.elem_type.byte_size())
+            .ok_or_else(|| RustCvError::InvalidDimensions("row width overflow".to_string()))?;
+        if self.rows > 0 && self.cols > 0 && self.step < width_bytes {
+            return Err(RustCvError::InvalidDimensions(format!(
+                "step ({}) is smaller than packed plane row bytes ({})",
+                self.step, width_bytes
+            )));
+        }
         let plane = (self.rows as usize)
             .checked_mul(self.step)
             .ok_or_else(|| RustCvError::InvalidDimensions("plane offset overflow".to_string()))?;
@@ -995,6 +1004,12 @@ impl Mat {
         let width_bytes = (self.cols as usize)
             .checked_mul(self.elem_type.byte_size())
             .ok_or_else(|| RustCvError::InvalidDimensions("row width overflow".to_string()))?;
+        if self.rows > 0 && self.cols > 0 && self.step < width_bytes {
+            return Err(RustCvError::InvalidDimensions(format!(
+                "step ({}) is smaller than packed plane row bytes ({})",
+                self.step, width_bytes
+            )));
+        }
         let end = start
             .checked_add(width_bytes)
             .ok_or_else(|| RustCvError::InvalidDimensions("row end overflow".to_string()))?;
@@ -1020,6 +1035,12 @@ impl Mat {
         let width_bytes = (self.cols as usize)
             .checked_mul(self.pixel_bytes())
             .ok_or_else(|| RustCvError::InvalidDimensions("row width overflow".to_string()))?;
+        if self.rows > 0 && self.cols > 0 && self.step < width_bytes {
+            return Err(RustCvError::InvalidDimensions(format!(
+                "step ({}) is smaller than packed row bytes ({})",
+                self.step, width_bytes
+            )));
+        }
         let end = start
             .checked_add(width_bytes)
             .ok_or_else(|| RustCvError::InvalidDimensions("row end overflow".to_string()))?;
@@ -1067,6 +1088,15 @@ impl Mat {
         }
 
         let px_bytes = self.pixel_bytes();
+        let parent_row_bytes = (self.cols as usize)
+            .checked_mul(px_bytes)
+            .ok_or_else(|| RustCvError::InvalidRoi("parent row width overflow".to_string()))?;
+        if self.step < parent_row_bytes {
+            return Err(RustCvError::InvalidRoi(format!(
+                "step ({}) is smaller than packed row bytes ({})",
+                self.step, parent_row_bytes
+            )));
+        }
         let base_offset = (rect.y as usize)
             .checked_mul(self.step)
             .and_then(|row_off| {
@@ -1183,6 +1213,9 @@ impl<'a> MatView<'a> {
         let Some(width_bytes) = (self.cols as usize).checked_mul(self.pixel_bytes()) else {
             return &[];
         };
+        if self.step < width_bytes {
+            return &[];
+        }
         let Some(end) = start.checked_add(width_bytes) else {
             return &[];
         };
@@ -1283,6 +1316,9 @@ impl<'a> MatViewMut<'a> {
         let Some(width_bytes) = (self.cols as usize).checked_mul(self.pixel_bytes()) else {
             return &[];
         };
+        if self.step < width_bytes {
+            return &[];
+        }
         let Some(end) = start.checked_add(width_bytes) else {
             return &[];
         };
@@ -1300,6 +1336,9 @@ impl<'a> MatViewMut<'a> {
         let Some(width_bytes) = (self.cols as usize).checked_mul(self.pixel_bytes()) else {
             return &mut [];
         };
+        if self.step < width_bytes {
+            return &mut [];
+        }
         let Some(end) = start.checked_add(width_bytes) else {
             return &mut [];
         };
