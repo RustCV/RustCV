@@ -1245,10 +1245,10 @@ fn compute_otsu_threshold(src: &Mat) -> Result<u8> {
             best_plateau = Some((t, t));
         } else if between_var == best_var {
             if let Some((_, ref mut best_t_end)) = best_plateau {
-                if t == *best_t_end + 1 {
-                    // Extend only a contiguous optimal plateau (e.g., an empty valley between
-                    // adjacent modes). Disjoint tied optima on symmetric multimodal histograms
-                    // are not averaged together so the midpoint never lands in a suboptimal peak.
+                if t == *best_t_end + 1 && count == 0 {
+                    // Extend only across empty zero-count valley bins immediately following the
+                    // optimal plateau. Populated tied bins (e.g., middle mode on symmetric trimodal
+                    // histograms) start a separate optimal valley and must not merge plateaus.
                     *best_t_end = t;
                 }
             }
