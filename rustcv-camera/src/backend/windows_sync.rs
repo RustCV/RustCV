@@ -8,7 +8,151 @@
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
+use crate::error::Result;
+use crate::hal::{CancelHandle, ColorRange, ColorSpace, FrameSlot};
+use crate::pixel_format::PixelFormat;
+
 const CALLBACK_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Snapshot of the active Media Foundation stream media type captured atomically alongside
+/// the sample that triggered `MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) struct MediaTypeSnapshot {
+    pub width: u32,
+    pub height: u32,
+    pub stride: usize,
+    pub default_stride: i32,
+    pub pixel_format: PixelFormat,
+    pub color_space: ColorSpace,
+    pub color_range: ColorRange,
+}
+
+/// Sample wrapper pushed through [`MsmfSampleQueue`] carrying its exact matching
+/// [`MediaTypeSnapshot`] (if a format change occurred on or before this sample).
+#[derive(Debug)]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) struct SampleEnvelope<S> {
+    pub sample: S,
+    pub sequence: u64,
+    pub timestamp_100ns: i64,
+    pub host_arrival_us: u64,
+    pub media_type: Option<MediaTypeSnapshot>,
+}
+
+/// Always-Latest MSMF sample handoff queue that preserves `MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED`
+/// snapshots across sample-less notifications and overwritten samples without TOCTOU races.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) struct MsmfSampleQueue<S> {
+    slot: FrameSlot<SampleEnvelope<S>>,
+    pending_media_type: Mutex<Option<MediaTypeSnapshot>>,
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+impl<S: Send + 'static> Default for MsmfSampleQueue<S> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+impl<S: Send + 'static> MsmfSampleQueue<S> {
+    /// Create a new [`MsmfSampleQueue`] with its own [`CancelHandle`].
+    pub(crate) fn new() -> Self {
+        Self::with_cancel_handle(CancelHandle::new())
+    }
+
+    /// Create a new [`MsmfSampleQueue`] wired to an existing [`CancelHandle`].
+    pub(crate) fn with_cancel_handle(cancel: CancelHandle) -> Self {
+        Self {
+            slot: FrameSlot::with_cancel_handle(cancel),
+            pending_media_type: Mutex::new(None),
+        }
+    }
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+impl<S> MsmfSampleQueue<S> {
+    /// Enqueue a captured sample together with an optional newly observed [`MediaTypeSnapshot`].
+    ///
+    /// - If `new_mt` is `Some(mt)`, any older `pending_media_type` is discarded and `mt` is attached
+    ///   to the new envelope.
+    /// - If `new_mt` is `None`, any `pending_media_type` from a prior sample-less notification is
+    ///   taken and attached to the new envelope.
+    /// - If an unconsumed sample is displaced in the underlying [`FrameSlot`] and the newer sample
+    ///   carries `media_type == None`, the displaced sample's `media_type` is coalesced onto the
+    ///   newer envelope atomically under the slot lock.
+    pub(crate) fn push_sample(
+        &self,
+        sample: S,
+        sequence: u64,
+        timestamp_100ns: i64,
+        host_arrival_us: u64,
+        new_mt: Option<MediaTypeSnapshot>,
+    ) -> Option<SampleEnvelope<S>> {
+        let mut pending = self
+            .pending_media_type
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let media_type = match new_mt {
+            Some(mt) => {
+                *pending = None;
+                Some(mt)
+            }
+            None => pending.take(),
+        };
+        let envelope = SampleEnvelope {
+            sample,
+            sequence,
+            timestamp_100ns,
+            host_arrival_us,
+            media_type,
+        };
+        let displaced = self.slot.push_latest_with(envelope, |old, new| {
+            if new.media_type.is_none() {
+                new.media_type = old.media_type.take();
+            }
+        });
+        drop(pending);
+        displaced
+    }
+
+    /// Record a [`MediaTypeSnapshot`] from a sample-less `CURRENTMEDIATYPECHANGED` callback so
+    /// the next arriving sample inherits it.
+    pub(crate) fn record_pending_media_type(&self, mt: MediaTypeSnapshot) {
+        let mut pending = self
+            .pending_media_type
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *pending = Some(mt);
+    }
+
+    /// Clear any unconsumed pending media type and reset the underlying [`FrameSlot`].
+    pub(crate) fn reset(&self) {
+        let mut pending = self
+            .pending_media_type
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *pending = None;
+        drop(pending);
+        self.slot.reset();
+    }
+
+    /// Close the queue cleanly (e.g., on `stop()`) and wake all waiters.
+    pub(crate) fn close(&self) {
+        self.slot.close();
+    }
+
+    /// Signal a fatal stream error and wake all waiters.
+    pub(crate) fn set_disconnected(&self, reason: impl Into<String>) {
+        self.slot.set_disconnected(reason);
+    }
+
+    /// Wait up to `timeout` for the next [`SampleEnvelope`].
+    pub(crate) fn take_timeout(&self, timeout: Option<Duration>) -> Result<SampleEnvelope<S>> {
+        self.slot.take_timeout(timeout)
+    }
+}
 
 /// Ref-counted session token ensuring `MFShutdown()` (or its cleanup callback) runs only
 /// after both `MsmfBackend` and every `MsmfCallback` / `MsmfStreamSync` referencing it have
@@ -276,3 +420,7 @@ impl<R> MsmfStreamSync<R> {
 #[allow(clippy::manual_is_multiple_of)]
 #[path = "windows_sync_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "windows_sample_tests.rs"]
+mod sample_tests;

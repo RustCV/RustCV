@@ -97,18 +97,35 @@ impl<T> FrameSlot<T> {
     /// If a previously pushed item has not yet been consumed, it is overwritten and returned
     /// (allowing the caller to recycle its backing buffer) while incrementing [`Self::dropped_count`].
     pub fn push_latest(&self, item: T) -> Option<T> {
+        self.push_latest_with(item, |_, _| {})
+    }
+
+    /// Push a newly captured item under the **Always-Latest** policy, invoking `on_overwrite`
+    /// atomically under the slot lock if an unconsumed item is displaced.
+    ///
+    /// `on_overwrite(old, new)` receives mutable references to the displaced item and the incoming
+    /// item before the consumer is notified, while the displaced item is returned (and dropped, if
+    /// ignored by the caller) outside the mutex.
+    pub fn push_latest_with<F>(&self, mut item: T, on_overwrite: F) -> Option<T>
+    where
+        F: FnOnce(&mut T, &mut T),
+    {
         let mut guard = match self.state.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
         if guard.closed {
+            drop(guard);
             return Some(item);
         }
-        let replaced = guard.latest.replace(item);
-        if replaced.is_some() {
+        let mut replaced = guard.latest.take();
+        if let Some(ref mut old) = replaced {
+            on_overwrite(old, &mut item);
             guard.dropped = guard.dropped.saturating_add(1);
         }
+        guard.latest = Some(item);
         self.cvar.notify_one();
+        drop(guard);
         replaced
     }
 

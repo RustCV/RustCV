@@ -5,7 +5,7 @@
 //! - Race-free `MFStartup`/`MFShutdown` reference counting + STA-safe COM apartment dispatch
 //!   (`ScopedCom`, `run_in_mta`, and dedicated [`MtaActor`] worker thread so COM interfaces
 //!   never leak onto caller threads or cross apartment boundaries),
-//! - [`FrameSlot`] push-to-pull handoff with timeouts, [`CancelHandle`] wakeups, and
+//! - [`MsmfSampleQueue`] push-to-pull handoff with timeouts, [`CancelHandle`] wakeups, and
 //!   `hrstatus.is_err()` USB disconnect signaling,
 //! - Correct negative-pitch (`pitch < 0`) and padded-stride copy via `windows_buffer`,
 //! - `E_ACCESSDENIED` → [`CameraError::PermissionDenied`] mapping,
@@ -13,7 +13,7 @@
 //! - Native UVC hardware controls via `IAMCameraControl` and `IAMVideoProcAmp`.
 
 use std::mem::MaybeUninit;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -36,12 +36,14 @@ use crate::backend::windows_buffer::{
 use crate::backend::windows_com::{
     run_in_mta, ComInitStatus, ComOps, MfRuntime, MtaActor, ScopedCom,
 };
-use crate::backend::windows_sync::{MfSessionToken, MsmfStreamSync};
+use crate::backend::windows_sync::{
+    MediaTypeSnapshot, MfSessionToken, MsmfSampleQueue, MsmfStreamSync,
+};
 use crate::config::{CameraConfig, ResolvedConfig};
 use crate::error::{CameraError, Result};
 use crate::hal::{
     monotonic_now_us, CameraBackend, CameraControls, CameraMode, CancelHandle, ClockDomain,
-    ColorRange, ColorSpace, DeviceInfo, FrameSlot, PermissionStatus, RawFrame,
+    ColorRange, ColorSpace, DeviceInfo, PermissionStatus, RawFrame,
 };
 use crate::negotiate::{select_best_mode, FpsCapability, FrameRate, ModeCandidate};
 use crate::pixel_format::PixelFormat;
@@ -298,18 +300,11 @@ impl Drop for MediaSourceGuard {
     }
 }
 
-struct SampleEnvelope {
-    sample: SendableSample,
-    sequence: u64,
-    timestamp_100ns: i64,
-    host_arrival_us: u64,
-}
-
 struct SharedState {
-    slot: FrameSlot<SampleEnvelope>,
+    samples: MsmfSampleQueue<SendableSample>,
     sync: MsmfStreamSync<SendableSourceReader>,
     sequence: AtomicU64,
-    media_type_changed: AtomicBool,
+    requested_pixel_format: Option<PixelFormat>,
 }
 
 #[implement(IMFSourceReaderCallback)]
@@ -339,7 +334,7 @@ impl IMFSourceReaderCallback_Impl for MsmfCallback_Impl {
         if hrstatus.is_err() {
             // Wake any blocked `dequeue()` immediately on USB disconnect or stream failure.
             if self.shared.sync.mark_error_if_running() {
-                self.shared.slot.set_disconnected(format!(
+                self.shared.samples.set_disconnected(format!(
                     "MSMF OnReadSample failed (HRESULT 0x{:08x})",
                     hrstatus.0 as u32
                 ));
@@ -350,7 +345,7 @@ impl IMFSourceReaderCallback_Impl for MsmfCallback_Impl {
         if (dwstreamflags & (MF_SOURCE_READERF_ERROR.0 as u32)) != 0 {
             if self.shared.sync.mark_error_if_running() {
                 self.shared
-                    .slot
+                    .samples
                     .set_disconnected("MSMF stream reported MF_SOURCE_READERF_ERROR");
             }
             return Ok(());
@@ -359,27 +354,42 @@ impl IMFSourceReaderCallback_Impl for MsmfCallback_Impl {
         if (dwstreamflags & (MF_SOURCE_READERF_ENDOFSTREAM.0 as u32)) != 0 {
             if self.shared.sync.mark_error_if_running() {
                 self.shared
-                    .slot
+                    .samples
                     .set_disconnected("MSMF stream ended unexpectedly (ENDOFSTREAM)");
             }
             return Ok(());
         }
 
-        if (dwstreamflags & (MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32)) != 0 {
+        let new_mt = if (dwstreamflags & (MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32)) != 0
+        {
             self.shared
-                .media_type_changed
-                .store(true, Ordering::Release);
-        }
+                .sync
+                .can_reissue_read_sample()
+                .and_then(|reader| {
+                    // SAFETY: `reader` is alive via upgraded `Arc` and Media Foundation is active.
+                    unsafe {
+                        query_reader_media_type_snapshot(
+                            &reader.0,
+                            self.shared.requested_pixel_format,
+                        )
+                    }
+                })
+        } else {
+            None
+        };
 
         if let Some(psample) = psample.as_ref() {
             let arrival = monotonic_now_us();
             let seq = self.shared.sequence.fetch_add(1, Ordering::Relaxed) + 1;
-            let _ = self.shared.slot.push_latest(SampleEnvelope {
-                sample: SendableSample(psample.clone()),
-                sequence: seq,
-                timestamp_100ns: lltimestamp,
-                host_arrival_us: arrival,
-            });
+            let _ = self.shared.samples.push_sample(
+                SendableSample(psample.clone()),
+                seq,
+                lltimestamp,
+                arrival,
+                new_mt,
+            );
+        } else if let Some(mt) = new_mt {
+            self.shared.samples.record_pending_media_type(mt);
         }
 
         if let Some(reader) = self.shared.sync.can_reissue_read_sample() {
@@ -397,7 +407,7 @@ impl IMFSourceReaderCallback_Impl for MsmfCallback_Impl {
             if let Err(err) = next_res {
                 if self.shared.sync.mark_error_if_running() {
                     self.shared
-                        .slot
+                        .samples
                         .set_disconnected(format!("MSMF ReadSample re-issue failed: {err}"));
                 }
             }
@@ -431,26 +441,11 @@ struct OpenOutcome {
 
 struct CopyRequest {
     sample: SendableSample,
-    media_type_changed: bool,
     buf: Vec<u8>,
-    width: u32,
     height: u32,
     stride: usize,
     default_stride: i32,
     pixel_format: PixelFormat,
-    color_space: ColorSpace,
-    color_range: ColorRange,
-}
-
-struct CopyOutcome {
-    frame_len: usize,
-    width: u32,
-    height: u32,
-    stride: usize,
-    default_stride: i32,
-    pixel_format: PixelFormat,
-    color_space: ColorSpace,
-    color_range: ColorRange,
 }
 
 /// `!Send` COM-owning state residing exclusively on [`MsmfBackend`]'s dedicated MTA worker thread.
@@ -459,7 +454,6 @@ struct MsmfActorState {
     reader: Option<Arc<SendableSourceReader>>,
     shared: Option<Arc<SharedState>>,
     mf_token: Option<Arc<MfSessionToken>>,
-    default_stride: i32,
 }
 
 impl MsmfActorState {
@@ -474,7 +468,6 @@ impl MsmfActorState {
             reader: None,
             shared: None,
             mf_token: Some(mf_token),
-            default_stride: 0,
         })
     }
 
@@ -486,7 +479,6 @@ impl MsmfActorState {
         self.reader = None;
         self.media_source = None;
         self.shared = None;
-        self.default_stride = 0;
     }
 
     fn open(
@@ -521,19 +513,13 @@ impl MsmfActorState {
         let negotiated = negotiate_format(&media_source.0, config)?;
 
         let shared = Arc::new(SharedState {
-            slot: FrameSlot::with_cancel_handle(cancel),
+            samples: MsmfSampleQueue::with_cancel_handle(cancel),
             sync: MsmfStreamSync::new(self.mf_token.clone()),
             sequence: AtomicU64::new(0),
-            media_type_changed: AtomicBool::new(false),
+            requested_pixel_format: config.requested_pixel_format(),
         });
 
-        let mut actual_w = negotiated.width;
-        let mut actual_h = negotiated.height;
         let mut actual_fps = negotiated.fps;
-        let mut actual_fmt = negotiated.format;
-        let mut color_space = ColorSpace::Unknown;
-        let mut color_range = ColorRange::Unknown;
-
         let callback: IMFSourceReaderCallback = MsmfCallback::new(shared.clone()).into();
         let mut applied_mt_ref: Option<IMFMediaType> = None;
         // SAFETY: All COM interfaces are valid, created on this MTA thread, and owned until dropped.
@@ -562,39 +548,8 @@ impl MsmfActorState {
             if let Ok(applied_mt) =
                 reader.GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32)
             {
-                if let Ok(frame_size) = applied_mt.GetUINT64(&MF_MT_FRAME_SIZE) {
-                    let w = ((frame_size >> 32) & 0xFFFF_FFFF) as u32;
-                    let h = (frame_size & 0xFFFF_FFFF) as u32;
-                    if w > 0 && h > 0 {
-                        actual_w = w;
-                        actual_h = h;
-                    }
-                }
-                if let Ok(subtype) = applied_mt.GetGUID(&MF_MT_SUBTYPE) {
-                    let fmt = from_mf_guid(&subtype);
-                    if !matches!(fmt, PixelFormat::Other(_))
-                        || config.requested_pixel_format() == Some(fmt)
-                    {
-                        actual_fmt = fmt;
-                    }
-                }
                 if let Some(rate) = parse_mf_frame_rate(&applied_mt) {
                     actual_fps = rate.rounded_fps();
-                }
-                if let Ok(matrix) = applied_mt.GetUINT32(&MF_MT_YUV_MATRIX) {
-                    color_space = match matrix {
-                        1 => ColorSpace::Bt709,
-                        2 => ColorSpace::Bt601,
-                        4 | 5 => ColorSpace::Bt2020,
-                        _ => ColorSpace::Unknown,
-                    };
-                }
-                if let Ok(nom_range) = applied_mt.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE) {
-                    color_range = match nom_range {
-                        1 => ColorRange::Full,
-                        2 => ColorRange::Limited,
-                        _ => ColorRange::Unknown,
-                    };
                 }
                 applied_mt_ref = Some(applied_mt);
             }
@@ -605,30 +560,37 @@ impl MsmfActorState {
         let reader_arc = Arc::new(SendableSourceReader(source_reader));
         shared.sync.set_reader(&reader_arc);
 
-        let (stride, total_size) = calculate_buffer_size(actual_w, actual_h, actual_fmt);
-        let stride_mt = applied_mt_ref.as_ref().unwrap_or(&negotiated.media_type);
-        // SAFETY: `stride_mt` is a valid `IMFMediaType` owned on this MTA thread.
-        let default_stride = unsafe { query_default_stride(stride_mt, actual_w, stride) };
+        let snap_mt = applied_mt_ref.as_ref().unwrap_or(&negotiated.media_type);
+        // SAFETY: `snap_mt` is a valid `IMFMediaType` owned on this MTA thread.
+        let snap = unsafe {
+            parse_media_type_snapshot(
+                snap_mt,
+                negotiated.width,
+                negotiated.height,
+                negotiated.format,
+                config.requested_pixel_format(),
+            )
+        };
+        let (_, total_size) = calculate_buffer_size(snap.width, snap.height, snap.pixel_format);
 
         self.media_source = Some(media_source);
         self.reader = Some(reader_arc);
         self.shared = Some(Arc::clone(&shared));
-        self.default_stride = default_stride;
 
         Ok(OpenOutcome {
             resolved: ResolvedConfig {
-                width: actual_w,
-                height: actual_h,
+                width: snap.width,
+                height: snap.height,
                 fps: actual_fps,
-                pixel_format: actual_fmt,
+                pixel_format: snap.pixel_format,
                 buffer_count: 1,
             },
             shared,
-            stride,
-            default_stride,
+            stride: snap.stride,
+            default_stride: snap.default_stride,
             total_size,
-            color_space,
-            color_range,
+            color_space: snap.color_space,
+            color_range: snap.color_range,
         })
     }
 
@@ -636,7 +598,7 @@ impl MsmfActorState {
         let reader = self.reader.as_ref().ok_or(CameraError::StreamNotStarted)?;
         let shared = self.shared.as_ref().ok_or(CameraError::StreamNotStarted)?;
 
-        shared.slot.reset();
+        shared.samples.reset();
         shared.sync.begin_start();
 
         // SAFETY: `reader` is valid on this MTA thread and async callback is attached.
@@ -659,7 +621,7 @@ impl MsmfActorState {
 
     fn stop(&mut self) {
         if let Some(shared) = &self.shared {
-            shared.slot.close();
+            shared.samples.close();
             let reader_ref = self.reader.as_ref();
             shared.sync.stop_with_flush(Duration::from_millis(500), || {
                 if let Some(reader) = reader_ref {
@@ -672,12 +634,7 @@ impl MsmfActorState {
         }
     }
 
-    fn process_sample(&mut self, mut req: CopyRequest) -> (Result<CopyOutcome>, Vec<u8>) {
-        if req.media_type_changed {
-            self.refresh_current_media_type(&mut req);
-        } else {
-            req.default_stride = self.default_stride;
-        }
+    fn process_sample(mut req: CopyRequest) -> (Result<usize>, Vec<u8>) {
         let res = Self::copy_sample(
             &req.sample.0,
             &mut req.buf,
@@ -686,17 +643,7 @@ impl MsmfActorState {
             req.default_stride,
             req.pixel_format,
         );
-        let outcome = res.map(|frame_len| CopyOutcome {
-            frame_len,
-            width: req.width,
-            height: req.height,
-            stride: req.stride,
-            default_stride: req.default_stride,
-            pixel_format: req.pixel_format,
-            color_space: req.color_space,
-            color_range: req.color_range,
-        });
-        (outcome, req.buf)
+        (res, req.buf)
     }
 
     fn copy_sample(
@@ -780,62 +727,6 @@ impl MsmfActorState {
             );
             let _ = buffer.Unlock();
             copy_res
-        }
-    }
-
-    /// Refresh active dimensions/stride/format when MSMF signals `CURRENTMEDIATYPECHANGED`.
-    fn refresh_current_media_type(&mut self, req: &mut CopyRequest) {
-        let Some(reader) = &self.reader else {
-            return;
-        };
-        // SAFETY: `reader.0` is a valid live `IMFSourceReader`.
-        let Ok(mt) = (unsafe {
-            reader
-                .0
-                .GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32)
-        }) else {
-            return;
-        };
-        // SAFETY: `mt` is a valid `IMFMediaType`.
-        unsafe {
-            if let Ok(frame_size) = mt.GetUINT64(&MF_MT_FRAME_SIZE) {
-                let w = ((frame_size >> 32) & 0xFFFF_FFFF) as u32;
-                let h = (frame_size & 0xFFFF_FFFF) as u32;
-                if w > 0 && h > 0 {
-                    req.width = w;
-                    req.height = h;
-                }
-            }
-            if let Ok(subtype) = mt.GetGUID(&MF_MT_SUBTYPE) {
-                let fmt = from_mf_guid(&subtype);
-                if !matches!(fmt, PixelFormat::Other(_)) {
-                    req.pixel_format = fmt;
-                }
-            }
-            if let Ok(matrix) = mt.GetUINT32(&MF_MT_YUV_MATRIX) {
-                req.color_space = match matrix {
-                    1 => ColorSpace::Bt709,
-                    2 => ColorSpace::Bt601,
-                    4 | 5 => ColorSpace::Bt2020,
-                    _ => ColorSpace::Unknown,
-                };
-            }
-            if let Ok(nom_range) = mt.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE) {
-                req.color_range = match nom_range {
-                    1 => ColorRange::Full,
-                    2 => ColorRange::Limited,
-                    _ => ColorRange::Unknown,
-                };
-            }
-            let (stride, total_size) =
-                calculate_buffer_size(req.width, req.height, req.pixel_format);
-            req.stride = stride;
-            let default_stride = query_default_stride(&mt, req.width, stride);
-            req.default_stride = default_stride;
-            self.default_stride = default_stride;
-            if req.buf.len() < total_size {
-                req.buf.resize(total_size, 0);
-            }
         }
     }
 
@@ -1186,34 +1077,34 @@ impl CameraBackend for MsmfBackend {
             .clone();
         let actor = self.actor.as_ref().ok_or(CameraError::StreamNotStarted)?;
 
-        let env = shared.slot.take_timeout(self.timeout)?;
-        let media_type_changed = shared.media_type_changed.swap(false, Ordering::AcqRel);
+        let env = shared.samples.take_timeout(self.timeout)?;
+        if let Some(mt) = env.media_type {
+            self.width = mt.width;
+            self.height = mt.height;
+            self.stride = mt.stride;
+            self.default_stride = mt.default_stride;
+            self.pixel_format = mt.pixel_format;
+            self.color_space = mt.color_space;
+            self.color_range = mt.color_range;
+            let (_, total_size) = calculate_buffer_size(self.width, self.height, self.pixel_format);
+            if self.frame_buf.len() < total_size {
+                self.frame_buf.resize(total_size, 0);
+            }
+        }
 
         let req = CopyRequest {
             sample: env.sample,
-            media_type_changed,
             buf: std::mem::take(&mut self.frame_buf),
-            width: self.width,
             height: self.height,
             stride: self.stride,
             default_stride: self.default_stride,
             pixel_format: self.pixel_format,
-            color_space: self.color_space,
-            color_range: self.color_range,
         };
 
-        let (copy_res, returned_buf) = actor.exec(move |st| st.process_sample(req))?;
+        let (copy_res, returned_buf) =
+            actor.exec(move |_st| MsmfActorState::process_sample(req))?;
         self.frame_buf = returned_buf;
-        let outcome = copy_res?;
-
-        self.frame_len = outcome.frame_len;
-        self.width = outcome.width;
-        self.height = outcome.height;
-        self.stride = outcome.stride;
-        self.default_stride = outcome.default_stride;
-        self.pixel_format = outcome.pixel_format;
-        self.color_space = outcome.color_space;
-        self.color_range = outcome.color_range;
+        self.frame_len = copy_res?;
         self.sequence = env.sequence;
 
         let raw_stream_us = (env.timestamp_100ns.max(0) as u64) / 10;
@@ -1458,6 +1349,82 @@ fn negotiate_format(source: &IMFMediaSource, config: &CameraConfig) -> Result<Ne
             format: winner.pixel_format,
             media_type,
         })
+    }
+}
+
+/// Parse an `IMFMediaType` into a [`MediaTypeSnapshot`], falling back to the provided
+/// dimensions/pixel format when the corresponding MF attributes are absent.
+unsafe fn parse_media_type_snapshot(
+    mt: &IMFMediaType,
+    fallback_w: u32,
+    fallback_h: u32,
+    fallback_fmt: PixelFormat,
+    requested_pf: Option<PixelFormat>,
+) -> MediaTypeSnapshot {
+    // SAFETY: Caller guarantees `mt` is a valid `IMFMediaType` and Media Foundation is active.
+    unsafe {
+        let mut width = fallback_w;
+        let mut height = fallback_h;
+        if let Ok(frame_size) = mt.GetUINT64(&MF_MT_FRAME_SIZE) {
+            let w = ((frame_size >> 32) & 0xFFFF_FFFF) as u32;
+            let h = (frame_size & 0xFFFF_FFFF) as u32;
+            if w > 0 && h > 0 {
+                width = w;
+                height = h;
+            }
+        }
+        let mut pixel_format = fallback_fmt;
+        if let Ok(subtype) = mt.GetGUID(&MF_MT_SUBTYPE) {
+            let fmt = from_mf_guid(&subtype);
+            if !matches!(fmt, PixelFormat::Other(_)) || requested_pf == Some(fmt) {
+                pixel_format = fmt;
+            }
+        }
+        let color_space = match mt.GetUINT32(&MF_MT_YUV_MATRIX) {
+            Ok(1) => ColorSpace::Bt709,
+            Ok(2) => ColorSpace::Bt601,
+            Ok(4 | 5) => ColorSpace::Bt2020,
+            _ => ColorSpace::Unknown,
+        };
+        let color_range = match mt.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE) {
+            Ok(1) => ColorRange::Full,
+            Ok(2) => ColorRange::Limited,
+            _ => ColorRange::Unknown,
+        };
+        let (stride, _) = calculate_buffer_size(width, height, pixel_format);
+        let default_stride = query_default_stride(mt, width, stride);
+        MediaTypeSnapshot {
+            width,
+            height,
+            stride,
+            default_stride,
+            pixel_format,
+            color_space,
+            color_range,
+        }
+    }
+}
+
+/// Query the reader's active video media type and capture a [`MediaTypeSnapshot`] atomically
+/// inside `OnReadSample` when `MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED` fires.
+unsafe fn query_reader_media_type_snapshot(
+    reader: &IMFSourceReader,
+    requested_pf: Option<PixelFormat>,
+) -> Option<MediaTypeSnapshot> {
+    // SAFETY: Caller guarantees `reader` is a valid live `IMFSourceReader` and MF is active.
+    unsafe {
+        let mt = reader
+            .GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32)
+            .ok()?;
+        let frame_size = mt.GetUINT64(&MF_MT_FRAME_SIZE).ok()?;
+        let w = ((frame_size >> 32) & 0xFFFF_FFFF) as u32;
+        let h = (frame_size & 0xFFFF_FFFF) as u32;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let subtype = mt.GetGUID(&MF_MT_SUBTYPE).ok()?;
+        let fmt = from_mf_guid(&subtype);
+        Some(parse_media_type_snapshot(&mt, w, h, fmt, requested_pf))
     }
 }
 
