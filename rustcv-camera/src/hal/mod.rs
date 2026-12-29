@@ -2,8 +2,8 @@
 //!
 //! This module defines the zero-cost [`CameraBackend`] trait and shared types
 //! ([`RawFrame`], [`ClockDomain`], [`ColorSpace`], [`ColorRange`], [`FrameMetadata`],
-//! [`StreamStats`], [`CancelHandle`], [`FrameSlot`], [`CameraControls`], [`DeviceInfo`],
-//! [`CameraMode`], and [`PermissionStatus`]).
+//! [`StreamStats`], [`CancelHandle`], [`CancelWakerGuard`], [`FrameSlot`], [`CameraControls`],
+//! [`DeviceInfo`], [`CameraMode`], and [`PermissionStatus`]).
 //!
 //! Built-in OS backends (Linux V4L2, macOS AVFoundation, Windows MSMF), test generators
 //! (`rustcv-simulation`), and external third-party vendor crates (RealSense, Orbbec, ZED,
@@ -14,7 +14,7 @@ pub mod controls;
 pub mod device;
 pub mod frame_slot;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -148,14 +148,86 @@ type AliveFn = Arc<dyn Fn() -> bool + Send + Sync>;
 type WakeFn = Arc<dyn Fn() + Send + Sync>;
 
 struct WakerEntry {
+    id: u64,
     is_alive: AliveFn,
     wake: WakeFn,
+}
+
+/// Retain only entries satisfying `keep`, moving removed entries into a returned `Vec`
+/// so callers can drop them outside the `wakers` mutex.
+fn prune_wakers<P>(entries: &mut Vec<WakerEntry>, mut keep: P) -> Vec<WakerEntry>
+where
+    P: FnMut(&WakerEntry) -> bool,
+{
+    let mut write = 0;
+    for read in 0..entries.len() {
+        if keep(&entries[read]) {
+            if write != read {
+                entries.swap(write, read);
+            }
+            write += 1;
+        }
+    }
+    if write < entries.len() {
+        entries.drain(write..).collect()
+    } else {
+        Vec::new()
+    }
 }
 
 /// Internal shared state for [`CancelHandle`].
 struct CancelInner {
     cancelled: AtomicBool,
+    next_id: AtomicU64,
     wakers: Mutex<Vec<WakerEntry>>,
+}
+
+impl std::fmt::Debug for CancelInner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CancelInner")
+            .field("cancelled", &self.cancelled.load(Ordering::Acquire))
+            .finish_non_exhaustive()
+    }
+}
+
+/// RAII guard returned by [`CancelHandle::register_waker_scoped`].
+///
+/// Dropping this guard (or calling [`Self::unregister`]) immediately marks the associated
+/// waker inactive, removes its entry from the [`CancelHandle`], and drops the waker closure
+/// outside the internal mutex.
+#[must_use = "dropping CancelWakerGuard unregisters the waker"]
+#[derive(Debug)]
+pub struct CancelWakerGuard {
+    id: u64,
+    alive: Arc<AtomicBool>,
+    inner: Arc<CancelInner>,
+}
+
+impl CancelWakerGuard {
+    /// Unregister the associated wakeup callback immediately and release its closure.
+    ///
+    /// This is equivalent to calling `drop(self)`.
+    pub fn unregister(self) {
+        drop(self);
+    }
+}
+
+impl Drop for CancelWakerGuard {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::Release);
+        let removed = {
+            let mut guard = match self.inner.wakers.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            prune_wakers(&mut guard, |entry| {
+                entry.id != self.id && (entry.is_alive)()
+            })
+        };
+        // Drop removed entries outside the mutex so re-entrant `Drop` implementations
+        // on captured closures cannot deadlock.
+        drop(removed);
+    }
 }
 
 /// Thread-safe, cloneable cancellation token that unblocks blocking [`CameraBackend::dequeue`]
@@ -188,6 +260,7 @@ impl CancelHandle {
         Self {
             inner: Arc::new(CancelInner {
                 cancelled: AtomicBool::new(false),
+                next_id: AtomicU64::new(1),
                 wakers: Mutex::new(Vec::new()),
             }),
         }
@@ -195,19 +268,23 @@ impl CancelHandle {
 
     /// Signal cancellation and invoke all live registered backend wakeup callbacks once.
     ///
-    /// Dead prunable wakers are removed via their lock-free `is_alive` check under the internal
-    /// mutex, and live `wake` callbacks are always invoked **outside** the mutex to prevent
-    /// re-entrant deadlocks and lock-order inversions.
+    /// The `cancelled` flag is updated inside the internal waker mutex so concurrent
+    /// registrations are totally ordered with cancellation and never fire twice. Dead
+    /// prunable wakers are removed under the mutex and dropped outside it, and live
+    /// `wake` callbacks are always invoked **outside** the mutex to prevent re-entrant
+    /// deadlocks and lock-order inversions.
     pub fn cancel(&self) {
-        self.inner.cancelled.store(true, Ordering::Release);
-        let snapshot: Vec<WakeFn> = {
+        let (snapshot, dead): (Vec<WakeFn>, Vec<WakerEntry>) = {
             let mut guard = match self.inner.wakers.lock() {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
             };
-            guard.retain(|entry| (entry.is_alive)());
-            guard.iter().map(|entry| Arc::clone(&entry.wake)).collect()
+            self.inner.cancelled.store(true, Ordering::Release);
+            let dead = prune_wakers(&mut guard, |entry| (entry.is_alive)());
+            let snapshot = guard.iter().map(|entry| Arc::clone(&entry.wake)).collect();
+            (snapshot, dead)
         };
+        drop(dead);
 
         for wake in snapshot {
             wake();
@@ -222,18 +299,50 @@ impl CancelHandle {
 
     /// Clear the cancelled flag so the handle can be reused across stream restarts.
     pub fn reset(&self) {
+        let _guard = match self.inner.wakers.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
         self.inner.cancelled.store(false, Ordering::Release);
     }
 
     /// Register a wakeup callback invoked synchronously whenever [`Self::cancel`] is triggered.
     ///
+    /// Callbacks registered through this method remain retained for the lifetime of the
+    /// [`CancelHandle`]. [`CameraBackend`] implementations that reuse a single [`CancelHandle`]
+    /// across `open()` / `start()` / `stop()` cycles should prefer [`Self::register_waker_scoped`]
+    /// and retain the returned [`CancelWakerGuard`] so stale closures are released eagerly.
+    ///
     /// If the handle is already cancelled at registration time, `waker` is invoked immediately
-    /// (outside the internal waker lock).
+    /// once (outside the internal waker lock).
     pub fn register_waker<F>(&self, waker: F)
     where
         F: Fn() + Send + Sync + 'static,
     {
-        self.register_prunable_waker(|| true, waker);
+        let _ = self.register_waker_inner(|| true, waker);
+    }
+
+    /// Register a scoped wakeup callback and return an RAII [`CancelWakerGuard`] that
+    /// unregisters and drops the closure when dropped.
+    ///
+    /// Prefer this over [`Self::register_waker`] whenever a [`CameraBackend`] reuses a single
+    /// [`CancelHandle`] across `open()` / `start()` / `stop()` cycles so old closures do not
+    /// accumulate across restarts.
+    ///
+    /// If the handle is already cancelled at registration time, `waker` is invoked immediately
+    /// once (outside the internal waker lock).
+    pub fn register_waker_scoped<F>(&self, waker: F) -> CancelWakerGuard
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        let alive = Arc::new(AtomicBool::new(true));
+        let alive_check = Arc::clone(&alive);
+        let id = self.register_waker_inner(move || alive_check.load(Ordering::Acquire), waker);
+        CancelWakerGuard {
+            id,
+            alive,
+            inner: Arc::clone(&self.inner),
+        }
     }
 
     /// Register a prunable wakeup callback paired with a lock-free, side-effect-free `is_alive`
@@ -243,23 +352,36 @@ impl CancelHandle {
         A: Fn() -> bool + Send + Sync + 'static,
         F: Fn() + Send + Sync + 'static,
     {
+        let _ = self.register_waker_inner(is_alive, wake);
+    }
+
+    fn register_waker_inner<A, F>(&self, is_alive: A, wake: F) -> u64
+    where
+        A: Fn() -> bool + Send + Sync + 'static,
+        F: Fn() + Send + Sync + 'static,
+    {
+        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let arc_wake: WakeFn = Arc::new(wake);
         let entry = WakerEntry {
+            id,
             is_alive: Arc::new(is_alive),
             wake: Arc::clone(&arc_wake),
         };
-        let fire_now = {
+        let (fire_now, dead) = {
             let mut guard = match self.inner.wakers.lock() {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
             };
-            guard.retain(|e| (e.is_alive)());
+            let dead = prune_wakers(&mut guard, |e| (e.is_alive)());
             guard.push(entry);
-            self.is_cancelled()
+            let fire_now = self.inner.cancelled.load(Ordering::Acquire);
+            (fire_now, dead)
         };
+        drop(dead);
         if fire_now {
             arc_wake();
         }
+        id
     }
 }
 
@@ -275,7 +397,10 @@ impl CancelHandle {
 ///   opened device handle before opening the new target.
 /// - [`Self::cancel_handle`], when supported, SHOULD return clones of the same underlying
 ///   [`CancelHandle`] across repeated `open()`/`start()` cycles so handles handed to UI or
-///   shutdown threads remain valid across hot-reloads.
+///   shutdown threads remain valid across hot-reloads. Backends registering wakeup callbacks on
+///   a reused [`CancelHandle`] SHOULD call [`CancelHandle::register_waker_scoped`] and store the
+///   returned [`CancelWakerGuard`] for the lifetime of the active stream so stale closures are
+///   released eagerly on `stop()` or re-`open()`.
 pub trait CameraBackend: Send {
     /// Open the camera identified by `device` (numeric index string, OS device path such as
     /// `/dev/video0`, or stable platform device ID) and apply `config`.

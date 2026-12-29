@@ -52,8 +52,9 @@ pub use config::{CameraConfig, FrameDecodeLimits, ResolvedConfig};
 pub use error::{CameraError, Result};
 pub use frame::{Frame, OwnedFrame};
 pub use hal::{
-    CameraBackend, CameraControls, CameraMode, CancelHandle, ClockDomain, ColorRange, ColorSpace,
-    DeviceInfo, FrameMetadata, FrameSlot, PermissionStatus, RawFrame, StreamStats,
+    CameraBackend, CameraControls, CameraMode, CancelHandle, CancelWakerGuard, ClockDomain,
+    ColorRange, ColorSpace, DeviceInfo, FrameMetadata, FrameSlot, PermissionStatus, RawFrame,
+    StreamStats,
 };
 pub use mat::Mat;
 pub use pixel_format::{fcc, PixelFormat};

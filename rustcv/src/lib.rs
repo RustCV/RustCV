@@ -65,9 +65,9 @@ pub use error::{Result, RustCvError};
 #[cfg(all(feature = "camera", not(target_arch = "wasm32")))]
 pub use rustcv_camera::{
     Camera, CameraBackend, CameraConfig, CameraControls, CameraError, CameraMode, CancelHandle,
-    ClockDomain, ColorRange as CameraColorRange, ColorSpace as CameraColorSpace, DeviceInfo, Frame,
-    FrameDecodeLimits, FrameMetadata, FrameSlot, Mat as CameraMat, OwnedFrame, PermissionStatus,
-    PixelFormat, PlatformBackend, RawFrame, ResolvedConfig, StreamStats,
+    CancelWakerGuard, ClockDomain, ColorRange as CameraColorRange, ColorSpace as CameraColorSpace,
+    DeviceInfo, Frame, FrameDecodeLimits, FrameMetadata, FrameSlot, Mat as CameraMat, OwnedFrame,
+    PermissionStatus, PixelFormat, PlatformBackend, RawFrame, ResolvedConfig, StreamStats,
 };
 #[cfg(all(feature = "camera", not(target_arch = "wasm32")))]
 pub use videoio::{CameraExt, FrameDecodeExt, VideoCapture};
