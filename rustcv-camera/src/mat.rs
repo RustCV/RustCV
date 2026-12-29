@@ -114,6 +114,50 @@ impl Mat {
         Ok(())
     }
 
+    /// Replace this `Mat`'s backing storage with an already-decoded tightly packed BGR24 buffer
+    /// without copying.
+    ///
+    /// Validates checked dimensions and buffer length before mutating any field so invalid inputs
+    /// leave the prior `Mat` untouched.
+    #[cfg_attr(feature = "turbojpeg", allow(dead_code))]
+    pub(crate) fn try_replace_bgr_buf(
+        &mut self,
+        rows: u32,
+        cols: u32,
+        data: Vec<u8>,
+    ) -> Result<()> {
+        let step = (cols as usize).checked_mul(3).ok_or_else(|| {
+            CameraError::DecodeError(format!("row stride overflow for {}x{}x3 image", cols, rows))
+        })?;
+        let needed = (rows as usize).checked_mul(step).ok_or_else(|| {
+            CameraError::DecodeError(format!(
+                "buffer size overflow for {}x{}x3 image",
+                cols, rows
+            ))
+        })?;
+        if needed > isize::MAX as usize {
+            return Err(CameraError::DecodeError(format!(
+                "buffer size {} exceeds address space limit for {}x{}x3 image",
+                needed, cols, rows
+            )));
+        }
+        if data.len() != needed {
+            return Err(CameraError::DecodeError(format!(
+                "BGR buffer length mismatch for {}x{}: got {} bytes, expected {}",
+                cols,
+                rows,
+                data.len(),
+                needed
+            )));
+        }
+        self.data = data;
+        self.rows = rows;
+        self.cols = cols;
+        self.channels = 3;
+        self.step = step;
+        Ok(())
+    }
+
     /// Clear dimension metadata to zero while preserving the backing buffer's capacity.
     #[cfg_attr(not(feature = "turbojpeg"), allow(dead_code))]
     pub(crate) fn clear_metadata(&mut self) {
@@ -218,5 +262,59 @@ mod tests {
             (2, 4, 3, 12)
         );
         assert_eq!(mat.data().len(), 24);
+    }
+
+    #[test]
+    fn try_replace_bgr_buf_moves_without_copy_and_rejects_invalid_inputs() {
+        let mut mat = Mat::new();
+
+        // Empty -> valid buffer (zero-copy ownership transfer).
+        let buf1 = vec![0x11u8; 4 * 6 * 3];
+        let ptr1 = buf1.as_ptr();
+        mat.try_replace_bgr_buf(4, 6, buf1).unwrap();
+        assert_eq!(mat.data().as_ptr(), ptr1);
+        assert_eq!(
+            (mat.rows(), mat.cols(), mat.channels(), mat.step()),
+            (4, 6, 3, 18)
+        );
+
+        // Smaller -> larger.
+        let buf2 = vec![0x22u8; 8 * 10 * 3];
+        let ptr2 = buf2.as_ptr();
+        mat.try_replace_bgr_buf(8, 10, buf2).unwrap();
+        assert_eq!(mat.data().as_ptr(), ptr2);
+        assert_eq!(
+            (mat.rows(), mat.cols(), mat.channels(), mat.step()),
+            (8, 10, 3, 30)
+        );
+
+        // Larger -> smaller.
+        let buf3 = vec![0x33u8; 2 * 3 * 3];
+        let ptr3 = buf3.as_ptr();
+        mat.try_replace_bgr_buf(2, 3, buf3).unwrap();
+        assert_eq!(mat.data().as_ptr(), ptr3);
+        assert_eq!(
+            (mat.rows(), mat.cols(), mat.channels(), mat.step()),
+            (2, 3, 3, 9)
+        );
+
+        // Length mismatch must fail without mutating prior Mat state.
+        let err = mat.try_replace_bgr_buf(2, 3, vec![0x44u8; 2 * 3 * 3 - 1]);
+        assert!(matches!(err, Err(CameraError::DecodeError(_))));
+        assert_eq!(mat.data().as_ptr(), ptr3);
+        assert_eq!(
+            (mat.rows(), mat.cols(), mat.channels(), mat.step()),
+            (2, 3, 3, 9)
+        );
+        assert_eq!(mat.data(), &[0x33u8; 2 * 3 * 3]);
+
+        // Dimension overflow must fail without mutating prior Mat state.
+        let err = mat.try_replace_bgr_buf(u32::MAX, u32::MAX, Vec::new());
+        assert!(matches!(err, Err(CameraError::DecodeError(_))));
+        assert_eq!(mat.data().as_ptr(), ptr3);
+        assert_eq!(
+            (mat.rows(), mat.cols(), mat.channels(), mat.step()),
+            (2, 3, 3, 9)
+        );
     }
 }

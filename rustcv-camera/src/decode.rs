@@ -25,16 +25,16 @@ use crate::simd::{nv12_row_to_bgr, yuyv_row_to_bgr, YuvCoeffs};
 
 // ─── Controllable Decode Parallelism ────────────────────────────────────────
 
-/// Default minimum pixel count (`640 × 480 = 307_200`) before BGR conversion
+/// Default minimum pixel count (`640 × 480 = 307_200`) before large-frame YUV decoding
 /// dispatches row stripes across worker threads under `--features parallel`.
 pub const DEFAULT_DECODE_MIN_PARALLEL_PIXELS: usize = 640 * 480;
 
 /// Default minimum number of rows per parallel decode stripe.
 pub const DEFAULT_DECODE_MIN_ROWS_PER_CHUNK: usize = 16;
 
-/// Runtime configuration for row-striped YUV and pure-Rust MJPEG conversion to BGR.
-/// JPEG decompression runs on the caller. The final RGB-to-BGR conversion can use
-/// the existing bounded pool when `num_threads >= 2` and the size thresholds are met.
+/// Runtime configuration controlling multi-core row-striped YUV (`YUYV`/`NV12`) decoding in
+/// `rustcv-camera`. Pure-Rust MJPEG (`zune-jpeg`) always runs on the calling thread with
+/// automatic SIMD dispatch and direct `YCbCr -> BGR` output, never initializing Rayon's global pool.
 ///
 /// When used through the top-level `rustcv` crate, `rustcv::set_parallel_config` and
 /// `rustcv::ParallelPool::install` automatically synchronize this configuration and share the
@@ -298,13 +298,8 @@ pub fn set_worker_decode_config(config: Option<DecodeParallelConfig>, in_pool: b
 }
 
 #[inline]
-fn for_each_decode_row_chunk_mut<F>(
-    dst: &mut [u8],
-    rows: usize,
-    cols: usize,
-    source_format: PixelFormat,
-    row_fn: F,
-) where
+fn for_each_decode_row_chunk_mut<F>(dst: &mut [u8], rows: usize, cols: usize, row_fn: F)
+where
     F: Fn(usize, &mut [u8]) + Sync,
 {
     let Some(row_stride) = cols.checked_mul(3) else {
@@ -339,10 +334,7 @@ fn for_each_decode_row_chunk_mut<F>(
             (guard.config, pool)
         };
 
-        // MJPEG may use an explicitly sized pool, but must never initialize Rayon's
-        // global pool. Decide from the same snapshot as the worker pool above.
-        let use_pool = source_format != PixelFormat::Mjpeg || cfg.num_threads >= 2;
-        if use_pool && cfg.should_parallelize(rows, cols) {
+        if cfg.should_parallelize(rows, cols) {
             let chunk_rows = cfg.chunk_rows(rows).max(1);
             if let Some(chunk_bytes) = chunk_rows.checked_mul(row_stride) {
                 use rayon::prelude::*;
@@ -379,7 +371,6 @@ fn for_each_decode_row_chunk_mut<F>(
         }
     }
 
-    let _ = source_format;
     row_fn(0, active);
 }
 
@@ -790,7 +781,8 @@ fn decode_mjpeg(
 }
 
 /// Decode on the calling thread, including when it belongs to a bounded RustCV pool.
-/// Disabling Rayon in `jpeg-decoder` still spawns OS threads for large images.
+/// YCbCr inputs decode directly to packed BGR24 via `zune-jpeg` SIMD and transfer ownership
+/// into `mat` without an extra RGB-to-BGR copy.
 #[cfg(not(feature = "turbojpeg"))]
 fn decode_mjpeg(src: &[u8], mat: &mut Mat, limits: FrameDecodeLimits) -> Result<()> {
     use zune_jpeg::zune_core::{
@@ -798,7 +790,8 @@ fn decode_mjpeg(src: &[u8], mat: &mut Mat, limits: FrameDecodeLimits) -> Result<
     };
     use zune_jpeg::JpegDecoder;
 
-    // RGB is supported for YCbCr, grayscale, RGB and CMYK/YCCK inputs alike.
+    // Start with RGB (supported for YCbCr, grayscale, RGB, and CMYK/YCCK inputs alike),
+    // then upgrade YCbCr inputs to direct SIMD BGR output after parsing the header.
     let options = DecoderOptions::default()
         .set_num_threads(1)
         .set_max_width(limits.max_width as usize)
@@ -817,7 +810,12 @@ fn decode_mjpeg(src: &[u8], mat: &mut Mat, limits: FrameDecodeLimits) -> Result<
     let (w, h) = (width as u32, height as u32);
     validate_dims_and_limits(w, h, limits)?;
 
-    // Decode before resizing so a truncated scan leaves the previous frame intact.
+    let direct_bgr = decoder.input_colorspace() == Some(JpegColorSpace::YCbCr);
+    if direct_bgr {
+        decoder.set_options(options.jpeg_set_out_colorspace(JpegColorSpace::BGR));
+    }
+
+    // Decode before mutating `mat` so a truncated scan leaves the previous frame intact.
     let pixels = decoder
         .decode()
         .map_err(|e| CameraError::DecodeError(format!("JPEG decode: {e}")))?;
@@ -830,18 +828,12 @@ fn decode_mjpeg(src: &[u8], mat: &mut Mat, limits: FrameDecodeLimits) -> Result<
         )));
     }
 
-    mat.try_resize(h, w, 3)?;
-    let row_bytes = mat.step();
-    for_each_decode_row_chunk_mut(
-        mat.data_mut(),
-        height,
-        width,
-        PixelFormat::Mjpeg,
-        |first_row, chunk| {
-            let start = first_row * row_bytes;
-            rgb_to_bgr(&pixels[start..start + chunk.len()], chunk);
-        },
-    );
+    if direct_bgr {
+        mat.try_replace_bgr_buf(h, w, pixels)?;
+    } else {
+        mat.try_resize(h, w, 3)?;
+        rgb_to_bgr(&pixels, mat.data_mut());
+    }
     Ok(())
 }
 
@@ -897,19 +889,13 @@ fn yuyv_to_bgr_strided_coeffs(
         return;
     }
 
-    for_each_decode_row_chunk_mut(
-        &mut dst[..min_dst],
-        height,
-        width,
-        PixelFormat::Yuyv,
-        |y_start, dst_chunk| {
-            for (local_y, dst_row) in dst_chunk.chunks_exact_mut(dst_row_bytes).enumerate() {
-                let y = y_start + local_y;
-                let src_row = &src[y * src_stride..y * src_stride + pairs_per_row * 4];
-                yuyv_row_to_bgr(src_row, dst_row, pairs_per_row, c);
-            }
-        },
-    );
+    for_each_decode_row_chunk_mut(&mut dst[..min_dst], height, width, |y_start, dst_chunk| {
+        for (local_y, dst_row) in dst_chunk.chunks_exact_mut(dst_row_bytes).enumerate() {
+            let y = y_start + local_y;
+            let src_row = &src[y * src_stride..y * src_stride + pairs_per_row * 4];
+            yuyv_row_to_bgr(src_row, dst_row, pairs_per_row, c);
+        }
+    });
 }
 
 // ─── NV12 → BGR ─────────────────────────────────────────────────────────────
@@ -969,21 +955,15 @@ fn nv12_to_bgr_strided_coeffs(
 
     let uv_plane = &src[y_plane_size..];
 
-    for_each_decode_row_chunk_mut(
-        &mut dst[..min_dst],
-        height,
-        width,
-        PixelFormat::Nv12,
-        |y_start, dst_chunk| {
-            for (local_y, dst_row) in dst_chunk.chunks_exact_mut(dst_row_bytes).enumerate() {
-                let y = y_start + local_y;
-                let y_row = &src[y * src_stride..y * src_stride + width];
-                let uv_off = (y / 2) * src_stride;
-                let uv_row = &uv_plane[uv_off..uv_off + uv_row_bytes];
-                nv12_row_to_bgr(y_row, uv_row, dst_row, width, c);
-            }
-        },
-    );
+    for_each_decode_row_chunk_mut(&mut dst[..min_dst], height, width, |y_start, dst_chunk| {
+        for (local_y, dst_row) in dst_chunk.chunks_exact_mut(dst_row_bytes).enumerate() {
+            let y = y_start + local_y;
+            let y_row = &src[y * src_stride..y * src_stride + width];
+            let uv_off = (y / 2) * src_stride;
+            let uv_row = &uv_plane[uv_off..uv_off + uv_row_bytes];
+            nv12_row_to_bgr(y_row, uv_row, dst_row, width, c);
+        }
+    });
 }
 
 // ─── BGRA32 → BGR24 ─────────────────────────────────────────────────────────
@@ -1237,6 +1217,417 @@ mod tests {
         ));
         assert_eq!((mat.cols(), mat.rows(), mat.channels()), (8, 8, 3));
         assert_eq!(mat.data(), &[42; 8 * 8 * 3]);
+    }
+
+    #[cfg(not(feature = "turbojpeg"))]
+    fn build_solid_jpeg(
+        width: u16,
+        height: u16,
+        comp_ids: &[u8],
+        comp_values: &[u8],
+        include_dht: bool,
+        extra_ff_before_sos: bool,
+    ) -> Vec<u8> {
+        assert_eq!(comp_ids.len(), comp_values.len());
+        let n = comp_ids.len();
+
+        // Canonical Annex K DC table 0 codes (categories 0..=11) and AC table 0 EOB (0x00).
+        const DC0_CODES: [(u16, u8); 12] = [
+            (0b00, 2),
+            (0b010, 3),
+            (0b011, 3),
+            (0b100, 3),
+            (0b101, 3),
+            (0b110, 3),
+            (0b1110, 4),
+            (0b11110, 5),
+            (0b111110, 6),
+            (0b1111110, 7),
+            (0b11111110, 8),
+            (0b111111110, 9),
+        ];
+        const AC0_EOB: (u16, u8) = (0b1010, 4);
+
+        struct BitWriter {
+            out: Vec<u8>,
+            acc: u32,
+            bits: u8,
+        }
+        impl BitWriter {
+            fn push(&mut self, val: u16, len: u8) {
+                self.acc = (self.acc << len) | (val as u32 & ((1u32 << len) - 1));
+                self.bits += len;
+                while self.bits >= 8 {
+                    self.bits -= 8;
+                    let byte = ((self.acc >> self.bits) & 0xFF) as u8;
+                    self.out.push(byte);
+                    if byte == 0xFF {
+                        self.out.push(0x00);
+                    }
+                }
+            }
+            fn flush(mut self) -> Vec<u8> {
+                if self.bits > 0 {
+                    let pad = 8 - self.bits;
+                    self.push((1u16 << pad) - 1, pad);
+                }
+                self.out
+            }
+            fn encode_dc_diff(&mut self, diff: i32) {
+                if diff == 0 {
+                    self.push(DC0_CODES[0].0, DC0_CODES[0].1);
+                    return;
+                }
+                let abs = diff.unsigned_abs();
+                let cat = (32 - abs.leading_zeros()) as usize;
+                self.push(DC0_CODES[cat].0, DC0_CODES[cat].1);
+                let bits = if diff > 0 {
+                    diff as u16
+                } else {
+                    (diff + (1 << cat) - 1) as u16
+                };
+                self.push(bits, cat as u8);
+            }
+        }
+
+        let mut jpeg = Vec::new();
+        // SOI + DQT (unit quantization table 0)
+        jpeg.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xDB, 0x00, 67, 0x00]);
+        jpeg.extend_from_slice(&[1u8; 64]);
+
+        // SOF0
+        let sof_len = (8 + 3 * n) as u16;
+        jpeg.extend_from_slice(&[0xFF, 0xC0]);
+        jpeg.extend_from_slice(&sof_len.to_be_bytes());
+        jpeg.push(8); // precision
+        jpeg.extend_from_slice(&height.to_be_bytes());
+        jpeg.extend_from_slice(&width.to_be_bytes());
+        jpeg.push(n as u8);
+        for &id in comp_ids {
+            jpeg.extend_from_slice(&[id, 0x11, 0x00]); // 1x1 sampling, quant table 0
+        }
+
+        if include_dht {
+            jpeg.extend_from_slice(&MJPEG_ANNEX_K_DHT);
+        }
+        if extra_ff_before_sos {
+            jpeg.extend_from_slice(&[0xFF, 0xFF]);
+        }
+
+        // SOS (all components use DC table 0 and AC table 0)
+        let sos_len = (6 + 2 * n) as u16;
+        jpeg.extend_from_slice(&[0xFF, 0xDA]);
+        jpeg.extend_from_slice(&sos_len.to_be_bytes());
+        jpeg.push(n as u8);
+        for &id in comp_ids {
+            jpeg.extend_from_slice(&[id, 0x00]);
+        }
+        jpeg.extend_from_slice(&[0x00, 63, 0x00]);
+
+        let mcu_cols = (width as usize).div_ceil(8);
+        let mcu_rows = (height as usize).div_ceil(8);
+        let mut bw = BitWriter {
+            out: Vec::new(),
+            acc: 0,
+            bits: 0,
+        };
+        let mut prev_dc = vec![0i32; n];
+        for _ in 0..(mcu_cols * mcu_rows) {
+            for (c, &val) in comp_values.iter().enumerate() {
+                let target_dc = (val as i32 - 128) * 8;
+                let diff = target_dc - prev_dc[c];
+                prev_dc[c] = target_dc;
+                bw.encode_dc_diff(diff);
+                bw.push(AC0_EOB.0, AC0_EOB.1);
+            }
+        }
+        jpeg.extend_from_slice(&bw.flush());
+        jpeg.extend_from_slice(&[0xFF, 0xD9]); // EOI
+        jpeg
+    }
+
+    #[cfg(not(feature = "turbojpeg"))]
+    fn reference_rgb_to_bgr(jpeg: &[u8]) -> Vec<u8> {
+        use zune_jpeg::zune_core::{
+            bytestream::ZCursor, colorspace::ColorSpace as JpegColorSpace, options::DecoderOptions,
+        };
+        use zune_jpeg::JpegDecoder;
+
+        let repaired = ensure_mjpeg_huffman_tables(jpeg);
+        let opts = DecoderOptions::default()
+            .set_num_threads(1)
+            .set_strict_mode(true)
+            .jpeg_set_out_colorspace(JpegColorSpace::RGB);
+        let mut dec = JpegDecoder::new_with_options(ZCursor::new(&repaired), opts);
+        dec.decode_headers().unwrap();
+        let rgb = dec.decode().unwrap();
+        let mut bgr = vec![0u8; rgb.len()];
+        rgb_to_bgr(&rgb, &mut bgr);
+        bgr
+    }
+
+    #[test]
+    #[cfg(not(feature = "turbojpeg"))]
+    fn mjpeg_ycbcr_direct_bgr_channel_order_odd_dims_and_missing_dht() {
+        // Pure red in JFIF YCbCr: Y=76, Cb=85, Cr=255 -> BGR should have low B/G and high R.
+        let red_jpeg = build_solid_jpeg(8, 8, &[1, 2, 3], &[76, 85, 255], true, false);
+        let red_mat = Frame::from_slice(&red_jpeg, 1, 1, 0, PixelFormat::Mjpeg, 0, 0)
+            .decode_bgr()
+            .unwrap();
+        assert_eq!(
+            (red_mat.cols(), red_mat.rows(), red_mat.channels()),
+            (8, 8, 3)
+        );
+        assert_eq!(red_mat.color_space(), ColorSpace::Srgb);
+        assert_eq!(red_mat.color_range(), ColorRange::Full);
+        for px in red_mat.data().as_chunks::<3>().0 {
+            assert!(px[0] < 20, "expected low B for red, got {:?}", px);
+            assert!(px[1] < 20, "expected low G for red, got {:?}", px);
+            assert!(px[2] > 235, "expected high R for red, got {:?}", px);
+        }
+        assert_eq!(red_mat.data(), reference_rgb_to_bgr(&red_jpeg));
+
+        // Pure blue in JFIF YCbCr: Y=29, Cb=255, Cr=107 -> BGR should have high B and low G/R.
+        let blue_jpeg = build_solid_jpeg(17, 13, &[1, 2, 3], &[29, 255, 107], true, false);
+        let blue_mat = Frame::from_slice(&blue_jpeg, 1, 1, 0, PixelFormat::Mjpeg, 0, 0)
+            .decode_bgr()
+            .unwrap();
+        assert_eq!(
+            (blue_mat.cols(), blue_mat.rows(), blue_mat.channels()),
+            (17, 13, 3)
+        );
+        for px in blue_mat.data().as_chunks::<3>().0 {
+            assert!(px[0] > 235, "expected high B for blue, got {:?}", px);
+            assert!(px[1] < 20, "expected low G for blue, got {:?}", px);
+            assert!(px[2] < 20, "expected low R for blue, got {:?}", px);
+        }
+        assert_eq!(blue_mat.data(), reference_rgb_to_bgr(&blue_jpeg));
+
+        // Missing-DHT YCbCr frame repairs via Annex K and matches the with-DHT decode exactly.
+        let no_dht = build_solid_jpeg(17, 13, &[1, 2, 3], &[29, 255, 107], false, false);
+        let repaired_mat = Frame::from_slice(&no_dht, 17, 13, 0, PixelFormat::Mjpeg, 0, 0)
+            .decode_bgr()
+            .unwrap();
+        assert_eq!(repaired_mat.data(), blue_mat.data());
+
+        // Real repository 1280x752 YCbCr photo matches reference RGB -> BGR bit-for-bit.
+        let real_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/images/1280x720.jpg");
+        if let Ok(real_jpeg) = std::fs::read(&real_path) {
+            let real_mat = Frame::from_slice(&real_jpeg, 1, 1, 0, PixelFormat::Mjpeg, 0, 0)
+                .decode_bgr()
+                .unwrap();
+            assert_eq!(real_mat.data(), reference_rgb_to_bgr(&real_jpeg));
+        }
+    }
+
+    #[test]
+    #[cfg(not(feature = "turbojpeg"))]
+    fn mjpeg_non_ycbcr_fallback_supports_rgb_luma_and_cmyk() {
+        // RGB JPEG (component IDs 'R', 'G', 'B') must take the RGB -> BGR fallback and swap R/B.
+        let rgb_jpeg = build_solid_jpeg(8, 8, b"RGB", &[240, 120, 16], true, false);
+        let rgb_mat = Frame::from_slice(&rgb_jpeg, 8, 8, 0, PixelFormat::Mjpeg, 0, 0)
+            .decode_bgr()
+            .unwrap();
+        assert_eq!(
+            (rgb_mat.cols(), rgb_mat.rows(), rgb_mat.channels()),
+            (8, 8, 3)
+        );
+        assert_eq!(rgb_mat.data(), reference_rgb_to_bgr(&rgb_jpeg));
+        for px in rgb_mat.data().as_chunks::<3>().0 {
+            assert_eq!(px, &[16, 120, 240]);
+        }
+
+        // Luma JPEG with DHT present.
+        let luma_jpeg = build_solid_jpeg(8, 8, &[1], &[200], true, false);
+        let luma_mat = Frame::from_slice(&luma_jpeg, 8, 8, 0, PixelFormat::Mjpeg, 0, 0)
+            .decode_bgr()
+            .unwrap();
+        assert_eq!(luma_mat.data(), &[200u8; 8 * 8 * 3]);
+
+        // CMYK 4-component JPEG must fall back cleanly to RGB -> BGR without unsupported-colorspace errors.
+        let cmyk_jpeg = build_solid_jpeg(8, 8, &[1, 2, 3, 4], &[200, 100, 50, 255], true, false);
+        let cmyk_mat = Frame::from_slice(&cmyk_jpeg, 8, 8, 0, PixelFormat::Mjpeg, 0, 0)
+            .decode_bgr()
+            .unwrap();
+        assert_eq!(
+            (cmyk_mat.cols(), cmyk_mat.rows(), cmyk_mat.channels()),
+            (8, 8, 3)
+        );
+        assert_eq!(cmyk_mat.data(), reference_rgb_to_bgr(&cmyk_jpeg));
+    }
+
+    #[test]
+    #[cfg(not(feature = "turbojpeg"))]
+    fn mjpeg_uvc_trailing_padding_and_marker_fill_bytes_succeed() {
+        let base = build_solid_jpeg(16, 8, &[1, 2, 3], &[76, 85, 255], true, false);
+        let expected = Frame::from_slice(&base, 16, 8, 0, PixelFormat::Mjpeg, 0, 0)
+            .decode_bgr()
+            .unwrap();
+
+        // Trailing 0x00 DMA buffer padding (1B, 64B, 4096B).
+        for pad_len in [1usize, 64, 4096] {
+            let mut padded = base.clone();
+            padded.extend(std::iter::repeat_n(0x00u8, pad_len));
+            let mat = Frame::from_slice(&padded, 16, 8, 0, PixelFormat::Mjpeg, 0, 0)
+                .decode_bgr()
+                .unwrap();
+            assert_eq!(mat.data(), expected.data(), "0x00 pad_len={pad_len}");
+        }
+
+        // Trailing 0xFF padding after EOI.
+        let mut ff_padded = base.clone();
+        ff_padded.extend_from_slice(&[0xFFu8; 64]);
+        let ff_mat = Frame::from_slice(&ff_padded, 16, 8, 0, PixelFormat::Mjpeg, 0, 0)
+            .decode_bgr()
+            .unwrap();
+        assert_eq!(ff_mat.data(), expected.data());
+
+        // Arbitrary trailing garbage from an uncleared ring buffer after EOI.
+        let mut garbage_padded = base.clone();
+        garbage_padded.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0x12, 0x34, 0xFF, 0xD8]);
+        let garbage_mat = Frame::from_slice(&garbage_padded, 16, 8, 0, PixelFormat::Mjpeg, 0, 0)
+            .decode_bgr()
+            .unwrap();
+        assert_eq!(garbage_mat.data(), expected.data());
+
+        // Extra 0xFF fill bytes before SOS marker (permitted by JPEG spec, common in HW encoders).
+        let with_ff_fill = build_solid_jpeg(16, 8, &[1, 2, 3], &[76, 85, 255], true, true);
+        let fill_mat = Frame::from_slice(&with_ff_fill, 16, 8, 0, PixelFormat::Mjpeg, 0, 0)
+            .decode_bgr()
+            .unwrap();
+        assert_eq!(fill_mat.data(), expected.data());
+    }
+
+    #[test]
+    #[cfg(not(feature = "turbojpeg"))]
+    fn mjpeg_ycbcr_errors_and_limits_preserve_existing_mat() {
+        let valid = build_solid_jpeg(16, 8, &[1, 2, 3], &[76, 85, 255], true, false);
+
+        // Sentinel Mat that must remain completely untouched across every error case.
+        let mut mat = Mat::new();
+        mat.try_resize(4, 4, 3).unwrap();
+        mat.data_mut().fill(42);
+        mat.set_colorimetry(ColorSpace::Bt709, ColorRange::Limited);
+        let assert_sentinel_intact = |m: &Mat, label: &str| {
+            assert_eq!(
+                (m.rows(), m.cols(), m.channels(), m.step()),
+                (4, 4, 3, 12),
+                "{label}: dimensions mutated"
+            );
+            assert_eq!(m.data(), &[42u8; 4 * 4 * 3], "{label}: pixels mutated");
+            assert_eq!(m.color_space(), ColorSpace::Bt709, "{label}: color_space");
+            assert_eq!(m.color_range(), ColorRange::Limited, "{label}: color_range");
+        };
+
+        // Empty, non-JPEG garbage, PNG magic, SOI-only.
+        let bad_inputs: [(&str, Vec<u8>); 4] = [
+            ("empty", vec![]),
+            ("zero_garbage", vec![0x00; 32]),
+            (
+                "png_header",
+                vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
+            ),
+            ("soi_only", vec![0xFF, 0xD8]),
+        ];
+        for (label, bytes) in &bad_inputs {
+            let err =
+                Frame::from_slice(bytes, 16, 8, 0, PixelFormat::Mjpeg, 0, 0).decode_into(&mut mat);
+            assert!(matches!(err, Err(CameraError::DecodeError(_))), "{label}");
+            assert_sentinel_intact(&mat, label);
+        }
+
+        // Missing trailing EOI, missing EOI + 0x00 padding, and truncated scans.
+        let no_eoi = valid[..valid.len() - 2].to_vec();
+        let mut no_eoi_padded = no_eoi.clone();
+        no_eoi_padded.extend_from_slice(&[0x00; 64]);
+        let trunc_3 = valid[..valid.len() - 3].to_vec();
+        let trunc_half = valid[..valid.len() / 2].to_vec();
+        let sos_pos = valid
+            .windows(2)
+            .position(|w| w == [0xFF, 0xDA])
+            .expect("SOS marker");
+        let header_only = valid[..sos_pos].to_vec();
+        let zero_height = build_solid_jpeg(16, 0, &[1, 2, 3], &[76, 85, 255], true, false);
+        let zero_width = build_solid_jpeg(0, 8, &[1, 2, 3], &[76, 85, 255], true, false);
+
+        for (label, bytes) in [
+            ("missing_eoi", no_eoi),
+            ("missing_eoi_padded", no_eoi_padded),
+            ("trunc_3", trunc_3),
+            ("trunc_half", trunc_half),
+            ("header_only", header_only),
+            ("zero_height_sof", zero_height),
+            ("zero_width_sof", zero_width),
+        ] {
+            let err =
+                Frame::from_slice(&bytes, 16, 8, 0, PixelFormat::Mjpeg, 0, 0).decode_into(&mut mat);
+            assert!(matches!(err, Err(CameraError::DecodeError(_))), "{label}");
+            assert_sentinel_intact(&mat, label);
+        }
+
+        // FrameDecodeLimits rejections on YCbCr direct path.
+        for (label, limits) in [
+            (
+                "max_width",
+                FrameDecodeLimits::default().with_max_dimensions(15, 8),
+            ),
+            (
+                "max_height",
+                FrameDecodeLimits::default().with_max_dimensions(16, 7),
+            ),
+            (
+                "max_output_bytes",
+                FrameDecodeLimits::default().with_max_output_bytes(16 * 8 * 3 - 1),
+            ),
+        ] {
+            let err = Frame::from_slice(&valid, 16, 8, 0, PixelFormat::Mjpeg, 0, 0)
+                .decode_into_with_limits(&mut mat, limits);
+            assert!(matches!(err, Err(CameraError::DecodeError(_))), "{label}");
+            assert_sentinel_intact(&mat, label);
+        }
+    }
+
+    #[test]
+    #[cfg(not(feature = "turbojpeg"))]
+    fn mjpeg_decode_into_cross_size_and_cross_format_reuse() {
+        let ycbcr_small = build_solid_jpeg(8, 8, &[1, 2, 3], &[76, 85, 255], true, false);
+        let ycbcr_large = build_solid_jpeg(16, 8, &[1, 2, 3], &[29, 255, 107], true, false);
+        let luma = build_solid_jpeg(8, 8, &[1], &[180], true, false);
+        let yuyv = [16u8, 128, 16, 128].repeat(4 * 4 / 2);
+
+        let mut mat = Mat::new();
+
+        // 1. Small YCbCr -> 2. Larger YCbCr -> 3. Non-YCbCr Luma -> 4. YUYV.
+        Frame::from_slice(&ycbcr_small, 1, 1, 0, PixelFormat::Mjpeg, 0, 0)
+            .decode_into(&mut mat)
+            .unwrap();
+        assert_eq!((mat.cols(), mat.rows(), mat.channels()), (8, 8, 3));
+
+        Frame::from_slice(&ycbcr_large, 1, 1, 0, PixelFormat::Mjpeg, 0, 0)
+            .decode_into(&mut mat)
+            .unwrap();
+        assert_eq!((mat.cols(), mat.rows(), mat.channels()), (16, 8, 3));
+
+        Frame::from_slice(&luma, 8, 8, 0, PixelFormat::Mjpeg, 0, 0)
+            .decode_into(&mut mat)
+            .unwrap();
+        assert_eq!((mat.cols(), mat.rows(), mat.channels()), (8, 8, 3));
+        assert_eq!(mat.data(), &[180u8; 8 * 8 * 3]);
+
+        Frame::from_slice(&yuyv, 4, 4, 0, PixelFormat::Yuyv, 0, 0)
+            .decode_into(&mut mat)
+            .unwrap();
+        assert_eq!((mat.cols(), mat.rows(), mat.channels()), (4, 4, 3));
+        let yuyv_snapshot = mat.data().to_vec();
+
+        // 5. Truncated YCbCr MJPEG must fail and preserve the previous YUYV frame intact.
+        let truncated = &ycbcr_large[..ycbcr_large.len() - 3];
+        let err =
+            Frame::from_slice(truncated, 16, 8, 0, PixelFormat::Mjpeg, 0, 0).decode_into(&mut mat);
+        assert!(matches!(err, Err(CameraError::DecodeError(_))));
+        assert_eq!((mat.cols(), mat.rows(), mat.channels()), (4, 4, 3));
+        assert_eq!(mat.data(), yuyv_snapshot.as_slice());
     }
 
     #[test]
