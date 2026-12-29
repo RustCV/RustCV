@@ -35,4 +35,4 @@ description: 支持的像素格式、硬件 Stride 行填充处理，以及 Turb
 ## MJPEG 解码与 `turbojpeg`
 
 - **开启 `features = ["turbojpeg"]`**：`Camera` 会跨帧缓存并复用单个 `turbojpeg::Decompressor`，通过 SIMD 极速解码（640×480 约 2 ms）。在同分辨率同帧率打平时，`< 60fps` 优先 `MJPEG` 以节省 USB 带宽，`>= 60fps` 优先未压缩 `YUYV`/`NV12`。
-- **默认未开启 `turbojpeg`**：自动使用纯 Rust 的 `jpeg-decoder` 回退解码。在未压缩与 `MJPEG` 同等达标时（如 `640×480 @ 30fps`）优先选择无压缩的 `YUYV`/`NV12`；而当只有 `MJPEG` 能达到请求帧率时（如 USB 2.0 下 `1280×720 @ 30fps`），会自动选用 `MJPEG`。
+- **默认未开启 `turbojpeg`**：纯 Rust 解码器 `zune-jpeg` 在调用线程上解码，在 AArch64 上使用 NEON，在支持 AVX2 的 x86 处理器上使用 AVX2。开启 `parallel` 并指定至少 2 个工作线程后，达到尺寸阈值的帧会复用 RustCV 受限线程池，按行并行完成最后的 RGB 到 BGR 转换。预算为 0 或 1 时，MJPEG 全程在调用线程上执行，应用仍可自行初始化 Rayon 全局池。在未压缩与 `MJPEG` 同等达标时（如 `640×480 @ 30fps`）优先选择无压缩的 `YUYV`/`NV12`；而当只有 `MJPEG` 能达到请求帧率时（如 USB 2.0 下 `1280×720 @ 30fps`），会自动选用 `MJPEG`。
