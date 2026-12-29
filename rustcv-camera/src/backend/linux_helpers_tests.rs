@@ -5,6 +5,7 @@ use std::io;
 use std::time::Duration;
 
 use crate::error::CameraError;
+use crate::pixel_format::PixelFormat;
 
 // Linux errno constants kept local so these tests remain cross-platform with zero `libc` dependency.
 const TEST_EINTR: i32 = 4;
@@ -12,6 +13,7 @@ const TEST_EIO: i32 = 5;
 const TEST_EAGAIN: i32 = 11;
 const TEST_EBUSY: i32 = 16;
 const TEST_ENODEV: i32 = 19;
+const TEST_ENOTTY: i32 = 25;
 
 fn assert_ring_invariants(
     driver_queue: &VecDeque<usize>,
@@ -732,4 +734,218 @@ fn poll_readable_handles_dev_disconnect_eintr_and_spurious_wakeup_bounds() {
     .expect("spurious wakeup under Duration::ZERO must terminate with Timeout");
     assert_eq!(spurious_res, LinuxPollOutcome::Timeout);
     assert_eq!(spurious_timeouts, vec![0]);
+}
+
+// ─── 7. Issue #42: MPLANE Caps, Stepwise Modes, Open FD Leak & Format Check ─
+
+#[test]
+fn capture_buf_type_for_caps_supports_single_and_multi_planar_with_device_caps() {
+    const V4L2_CAP_VIDEO_OUTPUT: u32 = 0x0000_0002;
+    const V4L2_CAP_META_CAPTURE: u32 = 0x0080_0000;
+
+    // 1. Single-planar capture only -> V4L2_BUF_TYPE_VIDEO_CAPTURE
+    assert_eq!(
+        capture_buf_type_for_caps(V4L2_CAP_VIDEO_CAPTURE, 0),
+        Some(V4L2_BUF_TYPE_VIDEO_CAPTURE)
+    );
+
+    // 2. Multi-planar-only capture (SoC ISPs) -> V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE
+    assert_eq!(
+        capture_buf_type_for_caps(V4L2_CAP_VIDEO_CAPTURE_MPLANE, 0),
+        Some(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+    );
+
+    // 3. Both single- and multi-planar set -> prefers single-planar
+    assert_eq!(
+        capture_buf_type_for_caps(V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_VIDEO_CAPTURE_MPLANE, 0),
+        Some(V4L2_BUF_TYPE_VIDEO_CAPTURE)
+    );
+
+    // 4. V4L2_CAP_DEVICE_CAPS set: uses `device_caps` even when `capabilities` has capture bits
+    assert_eq!(
+        capture_buf_type_for_caps(
+            V4L2_CAP_DEVICE_CAPS | V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_META_CAPTURE,
+            V4L2_CAP_META_CAPTURE
+        ),
+        None
+    );
+    assert_eq!(
+        capture_buf_type_for_caps(
+            V4L2_CAP_DEVICE_CAPS | V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_VIDEO_CAPTURE_MPLANE,
+            V4L2_CAP_VIDEO_CAPTURE_MPLANE
+        ),
+        Some(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+    );
+
+    // 5. Zero or output-only capabilities -> None
+    assert_eq!(capture_buf_type_for_caps(0, 0), None);
+    assert_eq!(capture_buf_type_for_caps(V4L2_CAP_VIDEO_OUTPUT, 0), None);
+    assert_eq!(
+        capture_buf_type_for_caps(V4L2_CAP_DEVICE_CAPS, V4L2_CAP_VIDEO_OUTPUT),
+        None
+    );
+}
+
+#[test]
+fn synthesize_stepwise_resolutions_covers_bounds_and_aligned_standards() {
+    // 1. Continuous 160x120..=3840x2160 step 1x1
+    let continuous = synthesize_stepwise_resolutions(160, 3840, 1, 120, 2160, 1);
+    assert!(continuous.contains(&(160, 120)));
+    for expected in [(640, 480), (1280, 720), (1920, 1080), (3840, 2160)] {
+        assert!(
+            continuous.contains(&expected),
+            "continuous modes missing {expected:?}: {continuous:?}"
+        );
+    }
+    let continuous_unique: BTreeSet<(u32, u32)> = continuous.iter().copied().collect();
+    assert_eq!(
+        continuous_unique.len(),
+        continuous.len(),
+        "continuous modes contain duplicates: {continuous:?}"
+    );
+
+    // 2. Stepwise 320x240..=1920x1080 step 16x16 (1080 - 240 = 840 = 52*16 + 8 -> snaps to 1072)
+    let stepwise_16 = synthesize_stepwise_resolutions(320, 1920, 16, 240, 1080, 16);
+    assert!(!stepwise_16.is_empty());
+    for &(w, h) in &stepwise_16 {
+        assert!(
+            (320..=1920).contains(&w) && (w - 320) % 16 == 0,
+            "width {w} not aligned to 320..=1920 step 16"
+        );
+        assert!(
+            (240..=1080).contains(&h) && (h - 240) % 16 == 0,
+            "height {h} not aligned to 240..=1080 step 16"
+        );
+        assert_ne!(h, 1080, "step 16 must not emit unaligned height 1080");
+    }
+    for expected in [(320, 240), (640, 480), (1280, 720), (1920, 1072)] {
+        assert!(
+            stepwise_16.contains(&expected),
+            "stepwise (16x16) modes missing aligned mode {expected:?}: {stepwise_16:?}"
+        );
+    }
+    let stepwise_16_unique: BTreeSet<(u32, u32)> = stepwise_16.iter().copied().collect();
+    assert_eq!(
+        stepwise_16_unique.len(),
+        stepwise_16.len(),
+        "stepwise (16x16) modes contain duplicates: {stepwise_16:?}"
+    );
+
+    // 3. Stepwise 320x240..=1920x1080 step 16x8 (840 is divisible by 8 -> includes 1920x1080)
+    let stepwise_16x8 = synthesize_stepwise_resolutions(320, 1920, 16, 240, 1080, 8);
+    assert!(!stepwise_16x8.is_empty());
+    for &(w, h) in &stepwise_16x8 {
+        assert!(
+            (320..=1920).contains(&w) && (w - 320) % 16 == 0,
+            "width {w} not aligned to 320..=1920 step 16"
+        );
+        assert!(
+            (240..=1080).contains(&h) && (h - 240) % 8 == 0,
+            "height {h} not aligned to 240..=1080 step 8"
+        );
+    }
+    assert!(
+        stepwise_16x8.contains(&(1920, 1080)),
+        "stepwise (16x8) modes missing (1920, 1080): {stepwise_16x8:?}"
+    );
+    let stepwise_16x8_unique: BTreeSet<(u32, u32)> = stepwise_16x8.iter().copied().collect();
+    assert_eq!(
+        stepwise_16x8_unique.len(),
+        stepwise_16x8.len(),
+        "stepwise (16x8) modes contain duplicates: {stepwise_16x8:?}"
+    );
+
+    // 4. Fixed min == max (800x600, step 0) -> vec![(800, 600)]
+    assert_eq!(
+        synthesize_stepwise_resolutions(800, 800, 0, 600, 600, 0),
+        vec![(800, 600)]
+    );
+
+    // 5. Invalid bounds -> empty vec
+    let invalid_cases = [
+        (0, 640, 1, 480, 480, 1),
+        (640, 640, 1, 0, 480, 1),
+        (1280, 640, 1, 480, 720, 1),
+        (640, 1280, 1, 720, 480, 1),
+    ];
+    for (min_w, max_w, step_w, min_h, max_h, step_h) in invalid_cases {
+        assert!(
+            synthesize_stepwise_resolutions(min_w, max_w, step_w, min_h, max_h, step_h)
+                .is_empty(),
+            "expected empty vec for invalid bounds ({min_w}..={max_w} step {step_w}, {min_h}..={max_h} step {step_h})"
+        );
+    }
+}
+
+#[test]
+fn open_and_query_caps_closes_fd_on_error_or_unsupported_caps_and_retries_eintr() {
+    // 1. open_device_with_eintr retries EINTR and succeeds cleanly
+    let mut open_attempts = 0usize;
+    let fd = open_device_with_eintr(TEST_EINTR, || {
+        open_attempts += 1;
+        if open_attempts <= 2 {
+            Err(io::Error::from_raw_os_error(TEST_EINTR))
+        } else {
+            Ok(42)
+        }
+    })
+    .expect("open_device_with_eintr must retry EINTR and return Ok(42)");
+    assert_eq!(fd, 42);
+    assert_eq!(open_attempts, 3);
+
+    // 2. open_and_query_caps_with closes fd once on query_caps_fn error (ENOTTY)
+    let mut closed_fds = Vec::new();
+    let err_res = open_and_query_caps_with(
+        || Ok(42),
+        |opened_fd| {
+            assert_eq!(opened_fd, 42);
+            Err(CameraError::Io(io::Error::from_raw_os_error(TEST_ENOTTY)))
+        },
+        |fd_to_close| closed_fds.push(fd_to_close),
+    );
+    assert!(
+        matches!(err_res, Err(CameraError::Io(ref e)) if e.raw_os_error() == Some(TEST_ENOTTY)),
+        "expected ENOTTY Io error, got {err_res:?}"
+    );
+    assert_eq!(closed_fds, vec![42]);
+
+    // 3. open_and_query_caps_with closes fd once on Ok(None) (non-capture node)
+    let mut closed_fds = Vec::new();
+    let unsupported_res = open_and_query_caps_with(
+        || Ok(42),
+        |opened_fd| {
+            assert_eq!(opened_fd, 42);
+            Ok(None)
+        },
+        |fd_to_close| closed_fds.push(fd_to_close),
+    );
+    assert!(
+        matches!(unsupported_res, Err(CameraError::DeviceNotFound(_))),
+        "expected DeviceNotFound for non-capture node, got {unsupported_res:?}"
+    );
+    assert_eq!(closed_fds, vec![42]);
+
+    // 4. open_and_query_caps_with returns Ok((42, MPLANE)) without closing fd when valid
+    let mut closed_fds = Vec::new();
+    let ok_res = open_and_query_caps_with(
+        || Ok(42),
+        |opened_fd| {
+            assert_eq!(opened_fd, 42);
+            Ok(Some(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE))
+        },
+        |fd_to_close| closed_fds.push(fd_to_close),
+    )
+    .expect("valid MPLANE device should succeed");
+    assert_eq!(ok_res, (42, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE));
+    assert!(closed_fds.is_empty(), "valid open must not close fd");
+}
+
+#[test]
+fn validate_applied_pixel_format_rejects_silent_driver_override() {
+    assert!(matches!(
+        validate_applied_pixel_format(Some(PixelFormat::Mjpeg), PixelFormat::Yuyv),
+        Err(CameraError::FormatNotSupported)
+    ));
+    assert!(validate_applied_pixel_format(Some(PixelFormat::Mjpeg), PixelFormat::Mjpeg).is_ok());
+    assert!(validate_applied_pixel_format(None, PixelFormat::Yuyv).is_ok());
 }
