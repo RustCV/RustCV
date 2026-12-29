@@ -390,27 +390,54 @@ fn parse_summary_json(content: &str, path: &Path) -> ParsedSummary {
 }
 
 fn extract_json_field(text: &str, key: &str) -> Option<String> {
+    fn parse_hex4(chars: &mut std::str::Chars<'_>) -> Option<u16> {
+        let mut val: u16 = 0;
+        for _ in 0..4 {
+            let digit = chars.next()?.to_digit(16)? as u16;
+            val = (val << 4) | digit;
+        }
+        Some(val)
+    }
+
     let needle = format!("\"{key}\": \"");
     let start = text.find(&needle)? + needle.len();
-    let bytes = text.as_bytes();
-    let mut i = start;
+    let mut chars = text[start..].chars();
     let mut out = String::new();
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\\' && i + 1 < bytes.len() {
-            match bytes[i + 1] {
-                b'"' => out.push('"'),
-                b'\\' => out.push('\\'),
-                b'n' => out.push('\n'),
-                b't' => out.push('\t'),
-                other => out.push(other as char),
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'b' => out.push('\u{0008}'),
+                'f' => out.push('\u{000C}'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'u' => {
+                    let code = parse_hex4(&mut chars)?;
+                    if (0xD800..=0xDBFF).contains(&code) {
+                        if chars.next()? != '\\' || chars.next()? != 'u' {
+                            return None;
+                        }
+                        let low = parse_hex4(&mut chars)?;
+                        if !(0xDC00..=0xDFFF).contains(&low) {
+                            return None;
+                        }
+                        let cp = 0x10000 + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                        out.push(char::from_u32(cp)?);
+                    } else if (0xDC00..=0xDFFF).contains(&code) {
+                        return None;
+                    } else {
+                        out.push(char::from_u32(code as u32)?);
+                    }
+                }
+                other => out.push(other),
             }
-            i += 2;
-        } else if b == b'"' {
+        } else if ch == '"' {
             return Some(out);
         } else {
-            out.push(b as char);
-            i += 1;
+            out.push(ch);
         }
     }
     None
