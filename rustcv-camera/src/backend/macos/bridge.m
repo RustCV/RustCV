@@ -14,6 +14,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <math.h>
+#include <objc/message.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -100,116 +101,124 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 {
     (void)output;
     (void)connection;
-    struct AvfCameraOpaque *cam = self.cam;
-    if (!cam || !cam->sync_obj) return;
-    AvfCameraSync *sync = (__bridge AvfCameraSync *)cam->sync_obj;
+    @autoreleasepool {
+        BOOL pixel_locked = NO;
+        BOOL mutex_locked = NO;
+        CVImageBufferRef imgBuf = NULL;
+        AvfCameraSync *sync = nil;
 
-    CVImageBufferRef imgBuf = CMSampleBufferGetImageBuffer(sampleBuffer);
-    if (!imgBuf) return;
+        @try {
+            struct AvfCameraOpaque *cam = self.cam;
+            if (!cam || !cam->sync_obj) return;
+            sync = (__bridge AvfCameraSync *)cam->sync_obj;
 
-    // Verify CoreVideo delivered the expected BGRA32 pixel format before copying.
-    OSType pixFmt = CVPixelBufferGetPixelFormatType(imgBuf);
-    if (pixFmt != kCVPixelFormatType_32BGRA) {
-        return;
-    }
+            imgBuf = CMSampleBufferGetImageBuffer(sampleBuffer);
+            if (!imgBuf) return;
 
-    CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
-    uint64_t ts = 0ULL;
-    if (CMTIME_IS_NUMERIC(pts)) {
-        double ptsSec = CMTimeGetSeconds(pts);
-        if (isfinite(ptsSec) && ptsSec > 0.0) {
-            ts = (uint64_t)(ptsSec * 1000000.0);
-        }
-    }
+            // Verify CoreVideo delivered the expected BGRA32 pixel format before copying.
+            OSType pixFmt = CVPixelBufferGetPixelFormatType(imgBuf);
+            if (pixFmt != kCVPixelFormatType_32BGRA) {
+                return;
+            }
 
-    // Note: AVCaptureDevice.exposureDuration is iOS-only (API_UNAVAILABLE on macOS).
-    uint64_t exp_us = 0;
+            CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
+            uint64_t ts = 0ULL;
+            if (CMTIME_IS_NUMERIC(pts)) {
+                double ptsSec = CMTimeGetSeconds(pts);
+                if (isfinite(ptsSec) && ptsSec > 0.0) {
+                    ts = (uint64_t)(ptsSec * 1000000.0);
+                }
+            }
 
-    CVPixelBufferLockBaseAddress(imgBuf, kCVPixelBufferLock_ReadOnly);
+            // Note: AVCaptureDevice.exposureDuration is iOS-only (API_UNAVAILABLE on macOS).
+            uint64_t exp_us = 0;
 
-    void *base = CVPixelBufferGetBaseAddress(imgBuf);
-    if (!base) {
-        CVPixelBufferUnlockBaseAddress(imgBuf, kCVPixelBufferLock_ReadOnly);
-        return;
-    }
-    uint32_t hw_w      = (uint32_t)CVPixelBufferGetWidth(imgBuf);
-    uint32_t hw_h      = (uint32_t)CVPixelBufferGetHeight(imgBuf);
-    size_t   row_bytes = CVPixelBufferGetBytesPerRow(imgBuf);
+            CVPixelBufferLockBaseAddress(imgBuf, kCVPixelBufferLock_ReadOnly);
+            pixel_locked = YES;
 
-    pthread_mutex_lock(&sync->mutex);
-    if (sync->stopped || sync->disconnected) {
-        pthread_mutex_unlock(&sync->mutex);
-        CVPixelBufferUnlockBaseAddress(imgBuf, kCVPixelBufferLock_ReadOnly);
-        return;
-    }
+            void *base = CVPixelBufferGetBaseAddress(imgBuf);
+            if (!base) {
+                return;
+            }
+            uint32_t hw_w      = (uint32_t)CVPixelBufferGetWidth(imgBuf);
+            uint32_t hw_h      = (uint32_t)CVPixelBufferGetHeight(imgBuf);
+            size_t   row_bytes = CVPixelBufferGetBytesPerRow(imgBuf);
 
-    uint32_t out_w   = cam->target_w;
-    uint32_t out_h   = cam->target_h;
-    uint64_t out_cap64 = (uint64_t)out_w * (uint64_t)out_h * 4ULL;
-    if (out_cap64 == 0 || out_cap64 > UINT32_MAX) {
-        pthread_mutex_unlock(&sync->mutex);
-        CVPixelBufferUnlockBaseAddress(imgBuf, kCVPixelBufferLock_ReadOnly);
-        return;
-    }
-    uint32_t out_cap = (uint32_t)out_cap64;
+            pthread_mutex_lock(&sync->mutex);
+            mutex_locked = YES;
+            if (sync->stopped || sync->disconnected) {
+                return;
+            }
 
-    if (out_cap > cam->frame_data_cap) {
-        uint8_t *grown = (uint8_t *)realloc(cam->frame_data, out_cap);
-        if (!grown) {
-            pthread_mutex_unlock(&sync->mutex);
-            CVPixelBufferUnlockBaseAddress(imgBuf, kCVPixelBufferLock_ReadOnly);
-            return;
-        }
-        cam->frame_data     = grown;
-        cam->frame_data_cap = out_cap;
-    }
+            uint32_t out_w   = cam->target_w;
+            uint32_t out_h   = cam->target_h;
+            uint64_t out_cap64 = (uint64_t)out_w * (uint64_t)out_h * 4ULL;
+            if (out_cap64 == 0 || out_cap64 > UINT32_MAX) {
+                return;
+            }
+            uint32_t out_cap = (uint32_t)out_cap64;
 
-    if (hw_w != out_w || hw_h != out_h) {
-        vImage_Buffer src = {
-            .data     = base,
-            .height   = hw_h,
-            .width    = hw_w,
-            .rowBytes = row_bytes,
-        };
-        vImage_Buffer dst = {
-            .data     = cam->frame_data,
-            .height   = out_h,
-            .width    = out_w,
-            .rowBytes = (size_t)out_w * 4,
-        };
-        vImage_Error vErr = vImageScale_ARGB8888(&src, &dst, NULL, kvImageNoFlags);
-        if (vErr != kvImageNoError) {
-            pthread_mutex_unlock(&sync->mutex);
-            CVPixelBufferUnlockBaseAddress(imgBuf, kCVPixelBufferLock_ReadOnly);
-            return;
-        }
-    } else {
-        size_t dst_row_bytes = (size_t)out_w * 4;
-        if (row_bytes == dst_row_bytes) {
-            memcpy(cam->frame_data, base, out_cap);
-        } else {
-            size_t copy_row_bytes = row_bytes < dst_row_bytes ? row_bytes : dst_row_bytes;
-            const uint8_t *src_ptr = (const uint8_t *)base;
-            for (uint32_t y = 0; y < out_h; y++) {
-                memcpy(cam->frame_data + (size_t)y * dst_row_bytes,
-                       src_ptr + (size_t)y * row_bytes,
-                       copy_row_bytes);
+            if (out_cap > cam->frame_data_cap) {
+                uint8_t *grown = (uint8_t *)realloc(cam->frame_data, out_cap);
+                if (!grown) {
+                    return;
+                }
+                cam->frame_data     = grown;
+                cam->frame_data_cap = out_cap;
+            }
+
+            if (hw_w != out_w || hw_h != out_h) {
+                vImage_Buffer src = {
+                    .data     = base,
+                    .height   = hw_h,
+                    .width    = hw_w,
+                    .rowBytes = row_bytes,
+                };
+                vImage_Buffer dst = {
+                    .data     = cam->frame_data,
+                    .height   = out_h,
+                    .width    = out_w,
+                    .rowBytes = (size_t)out_w * 4,
+                };
+                vImage_Error vErr = vImageScale_ARGB8888(&src, &dst, NULL, kvImageNoFlags);
+                if (vErr != kvImageNoError) {
+                    return;
+                }
+            } else {
+                size_t dst_row_bytes = (size_t)out_w * 4;
+                if (row_bytes == dst_row_bytes) {
+                    memcpy(cam->frame_data, base, out_cap);
+                } else {
+                    size_t copy_row_bytes = row_bytes < dst_row_bytes ? row_bytes : dst_row_bytes;
+                    const uint8_t *src_ptr = (const uint8_t *)base;
+                    for (uint32_t y = 0; y < out_h; y++) {
+                        memcpy(cam->frame_data + (size_t)y * dst_row_bytes,
+                               src_ptr + (size_t)y * row_bytes,
+                               copy_row_bytes);
+                    }
+                }
+            }
+
+            cam->frame_data_len = out_cap;
+            cam->width          = out_w;
+            cam->height         = out_h;
+            cam->sequence      += 1;
+            cam->timestamp_us   = ts;
+            cam->exposure_us    = exp_us;
+            sync->has_frame     = 1;
+
+            pthread_cond_signal(&sync->cond);
+        } @catch (NSException *ex) {
+            (void)ex;
+        } @finally {
+            if (mutex_locked && sync) {
+                pthread_mutex_unlock(&sync->mutex);
+            }
+            if (pixel_locked && imgBuf) {
+                CVPixelBufferUnlockBaseAddress(imgBuf, kCVPixelBufferLock_ReadOnly);
             }
         }
     }
-
-    cam->frame_data_len = out_cap;
-    cam->width          = out_w;
-    cam->height         = out_h;
-    cam->sequence      += 1;
-    cam->timestamp_us   = ts;
-    cam->exposure_us    = exp_us;
-    sync->has_frame     = 1;
-
-    pthread_cond_signal(&sync->cond);
-    pthread_mutex_unlock(&sync->mutex);
-
-    CVPixelBufferUnlockBaseAddress(imgBuf, kCVPixelBufferLock_ReadOnly);
 }
 
 @end
@@ -229,28 +238,42 @@ static int map_auth_status(AVAuthorizationStatus status)
 
 int avf_permission_status(void)
 {
-    AVAuthorizationStatus status =
-        [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
-    return map_auth_status(status);
+    @autoreleasepool {
+        @try {
+            AVAuthorizationStatus status =
+                [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
+            return map_auth_status(status);
+        } @catch (NSException *ex) {
+            (void)ex;
+            return AVF_PERM_DENIED;
+        }
+    }
 }
 
 int avf_request_permission(void)
 {
-    AVAuthorizationStatus status =
-        [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
+    @autoreleasepool {
+        @try {
+            AVAuthorizationStatus status =
+                [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
 
-    if (status == AVAuthorizationStatusNotDetermined) {
-        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-        [AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo
-                               completionHandler:^(BOOL granted) {
-            (void)granted;
-            dispatch_semaphore_signal(sem);
-        }];
-        dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
-        status = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
+            if (status == AVAuthorizationStatusNotDetermined) {
+                dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+                [AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo
+                                       completionHandler:^(BOOL granted) {
+                    (void)granted;
+                    dispatch_semaphore_signal(sem);
+                }];
+                dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+                status = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
+            }
+
+            return map_auth_status(status);
+        } @catch (NSException *ex) {
+            (void)ex;
+            return AVF_PERM_DENIED;
+        }
     }
-
-    return map_auth_status(status);
 }
 
 /// Enumerate all video capture devices using modern `AVCaptureDeviceDiscoverySession`
@@ -312,57 +335,70 @@ int avf_list_devices(AvfDeviceList *out_list)
     out_list->count   = 0;
 
     @autoreleasepool {
-        NSArray<AVCaptureDevice *> *devices = enumerate_video_devices();
-        uint32_t count = (uint32_t)devices.count;
-        if (count == 0) {
-            return AVF_OK;
-        }
+        AvfDeviceInfo *arr = NULL;
+        uint32_t count = 0;
+        @try {
+            NSArray<AVCaptureDevice *> *devices = enumerate_video_devices();
+            count = (uint32_t)devices.count;
+            if (count == 0) {
+                return AVF_OK;
+            }
 
-        AvfDeviceInfo *arr = (AvfDeviceInfo *)calloc(count, sizeof(AvfDeviceInfo));
-        if (!arr) return AVF_ERR_SESSION;
+            arr = (AvfDeviceInfo *)calloc(count, sizeof(AvfDeviceInfo));
+            if (!arr) return AVF_ERR_SESSION;
 
-        for (uint32_t i = 0; i < count; i++) {
-            AVCaptureDevice *dev = devices[i];
-            arr[i].index     = i;
-            arr[i].name      = dup_nsstring(dev.localizedName);
-            arr[i].unique_id = dup_nsstring(dev.uniqueID);
-            arr[i].model_id  = dup_nsstring(dev.modelID);
+            for (uint32_t i = 0; i < count; i++) {
+                AVCaptureDevice *dev = devices[i];
+                arr[i].index     = i;
+                arr[i].name      = dup_nsstring(dev.localizedName);
+                arr[i].unique_id = dup_nsstring(dev.uniqueID);
+                arr[i].model_id  = dup_nsstring(dev.modelID);
 
-            NSArray<AVCaptureDeviceFormat *> *formats = dev.formats;
-            uint32_t cap = (uint32_t)formats.count;
-            if (cap > 0) {
-                AvfModeInfo *modes = (AvfModeInfo *)calloc(cap, sizeof(AvfModeInfo));
-                uint32_t m_count = 0;
-                if (modes) {
-                    for (AVCaptureDeviceFormat *fmt in formats) {
-                        CMFormatDescriptionRef desc = fmt.formatDescription;
-                        if (!desc) continue;
-                        CMVideoDimensions dim = CMVideoFormatDescriptionGetDimensions(desc);
-                        if (dim.width <= 0 || dim.height <= 0) continue;
+                NSArray<AVCaptureDeviceFormat *> *formats = dev.formats;
+                uint32_t cap = (uint32_t)formats.count;
+                if (cap > 0) {
+                    AvfModeInfo *modes = (AvfModeInfo *)calloc(cap, sizeof(AvfModeInfo));
+                    uint32_t m_count = 0;
+                    if (modes) {
+                        for (AVCaptureDeviceFormat *fmt in formats) {
+                            CMFormatDescriptionRef desc = fmt.formatDescription;
+                            if (!desc) continue;
+                            CMVideoDimensions dim = CMVideoFormatDescriptionGetDimensions(desc);
+                            if (dim.width <= 0 || dim.height <= 0) continue;
 
-                        double min_fps = INFINITY;
-                        double max_fps = 0.0;
-                        for (AVFrameRateRange *r in fmt.videoSupportedFrameRateRanges) {
-                            if (r.minFrameRate < min_fps) min_fps = r.minFrameRate;
-                            if (r.maxFrameRate > max_fps) max_fps = r.maxFrameRate;
+                            double min_fps = INFINITY;
+                            double max_fps = 0.0;
+                            for (AVFrameRateRange *r in fmt.videoSupportedFrameRateRanges) {
+                                if (r.minFrameRate < min_fps) min_fps = r.minFrameRate;
+                                if (r.maxFrameRate > max_fps) max_fps = r.maxFrameRate;
+                            }
+                            if (max_fps <= 0.0) continue;
+                            if (!isfinite(min_fps)) min_fps = max_fps;
+
+                            modes[m_count].width   = (uint32_t)dim.width;
+                            modes[m_count].height  = (uint32_t)dim.height;
+                            modes[m_count].min_fps = (uint32_t)fmax(1.0, llround(min_fps));
+                            modes[m_count].max_fps = (uint32_t)fmax(1.0, llround(max_fps));
+                            m_count++;
                         }
-                        if (max_fps <= 0.0) continue;
-                        if (!isfinite(min_fps)) min_fps = max_fps;
-
-                        modes[m_count].width   = (uint32_t)dim.width;
-                        modes[m_count].height  = (uint32_t)dim.height;
-                        modes[m_count].min_fps = (uint32_t)fmax(1.0, llround(min_fps));
-                        modes[m_count].max_fps = (uint32_t)fmax(1.0, llround(max_fps));
-                        m_count++;
+                        arr[i].modes      = modes;
+                        arr[i].mode_count = m_count;
                     }
-                    arr[i].modes      = modes;
-                    arr[i].mode_count = m_count;
                 }
             }
-        }
 
-        out_list->devices = arr;
-        out_list->count   = count;
+            out_list->devices = arr;
+            out_list->count   = count;
+            arr = NULL;
+        } @catch (NSException *ex) {
+            (void)ex;
+            if (arr) {
+                out_list->devices = arr;
+                out_list->count   = count;
+            }
+            avf_free_device_list(out_list);
+            return AVF_ERR_SESSION;
+        }
     }
 
     return AVF_OK;
@@ -463,6 +499,154 @@ static AVFrameRateRange *pick_best_fps_range(AVCaptureDeviceFormat *fmt,
     return bestRange;
 }
 
+// ─── Internal Negotiation / Exception-Safe Configuration Helpers ─────────────
+
+int avf_apply_session_preset_fallback(void *session_ptr, uint32_t width, uint32_t height)
+{
+    if (!session_ptr) return AVF_ERR_SESSION;
+
+    @autoreleasepool {
+        AVCaptureSession *session = (__bridge AVCaptureSession *)session_ptr;
+        @try {
+            struct {
+                NSString * __unsafe_unretained preset;
+                uint32_t w;
+                uint32_t h;
+            } kPresets[] = {
+                { AVCaptureSessionPreset352x288,   352,  288 },
+                { AVCaptureSessionPreset640x480,   640,  480 },
+                { AVCaptureSessionPreset1280x720,  1280, 720 },
+                { AVCaptureSessionPreset1920x1080, 1920, 1080 },
+            };
+
+            NSString *chosenPreset = nil;
+            BOOL foundPreset = NO;
+            int64_t bestPresetScore = INT64_MAX;
+
+            for (size_t i = 0; i < sizeof(kPresets) / sizeof(kPresets[0]); i++) {
+                if (![session canSetSessionPreset:kPresets[i].preset]) continue;
+                int64_t dw = llabs((int64_t)kPresets[i].w - (int64_t)width);
+                int64_t dh = llabs((int64_t)kPresets[i].h - (int64_t)height);
+                if (dw + dh < bestPresetScore) {
+                    bestPresetScore = dw + dh;
+                    chosenPreset    = kPresets[i].preset;
+                    foundPreset     = YES;
+                }
+            }
+
+            if (!foundPreset && [session canSetSessionPreset:AVCaptureSessionPresetHigh]) {
+                chosenPreset = AVCaptureSessionPresetHigh;
+                foundPreset  = YES;
+            }
+
+            if (!foundPreset) {
+                return AVF_ERR_SESSION;
+            }
+
+            session.sessionPreset = chosenPreset;
+            return AVF_OK;
+        } @catch (NSException *ex) {
+            (void)ex;
+            return AVF_ERR_SESSION;
+        }
+    }
+}
+
+int avf_configure_device_format(void *device_ptr,
+                                void *best_format_ptr,
+                                int has_duration,
+                                int64_t duration_value,
+                                int32_t duration_timescale,
+                                int max_fps_mode,
+                                uint32_t requested_fps,
+                                double best_clamped_fps,
+                                int *out_config_lock_held,
+                                uint32_t *out_negotiated_fps)
+{
+    if (out_config_lock_held) {
+        *out_config_lock_held = 0;
+    }
+    if (!device_ptr || !best_format_ptr || !out_config_lock_held || !out_negotiated_fps) {
+        return AVF_ERR_SESSION;
+    }
+
+    @autoreleasepool {
+        AVCaptureDevice *device = (__bridge AVCaptureDevice *)device_ptr;
+        AVCaptureDeviceFormat *bestFormat = (__bridge AVCaptureDeviceFormat *)best_format_ptr;
+        BOOL locked = NO;
+
+        @try {
+            NSError *error = nil;
+            locked = [device lockForConfiguration:&error];
+            if (!locked) {
+                return AVF_ERR_SESSION;
+            }
+
+            device.activeFormat = bestFormat;
+
+            if (has_duration) {
+                // On macOS 15+, setting `activeVideoMinFrameDuration` / `activeVideoMaxFrameDuration`
+                // throws `NSInvalidArgumentException` if `autoVideoFrameRateEnabled` is YES.
+                SEL isVfrEnabledSel = NSSelectorFromString(@"isAutoVideoFrameRateEnabled");
+                SEL setVfrEnabledSel = NSSelectorFromString(@"setAutoVideoFrameRateEnabled:");
+                if ([device respondsToSelector:isVfrEnabledSel] &&
+                    [device respondsToSelector:setVfrEnabledSel]) {
+                    BOOL vfrSupported = YES;
+                    SEL isVfrSupportedSel = NSSelectorFromString(@"isAutoVideoFrameRateSupported");
+                    if ([bestFormat respondsToSelector:isVfrSupportedSel]) {
+                        vfrSupported = ((BOOL (*)(id, SEL))objc_msgSend)(bestFormat, isVfrSupportedSel);
+                    }
+                    if (vfrSupported) {
+                        BOOL vfrEnabled = ((BOOL (*)(id, SEL))objc_msgSend)(device, isVfrEnabledSel);
+                        if (vfrEnabled) {
+                            ((void (*)(id, SEL, BOOL))objc_msgSend)(device, setVfrEnabledSel, NO);
+                        }
+                    }
+                }
+
+                // Reset both bounds to `kCMTimeInvalid` before applying the target duration so
+                // lowering FPS on the same `activeFormat` can never violate `min <= max`.
+                device.activeVideoMinFrameDuration = kCMTimeInvalid;
+                device.activeVideoMaxFrameDuration = kCMTimeInvalid;
+
+                CMTime bestDuration = CMTimeMake(duration_value, duration_timescale);
+                if (CMTIME_IS_VALID(bestDuration)) {
+                    device.activeVideoMinFrameDuration = bestDuration;
+                    device.activeVideoMaxFrameDuration = bestDuration;
+                }
+            }
+
+            uint32_t negotiated_fps = max_fps_mode ? 30 : requested_fps;
+            CMTime appliedMin = device.activeVideoMinFrameDuration;
+            if (CMTIME_IS_VALID(appliedMin) && appliedMin.value > 0 && appliedMin.timescale > 0) {
+                double appliedFps = (double)appliedMin.timescale / (double)appliedMin.value;
+                if (appliedFps >= 0.5 && appliedFps < 100000.0) {
+                    negotiated_fps = (uint32_t)llround(appliedFps);
+                } else {
+                    negotiated_fps = (uint32_t)fmax(1.0, llround(best_clamped_fps));
+                }
+            } else {
+                negotiated_fps = (uint32_t)fmax(1.0, llround(best_clamped_fps));
+            }
+
+            *out_config_lock_held = 1;
+            *out_negotiated_fps   = negotiated_fps;
+            return AVF_OK;
+        } @catch (NSException *ex) {
+            (void)ex;
+            if (locked) {
+                @try {
+                    [device unlockForConfiguration];
+                } @catch (NSException *ignored) {
+                    (void)ignored;
+                }
+            }
+            *out_config_lock_held = 0;
+            return AVF_ERR_SESSION;
+        }
+    }
+}
+
 // ─── C API ───────────────────────────────────────────────────────────────────
 
 int avf_camera_open_by_id(const char *device_id,
@@ -472,280 +656,343 @@ int avf_camera_open_by_id(const char *device_id,
                           struct AvfCameraOpaque **out_cam)
 {
     uint64_t buf_size64 = (uint64_t)width * (uint64_t)height * 4ULL;
-    if (buf_size64 == 0 || buf_size64 > UINT32_MAX || !device_id) {
+    if (buf_size64 == 0 || buf_size64 > UINT32_MAX || !device_id ||
+        !actual_width || !actual_height || !out_cam) {
         return AVF_ERR_SESSION;
     }
 
     @autoreleasepool {
-    if (avf_request_permission() != AVF_PERM_GRANTED) {
-        return AVF_ERR_PERMISSION;
-    }
+        AVCaptureDevice *device = nil;
+        AVCaptureSession *session = nil;
+        AVCaptureVideoDataOutput *videoOutput = nil;
+        AvfDelegate *delegate = nil;
+        id disconnectObs = nil;
+        id runtimeErrObs = nil;
+        int config_lock_held = 0;
+        struct AvfCameraOpaque *cam = NULL;
 
-    NSArray<AVCaptureDevice *> *devices = enumerate_video_devices();
-    AVCaptureDevice *device = nil;
-
-    // First try matching exact `uniqueID`; if not found, parse as numeric index.
-    NSString *reqId = [NSString stringWithUTF8String:device_id];
-    for (AVCaptureDevice *cand in devices) {
-        if ([cand.uniqueID isEqualToString:reqId]) {
-            device = cand;
-            break;
-        }
-    }
-    if (!device) {
-        char *endptr = NULL;
-        unsigned long idx = strtoul(device_id, &endptr, 10);
-        if (endptr != device_id && *endptr == '\0' && idx < (unsigned long)devices.count) {
-            device = devices[(NSUInteger)idx];
-        }
-    }
-    if (!device) {
-        return AVF_ERR_DEVICE_NOT_FOUND;
-    }
-
-    AVCaptureSession *session = [[AVCaptureSession alloc] init];
-    [session beginConfiguration];
-
-    NSError *error = nil;
-    AVCaptureDeviceInput *inputDev =
-        [AVCaptureDeviceInput deviceInputWithDevice:device error:&error];
-    if (!inputDev || ![session canAddInput:inputDev]) {
-        [session commitConfiguration];
-        return AVF_ERR_SESSION;
-    }
-    [session addInput:inputDev];
-
-    AVCaptureVideoDataOutput *videoOutput = [[AVCaptureVideoDataOutput alloc] init];
-    videoOutput.videoSettings = @{
-        (NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA)
-    };
-    videoOutput.alwaysDiscardsLateVideoFrames = YES;
-
-    if (![session canAddOutput:videoOutput]) {
-        [session commitConfiguration];
-        return AVF_ERR_SESSION;
-    }
-    [session addOutput:videoOutput];
-
-    int max_fps_mode = (fps == 0);
-    double target_fps = max_fps_mode ? 0.0 : (double)fps;
-    int64_t target_milli = (int64_t)llround(target_fps * 1000.0);
-    AVCaptureDeviceFormat *bestFormat = nil;
-    CMTime bestDuration = kCMTimeInvalid;
-    double bestClampedFps = max_fps_mode ? 30.0 : target_fps;
-    AvfModeKey bestKey = { INT64_MAX, INT64_MAX, INT_MAX, INT_MAX, INT64_MAX, INT64_MAX };
-
-    for (AVCaptureDeviceFormat *fmt in device.formats) {
-        CMFormatDescriptionRef desc = fmt.formatDescription;
-        if (!desc) continue;
-        CMVideoDimensions dim = CMVideoFormatDescriptionGetDimensions(desc);
-        if (dim.width <= 0 || dim.height <= 0) continue;
-
-        double fmtClampedFps = 30.0;
-        CMTime fmtDuration = kCMTimeInvalid;
-        AVFrameRateRange *range =
-            pick_best_fps_range(fmt, target_fps, &fmtClampedFps, &fmtDuration);
-        if (!range) continue;
-
-        int64_t dw = llabs((int64_t)dim.width  - (int64_t)width);
-        int64_t dh = llabs((int64_t)dim.height - (int64_t)height);
-        int64_t res_err = dw + dh;
-        int64_t fps_milli = (int64_t)llround(fmax(0.0, fmtClampedFps) * 1000.0);
-
-        FourCharCode sub = CMFormatDescriptionGetMediaSubType(desc);
-        int fmt_pen = 2;
-        if (sub == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
-            sub == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
-            fmt_pen = 0;
-        } else if (sub == kCVPixelFormatType_422YpCbCr8_yuvs ||
-                   sub == kCVPixelFormatType_422YpCbCr8) {
-            fmt_pen = 1;
-        }
-
-        AvfModeKey key;
-        if (max_fps_mode) {
-            int64_t rounded_fps = (fps_milli + 500) / 1000;
-            key.res_err           = res_err;
-            key.primary_fps_key   = -rounded_fps;
-            key.below_target      = 0;
-            key.fmt_pen           = fmt_pen;
-            key.raw_fps_err_milli = 0;
-            key.neg_fps_milli     = -fps_milli;
-        } else {
-            int64_t raw_diff = llabs(fps_milli - target_milli);
-            int64_t bucket   = (raw_diff <= 500) ? 0 : raw_diff;
-            int below        = (bucket > 0 && fps_milli < target_milli) ? 1 : 0;
-            key.res_err           = res_err;
-            key.primary_fps_key   = bucket;
-            key.below_target      = below;
-            key.fmt_pen           = fmt_pen;
-            key.raw_fps_err_milli = raw_diff;
-            key.neg_fps_milli     = -fps_milli;
-        }
-
-        if (!bestFormat || avf_mode_key_better(key, bestKey)) {
-            bestKey        = key;
-            bestFormat     = fmt;
-            bestDuration   = fmtDuration;
-            bestClampedFps = fmtClampedFps;
-        }
-    }
-
-    int config_lock_held = 0;
-    uint32_t negotiated_fps = max_fps_mode ? 30 : fps;
-
-    if (bestFormat && [device lockForConfiguration:&error]) {
-        device.activeFormat = bestFormat;
-        if (CMTIME_IS_VALID(bestDuration)) {
-            device.activeVideoMinFrameDuration = bestDuration;
-            device.activeVideoMaxFrameDuration = bestDuration;
-        }
-        CMTime appliedMin = device.activeVideoMinFrameDuration;
-        if (CMTIME_IS_VALID(appliedMin) && appliedMin.value > 0 && appliedMin.timescale > 0) {
-            double appliedFps = (double)appliedMin.timescale / (double)appliedMin.value;
-            if (appliedFps >= 0.5 && appliedFps < 100000.0) {
-                negotiated_fps = (uint32_t)llround(appliedFps);
-            } else {
-                negotiated_fps = (uint32_t)fmax(1.0, llround(bestClampedFps));
+        @try {
+            if (avf_request_permission() != AVF_PERM_GRANTED) {
+                return AVF_ERR_PERMISSION;
             }
-        } else {
-            negotiated_fps = (uint32_t)fmax(1.0, llround(bestClampedFps));
-        }
-        config_lock_held = 1;
-    } else {
-        struct { NSString * __unsafe_unretained preset; uint32_t w; uint32_t h; } kPresets[] = {
-            { AVCaptureSessionPreset352x288,  352,  288 },
-            { AVCaptureSessionPreset640x480,  640,  480 },
-            { AVCaptureSessionPreset1280x720,  1280, 720 },
-            { AVCaptureSessionPreset1920x1080, 1920, 1080 },
-        };
-        NSString *chosenPreset = AVCaptureSessionPreset640x480;
-        int32_t bestPresetScore = INT32_MAX;
-        for (size_t i = 0; i < sizeof(kPresets)/sizeof(kPresets[0]); i++) {
-            if (![session canSetSessionPreset:kPresets[i].preset]) continue;
-            int32_t dw = abs((int32_t)kPresets[i].w - (int32_t)width);
-            int32_t dh = abs((int32_t)kPresets[i].h - (int32_t)height);
-            if (dw + dh < bestPresetScore) {
-                bestPresetScore = dw + dh;
-                chosenPreset    = kPresets[i].preset;
+
+            NSArray<AVCaptureDevice *> *devices = enumerate_video_devices();
+
+            // First try matching exact `uniqueID`; if not found, parse as numeric index.
+            NSString *reqId = [NSString stringWithUTF8String:device_id];
+            for (AVCaptureDevice *cand in devices) {
+                if ([cand.uniqueID isEqualToString:reqId]) {
+                    device = cand;
+                    break;
+                }
             }
+            if (!device) {
+                char *endptr = NULL;
+                unsigned long idx = strtoul(device_id, &endptr, 10);
+                if (endptr != device_id && *endptr == '\0' && idx < (unsigned long)devices.count) {
+                    device = devices[(NSUInteger)idx];
+                }
+            }
+            if (!device) {
+                return AVF_ERR_DEVICE_NOT_FOUND;
+            }
+
+            session = [[AVCaptureSession alloc] init];
+            [session beginConfiguration];
+
+            NSError *error = nil;
+            AVCaptureDeviceInput *inputDev =
+                [AVCaptureDeviceInput deviceInputWithDevice:device error:&error];
+            if (!inputDev || ![session canAddInput:inputDev]) {
+                [session commitConfiguration];
+                return AVF_ERR_SESSION;
+            }
+            [session addInput:inputDev];
+
+            videoOutput = [[AVCaptureVideoDataOutput alloc] init];
+            videoOutput.videoSettings = @{
+                (NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA)
+            };
+            videoOutput.alwaysDiscardsLateVideoFrames = YES;
+
+            if (![session canAddOutput:videoOutput]) {
+                [session commitConfiguration];
+                return AVF_ERR_SESSION;
+            }
+            [session addOutput:videoOutput];
+
+            int max_fps_mode = (fps == 0);
+            double target_fps = max_fps_mode ? 0.0 : (double)fps;
+            int64_t target_milli = (int64_t)llround(target_fps * 1000.0);
+            AVCaptureDeviceFormat *bestFormat = nil;
+            CMTime bestDuration = kCMTimeInvalid;
+            double bestClampedFps = max_fps_mode ? 30.0 : target_fps;
+            AvfModeKey bestKey = { INT64_MAX, INT64_MAX, INT_MAX, INT_MAX, INT64_MAX, INT64_MAX };
+
+            for (AVCaptureDeviceFormat *fmt in device.formats) {
+                CMFormatDescriptionRef desc = fmt.formatDescription;
+                if (!desc) continue;
+                CMVideoDimensions dim = CMVideoFormatDescriptionGetDimensions(desc);
+                if (dim.width <= 0 || dim.height <= 0) continue;
+
+                double fmtClampedFps = 30.0;
+                CMTime fmtDuration = kCMTimeInvalid;
+                AVFrameRateRange *range =
+                    pick_best_fps_range(fmt, target_fps, &fmtClampedFps, &fmtDuration);
+                if (!range) continue;
+
+                int64_t dw = llabs((int64_t)dim.width  - (int64_t)width);
+                int64_t dh = llabs((int64_t)dim.height - (int64_t)height);
+                int64_t res_err = dw + dh;
+                int64_t fps_milli = (int64_t)llround(fmax(0.0, fmtClampedFps) * 1000.0);
+
+                FourCharCode sub = CMFormatDescriptionGetMediaSubType(desc);
+                int fmt_pen = 2;
+                if (sub == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+                    sub == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
+                    fmt_pen = 0;
+                } else if (sub == kCVPixelFormatType_422YpCbCr8_yuvs ||
+                           sub == kCVPixelFormatType_422YpCbCr8) {
+                    fmt_pen = 1;
+                }
+
+                AvfModeKey key;
+                if (max_fps_mode) {
+                    int64_t rounded_fps = (fps_milli + 500) / 1000;
+                    key.res_err           = res_err;
+                    key.primary_fps_key   = -rounded_fps;
+                    key.below_target      = 0;
+                    key.fmt_pen           = fmt_pen;
+                    key.raw_fps_err_milli = 0;
+                    key.neg_fps_milli     = -fps_milli;
+                } else {
+                    int64_t raw_diff = llabs(fps_milli - target_milli);
+                    int64_t bucket   = (raw_diff <= 500) ? 0 : raw_diff;
+                    int below        = (bucket > 0 && fps_milli < target_milli) ? 1 : 0;
+                    key.res_err           = res_err;
+                    key.primary_fps_key   = bucket;
+                    key.below_target      = below;
+                    key.fmt_pen           = fmt_pen;
+                    key.raw_fps_err_milli = raw_diff;
+                    key.neg_fps_milli     = -fps_milli;
+                }
+
+                if (!bestFormat || avf_mode_key_better(key, bestKey)) {
+                    bestKey        = key;
+                    bestFormat     = fmt;
+                    bestDuration   = fmtDuration;
+                    bestClampedFps = fmtClampedFps;
+                }
+            }
+
+            uint32_t negotiated_fps = max_fps_mode ? 30 : fps;
+            int format_ok = 0;
+            if (bestFormat) {
+                int has_duration = CMTIME_IS_VALID(bestDuration) ? 1 : 0;
+                int fmt_rc = avf_configure_device_format(
+                    (__bridge void *)device,
+                    (__bridge void *)bestFormat,
+                    has_duration,
+                    has_duration ? bestDuration.value : 0,
+                    has_duration ? bestDuration.timescale : 0,
+                    max_fps_mode,
+                    fps,
+                    bestClampedFps,
+                    &config_lock_held,
+                    &negotiated_fps);
+                if (fmt_rc == AVF_OK) {
+                    format_ok = 1;
+                }
+            }
+
+            if (!format_ok) {
+                if (avf_apply_session_preset_fallback((__bridge void *)session, width, height) != AVF_OK) {
+                    [session commitConfiguration];
+                    return AVF_ERR_SESSION;
+                }
+            }
+
+            [session commitConfiguration];
+
+            cam = (struct AvfCameraOpaque *)calloc(1, sizeof(struct AvfCameraOpaque));
+            if (!cam) {
+                if (config_lock_held && device) {
+                    @try { [device unlockForConfiguration]; } @catch (NSException *ignored) { (void)ignored; }
+                    config_lock_held = 0;
+                }
+                return AVF_ERR_SESSION;
+            }
+
+            AvfCameraSync *syncObj = [[AvfCameraSync alloc] init];
+            if (!syncObj) {
+                free(cam);
+                cam = NULL;
+                if (config_lock_held && device) {
+                    @try { [device unlockForConfiguration]; } @catch (NSException *ignored) { (void)ignored; }
+                    config_lock_held = 0;
+                }
+                return AVF_ERR_SESSION;
+            }
+
+            cam->target_w = width;
+            cam->target_h = height;
+            cam->width    = width;
+            cam->height   = height;
+
+            uint32_t buf_size = (uint32_t)buf_size64;
+            cam->frame_data   = (uint8_t *)malloc(buf_size);
+            if (!cam->frame_data) {
+                free(cam);
+                cam = NULL;
+                if (config_lock_held && device) {
+                    @try { [device unlockForConfiguration]; } @catch (NSException *ignored) { (void)ignored; }
+                    config_lock_held = 0;
+                }
+                return AVF_ERR_SESSION;
+            }
+            cam->frame_data_cap = buf_size;
+
+            // Retain `syncObj` onto `cam` before wiring delegate and notification observers.
+            cam->sync_obj = CFBridgingRetain(syncObj);
+
+            delegate     = [[AvfDelegate alloc] init];
+            delegate.cam = cam;
+
+            dispatch_queue_t queue =
+                dispatch_queue_create("com.rustcv.camera.capture", DISPATCH_QUEUE_SERIAL);
+            [videoOutput setSampleBufferDelegate:delegate queue:queue];
+
+            // Notification blocks strongly capture ARC-managed `syncObj` (never raw `cam`),
+            // eliminating any UAF if Foundation delivers a snapshotted notification concurrently
+            // with `avf_camera_free`.
+            NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+            disconnectObs = [nc addObserverForName:AVCaptureDeviceWasDisconnectedNotification
+                                            object:device
+                                             queue:nil
+                                        usingBlock:^(NSNotification *note) {
+                (void)note;
+                pthread_mutex_lock(&syncObj->mutex);
+                syncObj->disconnected = 1;
+                pthread_cond_broadcast(&syncObj->cond);
+                pthread_mutex_unlock(&syncObj->mutex);
+            }];
+            runtimeErrObs = [nc addObserverForName:AVCaptureSessionRuntimeErrorNotification
+                                            object:session
+                                             queue:nil
+                                        usingBlock:^(NSNotification *note) {
+                (void)note;
+                pthread_mutex_lock(&syncObj->mutex);
+                syncObj->disconnected = 1;
+                pthread_cond_broadcast(&syncObj->cond);
+                pthread_mutex_unlock(&syncObj->mutex);
+            }];
+
+            cam->session              = CFBridgingRetain(session);
+            cam->video_output         = CFBridgingRetain(videoOutput);
+            cam->capture_queue        = CFBridgingRetain(queue);
+            cam->delegate_obj         = CFBridgingRetain(delegate);
+            cam->device               = CFBridgingRetain(device);
+            cam->disconnect_observer  = CFBridgingRetain(disconnectObs);
+            cam->runtime_err_observer = CFBridgingRetain(runtimeErrObs);
+            cam->config_lock_held     = config_lock_held;
+
+            *actual_width  = width;
+            *actual_height = height;
+            if (actual_fps) *actual_fps = negotiated_fps;
+            *out_cam       = cam;
+            return AVF_OK;
+        } @catch (NSException *ex) {
+            (void)ex;
+            NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+            if (disconnectObs) {
+                @try { [nc removeObserver:disconnectObs]; } @catch (NSException *ignored) { (void)ignored; }
+            }
+            if (runtimeErrObs) {
+                @try { [nc removeObserver:runtimeErrObs]; } @catch (NSException *ignored) { (void)ignored; }
+            }
+            if (videoOutput) {
+                @try { [videoOutput setSampleBufferDelegate:nil queue:NULL]; } @catch (NSException *ignored) { (void)ignored; }
+            }
+            if (delegate) {
+                delegate.cam = NULL;
+            }
+            if (config_lock_held && device) {
+                @try { [device unlockForConfiguration]; } @catch (NSException *ignored) { (void)ignored; }
+                config_lock_held = 0;
+            }
+            if (cam) {
+                if (cam->disconnect_observer)  CFRelease(cam->disconnect_observer);
+                if (cam->runtime_err_observer) CFRelease(cam->runtime_err_observer);
+                if (cam->video_output)         CFRelease(cam->video_output);
+                if (cam->capture_queue)        CFRelease(cam->capture_queue);
+                if (cam->session)              CFRelease(cam->session);
+                if (cam->delegate_obj)         CFRelease(cam->delegate_obj);
+                if (cam->device)               CFRelease(cam->device);
+                if (cam->sync_obj)             CFRelease(cam->sync_obj);
+                free(cam->frame_data);
+                free(cam);
+            }
+            return AVF_ERR_SESSION;
         }
-        session.sessionPreset = chosenPreset;
-    }
-
-    [session commitConfiguration];
-
-    struct AvfCameraOpaque *cam =
-        (struct AvfCameraOpaque *)calloc(1, sizeof(struct AvfCameraOpaque));
-    if (!cam) {
-        if (config_lock_held) [device unlockForConfiguration];
-        return AVF_ERR_SESSION;
-    }
-
-    AvfCameraSync *syncObj = [[AvfCameraSync alloc] init];
-    if (!syncObj) {
-        free(cam);
-        if (config_lock_held) [device unlockForConfiguration];
-        return AVF_ERR_SESSION;
-    }
-
-    cam->target_w = width;
-    cam->target_h = height;
-    cam->width    = width;
-    cam->height   = height;
-
-    uint32_t buf_size = (uint32_t)buf_size64;
-    cam->frame_data   = (uint8_t *)malloc(buf_size);
-    if (!cam->frame_data) {
-        free(cam);
-        if (config_lock_held) [device unlockForConfiguration];
-        return AVF_ERR_SESSION;
-    }
-    cam->frame_data_cap = buf_size;
-
-    // Retain `syncObj` onto `cam` before wiring delegate and notification observers.
-    cam->sync_obj = CFBridgingRetain(syncObj);
-
-    AvfDelegate *delegate  = [[AvfDelegate alloc] init];
-    delegate.cam           = cam;
-
-    dispatch_queue_t queue =
-        dispatch_queue_create("com.rustcv.camera.capture", DISPATCH_QUEUE_SERIAL);
-    [videoOutput setSampleBufferDelegate:delegate queue:queue];
-
-    // Notification blocks strongly capture ARC-managed `syncObj` (never raw `cam`),
-    // eliminating any UAF if Foundation delivers a snapshotted notification concurrently
-    // with `avf_camera_free`.
-    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
-    id disconnectObs = [nc addObserverForName:AVCaptureDeviceWasDisconnectedNotification
-                                       object:device
-                                        queue:nil
-                                   usingBlock:^(NSNotification *note) {
-        (void)note;
-        pthread_mutex_lock(&syncObj->mutex);
-        syncObj->disconnected = 1;
-        pthread_cond_broadcast(&syncObj->cond);
-        pthread_mutex_unlock(&syncObj->mutex);
-    }];
-    id runtimeErrObs = [nc addObserverForName:AVCaptureSessionRuntimeErrorNotification
-                                       object:session
-                                        queue:nil
-                                   usingBlock:^(NSNotification *note) {
-        (void)note;
-        pthread_mutex_lock(&syncObj->mutex);
-        syncObj->disconnected = 1;
-        pthread_cond_broadcast(&syncObj->cond);
-        pthread_mutex_unlock(&syncObj->mutex);
-    }];
-
-    cam->session              = CFBridgingRetain(session);
-    cam->video_output         = CFBridgingRetain(videoOutput);
-    cam->capture_queue        = CFBridgingRetain(queue);
-    cam->delegate_obj         = CFBridgingRetain(delegate);
-    cam->device               = CFBridgingRetain(device);
-    cam->disconnect_observer  = CFBridgingRetain(disconnectObs);
-    cam->runtime_err_observer = CFBridgingRetain(runtimeErrObs);
-    cam->config_lock_held     = config_lock_held;
-
-    *actual_width  = width;
-    *actual_height = height;
-    if (actual_fps) *actual_fps = negotiated_fps;
-    *out_cam       = cam;
-    return AVF_OK;
     }
 }
 
 void avf_camera_start(struct AvfCameraOpaque *cam)
 {
     if (!cam || !cam->sync_obj) return;
-    AvfCameraSync *sync = (__bridge AvfCameraSync *)cam->sync_obj;
-    pthread_mutex_lock(&sync->mutex);
-    sync->has_frame    = 0;
-    sync->stopped      = 0;
-    sync->cancelled    = 0;
-    sync->disconnected = 0;
-    pthread_mutex_unlock(&sync->mutex);
+    @autoreleasepool {
+        AvfCameraSync *sync = (__bridge AvfCameraSync *)cam->sync_obj;
+        pthread_mutex_lock(&sync->mutex);
+        sync->has_frame    = 0;
+        sync->stopped      = 0;
+        sync->cancelled    = 0;
+        sync->disconnected = 0;
+        pthread_mutex_unlock(&sync->mutex);
 
-    AVCaptureSession *session = (__bridge AVCaptureSession *)cam->session;
-    [session startRunning];
-    if (cam->config_lock_held && cam->device) {
-        AVCaptureDevice *device = (__bridge AVCaptureDevice *)cam->device;
-        [device unlockForConfiguration];
-        cam->config_lock_held = 0;
+        @try {
+            if (cam->session) {
+                AVCaptureSession *session = (__bridge AVCaptureSession *)cam->session;
+                [session startRunning];
+            }
+        } @catch (NSException *ex) {
+            (void)ex;
+            pthread_mutex_lock(&sync->mutex);
+            sync->stopped = 1;
+            pthread_cond_broadcast(&sync->cond);
+            pthread_mutex_unlock(&sync->mutex);
+        } @finally {
+            if (cam->config_lock_held && cam->device) {
+                AVCaptureDevice *device = (__bridge AVCaptureDevice *)cam->device;
+                @try {
+                    [device unlockForConfiguration];
+                } @catch (NSException *ignored) {
+                    (void)ignored;
+                }
+                cam->config_lock_held = 0;
+            }
+        }
     }
 }
 
 void avf_camera_stop(struct AvfCameraOpaque *cam)
 {
     if (!cam || !cam->sync_obj) return;
-    AvfCameraSync *sync = (__bridge AvfCameraSync *)cam->sync_obj;
-    pthread_mutex_lock(&sync->mutex);
-    sync->stopped = 1;
-    pthread_cond_broadcast(&sync->cond);
-    pthread_mutex_unlock(&sync->mutex);
+    @autoreleasepool {
+        AvfCameraSync *sync = (__bridge AvfCameraSync *)cam->sync_obj;
+        pthread_mutex_lock(&sync->mutex);
+        sync->stopped = 1;
+        pthread_cond_broadcast(&sync->cond);
+        pthread_mutex_unlock(&sync->mutex);
 
-    AVCaptureSession *session = (__bridge AVCaptureSession *)cam->session;
-    [session stopRunning];
+        @try {
+            if (cam->session) {
+                AVCaptureSession *session = (__bridge AVCaptureSession *)cam->session;
+                [session stopRunning];
+            }
+        } @catch (NSException *ex) {
+            (void)ex;
+        }
+    }
 }
 
 void avf_camera_cancel(struct AvfCameraOpaque *cam)
@@ -852,29 +1099,52 @@ int avf_camera_dequeue_timeout(struct AvfCameraOpaque *cam,
 int avf_set_auto_exposure(struct AvfCameraOpaque *cam, int enabled)
 {
     if (!cam || !cam->device) return AVF_ERR_CONTROL_UNSUPPORTED;
-    AVCaptureDevice *dev = (__bridge AVCaptureDevice *)cam->device;
-    AVCaptureExposureMode mode = enabled
-        ? AVCaptureExposureModeContinuousAutoExposure
-        : AVCaptureExposureModeLocked;
-    if (![dev isExposureModeSupported:mode]) {
-        return AVF_ERR_CONTROL_UNSUPPORTED;
+    @autoreleasepool {
+        AVCaptureDevice *dev = (__bridge AVCaptureDevice *)cam->device;
+        BOOL locked = NO;
+        @try {
+            AVCaptureExposureMode mode = enabled
+                ? AVCaptureExposureModeContinuousAutoExposure
+                : AVCaptureExposureModeLocked;
+            if (![dev isExposureModeSupported:mode]) {
+                return AVF_ERR_CONTROL_UNSUPPORTED;
+            }
+            NSError *err = nil;
+            locked = [dev lockForConfiguration:&err];
+            if (!locked) {
+                return AVF_ERR_SESSION;
+            }
+            dev.exposureMode = mode;
+            return AVF_OK;
+        } @catch (NSException *ex) {
+            (void)ex;
+            return AVF_ERR_SESSION;
+        } @finally {
+            if (locked) {
+                @try {
+                    [dev unlockForConfiguration];
+                } @catch (NSException *ignored) {
+                    (void)ignored;
+                }
+            }
+        }
     }
-    NSError *err = nil;
-    if (![dev lockForConfiguration:&err]) {
-        return AVF_ERR_SESSION;
-    }
-    dev.exposureMode = mode;
-    [dev unlockForConfiguration];
-    return AVF_OK;
 }
 
 int avf_get_auto_exposure(struct AvfCameraOpaque *cam, int *out_enabled)
 {
     if (!cam || !cam->device || !out_enabled) return AVF_ERR_CONTROL_UNSUPPORTED;
-    AVCaptureDevice *dev = (__bridge AVCaptureDevice *)cam->device;
-    *out_enabled = (dev.exposureMode == AVCaptureExposureModeContinuousAutoExposure ||
-                    dev.exposureMode == AVCaptureExposureModeAutoExpose) ? 1 : 0;
-    return AVF_OK;
+    @autoreleasepool {
+        @try {
+            AVCaptureDevice *dev = (__bridge AVCaptureDevice *)cam->device;
+            *out_enabled = (dev.exposureMode == AVCaptureExposureModeContinuousAutoExposure ||
+                            dev.exposureMode == AVCaptureExposureModeAutoExpose) ? 1 : 0;
+            return AVF_OK;
+        } @catch (NSException *ex) {
+            (void)ex;
+            return AVF_ERR_SESSION;
+        }
+    }
 }
 
 int avf_set_exposure_us(struct AvfCameraOpaque *cam, uint32_t exposure_us)
@@ -897,39 +1167,71 @@ int avf_get_exposure_us(struct AvfCameraOpaque *cam, uint32_t *out_exposure_us)
 int avf_set_auto_focus(struct AvfCameraOpaque *cam, int enabled)
 {
     if (!cam || !cam->device) return AVF_ERR_CONTROL_UNSUPPORTED;
-    AVCaptureDevice *dev = (__bridge AVCaptureDevice *)cam->device;
-    AVCaptureFocusMode mode = enabled
-        ? AVCaptureFocusModeContinuousAutoFocus
-        : AVCaptureFocusModeLocked;
-    if (![dev isFocusModeSupported:mode]) {
-        return AVF_ERR_CONTROL_UNSUPPORTED;
+    @autoreleasepool {
+        AVCaptureDevice *dev = (__bridge AVCaptureDevice *)cam->device;
+        BOOL locked = NO;
+        @try {
+            AVCaptureFocusMode mode = enabled
+                ? AVCaptureFocusModeContinuousAutoFocus
+                : AVCaptureFocusModeLocked;
+            if (![dev isFocusModeSupported:mode]) {
+                return AVF_ERR_CONTROL_UNSUPPORTED;
+            }
+            NSError *err = nil;
+            locked = [dev lockForConfiguration:&err];
+            if (!locked) {
+                return AVF_ERR_SESSION;
+            }
+            dev.focusMode = mode;
+            return AVF_OK;
+        } @catch (NSException *ex) {
+            (void)ex;
+            return AVF_ERR_SESSION;
+        } @finally {
+            if (locked) {
+                @try {
+                    [dev unlockForConfiguration];
+                } @catch (NSException *ignored) {
+                    (void)ignored;
+                }
+            }
+        }
     }
-    NSError *err = nil;
-    if (![dev lockForConfiguration:&err]) {
-        return AVF_ERR_SESSION;
-    }
-    dev.focusMode = mode;
-    [dev unlockForConfiguration];
-    return AVF_OK;
 }
 
 int avf_set_auto_white_balance(struct AvfCameraOpaque *cam, int enabled)
 {
     if (!cam || !cam->device) return AVF_ERR_CONTROL_UNSUPPORTED;
-    AVCaptureDevice *dev = (__bridge AVCaptureDevice *)cam->device;
-    AVCaptureWhiteBalanceMode mode = enabled
-        ? AVCaptureWhiteBalanceModeContinuousAutoWhiteBalance
-        : AVCaptureWhiteBalanceModeLocked;
-    if (![dev isWhiteBalanceModeSupported:mode]) {
-        return AVF_ERR_CONTROL_UNSUPPORTED;
+    @autoreleasepool {
+        AVCaptureDevice *dev = (__bridge AVCaptureDevice *)cam->device;
+        BOOL locked = NO;
+        @try {
+            AVCaptureWhiteBalanceMode mode = enabled
+                ? AVCaptureWhiteBalanceModeContinuousAutoWhiteBalance
+                : AVCaptureWhiteBalanceModeLocked;
+            if (![dev isWhiteBalanceModeSupported:mode]) {
+                return AVF_ERR_CONTROL_UNSUPPORTED;
+            }
+            NSError *err = nil;
+            locked = [dev lockForConfiguration:&err];
+            if (!locked) {
+                return AVF_ERR_SESSION;
+            }
+            dev.whiteBalanceMode = mode;
+            return AVF_OK;
+        } @catch (NSException *ex) {
+            (void)ex;
+            return AVF_ERR_SESSION;
+        } @finally {
+            if (locked) {
+                @try {
+                    [dev unlockForConfiguration];
+                } @catch (NSException *ignored) {
+                    (void)ignored;
+                }
+            }
+        }
     }
-    NSError *err = nil;
-    if (![dev lockForConfiguration:&err]) {
-        return AVF_ERR_SESSION;
-    }
-    dev.whiteBalanceMode = mode;
-    [dev unlockForConfiguration];
-    return AVF_OK;
 }
 
 void avf_camera_free(struct AvfCameraOpaque *cam)
@@ -947,8 +1249,12 @@ void avf_camera_free(struct AvfCameraOpaque *cam)
         }
 
         if (cam->session) {
-            AVCaptureSession *session = (__bridge AVCaptureSession *)cam->session;
-            [session stopRunning];
+            @try {
+                AVCaptureSession *session = (__bridge AVCaptureSession *)cam->session;
+                [session stopRunning];
+            } @catch (NSException *ex) {
+                (void)ex;
+            }
         }
 
         // 2. Remove notification observers. Any observer block already snapshotted by
@@ -956,12 +1262,20 @@ void avf_camera_free(struct AvfCameraOpaque *cam)
         //    releasing `cam->sync_obj` and freeing `cam` below is 100% UAF-free.
         NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
         if (cam->disconnect_observer) {
-            [nc removeObserver:(__bridge id)cam->disconnect_observer];
+            @try {
+                [nc removeObserver:(__bridge id)cam->disconnect_observer];
+            } @catch (NSException *ex) {
+                (void)ex;
+            }
             CFRelease(cam->disconnect_observer);
             cam->disconnect_observer = NULL;
         }
         if (cam->runtime_err_observer) {
-            [nc removeObserver:(__bridge id)cam->runtime_err_observer];
+            @try {
+                [nc removeObserver:(__bridge id)cam->runtime_err_observer];
+            } @catch (NSException *ex) {
+                (void)ex;
+            }
             CFRelease(cam->runtime_err_observer);
             cam->runtime_err_observer = NULL;
         }
@@ -969,31 +1283,47 @@ void avf_camera_free(struct AvfCameraOpaque *cam)
         // 3. Detach sample buffer delegate and drain the serial capture queue synchronously
         //    so any in-flight or queued callback completes before `cam` is freed (prevents UAF).
         if (cam->video_output) {
-            AVCaptureVideoDataOutput *videoOutput =
-                (__bridge AVCaptureVideoDataOutput *)cam->video_output;
-            [videoOutput setSampleBufferDelegate:nil queue:NULL];
+            @try {
+                AVCaptureVideoDataOutput *videoOutput =
+                    (__bridge AVCaptureVideoDataOutput *)cam->video_output;
+                [videoOutput setSampleBufferDelegate:nil queue:NULL];
+            } @catch (NSException *ex) {
+                (void)ex;
+            }
         }
         if (cam->capture_queue) {
             dispatch_queue_t queue = (__bridge dispatch_queue_t)cam->capture_queue;
             dispatch_sync(queue, ^{});
         }
         if (cam->delegate_obj) {
-            AvfDelegate *delegate = (__bridge AvfDelegate *)cam->delegate_obj;
-            delegate.cam = NULL;
+            @try {
+                AvfDelegate *delegate = (__bridge AvfDelegate *)cam->delegate_obj;
+                delegate.cam = NULL;
+            } @catch (NSException *ex) {
+                (void)ex;
+            }
         }
 
         if (cam->config_lock_held && cam->device) {
-            AVCaptureDevice *device = (__bridge AVCaptureDevice *)cam->device;
-            [device unlockForConfiguration];
+            @try {
+                AVCaptureDevice *device = (__bridge AVCaptureDevice *)cam->device;
+                [device unlockForConfiguration];
+            } @catch (NSException *ex) {
+                (void)ex;
+            }
             cam->config_lock_held = 0;
         }
 
-        if (cam->video_output)  CFRelease(cam->video_output);
-        if (cam->capture_queue) CFRelease(cam->capture_queue);
-        if (cam->session)       CFRelease(cam->session);
-        if (cam->delegate_obj)  CFRelease(cam->delegate_obj);
-        if (cam->device)        CFRelease(cam->device);
-        if (cam->sync_obj)      CFRelease(cam->sync_obj);
+        @try {
+            if (cam->video_output)  CFRelease(cam->video_output);
+            if (cam->capture_queue) CFRelease(cam->capture_queue);
+            if (cam->session)       CFRelease(cam->session);
+            if (cam->delegate_obj)  CFRelease(cam->delegate_obj);
+            if (cam->device)        CFRelease(cam->device);
+            if (cam->sync_obj)      CFRelease(cam->sync_obj);
+        } @catch (NSException *ex) {
+            (void)ex;
+        }
     }
 
     free(cam->frame_data);
