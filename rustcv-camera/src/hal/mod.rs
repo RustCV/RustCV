@@ -136,7 +136,8 @@ pub struct StreamStats {
     pub frames_delivered: u64,
     /// Estimated dropped frames detected from gaps in driver sequence numbers.
     pub frames_dropped: u64,
-    /// Total pixel decoding failures observed during [`crate::Camera::read_decoded`].
+    /// Total frame dequeue and pixel decoding failures ([`crate::error::CameraError::DecodeError`])
+    /// observed during [`crate::Camera::next_frame`] and [`crate::Camera::read_decoded`].
     pub decode_errors: u64,
     /// Sequence number of the most recently delivered frame, if any.
     pub last_sequence: Option<u64>,

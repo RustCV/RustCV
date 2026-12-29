@@ -275,7 +275,9 @@ impl<B: CameraBackend> Camera<B> {
         let raw = match self.backend.dequeue() {
             Ok(raw) => raw,
             Err(err) => {
-                if matches!(
+                if matches!(err, crate::error::CameraError::DecodeError(_)) {
+                    self.stats.decode_errors = self.stats.decode_errors.saturating_add(1);
+                } else if matches!(
                     err,
                     crate::error::CameraError::Disconnected(_)
                         | crate::error::CameraError::StreamNotStarted
@@ -310,7 +312,9 @@ impl<B: CameraBackend> Camera<B> {
                 return Ok(false);
             }
             Err(err) => {
-                if matches!(
+                if matches!(err, crate::error::CameraError::DecodeError(_)) {
+                    self.stats.decode_errors = self.stats.decode_errors.saturating_add(1);
+                } else if matches!(
                     err,
                     crate::error::CameraError::Disconnected(_)
                         | crate::error::CameraError::StreamNotStarted
@@ -458,9 +462,9 @@ fn record_frame_stats(
     }
     if delivered {
         stats.frames_delivered = stats.frames_delivered.saturating_add(1);
+        stats.last_host_arrival_us = host_arrival_us;
     }
     stats.last_sequence = Some(sequence);
-    stats.last_host_arrival_us = host_arrival_us;
 }
 
 #[cfg(test)]
