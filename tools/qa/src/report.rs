@@ -521,4 +521,162 @@ mod tests {
         assert_eq!(parsed.simd_backend, "neon");
         assert_eq!(parsed.checks, vec![("SIMD parity".to_string(), "PASS".to_string())]);
     }
+
+    #[test]
+    fn extract_json_field_preserves_utf8_escapes_and_rejects_malformed_inputs() {
+        let zh_sample = "摄像头 1280×720 — 测试 (45° / 120µs)";
+        let jp_sample = "カメラテスト";
+        let emoji_sample = "📷🔍🚀";
+
+        // Direct extraction with UTF-8, standard escapes, BMP \uXXXX, and surrogate pairs.
+        let raw_json = format!(
+            "{{\n  \"utf8\": \"{zh_sample} | {jp_sample} | {emoji_sample}\",\n  \"escapes\": \"line1\\nline2\\r\\n\\t\\\"quoted\\\"\\\\slash\",\n  \"unicode\": \"120\\u00B5s \\uD83D\\uDCF7\"\n}}"
+        );
+        assert_eq!(
+            extract_json_field(&raw_json, "utf8").as_deref(),
+            Some("摄像头 1280×720 — 测试 (45° / 120µs) | カメラテスト | 📷🔍🚀")
+        );
+        assert_eq!(
+            extract_json_field(&raw_json, "escapes").as_deref(),
+            Some("line1\nline2\r\n\t\"quoted\"\\slash")
+        );
+        assert_eq!(
+            extract_json_field(&raw_json, "unicode").as_deref(),
+            Some("120µs 📷")
+        );
+
+        // Edge failures must return None cleanly.
+        assert_eq!(extract_json_field(&raw_json, "missing_key"), None);
+        assert_eq!(extract_json_field("{\"k\": \"unterminated", "k"), None);
+        assert_eq!(extract_json_field("{\"k\": \"trailing\\", "k"), None);
+        assert_eq!(extract_json_field("{\"k\": \"trunc\\u12\"", "k"), None);
+        assert_eq!(extract_json_field("{\"k\": \"bad\\uZZZZ\"", "k"), None);
+
+        // Full QaReport::to_json() -> parse_summary_json() -> merge_reports_in_dir() round-trip.
+        let env = EnvInfo {
+            os_pretty: format!("macOS — {zh_sample}"),
+            arch: "aarch64".to_string(),
+            cpu: format!("Apple M4 {emoji_sample}"),
+            simd_backend: jp_sample.to_string(),
+            logical_cpus: 10,
+            rustc_version: "rustc 1.99.0".to_string(),
+            git_commit: "abc1234".to_string(),
+            git_dirty: false,
+            release_version: "v0.5.0".to_string(),
+            timestamp_utc: "2026-12-28 00:00:00 UTC".to_string(),
+            platform_slug: "macos-utf8".to_string(),
+        };
+        let report = QaReport {
+            env,
+            permission_status: "Granted".to_string(),
+            devices: vec![DeviceSummary {
+                index: 0,
+                name: zh_sample.to_string(),
+                bus_info: "usb-0".to_string(),
+                mode_count: 2,
+                role: jp_sample.to_string(),
+            }],
+            checks: vec![CheckResult {
+                stage: "Stage 1".to_string(),
+                name: format!("{emoji_sample} {zh_sample}"),
+                command: "cargo test".to_string(),
+                status: CheckStatus::Pass,
+                duration_secs: 0.25,
+                summary: format!("{jp_sample}\r\n{zh_sample}"),
+                log_excerpt: String::new(),
+            }],
+            total_duration_secs: 0.25,
+        };
+
+        let json = report.to_json();
+        assert_eq!(
+            extract_json_field(&json, "cpu").as_deref(),
+            Some("Apple M4 📷🔍🚀")
+        );
+
+        let parsed = parse_summary_json(&json, Path::new("macos-utf8.json"));
+        assert_eq!(parsed.os_pretty, format!("macOS — {zh_sample}"));
+        assert_eq!(parsed.simd_backend, jp_sample);
+        assert_eq!(
+            parsed.checks,
+            vec![(format!("{emoji_sample} {zh_sample}"), "PASS".to_string())]
+        );
+
+        let temp_dir =
+            std::env::temp_dir().join(format!("rustcv_qa_utf8_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).expect("create temp qa report dir");
+        fs::write(temp_dir.join("macos-utf8.json"), &json).expect("write temp report json");
+        let summary_md = merge_reports_in_dir(&temp_dir).expect("merge utf8 json report");
+        let _ = fs::remove_dir_all(&temp_dir);
+
+        assert!(summary_md.contains(zh_sample));
+        assert!(summary_md.contains(jp_sample));
+        assert!(summary_md.contains(emoji_sample));
+    }
+
+    #[test]
+    fn production_standards_reflects_v050_baseline() {
+        let doc_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/PRODUCTION_STANDARDS.md");
+        if !doc_path.exists() {
+            return;
+        }
+        let content = fs::read_to_string(&doc_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", doc_path.display()));
+
+        assert!(
+            content.contains("v0.5.0 Baseline") || content.contains("`v0.5.0` Baseline"),
+            "Status Legend should reflect v0.5.0 Baseline"
+        );
+        assert!(
+            !content.contains("v0.4.0 Baseline") && !content.contains("`v0.4.0` Baseline"),
+            "Status Legend must not remain at stale v0.4.0 Baseline"
+        );
+
+        let status_cell = |row_num: usize| -> String {
+            let prefix = format!("| {row_num} |");
+            let line = content
+                .lines()
+                .find(|l| l.trim_start().starts_with(&prefix))
+                .unwrap_or_else(|| panic!("missing row {row_num} in PRODUCTION_STANDARDS.md"));
+            let cols: Vec<&str> = line.split('|').collect();
+            assert!(
+                cols.len() >= 6,
+                "unexpected table format on row {row_num}: {line}"
+            );
+            cols[5].trim().to_string()
+        };
+
+        let assert_shipped_v05 = |row_num: usize, expected_keywords: &[&str]| {
+            let status = status_cell(row_num);
+            assert!(
+                !status.contains("Planned"),
+                "row {row_num} status must not be stale `Planned`: {status}"
+            );
+            assert!(
+                status.contains("`Done`") || status.contains("`In Progress`"),
+                "row {row_num} status must be `Done` or `In Progress`: {status}"
+            );
+            assert!(
+                status.contains("v0.5"),
+                "row {row_num} status must note v0.5 progress: {status}"
+            );
+            let status_lower = status.to_ascii_lowercase();
+            for kw in expected_keywords {
+                assert!(
+                    status_lower.contains(&kw.to_ascii_lowercase()),
+                    "row {row_num} status missing `{kw}`: {status}"
+                );
+            }
+        };
+
+        assert_shipped_v05(1, &["i16", "f16", "hwc", "chw"]);
+        assert_shipped_v05(2, &["MatPool", "AlignedBuf"]);
+        assert_shipped_v05(3, &["DLPack", "v1.0"]);
+        assert_shipped_v05(6, &[]);
+        assert_shipped_v05(17, &["pyr_down", "pyr_up"]);
+        assert_shipped_v05(24, &["ParallelConfig", "ParallelPool"]);
+        assert_shipped_v05(37, &["simd128"]);
+    }
 }
