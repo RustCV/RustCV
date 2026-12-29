@@ -31,13 +31,14 @@
 //! leave windows unresponsive if called from background threads.
 //!
 //! Window handles are stored in thread-local storage (`RefCell<HashMap<...>>`) paired with
-//! a process-wide [`std::sync::OnceLock`] recording the first GUI thread's [`std::thread::ThreadId`].
-//! Any call from a different thread returns [`RustCvError::Window`] cleanly with zero `unsafe`
-//! code and zero risk of mutex poisoning.
+//! a process-wide [`std::sync::Mutex`] tracking the active GUI owner's [`std::thread::ThreadId`]
+//! while windows are open (released automatically once all windows are closed). On macOS,
+//! claiming ownership also verifies `pthread_main_np() != 0` so non-main threads are rejected
+//! cleanly with [`RustCvError::Window`] without poisoning the process-wide owner slot.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::Mutex;
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
@@ -82,10 +83,10 @@ struct ManagedWindow {
     frame_presented: bool,
 }
 
-/// Records the first thread that accesses the HighGUI registry so cross-thread calls are
-/// rejected deterministically instead of silently creating isolated registries or violating
-/// main-thread OS toolkit contracts.
-static GUI_THREAD: OnceLock<ThreadId> = OnceLock::new();
+/// Tracks the thread that currently owns active HighGUI windows so cross-thread calls are
+/// rejected deterministically while windows are open, and ownership is released once all
+/// windows close so headless queries never permanently poison the process.
+static GUI_OWNER: Mutex<Option<ThreadId>> = Mutex::new(None);
 
 thread_local! {
     /// Thread-local registry mapping HighGUI window titles to their live `minifb` handles and
@@ -94,35 +95,110 @@ thread_local! {
     static WINDOWS: RefCell<HashMap<String, ManagedWindow>> = RefCell::new(HashMap::new());
 }
 
-/// Verify that the caller executes on the thread recorded in `slot` (initializing it on first use).
-fn ensure_gui_thread_in(slot: &OnceLock<ThreadId>) -> Result<()> {
-    let current = std::thread::current().id();
-    let owner = *slot.get_or_init(|| current);
-    if owner != current {
-        return Err(RustCvError::Window(
-            "HighGUI functions must all be called from the same GUI/main thread".to_string(),
-        ));
+/// Returns `true` if the current thread is permitted by the OS GUI toolkit to create windows.
+#[cfg(target_os = "macos")]
+fn is_os_main_thread() -> bool {
+    extern "C" {
+        fn pthread_main_np() -> std::os::raw::c_int;
     }
-    Ok(())
+    // SAFETY: `pthread_main_np` is a thread-safe macOS libc function taking no arguments and
+    // returning non-zero iff the caller is on the process main thread.
+    unsafe { pthread_main_np() != 0 }
 }
 
-/// Verify that the caller executes on the process GUI thread.
-fn ensure_gui_thread() -> Result<()> {
-    ensure_gui_thread_in(&GUI_THREAD)
+/// Returns `true` if the current thread is permitted by the OS GUI toolkit to create windows.
+#[cfg(not(target_os = "macos"))]
+fn is_os_main_thread() -> bool {
+    true
 }
 
-/// Borrow the thread-local HighGUI window registry after validating GUI-thread affinity.
-fn with_windows<T, F>(f: F) -> Result<T>
+/// RAII guard that releases `owner_slot` when the current thread exits [`with_windows_in`]
+/// (including during panics/unwinds) if the thread-local window registry is empty and not
+/// currently mutably borrowed by an outer re-entrant frame.
+struct GuiOwnerReleaseGuard<'a> {
+    owner_slot: &'a Mutex<Option<ThreadId>>,
+    current: ThreadId,
+}
+
+impl Drop for GuiOwnerReleaseGuard<'_> {
+    fn drop(&mut self) {
+        let is_empty = WINDOWS
+            .try_with(|cell| cell.try_borrow().map(|m| m.is_empty()).unwrap_or(false))
+            .unwrap_or(false);
+        if is_empty {
+            let mut guard = self.owner_slot.lock().unwrap_or_else(|e| e.into_inner());
+            if *guard == Some(self.current) {
+                *guard = None;
+            }
+        }
+    }
+}
+
+/// Borrow the thread-local HighGUI window registry after checking/claiming `owner_slot`.
+///
+/// The `owner_slot` mutex is only locked briefly before and after accessing `WINDOWS`, never
+/// across `f(&mut manager)` or `wait_key` sleeps, so cross-thread callers receive immediate
+/// [`RustCvError::Window`] rejections instead of blocking.
+fn with_windows_in<T, F>(
+    owner_slot: &Mutex<Option<ThreadId>>,
+    claim_owner: bool,
+    on_main_thread: bool,
+    f: F,
+) -> Result<T>
 where
     F: FnOnce(&mut HashMap<String, ManagedWindow>) -> Result<T>,
 {
-    ensure_gui_thread()?;
+    let current = std::thread::current().id();
+    {
+        let mut guard = owner_slot.lock().unwrap_or_else(|e| e.into_inner());
+        match *guard {
+            Some(owner) if owner != current => {
+                return Err(RustCvError::Window(
+                    "HighGUI functions must all be called from the same GUI/main thread"
+                        .to_string(),
+                ));
+            }
+            Some(_) => {}
+            None if claim_owner => {
+                if !on_main_thread {
+                    return Err(RustCvError::Window(
+                        "HighGUI windows on macOS must be created and displayed on the main thread"
+                            .to_string(),
+                    ));
+                }
+                *guard = Some(current);
+            }
+            None => {}
+        }
+    }
+
+    let _release_guard = GuiOwnerReleaseGuard {
+        owner_slot,
+        current,
+    };
+
     WINDOWS.with(|cell| {
         let mut manager = cell.try_borrow_mut().map_err(|_| {
             RustCvError::Window("re-entrant HighGUI access is not permitted".to_string())
         })?;
         f(&mut manager)
     })
+}
+
+/// Borrow the thread-local HighGUI window registry while claiming GUI thread ownership if unowned.
+fn with_windows_claim<T, F>(f: F) -> Result<T>
+where
+    F: FnOnce(&mut HashMap<String, ManagedWindow>) -> Result<T>,
+{
+    with_windows_in(&GUI_OWNER, true, is_os_main_thread(), f)
+}
+
+/// Borrow the thread-local HighGUI window registry for query/cleanup without claiming ownership.
+fn with_windows_query<T, F>(f: F) -> Result<T>
+where
+    F: FnOnce(&mut HashMap<String, ManagedWindow>) -> Result<T>,
+{
+    with_windows_in(&GUI_OWNER, false, is_os_main_thread(), f)
 }
 
 /// Pre-validated geometric and byte-stride layout extracted from a displayable `U8` [`Mat`].
@@ -242,7 +318,7 @@ pub fn imshow(winname: &str, mat: &Mat) -> Result<()> {
     let width = layout.width;
     let height = layout.height;
 
-    with_windows(|manager| {
+    with_windows_claim(|manager| {
         // Compare against the last submitted framebuffer dimensions (`buf_w × buf_h`), NOT
         // `entry.window.get_size()`, so manual user window resizing or tiling window managers
         // (i3, sway, aerospace) never trigger a destroy/recreate flicker loop.
@@ -331,7 +407,7 @@ pub fn imshow(winname: &str, mat: &Mat) -> Result<()> {
 /// # Errors
 /// Returns [`RustCvError::Window`] if called from a thread other than the GUI thread.
 pub fn is_window_open(winname: &str) -> Result<bool> {
-    with_windows(|manager| match manager.get(winname) {
+    with_windows_query(|manager| match manager.get(winname) {
         Some(entry) if entry.window.is_open() => Ok(true),
         Some(_) => {
             manager.remove(winname);
@@ -386,7 +462,7 @@ pub fn is_window_open(winname: &str) -> Result<bool> {
 /// # Errors
 /// Returns [`RustCvError::Window`] if called from a thread other than the GUI thread.
 pub fn wait_key(delay: i32) -> Result<i32> {
-    with_windows(|manager| {
+    with_windows_query(|manager| {
         // Perform an immediate poll first so pending keystrokes or window closes from the
         // preceding `imshow` frame are observed with zero sleep latency.
         match pump_and_poll(manager) {
@@ -463,7 +539,7 @@ pub fn wait_key(delay: i32) -> Result<i32> {
 /// # Errors
 /// Returns [`RustCvError::Window`] if called from a thread other than the GUI thread.
 pub fn destroy_window(winname: &str) -> Result<()> {
-    with_windows(|manager| {
+    with_windows_query(|manager| {
         manager.remove(winname);
         Ok(())
     })
@@ -477,7 +553,7 @@ pub fn destroy_window(winname: &str) -> Result<()> {
 /// # Errors
 /// Returns [`RustCvError::Window`] if called from a thread other than the GUI thread.
 pub fn destroy_all_windows() -> Result<()> {
-    with_windows(|manager| {
+    with_windows_query(|manager| {
         manager.clear();
         Ok(())
     })
@@ -943,16 +1019,140 @@ mod tests {
     }
 
     #[test]
-    fn ensure_gui_thread_rejects_other_threads() {
-        let slot = std::sync::Arc::new(OnceLock::new());
-        ensure_gui_thread_in(&slot).expect("initial thread claims GUI slot");
-        ensure_gui_thread_in(&slot).expect("same thread continues to succeed");
+    fn gui_owner_releases_on_empty_and_rejects_macos_non_main_thread() {
+        use std::sync::{Arc, Barrier, Mutex};
 
-        let slot_bg = std::sync::Arc::clone(&slot);
-        let bg_result = std::thread::spawn(move || ensure_gui_thread_in(&slot_bg))
-            .join()
-            .expect("background thread should not panic");
-        assert!(matches!(bg_result, Err(RustCvError::Window(_))));
+        let slot: Arc<Mutex<Option<ThreadId>>> = Arc::new(Mutex::new(None));
+
+        // (a) Read-only/cleanup query (`claim_owner = false`) on thread B leaves `slot` unowned.
+        let slot_b = Arc::clone(&slot);
+        std::thread::spawn(move || {
+            let res = with_windows_in(&slot_b, false, true, |_| Ok(42));
+            assert_eq!(res.unwrap(), 42);
+            assert!(slot_b.lock().unwrap().is_none());
+        })
+        .join()
+        .expect("thread B headless query should not panic");
+        assert!(slot.lock().unwrap().is_none());
+
+        // (b) `claim_owner = true, on_main_thread = false` rejects cleanly without poisoning `slot`.
+        let slot_non_main = Arc::clone(&slot);
+        std::thread::spawn(move || {
+            let res = with_windows_in(&slot_non_main, true, false, |_| Ok(()));
+            assert!(matches!(res, Err(RustCvError::Window(_))));
+            assert!(slot_non_main.lock().unwrap().is_none());
+        })
+        .join()
+        .expect("non-main thread rejection should not panic");
+        assert!(slot.lock().unwrap().is_none());
+
+        // (c) While thread A holds active GUI ownership inside `with_windows_in`, thread B is
+        // rejected immediately (`claim_owner = false` and `true`) without blocking on `slot`.
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+
+        let slot_a = Arc::clone(&slot);
+        let entered_a = Arc::clone(&entered);
+        let release_a = Arc::clone(&release);
+        let handle_a = std::thread::spawn(move || {
+            let tid_a = std::thread::current().id();
+            with_windows_in(&slot_a, true, true, |_| {
+                assert_eq!(*slot_a.lock().unwrap(), Some(tid_a));
+                entered_a.wait();
+                release_a.wait();
+                Ok(())
+            })
+            .expect("thread A should own GUI slot cleanly");
+            // (d) Returning with an empty window map releases `slot` back to `None`.
+            assert!(slot_a.lock().unwrap().is_none());
+        });
+
+        entered.wait();
+        let slot_b2 = Arc::clone(&slot);
+        let res_query = with_windows_in(&slot_b2, false, true, |_| Ok(()));
+        assert!(matches!(res_query, Err(RustCvError::Window(_))));
+        let res_claim = with_windows_in(&slot_b2, true, true, |_| Ok(()));
+        assert!(matches!(res_claim, Err(RustCvError::Window(_))));
+        release.wait();
+
+        handle_a.join().expect("thread A should not panic");
+        assert!(slot.lock().unwrap().is_none());
+
+        // (d) After thread A releases `slot`, another thread can claim ownership cleanly.
+        let slot_c = Arc::clone(&slot);
+        std::thread::spawn(move || {
+            let tid_c = std::thread::current().id();
+            with_windows_in(&slot_c, true, true, |_| {
+                assert_eq!(*slot_c.lock().unwrap(), Some(tid_c));
+                Ok(())
+            })
+            .expect("thread C should claim released GUI slot cleanly");
+            assert!(slot_c.lock().unwrap().is_none());
+        })
+        .join()
+        .expect("thread C should not panic");
+    }
+
+    #[test]
+    fn with_windows_in_releases_owner_on_panic_when_empty() {
+        let slot = std::sync::Mutex::new(None);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = with_windows_in(&slot, true, true, |_| -> Result<()> {
+                panic!("boom");
+            });
+        }));
+        assert!(panicked.is_err());
+        assert!(
+            slot.lock().unwrap().is_none(),
+            "owner slot must be released on panic unwind when WINDOWS is empty"
+        );
+
+        std::thread::scope(|s| {
+            let bg = s
+                .spawn(|| with_windows_in(&slot, true, true, |_| Ok(())))
+                .join()
+                .expect("second thread should not panic");
+            assert!(
+                bg.is_ok(),
+                "second thread must acquire slot cleanly after panic unwind: {bg:?}"
+            );
+        });
+        assert!(slot.lock().unwrap().is_none());
+
+        // Re-entrancy protection: a nested `with_windows_in` that fails with `try_borrow_mut`
+        // error must NOT clear `slot` prematurely while the outer `with_windows_in` still owns it.
+        let slot2 = std::sync::Mutex::new(None);
+        let outer_tid = std::thread::current().id();
+        with_windows_in(&slot2, true, true, |_| {
+            assert_eq!(*slot2.lock().unwrap(), Some(outer_tid));
+            let reentrant = with_windows_in(&slot2, false, true, |_| Ok(()));
+            assert!(matches!(reentrant, Err(RustCvError::Window(_))));
+            assert_eq!(
+                *slot2.lock().unwrap(),
+                Some(outer_tid),
+                "nested re-entrant Err must preserve outer ownership until outer call returns"
+            );
+            Ok(())
+        })
+        .expect("outer with_windows_in should succeed");
+        assert!(slot2.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn ensure_gui_thread_rejects_other_threads() {
+        let slot = std::sync::Mutex::new(None);
+        with_windows_in(&slot, true, true, |_| {
+            std::thread::scope(|s| {
+                let bg_result = s
+                    .spawn(|| with_windows_in(&slot, true, true, |_| Ok(())))
+                    .join()
+                    .expect("background thread should not panic");
+                assert!(matches!(bg_result, Err(RustCvError::Window(_))));
+            });
+            Ok(())
+        })
+        .expect("initial thread claims GUI slot");
+        assert!(slot.lock().unwrap().is_none());
     }
 
     #[test]
@@ -966,24 +1166,21 @@ mod tests {
         assert_eq!(wait_key(1).unwrap(), -1);
         assert_eq!(wait_key(25).unwrap(), -1);
 
-        // Once the GUI thread has been established, calls from any other thread are rejected
-        // cleanly with `RustCvError::Window` before touching native window APIs.
+        // Headless queries on one thread must NOT lock out subsequent threads.
         let bg_checks = std::thread::spawn(|| {
-            let valid = Mat::try_new(1, 1, 3).unwrap();
-            assert!(matches!(
-                imshow("cross-thread", &valid),
-                Err(RustCvError::Window(_))
-            ));
-            assert!(matches!(wait_key(0), Err(RustCvError::Window(_))));
-            assert!(matches!(
-                is_window_open("cross-thread"),
-                Err(RustCvError::Window(_))
-            ));
-            assert!(matches!(
-                destroy_window("cross-thread"),
-                Err(RustCvError::Window(_))
-            ));
-            assert!(matches!(destroy_all_windows(), Err(RustCvError::Window(_))));
+            assert_eq!(wait_key(0).unwrap(), -1);
+            assert!(!is_window_open("cross-thread").unwrap());
+            destroy_window("cross-thread").unwrap();
+            destroy_all_windows().unwrap();
+
+            #[cfg(target_os = "macos")]
+            {
+                let valid = Mat::try_new(1, 1, 3).unwrap();
+                assert!(matches!(
+                    imshow("cross-thread", &valid),
+                    Err(RustCvError::Window(_))
+                ));
+            }
         })
         .join();
         assert!(bg_checks.is_ok());
