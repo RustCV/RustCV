@@ -426,6 +426,13 @@ fn decode_frame_with_limits_inner(
             if frame.data().is_empty() {
                 return Err(CameraError::DecodeError("empty MJPEG frame".to_string()));
             }
+            let max_raw_bytes = limits.max_output_bytes.saturating_add(64 * 1024);
+            if frame.data().len() > max_raw_bytes {
+                return Err(CameraError::DecodeError(format!(
+                    "MJPEG payload size ({} bytes) exceeds limit ({max_raw_bytes} bytes)",
+                    frame.data().len()
+                )));
+            }
             let repaired = ensure_mjpeg_huffman_tables(frame.data());
             #[cfg(feature = "turbojpeg")]
             decode_mjpeg(&repaired, mat, limits, decompressor, scratch)?;
@@ -738,7 +745,13 @@ pub fn ensure_mjpeg_huffman_tables(src: &[u8]) -> Cow<'_, [u8]> {
     }
 
     if let Some(sos) = sos_offset {
-        let mut repaired = Vec::with_capacity(src.len() + MJPEG_ANNEX_K_DHT.len());
+        let Some(needed) = src.len().checked_add(MJPEG_ANNEX_K_DHT.len()) else {
+            return Cow::Borrowed(src);
+        };
+        let mut repaired = Vec::new();
+        if repaired.try_reserve_exact(needed).is_err() {
+            return Cow::Borrowed(src);
+        }
         repaired.extend_from_slice(&src[..sos]);
         repaired.extend_from_slice(&MJPEG_ANNEX_K_DHT);
         repaired.extend_from_slice(&src[sos..]);
@@ -1181,11 +1194,17 @@ fn decode_mjpeg(
 // ─── YUYV → BGR ─────────────────────────────────────────────────────────────
 
 /// Convert tightly packed YUYV (YUV 4:2:2) data to BGR24 using BT.601 limited-range integer math.
+///
+/// `width` must be even (`width >= 2` and `width % 2 == 0`); odd widths, `width < 2`, or
+/// `height == 0` return early without modifying `dst`.
 pub fn yuyv_to_bgr(src: &[u8], dst: &mut [u8], width: usize, height: usize) {
     yuyv_to_bgr_strided(src, dst, width, height, 0);
 }
 
 /// Stride-aware YUYV (YUV 4:2:2) to packed BGR24 conversion (BT.601 limited range).
+///
+/// `width` must be even (`width >= 2` and `width % 2 == 0`); odd widths, `width < 2`, or
+/// `height == 0` return early without modifying `dst`.
 pub fn yuyv_to_bgr_strided(src: &[u8], dst: &mut [u8], width: usize, height: usize, stride: usize) {
     yuyv_to_bgr_strided_coeffs(
         src,
@@ -1205,6 +1224,9 @@ fn yuyv_to_bgr_strided_coeffs(
     stride: usize,
     c: YuvCoeffs,
 ) {
+    if height == 0 || width < 2 || !width.is_multiple_of(2) {
+        return;
+    }
     let Some(packed_row_bytes) = width.checked_mul(2) else {
         return;
     };
@@ -1214,9 +1236,6 @@ fn yuyv_to_bgr_strided_coeffs(
     };
     let pairs_per_row = width / 2;
 
-    if height == 0 || pairs_per_row == 0 {
-        return;
-    }
     let Some(min_src) = (height - 1)
         .checked_mul(src_stride)
         .and_then(|v| v.checked_add(pairs_per_row * 4))
