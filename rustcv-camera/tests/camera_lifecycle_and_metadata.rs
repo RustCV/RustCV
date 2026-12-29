@@ -788,3 +788,138 @@ fn read_decoded_failure_preserves_last_host_arrival_us_across_first_and_mid_stre
     assert_eq!(stats.last_host_arrival_us, 50_000);
     assert_eq!(stats.last_sequence, Some(5));
 }
+
+fn strip_rust_line_comments(src: &str) -> String {
+    src.lines()
+        .map(|line| match line.find("//") {
+            Some(idx) => &line[..idx],
+            None => line,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn compact_whitespace(s: &str) -> String {
+    s.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+#[test]
+fn build_rs_and_cargo_toml_support_cross_compilation_to_macos() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let build_rs_path = manifest_dir.join("build.rs");
+    let cargo_toml_path = manifest_dir.join("Cargo.toml");
+    if !build_rs_path.exists() || !cargo_toml_path.exists() {
+        return;
+    }
+
+    let build_rs = std::fs::read_to_string(&build_rs_path).expect("read rustcv-camera/build.rs");
+    let build_rs_code = strip_rust_line_comments(&build_rs);
+    let build_rs_compact = compact_whitespace(&build_rs_code);
+
+    assert!(
+        !build_rs_compact.contains("#[cfg(target_os"),
+        "build.rs must not gate macOS bridge compilation on host #[cfg(target_os = ...)]; \
+         use CARGO_CFG_TARGET_OS so Linux/Windows cross-compilation to macOS compiles bridge.m"
+    );
+    assert!(
+        build_rs_code.contains("CARGO_CFG_TARGET_OS")
+            && build_rs_code.contains("\"macos\"")
+            && build_rs_code.contains("bridge.m"),
+        "build.rs must inspect CARGO_CFG_TARGET_OS for \"macos\" and compile bridge.m"
+    );
+
+    let cargo_toml =
+        std::fs::read_to_string(&cargo_toml_path).expect("read rustcv-camera/Cargo.toml");
+    let mut current_section = String::new();
+    let mut cc_in_unconditional_build_deps = false;
+    let mut cc_in_target_build_deps = false;
+
+    for raw_line in cargo_toml.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            current_section = line.to_string();
+            continue;
+        }
+        let is_cc_entry =
+            line.starts_with("cc") && line["cc".len()..].trim_start().starts_with('=');
+        if is_cc_entry {
+            if current_section == "[build-dependencies]" {
+                cc_in_unconditional_build_deps = true;
+            } else if current_section.starts_with("[target.")
+                && current_section.ends_with(".build-dependencies]")
+            {
+                cc_in_target_build_deps = true;
+            }
+        }
+    }
+
+    assert!(
+        !cc_in_target_build_deps,
+        "Cargo.toml must not place `cc` under a target-specific `[target.*.build-dependencies]` table"
+    );
+    assert!(
+        cc_in_unconditional_build_deps,
+        "Cargo.toml must declare `cc` under unconditional `[build-dependencies]`"
+    );
+}
+
+#[test]
+fn backend_mod_defines_unsupported_target_fallback_for_platform_backend_and_hooks() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let backend_mod_path = manifest_dir.join("src/backend/mod.rs");
+    if !backend_mod_path.exists() {
+        return;
+    }
+
+    let backend_mod =
+        std::fs::read_to_string(&backend_mod_path).expect("read rustcv-camera/src/backend/mod.rs");
+    let code = strip_rust_line_comments(&backend_mod);
+    let compact = compact_whitespace(&code);
+
+    let fallback_cfg =
+        "#[cfg(not(any(target_os=\"linux\",target_os=\"macos\",target_os=\"windows\")))]";
+    assert!(
+        compact.contains(fallback_cfg),
+        "src/backend/mod.rs must define an explicit fallback under {fallback_cfg}"
+    );
+
+    let has_fallback_platform_backend = compact.match_indices(fallback_cfg).any(|(idx, _)| {
+        let after = &compact[idx + fallback_cfg.len()..];
+        let stmt = after.split(';').next().unwrap_or("");
+        (stmt.starts_with("pubuse") && stmt.ends_with("asPlatformBackend"))
+            || stmt.starts_with("pubstructPlatformBackend")
+            || stmt.starts_with("pubtypePlatformBackend")
+    });
+    assert!(
+        has_fallback_platform_backend,
+        "src/backend/mod.rs must export a fallback `PlatformBackend` under {fallback_cfg}"
+    );
+
+    for fn_sig in [
+        "pub(crate)fnlist_devices()",
+        "pub(crate)fnpermission_status()",
+        "pub(crate)fnrequest_permission()",
+    ] {
+        let fn_start = compact
+            .find(fn_sig)
+            .unwrap_or_else(|| panic!("missing `{fn_sig}` in src/backend/mod.rs"));
+        let fn_tail = &compact[fn_start..];
+        let next_fn = fn_tail[fn_sig.len()..]
+            .find("pub(crate)fn")
+            .map(|offset| fn_sig.len() + offset)
+            .unwrap_or(fn_tail.len());
+        let fn_body = &fn_tail[..next_fn];
+
+        let cfg_pos = fn_body.find(fallback_cfg).unwrap_or_else(|| {
+            panic!("`{fn_sig}` in src/backend/mod.rs is missing fallback arm `{fallback_cfg}`")
+        });
+        let after_cfg = &fn_body[cfg_pos + fallback_cfg.len()..];
+        assert!(
+            after_cfg.starts_with('{') && !after_cfg.starts_with("{}"),
+            "`{fn_sig}` fallback arm under `{fallback_cfg}` must have a non-empty body"
+        );
+    }
+}
