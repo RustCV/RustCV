@@ -306,7 +306,8 @@ pub(crate) unsafe fn resize_bilinear_vert_row_avx2(
                 v_bias,
             );
             let shifted = _mm256_srli_epi32::<24>(acc);
-            let packed = pack_u32x8_to_u8x8(shifted);
+            // SAFETY: AVX2 is enabled via `#[target_feature(enable = "avx2")]` on this function.
+            let packed = unsafe { pack_u32x8_to_u8x8(shifted) };
             dst[i..i + 8].copy_from_slice(&packed);
             i += 8;
         }
@@ -440,7 +441,8 @@ pub(crate) unsafe fn box_blur_div_u32_row_avx2(col_sums_bytes: &[u8], dst: &mut 
                 _mm256_add_epi32(sums, v_half),
                 v_recip,
             ));
-            let packed = pack_u32x8_to_u8x8(res);
+            // SAFETY: AVX2 is enabled via `#[target_feature(enable = "avx2")]` on this function.
+            let packed = unsafe { pack_u32x8_to_u8x8(res) };
             dst[i..i + 8].copy_from_slice(&packed);
             i += 8;
         }

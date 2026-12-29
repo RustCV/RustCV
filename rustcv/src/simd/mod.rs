@@ -174,12 +174,16 @@ pub(crate) fn gaussian_5tap_row_scalar(
 /// Scalar fallback: vertical `u32` sliding-window division `((sum + k / 2) / k) as u8` for
 /// `3 <= k <= 255` using exact Q24 reciprocal multiplication on native-endian 4-byte `u32` slots.
 pub(crate) fn box_blur_div_u32_row_scalar(col_sums_bytes: &[u8], dst: &mut [u8], k: u32) {
+    let n = dst.len().min(col_sums_bytes.len() / 4);
+    if n == 0 || k == 0 {
+        return;
+    }
     let half_k = k / 2;
     let recip = box_blur_u32_recip(k);
-    let (slots, _) = col_sums_bytes.as_chunks::<4>();
-    for (d, slot) in dst.iter_mut().zip(slots.iter()) {
+    let (slots, _) = col_sums_bytes[..n * 4].as_chunks::<4>();
+    for (d, slot) in dst[..n].iter_mut().zip(slots.iter()) {
         let sum = u32::from_ne_bytes(*slot);
-        *d = (((sum + half_k).wrapping_mul(recip)) >> 24) as u8;
+        *d = ((sum.wrapping_add(half_k).wrapping_mul(recip)) >> 24) as u8;
     }
 }
 
@@ -190,9 +194,17 @@ pub(crate) fn box_blur_slide_u32_row_scalar(
     out_row: &[u8],
     in_row: &[u8],
 ) {
-    let (slots, _) = col_sums_bytes.as_chunks_mut::<4>();
-    for ((slot, &o), &n) in slots.iter_mut().zip(out_row).zip(in_row) {
-        let sum = u32::from_ne_bytes(*slot) + u32::from(n) - u32::from(o);
+    let n = (col_sums_bytes.len() / 4)
+        .min(out_row.len())
+        .min(in_row.len());
+    if n == 0 {
+        return;
+    }
+    let (slots, _) = col_sums_bytes[..n * 4].as_chunks_mut::<4>();
+    for ((slot, &o_val), &n_val) in slots.iter_mut().zip(&out_row[..n]).zip(&in_row[..n]) {
+        let sum = u32::from_ne_bytes(*slot)
+            .wrapping_add(u32::from(n_val))
+            .wrapping_sub(u32::from(o_val));
         *slot = sum.to_ne_bytes();
     }
 }
@@ -445,6 +457,9 @@ pub(crate) fn gaussian_5tap_row(
 
 #[inline]
 pub(crate) fn box_blur_div_u32_row(col_sums_bytes: &[u8], dst: &mut [u8], k: u32) {
+    if k == 0 {
+        return;
+    }
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx2") {
