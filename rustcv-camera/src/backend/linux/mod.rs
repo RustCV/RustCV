@@ -769,6 +769,8 @@ impl CameraBackend for V4l2Backend {
     }
 }
 
+const V4L2_CTRL_FLAG_DISABLED: u32 = 0x0001;
+
 fn map_ctrl_err(name: &str, err: io::Error) -> CameraError {
     match err.raw_os_error() {
         Some(libc::EINVAL | libc::ENOTTY | libc::EOPNOTSUPP | libc::EACCES) => {
@@ -811,15 +813,35 @@ impl CameraControls for V4l2Backend {
     }
 
     fn set_exposure_us(&mut self, exposure_us: u32) -> Result<()> {
-        let _ = v4l2_sys::set_control(
-            self.fd,
-            v4l2_sys::V4L2_CID_EXPOSURE_AUTO,
+        let fd = self.fd;
+        crate::backend::control_helpers::set_v4l2_manual_control_safe(
+            || {
+                let qc = v4l2_sys::query_control(fd, v4l2_sys::V4L2_CID_EXPOSURE_ABSOLUTE)
+                    .map_err(|e| map_ctrl_err("exposure_us", e))?;
+                Ok((
+                    qc.minimum,
+                    qc.maximum,
+                    qc.step,
+                    (qc.flags & V4L2_CTRL_FLAG_DISABLED) != 0,
+                ))
+            },
+            || v4l2_sys::get_control(fd, v4l2_sys::V4L2_CID_EXPOSURE_AUTO).ok(),
+            |mode| {
+                v4l2_sys::set_control(fd, v4l2_sys::V4L2_CID_EXPOSURE_AUTO, mode)
+                    .map_err(|e| map_ctrl_err("auto_exposure", e))
+            },
+            |min, max, step| {
+                // V4L2_CID_EXPOSURE_ABSOLUTE uses 100-microsecond units.
+                let target =
+                    crate::backend::control_helpers::exposure_us_to_v4l2_units(exposure_us);
+                let units = crate::backend::control_helpers::snap_clamped_control_value(
+                    target, min, max, step,
+                );
+                v4l2_sys::set_control(fd, v4l2_sys::V4L2_CID_EXPOSURE_ABSOLUTE, units)
+                    .map_err(|e| map_ctrl_err("exposure_us", e))
+            },
             v4l2_sys::V4L2_EXPOSURE_MANUAL,
-        );
-        // V4L2_CID_EXPOSURE_ABSOLUTE uses 100-microsecond units.
-        let units = (exposure_us / 100).clamp(1, i32::MAX as u32) as i32;
-        v4l2_sys::set_control(self.fd, v4l2_sys::V4L2_CID_EXPOSURE_ABSOLUTE, units)
-            .map_err(|e| map_ctrl_err("exposure_us", e))
+        )
     }
 
     fn exposure_us(&self) -> Result<u32> {
@@ -831,10 +853,14 @@ impl CameraControls for V4l2Backend {
     fn set_gain(&mut self, gain: f32) -> Result<()> {
         let qc = v4l2_sys::query_control(self.fd, v4l2_sys::V4L2_CID_GAIN)
             .map_err(|e| map_ctrl_err("gain", e))?;
-        let norm = f64::from(gain.clamp(0.0, 1.0));
-        let span = i64::from(qc.maximum) - i64::from(qc.minimum);
-        let raw = (i64::from(qc.minimum) + (span as f64 * norm).round() as i64)
-            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+        if (qc.flags & V4L2_CTRL_FLAG_DISABLED) != 0 {
+            return Err(CameraError::ControlNotSupported(
+                "V4L2 control 'gain' is disabled".to_string(),
+            ));
+        }
+        let raw = crate::backend::control_helpers::snap_normalized_control_value(
+            gain, qc.minimum, qc.maximum, qc.step,
+        );
         v4l2_sys::set_control(self.fd, v4l2_sys::V4L2_CID_GAIN, raw)
             .map_err(|e| map_ctrl_err("gain", e))
     }
@@ -855,15 +881,32 @@ impl CameraControls for V4l2Backend {
     }
 
     fn set_focus(&mut self, focus: f32) -> Result<()> {
-        let _ = v4l2_sys::set_control(self.fd, v4l2_sys::V4L2_CID_FOCUS_AUTO, 0);
-        let qc = v4l2_sys::query_control(self.fd, v4l2_sys::V4L2_CID_FOCUS_ABSOLUTE)
-            .map_err(|e| map_ctrl_err("focus", e))?;
-        let norm = f64::from(focus.clamp(0.0, 1.0));
-        let span = i64::from(qc.maximum) - i64::from(qc.minimum);
-        let raw = (i64::from(qc.minimum) + (span as f64 * norm).round() as i64)
-            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
-        v4l2_sys::set_control(self.fd, v4l2_sys::V4L2_CID_FOCUS_ABSOLUTE, raw)
-            .map_err(|e| map_ctrl_err("focus", e))
+        let fd = self.fd;
+        crate::backend::control_helpers::set_v4l2_manual_control_safe(
+            || {
+                let qc = v4l2_sys::query_control(fd, v4l2_sys::V4L2_CID_FOCUS_ABSOLUTE)
+                    .map_err(|e| map_ctrl_err("focus", e))?;
+                Ok((
+                    qc.minimum,
+                    qc.maximum,
+                    qc.step,
+                    (qc.flags & V4L2_CTRL_FLAG_DISABLED) != 0,
+                ))
+            },
+            || v4l2_sys::get_control(fd, v4l2_sys::V4L2_CID_FOCUS_AUTO).ok(),
+            |mode| {
+                v4l2_sys::set_control(fd, v4l2_sys::V4L2_CID_FOCUS_AUTO, mode)
+                    .map_err(|e| map_ctrl_err("auto_focus", e))
+            },
+            |min, max, step| {
+                let raw = crate::backend::control_helpers::snap_normalized_control_value(
+                    focus, min, max, step,
+                );
+                v4l2_sys::set_control(fd, v4l2_sys::V4L2_CID_FOCUS_ABSOLUTE, raw)
+                    .map_err(|e| map_ctrl_err("focus", e))
+            },
+            0,
+        )
     }
 
     fn set_auto_white_balance(&mut self, enabled: bool) -> Result<()> {
@@ -876,13 +919,35 @@ impl CameraControls for V4l2Backend {
     }
 
     fn set_white_balance_kelvin(&mut self, kelvin: u32) -> Result<()> {
-        let _ = v4l2_sys::set_control(self.fd, v4l2_sys::V4L2_CID_AUTO_WHITE_BALANCE, 0);
-        v4l2_sys::set_control(
-            self.fd,
-            v4l2_sys::V4L2_CID_WHITE_BALANCE_TEMPERATURE,
-            kelvin.min(i32::MAX as u32) as i32,
+        let fd = self.fd;
+        crate::backend::control_helpers::set_v4l2_manual_control_safe(
+            || {
+                let qc = v4l2_sys::query_control(fd, v4l2_sys::V4L2_CID_WHITE_BALANCE_TEMPERATURE)
+                    .map_err(|e| map_ctrl_err("white_balance_kelvin", e))?;
+                Ok((
+                    qc.minimum,
+                    qc.maximum,
+                    qc.step,
+                    (qc.flags & V4L2_CTRL_FLAG_DISABLED) != 0,
+                ))
+            },
+            || v4l2_sys::get_control(fd, v4l2_sys::V4L2_CID_AUTO_WHITE_BALANCE).ok(),
+            |mode| {
+                v4l2_sys::set_control(fd, v4l2_sys::V4L2_CID_AUTO_WHITE_BALANCE, mode)
+                    .map_err(|e| map_ctrl_err("auto_white_balance", e))
+            },
+            |min, max, step| {
+                let raw = crate::backend::control_helpers::snap_clamped_control_value(
+                    i64::from(kelvin),
+                    min,
+                    max,
+                    step,
+                );
+                v4l2_sys::set_control(fd, v4l2_sys::V4L2_CID_WHITE_BALANCE_TEMPERATURE, raw)
+                    .map_err(|e| map_ctrl_err("white_balance_kelvin", e))
+            },
+            0,
         )
-        .map_err(|e| map_ctrl_err("white_balance_kelvin", e))
     }
 }
 
