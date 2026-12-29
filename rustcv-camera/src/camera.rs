@@ -153,6 +153,19 @@ impl<B: CameraBackend> Camera<B> {
         self.streaming
     }
 
+    /// Explicitly stop the active backend stream, if currently streaming.
+    ///
+    /// Calling `stop()` when [`Self::is_streaming`] is already `false` is an idempotent no-op
+    /// returning `Ok(())`. Active streams are also stopped automatically on [`Drop`].
+    pub fn stop(&mut self) -> Result<()> {
+        if self.streaming {
+            let res = self.backend.stop();
+            self.streaming = false;
+            return res;
+        }
+        Ok(())
+    }
+
     /// Dynamically change the capture resolution (hot-reloading) with **atomic rollback**.
     ///
     /// If opening or starting the stream at `(width, height)` fails, `Camera` automatically
@@ -274,6 +287,7 @@ impl<B: CameraBackend> Camera<B> {
             }
         };
         let frame = Frame::from_raw(raw);
+        sync_resolved_from_frame(&mut self.config, &mut self.streaming, &frame);
         record_frame_stats(
             &mut self.stats,
             frame.sequence(),
@@ -307,6 +321,7 @@ impl<B: CameraBackend> Camera<B> {
             }
         };
         let frame = Frame::from_raw(raw);
+        sync_resolved_from_frame(&mut self.config, &mut self.streaming, &frame);
         let seq = frame.sequence();
         let arrival_us = frame.host_arrival_timestamp_us();
 
@@ -397,9 +412,34 @@ impl<B: CameraBackend> Camera<B> {
     }
 
     /// Mutably borrow the underlying [`CameraBackend`].
+    ///
+    /// Direct lifecycle calls (`start()` / `stop()`) on the returned backend bypass [`Camera`]'s
+    /// tracked [`Self::is_streaming`] state until synchronized again:
+    /// - Prefer [`Self::stop`] over `backend_mut().stop()` so [`Self::is_streaming`] stays accurate
+    ///   and [`Drop`] does not issue a redundant `backend.stop()`.
+    /// - If `backend_mut().start()` is called after [`Self::stop`], [`Self::is_streaming`] remains
+    ///   `false` until the next successful [`Self::next_frame`] or [`Self::read_decoded`] call
+    ///   resynchronizes it to `true`.
     pub fn backend_mut(&mut self) -> &mut B {
         &mut self.backend
     }
+}
+
+impl<B: CameraBackend> Drop for Camera<B> {
+    fn drop(&mut self) {
+        if self.streaming {
+            let _ = self.backend.stop();
+            self.streaming = false;
+        }
+    }
+}
+
+/// Synchronize [`Camera`]'s streaming state and resolved geometry/format from a dequeued frame.
+fn sync_resolved_from_frame(config: &mut ResolvedConfig, streaming: &mut bool, frame: &Frame<'_>) {
+    *streaming = true;
+    config.width = frame.width();
+    config.height = frame.height();
+    config.pixel_format = frame.pixel_format();
 }
 
 /// Update cumulative delivery/drop counters from a newly dequeued frame.
