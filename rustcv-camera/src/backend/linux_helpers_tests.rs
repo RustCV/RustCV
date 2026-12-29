@@ -310,3 +310,156 @@ fn requeue_pending_buffer_index_overflow_returns_io_without_calling_queue_fn() {
     assert!(!called);
     assert!(streaming);
 }
+
+// ─── 5. Issue #31: mmap 64-bit Offset & Portable _IOC Bit Layout ─────────────
+
+#[test]
+fn mmap_offset_to_off64_zero_extends_without_sign_extension() {
+    let normal_and_boundary_cases = [0u32, 4096, 0x7FFF_FFFF];
+    for offset in normal_and_boundary_cases {
+        let converted = mmap_offset_to_off64(offset);
+        assert!(
+            converted >= 0,
+            "offset {offset:#010x} must remain non-negative, got {converted}"
+        );
+        assert_eq!(
+            converted,
+            u64::from(offset) as i64,
+            "offset {offset:#010x} mismatch"
+        );
+    }
+
+    let msb_set_cases = [0x8000_0000u32, 0xFFFF_F000, 0xFFFF_FFFF];
+    for offset in msb_set_cases {
+        let converted = mmap_offset_to_off64(offset);
+        let buggy_sign_extended = (offset as i32) as i64;
+        assert!(
+            converted >= 0,
+            "MSB-set offset {offset:#010x} must be strictly non-negative, got {converted}"
+        );
+        assert_eq!(
+            converted,
+            u64::from(offset) as i64,
+            "MSB-set offset {offset:#010x} must zero-extend to u64"
+        );
+        assert_ne!(
+            converted, buggy_sign_extended,
+            "MSB-set offset {offset:#010x} must not sign-extend like (offset as i32) as i64"
+        );
+    }
+}
+
+#[test]
+fn encode_ioc_generic_matches_linux_uapi_constants() {
+    let cases = [
+        (
+            "VIDIOC_QUERYCAP",
+            IocDir::Read,
+            b'V',
+            0u8,
+            104usize,
+            0x8068_5600u32,
+        ),
+        (
+            "VIDIOC_STREAMON",
+            IocDir::Write,
+            b'V',
+            18u8,
+            4usize,
+            0x4004_5612u32,
+        ),
+        (
+            "VIDIOC_S_FMT",
+            IocDir::ReadWrite,
+            b'V',
+            5u8,
+            208usize,
+            0xC0D0_5605u32,
+        ),
+        (
+            "_IO('V', 0)",
+            IocDir::None,
+            b'V',
+            0u8,
+            0usize,
+            0x0000_5600u32,
+        ),
+    ];
+
+    for (name, dir, typ, nr, size, expected) in cases {
+        assert_eq!(
+            encode_ioc(IoctlArch::Generic, dir, typ, nr, size),
+            Some(expected),
+            "Generic {name} encoding mismatch"
+        );
+    }
+}
+
+#[test]
+fn encode_ioc_powerpc_mips_sparc_matches_arch_uapi_constants() {
+    let cases = [
+        (
+            "VIDIOC_QUERYCAP",
+            IocDir::Read,
+            b'V',
+            0u8,
+            104usize,
+            0x4068_5600u32,
+        ),
+        (
+            "VIDIOC_STREAMON",
+            IocDir::Write,
+            b'V',
+            18u8,
+            4usize,
+            0x8004_5612u32,
+        ),
+        (
+            "VIDIOC_S_FMT",
+            IocDir::ReadWrite,
+            b'V',
+            5u8,
+            208usize,
+            0xC0D0_5605u32,
+        ),
+        (
+            "_IO('V', 0)",
+            IocDir::None,
+            b'V',
+            0u8,
+            0usize,
+            0x2000_5600u32,
+        ),
+    ];
+
+    for (name, dir, typ, nr, size, expected) in cases {
+        assert_eq!(
+            encode_ioc(IoctlArch::PowerPcMipsSparc, dir, typ, nr, size),
+            Some(expected),
+            "PowerPcMipsSparc {name} encoding mismatch"
+        );
+    }
+}
+
+#[test]
+fn encode_ioc_enforces_arch_size_boundaries() {
+    let boundary_cases = [
+        (IoctlArch::Generic, 0x3FFFusize, Some(0xBFFF_5600u32)),
+        (IoctlArch::Generic, 0x4000usize, None),
+        (
+            IoctlArch::PowerPcMipsSparc,
+            0x1FFFusize,
+            Some(0x5FFF_5600u32),
+        ),
+        (IoctlArch::PowerPcMipsSparc, 0x2000usize, None),
+        (IoctlArch::PowerPcMipsSparc, 0x3FFFusize, None),
+    ];
+
+    for (arch, size, expected) in boundary_cases {
+        assert_eq!(
+            encode_ioc(arch, IocDir::Read, b'V', 0, size),
+            expected,
+            "size boundary check failed for size {size:#x}"
+        );
+    }
+}
