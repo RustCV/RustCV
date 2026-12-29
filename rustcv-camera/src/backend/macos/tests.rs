@@ -168,6 +168,44 @@ fn avf_list_devices_null_and_permission_queries_are_safe() {
 }
 
 #[test]
+fn avf_request_permission_timeout_returns_promptly_with_valid_status() {
+    use std::time::Instant;
+
+    let valid_codes = [
+        AVF_PERM_GRANTED,
+        AVF_PERM_DENIED,
+        AVF_PERM_NOT_DETERMINED,
+        AVF_PERM_RESTRICTED,
+    ];
+
+    let start_zero = Instant::now();
+    // SAFETY: `avf_request_permission_timeout` is thread-safe and returns immediately for 0 ms.
+    let rc_zero = unsafe { sys::avf_request_permission_timeout(0) };
+    let elapsed_zero = start_zero.elapsed();
+    assert!(
+        valid_codes.contains(&rc_zero),
+        "expected valid AVF_PERM_* code for timeout 0, got {rc_zero}"
+    );
+    assert!(
+        elapsed_zero < Duration::from_secs(5),
+        "avf_request_permission_timeout(0) took too long: {elapsed_zero:?}"
+    );
+
+    let start_short = Instant::now();
+    // SAFETY: `avf_request_permission_timeout` uses a bounded dispatch semaphore wait (50 ms).
+    let rc_short = unsafe { sys::avf_request_permission_timeout(50) };
+    let elapsed_short = start_short.elapsed();
+    assert!(
+        valid_codes.contains(&rc_short),
+        "expected valid AVF_PERM_* code for timeout 50, got {rc_short}"
+    );
+    assert!(
+        elapsed_short < Duration::from_secs(5),
+        "avf_request_permission_timeout(50) took too long: {elapsed_short:?}"
+    );
+}
+
+#[test]
 fn avf_null_camera_handle_calls_return_safe_error_codes() {
     // SAFETY: Every FFI entry point must tolerate a NULL camera handle safely.
     unsafe {

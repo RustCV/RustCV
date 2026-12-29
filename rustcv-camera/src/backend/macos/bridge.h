@@ -4,7 +4,7 @@
 /// - `avf_camera_open_by_id` / `start` / `stop` / `free`: single owner thread.
 /// - `avf_camera_dequeue_timeout`: single consumer thread.
 /// - `avf_camera_cancel`: thread-safe; may be called from any thread while the camera is alive.
-/// - `avf_permission_status` / `avf_request_permission` / `avf_list_devices`: thread-safe.
+/// - `avf_permission_status` / `avf_request_permission` / `avf_request_permission_timeout` / `avf_list_devices`: thread-safe.
 
 #pragma once
 #include <stdint.h>
@@ -33,6 +33,9 @@ typedef struct AvfCameraOpaque AvfCameraOpaque;
 #define AVF_PERM_NOT_DETERMINED  2
 #define AVF_PERM_RESTRICTED      3
 
+/// Default timeout (in milliseconds) used by `avf_request_permission`.
+#define AVF_PERMISSION_TIMEOUT_MS 15000ULL
+
 /// Native capture mode advertised by an AVFoundation device.
 typedef struct {
     uint32_t width;
@@ -60,7 +63,15 @@ typedef struct {
 /// Query current OS camera authorization status without prompting.
 int avf_permission_status(void);
 
-/// Request OS camera authorization if undetermined, blocking until the user responds.
+/// Request OS camera authorization if undetermined, waiting up to `timeout_ms` milliseconds.
+///
+/// When authorization status is `AVF_PERM_NOT_DETERMINED`:
+/// - `timeout_ms == 0` returns `AVF_PERM_NOT_DETERMINED` immediately without prompting.
+/// - `timeout_ms > 0` prompts and waits up to `timeout_ms` ms, then re-reads the OS status
+///   (returning `AVF_PERM_NOT_DETERMINED` if the prompt has not yet been answered).
+int avf_request_permission_timeout(uint64_t timeout_ms);
+
+/// Request OS camera authorization if undetermined, waiting up to `AVF_PERMISSION_TIMEOUT_MS`.
 int avf_request_permission(void);
 
 /// Enumerate all video capture devices sorted deterministically by `uniqueID`.
