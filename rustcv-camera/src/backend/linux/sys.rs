@@ -6,7 +6,7 @@
 use std::io;
 use std::mem;
 use std::os::fd::RawFd;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use v4l2_sys_mit::*;
 
@@ -410,61 +410,54 @@ pub fn poll_readable(
     cancel_efd: RawFd,
     timeout: Option<Duration>,
 ) -> io::Result<PollOutcome> {
-    let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
+    use crate::backend::linux_helpers::{poll_readable_with, LinuxPollOutcome, PollProbeResult};
 
-    loop {
-        let timeout_ms: libc::c_int = match deadline {
-            Some(dl) => {
-                let now = Instant::now();
-                if now >= dl {
-                    return Ok(PollOutcome::Timeout);
-                }
-                let rem_ms = dl.saturating_duration_since(now).as_millis();
-                libc::c_int::try_from(rem_ms.max(1)).unwrap_or(libc::c_int::MAX)
+    let has_cancel = cancel_efd >= 0;
+    let outcome = poll_readable_with(
+        has_cancel,
+        timeout,
+        libc::EINTR,
+        |timeout_ms| {
+            let mut fds = [
+                libc::pollfd {
+                    fd: dev_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: cancel_efd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let nfds: libc::nfds_t = if has_cancel { 2 } else { 1 };
+
+            // SAFETY: `fds` has length 2 >= `nfds`, and all descriptors are valid or ignored (`< 0`).
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), nfds, timeout_ms) };
+            if rc == 0 {
+                return Ok(None);
             }
-            None => -1,
-        };
-
-        let mut fds = [
-            libc::pollfd {
-                fd: dev_fd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: cancel_efd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
-        let nfds: libc::nfds_t = if cancel_efd >= 0 { 2 } else { 1 };
-
-        // SAFETY: `fds` has length 2 >= `nfds`, and all descriptors are valid or ignored (`< 0`).
-        let rc = unsafe { libc::poll(fds.as_mut_ptr(), nfds, timeout_ms) };
-        if rc == 0 {
-            return Ok(PollOutcome::Timeout);
-        }
-        if rc < 0 {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EINTR) {
-                continue;
+            if rc < 0 {
+                return Err(io::Error::last_os_error());
             }
-            return Err(err);
-        }
 
-        if nfds == 2 && (fds[1].revents & libc::POLLIN) != 0 {
-            drain_eventfd(cancel_efd);
-            return Ok(PollOutcome::Cancelled);
-        }
-        if (fds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
-            && (fds[0].revents & libc::POLLIN) == 0
-        {
-            return Ok(PollOutcome::Disconnected);
-        }
-        if (fds[0].revents & libc::POLLIN) != 0 {
-            return Ok(PollOutcome::Ready);
-        }
-    }
+            let err_mask = libc::POLLERR | libc::POLLHUP | libc::POLLNVAL;
+            Ok(Some(PollProbeResult {
+                dev_ready: (fds[0].revents & libc::POLLIN) != 0,
+                dev_error: (fds[0].revents & err_mask) != 0,
+                cancel_ready: has_cancel && (fds[1].revents & libc::POLLIN) != 0,
+                cancel_error: has_cancel && (fds[1].revents & err_mask) != 0,
+            }))
+        },
+        || drain_eventfd(cancel_efd),
+    )?;
+
+    Ok(match outcome {
+        LinuxPollOutcome::Ready => PollOutcome::Ready,
+        LinuxPollOutcome::Timeout => PollOutcome::Timeout,
+        LinuxPollOutcome::Cancelled => PollOutcome::Cancelled,
+        LinuxPollOutcome::Disconnected => PollOutcome::Disconnected,
+    })
 }
 
 // ─── Device open/close ──────────────────────────────────────────────────────

@@ -5,6 +5,7 @@
 //! `cargo test -p rustcv-camera`.
 
 use std::io;
+use std::time::{Duration, Instant};
 
 use crate::error::{CameraError, Result};
 
@@ -124,6 +125,87 @@ pub(crate) const fn encode_ioc(
 #[allow(dead_code)]
 pub(crate) const fn mmap_offset_to_off64(offset: u32) -> i64 {
     offset as i64
+}
+
+/// Platform-agnostic outcome of waiting on a V4L2 device descriptor and optional cancellation fd.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LinuxPollOutcome {
+    Ready,
+    Timeout,
+    Cancelled,
+    Disconnected,
+}
+
+/// Bitmask summary returned by a single `poll(2)` probe over `dev_fd` and optional `cancel_efd`.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct PollProbeResult {
+    pub dev_ready: bool,
+    pub dev_error: bool,
+    pub cancel_ready: bool,
+    pub cancel_error: bool,
+}
+
+/// Platform-agnostic V4L2 poll loop supporting non-blocking `Duration::ZERO` probes,
+/// `EINTR` retries, cancellation priority, and `cancel_efd` error detection.
+#[allow(dead_code)]
+pub(crate) fn poll_readable_with<P, D>(
+    has_cancel: bool,
+    timeout: Option<Duration>,
+    eintr_errno: i32,
+    mut poll_fn: P,
+    mut drain_cancel_fn: D,
+) -> io::Result<LinuxPollOutcome>
+where
+    P: FnMut(i32) -> io::Result<Option<PollProbeResult>>,
+    D: FnMut(),
+{
+    let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
+    let mut probed_once = false;
+
+    loop {
+        let timeout_ms: i32 = match deadline {
+            Some(dl) => {
+                let now = Instant::now();
+                if now >= dl {
+                    if probed_once {
+                        return Ok(LinuxPollOutcome::Timeout);
+                    }
+                    0
+                } else {
+                    let rem_ms = dl.saturating_duration_since(now).as_millis();
+                    i32::try_from(rem_ms.max(1)).unwrap_or(i32::MAX)
+                }
+            }
+            None => -1,
+        };
+
+        probed_once = true;
+        let res = match poll_fn(timeout_ms) {
+            Ok(Some(res)) => res,
+            Ok(None) => return Ok(LinuxPollOutcome::Timeout),
+            Err(e) if e.raw_os_error() == Some(eintr_errno) => continue,
+            Err(e) => return Err(e),
+        };
+
+        if has_cancel && res.cancel_ready {
+            drain_cancel_fn();
+            return Ok(LinuxPollOutcome::Cancelled);
+        }
+        if has_cancel && res.cancel_error {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "V4L2 cancellation eventfd closed or invalid",
+            ));
+        }
+        if res.dev_error && !res.dev_ready {
+            return Ok(LinuxPollOutcome::Disconnected);
+        }
+        if res.dev_ready {
+            return Ok(LinuxPollOutcome::Ready);
+        }
+    }
 }
 
 #[cfg(test)]
