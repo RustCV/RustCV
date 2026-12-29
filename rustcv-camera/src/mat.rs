@@ -35,8 +35,7 @@ pub struct Mat {
     /// Quantization range metadata propagated from the decoded capture frame.
     pub(crate) color_range: ColorRange,
 
-    /// Reusable staging buffer for MJPEG decode (`zune-jpeg`) when `Mat` is decoded directly.
-    #[cfg(not(feature = "turbojpeg"))]
+    /// Reusable staging buffer for MJPEG decode (`zune-jpeg` and `turbojpeg`) when `Mat` is decoded directly.
     pub(crate) scratch: Vec<u8>,
 }
 
@@ -51,7 +50,6 @@ impl Mat {
             step: 0,
             color_space: ColorSpace::Srgb,
             color_range: ColorRange::Full,
-            #[cfg(not(feature = "turbojpeg"))]
             scratch: Vec::new(),
         }
     }
@@ -66,7 +64,6 @@ impl Mat {
             step: 0,
             color_space: ColorSpace::Srgb,
             color_range: ColorRange::Full,
-            #[cfg(not(feature = "turbojpeg"))]
             scratch: Vec::new(),
         }
     }
@@ -167,7 +164,7 @@ impl Mat {
     }
 
     /// Clear dimension metadata to zero while preserving the backing buffer's capacity.
-    #[cfg_attr(not(feature = "turbojpeg"), allow(dead_code))]
+    #[allow(dead_code)]
     pub(crate) fn clear_metadata(&mut self) {
         self.rows = 0;
         self.cols = 0;

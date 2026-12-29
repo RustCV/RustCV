@@ -385,25 +385,26 @@ pub fn decode_frame_with_limits(
 ) -> Result<()> {
     #[cfg(feature = "turbojpeg")]
     {
-        decode_frame_with_limits_inner(frame, mat, limits, decompressor)
+        decode_frame_with_limits_inner(frame, mat, limits, decompressor, None)
     }
     #[cfg(not(feature = "turbojpeg"))]
     {
-        decode_frame_with_limits_inner(frame, mat, limits, None)
+        decode_frame_with_limits_inner(frame, mat, limits, None, None)
     }
 }
 
 /// Crate-internal variant allowing callers (such as [`crate::Camera::read_decoded`]) to supply a
 /// reusable staging buffer so even ephemeral [`Mat::from_buf`] wrappers avoid per-frame MJPEG
 /// staging allocations in steady state.
-#[cfg(not(feature = "turbojpeg"))]
 pub(crate) fn decode_frame_with_limits_scratch(
     frame: &Frame<'_>,
     mat: &mut Mat,
     limits: FrameDecodeLimits,
+    #[cfg(feature = "turbojpeg")] decompressor: Option<&mut turbojpeg::Decompressor>,
+    #[cfg(not(feature = "turbojpeg"))] decompressor: Option<()>,
     scratch: Option<&mut Vec<u8>>,
 ) -> Result<()> {
-    decode_frame_with_limits_inner(frame, mat, limits, scratch)
+    decode_frame_with_limits_inner(frame, mat, limits, decompressor, scratch)
 }
 
 fn decode_frame_with_limits_inner(
@@ -411,7 +412,8 @@ fn decode_frame_with_limits_inner(
     mat: &mut Mat,
     limits: FrameDecodeLimits,
     #[cfg(feature = "turbojpeg")] decompressor: Option<&mut turbojpeg::Decompressor>,
-    #[cfg(not(feature = "turbojpeg"))] scratch: Option<&mut Vec<u8>>,
+    #[cfg(not(feature = "turbojpeg"))] _decompressor: Option<()>,
+    scratch: Option<&mut Vec<u8>>,
 ) -> Result<()> {
     let w = frame.width();
     let h = frame.height();
@@ -426,7 +428,7 @@ fn decode_frame_with_limits_inner(
             }
             let repaired = ensure_mjpeg_huffman_tables(frame.data());
             #[cfg(feature = "turbojpeg")]
-            decode_mjpeg(&repaired, mat, limits, decompressor)?;
+            decode_mjpeg(&repaired, mat, limits, decompressor, scratch)?;
             #[cfg(not(feature = "turbojpeg"))]
             decode_mjpeg(&repaired, mat, limits, scratch)?;
             // Both JPEG backends decode JFIF YCbCr into full-range sRGB/BGR.
@@ -748,15 +750,178 @@ pub fn ensure_mjpeg_huffman_tables(src: &[u8]) -> Cow<'_, [u8]> {
 
 // ─── MJPEG decode ───────────────────────────────────────────────────────────
 
+/// Maximum progressive/multi-scan SOS segments allowed by the TurboJPEG path to prevent
+/// scan-flood DoS and mirror `zune-jpeg` strictness.
+#[cfg(feature = "turbojpeg")]
+const MAX_TURBOJPEG_SCANS: usize = 64;
+
+/// Validate JPEG framing (`SOI`, bounded `SOS` scans, `0xFF 0x00` stuffing, `RST0..=RST7`,
+/// and `EOI`) before invoking `libjpeg-turbo`, which otherwise emits non-fatal warnings and
+/// produces partial output on truncated scans or unbounded progressive streams.
+/// Trailing UVC DMA padding or ring-buffer bytes after `EOI` are ignored.
+#[cfg(feature = "turbojpeg")]
+fn validate_jpeg_stream_for_turbojpeg(src: &[u8]) -> Result<()> {
+    if src.len() < 4 || src[0] != 0xFF || src[1] != 0xD8 {
+        return Err(CameraError::DecodeError(
+            "invalid JPEG stream: missing SOI marker".into(),
+        ));
+    }
+
+    let mut pos = 2usize;
+    let mut sos_count = 0usize;
+    let mut pending_marker: Option<u8> = None;
+
+    loop {
+        let marker = if let Some(m) = pending_marker.take() {
+            m
+        } else {
+            if pos >= src.len() || src[pos] != 0xFF {
+                return Err(CameraError::DecodeError(
+                    "invalid JPEG stream: expected marker prefix 0xFF".into(),
+                ));
+            }
+            while pos < src.len() && src[pos] == 0xFF {
+                pos += 1;
+            }
+            if pos >= src.len() {
+                return Err(CameraError::DecodeError(
+                    "truncated JPEG stream: trailing 0xFF marker prefix".into(),
+                ));
+            }
+            let m = src[pos];
+            pos += 1;
+            m
+        };
+
+        match marker {
+            // EOI: stream complete; ignore trailing UVC/DMA padding after EOI.
+            0xD9 => {
+                if sos_count == 0 {
+                    return Err(CameraError::DecodeError(
+                        "invalid JPEG stream: missing SOS scan".into(),
+                    ));
+                }
+                return Ok(());
+            }
+            // Standalone markers without a length payload (TEM, RST0..=RST7).
+            0x01 | 0xD0..=0xD7 => continue,
+            // Stuffed byte or unexpected SOI outside offset 0.
+            0x00 | 0xD8 => {
+                return Err(CameraError::DecodeError(format!(
+                    "invalid JPEG marker 0xFF{marker:02X} outside entropy scan"
+                )));
+            }
+            // SOS: Start of Scan header followed by entropy-coded data.
+            0xDA => {
+                if pos + 2 > src.len() {
+                    return Err(CameraError::DecodeError(
+                        "truncated JPEG SOS marker segment".into(),
+                    ));
+                }
+                let seg_len = u16::from_be_bytes([src[pos], src[pos + 1]]) as usize;
+                if seg_len < 2 || pos + seg_len > src.len() {
+                    return Err(CameraError::DecodeError(
+                        "invalid JPEG SOS marker segment length".into(),
+                    ));
+                }
+                pos += seg_len;
+
+                sos_count += 1;
+                if sos_count > MAX_TURBOJPEG_SCANS {
+                    return Err(CameraError::DecodeError(format!(
+                        "JPEG scan count exceeds maximum limit ({MAX_TURBOJPEG_SCANS})"
+                    )));
+                }
+
+                // Scan entropy-coded data until the next non-stuffed, non-RST marker.
+                while let Some(rel) = src[pos..].iter().position(|&b| b == 0xFF) {
+                    pos += rel;
+                    if pos + 1 >= src.len() {
+                        return Err(CameraError::DecodeError(
+                            "truncated JPEG stream: trailing 0xFF in scan data".into(),
+                        ));
+                    }
+                    if src[pos + 1] == 0x00 {
+                        // Byte-stuffed 0xFF inside entropy-coded data.
+                        pos += 2;
+                        continue;
+                    }
+                    while pos < src.len() && src[pos] == 0xFF {
+                        pos += 1;
+                    }
+                    if pos >= src.len() {
+                        return Err(CameraError::DecodeError(
+                            "truncated JPEG stream: trailing 0xFF fill in scan data".into(),
+                        ));
+                    }
+                    let next_marker = src[pos];
+                    pos += 1;
+                    if (0xD0..=0xD7).contains(&next_marker) {
+                        // Restart marker inside entropy scan; scan continues.
+                        continue;
+                    }
+                    pending_marker = Some(next_marker);
+                    break;
+                }
+                if pending_marker.is_none() {
+                    return Err(CameraError::DecodeError(
+                        "truncated JPEG stream: missing EOI marker".into(),
+                    ));
+                }
+            }
+            // Variable-length marker segment.
+            _ => {
+                if pos + 2 > src.len() {
+                    return Err(CameraError::DecodeError(
+                        "truncated JPEG marker segment".into(),
+                    ));
+                }
+                let seg_len = u16::from_be_bytes([src[pos], src[pos + 1]]) as usize;
+                if seg_len < 2 || pos + seg_len > src.len() {
+                    return Err(CameraError::DecodeError(
+                        "invalid JPEG marker segment length".into(),
+                    ));
+                }
+                pos += seg_len;
+            }
+        }
+    }
+}
+
+/// Convert Adobe-inverted CMYK (`[C, M, Y, K]` from `libjpeg-turbo`) to packed BGR24 (`[B, G, R]`).
+#[cfg(feature = "turbojpeg")]
+fn cmyk_to_bgr(src: &[u8], dst: &mut [u8]) {
+    for (s, d) in src
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<3>().0.iter_mut())
+    {
+        let k = u16::from(s[3]);
+        d[0] = ((u16::from(s[2]) * k + 127) / 255) as u8;
+        d[1] = ((u16::from(s[1]) * k + 127) / 255) as u8;
+        d[2] = ((u16::from(s[0]) * k + 127) / 255) as u8;
+    }
+}
+
 /// Decode MJPEG data to BGR using TurboJPEG (SIMD-accelerated).
+///
+/// Decompresses into a reusable staging buffer before touching `mat` so truncated/corrupt scans
+/// or OOM errors leave `mat` (pixels, dimensions, channels, and backing capacity) completely
+/// intact, and converts CMYK/YCCK JPEGs via `TJPixelFormat::CMYK` -> BGR24.
 #[cfg(feature = "turbojpeg")]
 fn decode_mjpeg(
     src: &[u8],
     mat: &mut Mat,
     limits: FrameDecodeLimits,
     decompressor: Option<&mut turbojpeg::Decompressor>,
+    scratch_opt: Option<&mut Vec<u8>>,
 ) -> Result<()> {
-    use turbojpeg::{Decompressor, Image, PixelFormat as TJPixelFormat};
+    use turbojpeg::{
+        Colorspace as TJColorspace, Decompressor, Image, PixelFormat as TJPixelFormat,
+    };
+
+    validate_jpeg_stream_for_turbojpeg(src)?;
 
     let mut owned_decompressor;
     let dec = match decompressor {
@@ -778,27 +943,74 @@ fn decode_mjpeg(
     let h = u32::try_from(header.height).map_err(|_| {
         CameraError::DecodeError(format!("JPEG height exceeds u32::MAX: {}", header.height))
     })?;
-    let _ = validate_dims_and_limits(w, h, limits)?;
+    let (width, height) = validate_dims_and_limits(w, h, limits)?;
 
-    mat.try_resize(h, w, 3)?;
-    let pitch = mat.step();
-    let image = Image {
-        pixels: mat.data_mut(),
-        width: header.width,
-        pitch,
-        height: header.height,
-        format: TJPixelFormat::BGR,
+    let is_cmyk = matches!(header.colorspace, TJColorspace::CMYK | TJColorspace::YCCK);
+    let (tj_format, scratch_pitch, scratch_len) = if is_cmyk {
+        let pitch = width.checked_mul(4).ok_or_else(|| {
+            CameraError::DecodeError(format!("CMYK row stride overflow for {}x{}", w, h))
+        })?;
+        let len = height.checked_mul(pitch).ok_or_else(|| {
+            CameraError::DecodeError(format!("CMYK buffer size overflow for {}x{}", w, h))
+        })?;
+        if len > isize::MAX as usize {
+            return Err(CameraError::DecodeError(format!(
+                "CMYK buffer size {len} exceeds address space limit for {w}x{h}"
+            )));
+        }
+        (TJPixelFormat::CMYK, pitch, len)
+    } else {
+        let pitch = width * 3;
+        let len = height * pitch;
+        (TJPixelFormat::BGR, pitch, len)
     };
 
-    if let Err(e) = dec.decompress(src, image) {
-        mat.clear_metadata();
-        return Err(CameraError::DecodeError(format!("JPEG decompress: {}", e)));
+    if let Some(scratch) = scratch_opt {
+        try_resize_vec(scratch, scratch_len)?;
+        let image = Image {
+            pixels: &mut scratch[..scratch_len],
+            width: header.width,
+            pitch: scratch_pitch,
+            height: header.height,
+            format: tj_format,
+        };
+        dec.decompress(src, image)
+            .map_err(|e| CameraError::DecodeError(format!("JPEG decompress: {}", e)))?;
+
+        mat.try_resize(h, w, 3)?;
+        if is_cmyk {
+            cmyk_to_bgr(&scratch[..scratch_len], mat.data_mut());
+        } else {
+            mat.data_mut().copy_from_slice(&scratch[..scratch_len]);
+        }
+    } else {
+        let mut guard = ScratchRestore {
+            buf: std::mem::take(&mut mat.scratch),
+            slot: &mut mat.scratch,
+        };
+        try_resize_vec(&mut guard.buf, scratch_len)?;
+        let image = Image {
+            pixels: &mut guard.buf[..scratch_len],
+            width: header.width,
+            pitch: scratch_pitch,
+            height: header.height,
+            format: tj_format,
+        };
+        dec.decompress(src, image)
+            .map_err(|e| CameraError::DecodeError(format!("JPEG decompress: {}", e)))?;
+        drop(guard);
+
+        mat.try_resize(h, w, 3)?;
+        if is_cmyk {
+            cmyk_to_bgr(&mat.scratch[..scratch_len], &mut mat.data);
+        } else {
+            mat.data.copy_from_slice(&mat.scratch[..scratch_len]);
+        }
     }
 
     Ok(())
 }
 
-#[cfg(not(feature = "turbojpeg"))]
 fn try_resize_vec(buf: &mut Vec<u8>, needed: usize) -> Result<()> {
     if needed > isize::MAX as usize {
         return Err(CameraError::DecodeError(format!(
@@ -819,13 +1031,11 @@ fn try_resize_vec(buf: &mut Vec<u8>, needed: usize) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(feature = "turbojpeg"))]
 struct ScratchRestore<'a> {
     slot: &'a mut Vec<u8>,
     buf: Vec<u8>,
 }
 
-#[cfg(not(feature = "turbojpeg"))]
 impl Drop for ScratchRestore<'_> {
     fn drop(&mut self) {
         *self.slot = std::mem::take(&mut self.buf);
@@ -1311,7 +1521,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(feature = "turbojpeg"))]
     fn mjpeg_grayscale_without_dht_checks_header_limits_and_preserves_mat_on_error() {
         // One 8x8 grayscale block with unit quantization and no Huffman tables.
         let mut jpeg = vec![0xff, 0xd8, 0xff, 0xdb, 0, 67, 0];
@@ -1350,7 +1559,6 @@ mod tests {
         assert_eq!(mat.data(), &[42; 8 * 8 * 3]);
     }
 
-    #[cfg(not(feature = "turbojpeg"))]
     fn build_solid_jpeg(
         width: u16,
         height: u16,
@@ -1589,7 +1797,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(feature = "turbojpeg"))]
     fn mjpeg_uvc_trailing_padding_and_marker_fill_bytes_succeed() {
         let base = build_solid_jpeg(16, 8, &[1, 2, 3], &[76, 85, 255], true, false);
         let expected = Frame::from_slice(&base, 16, 8, 0, PixelFormat::Mjpeg, 0, 0)
@@ -1631,7 +1838,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(feature = "turbojpeg"))]
     fn mjpeg_ycbcr_errors_and_limits_preserve_existing_mat() {
         let valid = build_solid_jpeg(16, 8, &[1, 2, 3], &[76, 85, 255], true, false);
 
@@ -1720,7 +1926,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(feature = "turbojpeg"))]
     fn mjpeg_decode_into_cross_size_and_cross_format_reuse() {
         let ycbcr_small = build_solid_jpeg(8, 8, &[1, 2, 3], &[76, 85, 255], true, false);
         let ycbcr_large = build_solid_jpeg(16, 8, &[1, 2, 3], &[29, 255, 107], true, false);
