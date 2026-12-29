@@ -20,6 +20,9 @@ mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
 
+#[cfg(any(target_os = "linux", test))]
+mod linux_helpers;
+
 #[cfg(any(target_os = "windows", test))]
 mod windows_buffer;
 

@@ -606,9 +606,13 @@ impl CameraBackend for V4l2Backend {
             return Err(CameraError::Cancelled);
         }
 
-        if let Some(prev_idx) = self.pending_queue.take() {
-            v4l2_sys::queue_buffer(self.fd, prev_idx as u32)?;
-        }
+        let fd = self.fd;
+        crate::backend::linux_helpers::requeue_pending_buffer(
+            &mut self.pending_queue,
+            &mut self.streaming,
+            libc::ENODEV,
+            |idx| v4l2_sys::queue_buffer(fd, idx),
+        )?;
 
         // Poll device readability alongside cancellation eventfd and configured timeout.
         match v4l2_sys::poll_readable(self.fd, self.cancel_efd, self.timeout)? {
@@ -647,14 +651,30 @@ impl CameraBackend for V4l2Backend {
 
         let buf = &self.buffers[index];
         if (v4l2_buf.flags & v4l2_sys::V4L2_BUF_FLAG_ERROR) != 0 || bytesused == 0 {
-            let _ = v4l2_sys::queue_buffer(self.fd, index as u32);
+            if let Err(e) = v4l2_sys::queue_buffer(self.fd, index as u32) {
+                if e.raw_os_error() == Some(libc::ENODEV) {
+                    self.streaming = false;
+                    return Err(CameraError::Disconnected(
+                        "V4L2 device disconnected".to_string(),
+                    ));
+                }
+                self.pending_queue = Some(index);
+            }
             return Err(CameraError::DecodeError(format!(
                 "V4L2 driver flagged corrupt/empty frame (flags=0x{:x}, bytesused={bytesused})",
                 v4l2_buf.flags
             )));
         }
         if bytesused > buf.length {
-            let _ = v4l2_sys::queue_buffer(self.fd, index as u32);
+            if let Err(e) = v4l2_sys::queue_buffer(self.fd, index as u32) {
+                if e.raw_os_error() == Some(libc::ENODEV) {
+                    self.streaming = false;
+                    return Err(CameraError::Disconnected(
+                        "V4L2 device disconnected".to_string(),
+                    ));
+                }
+                self.pending_queue = Some(index);
+            }
             return Err(CameraError::DecodeError(format!(
                 "V4L2 bytesused ({bytesused}) exceeds mapped buffer length ({})",
                 buf.length
