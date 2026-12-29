@@ -283,7 +283,7 @@ pub(crate) fn select_best_mode(
         let key = if max_fps_mode {
             let (fps_known_rank, inv_rounded_fps, achieved_milli) = match resolved_fps {
                 ResolvedFps::Known { achieved_milli, .. } => {
-                    let rounded = (achieved_milli + 500) / 1_000;
+                    let rounded = achieved_milli.saturating_add(500) / 1_000;
                     (0u8, u64::MAX - rounded, achieved_milli)
                 }
                 ResolvedFps::Unknown => (1u8, u64::MAX, 0),
@@ -347,7 +347,10 @@ pub(crate) fn select_best_mode(
             exact_rate,
         } => {
             let rounded = exact_rate.map_or_else(
-                || ((achieved_milli + 500) / 1_000).clamp(1, u64::from(u32::MAX)) as u32,
+                || {
+                    (achieved_milli.saturating_add(500) / 1_000).clamp(1, u64::from(u32::MAX))
+                        as u32
+                },
                 FrameRate::rounded_fps,
             );
             (rounded, exact_rate)
