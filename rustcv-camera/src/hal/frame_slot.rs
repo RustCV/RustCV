@@ -125,26 +125,34 @@ impl<T> FrameSlot<T> {
 
     /// Close the slot cleanly (e.g., on [`crate::hal::CameraBackend::stop`]) and wake all waiters.
     pub fn close(&self) {
-        let mut guard = match self.state.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
+        let old = {
+            let mut guard = match self.state.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            guard.closed = true;
+            let old = guard.latest.take();
+            self.cvar.notify_all();
+            old
         };
-        guard.closed = true;
-        guard.latest = None;
-        self.cvar.notify_all();
+        drop(old);
     }
 
     /// Re-open the slot and clear any previous cancellation or error state.
     pub fn reset(&self) {
         self.cancel.reset();
-        let mut guard = match self.state.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
+        let old = {
+            let mut guard = match self.state.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            let old = guard.latest.take();
+            guard.dropped = 0;
+            guard.closed = false;
+            guard.terminal_error = None;
+            old
         };
-        guard.latest = None;
-        guard.dropped = 0;
-        guard.closed = false;
-        guard.terminal_error = None;
+        drop(old);
     }
 
     /// Total number of frames overwritten by [`Self::push_latest`] before consumption.
