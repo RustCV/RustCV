@@ -20,6 +20,9 @@ mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
 
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+mod control_helpers;
+
 #[cfg(any(target_os = "linux", test))]
 mod linux_helpers;
 
@@ -31,6 +34,10 @@ mod windows_com;
 
 #[cfg(any(target_os = "windows", test))]
 mod windows_sync;
+
+#[cfg(test)]
+#[path = "control_helpers_tests.rs"]
+mod control_helpers_tests;
 
 // ─── PlatformBackend type alias ──────────────────────────────────────────────
 
