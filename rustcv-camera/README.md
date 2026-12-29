@@ -72,10 +72,10 @@ fn main() -> rustcv_camera::Result<()> {
 ```toml
 [dependencies]
 # Pure-Rust MJPEG and YUV decoding with NEON/AVX2 where available, zero C library dependencies on Linux
-# zune-jpeg decompresses each JPEG on the caller. A bounded pool can convert RGB to BGR.
+# zune-jpeg decodes YCbCr MJPEG directly to BGR on the caller without touching Rayon.
 rustcv-camera = "0.5"
 
-# Optional Rayon conversion to BGR, libjpeg-turbo for MJPEG and tracing
+# Optional Rayon row-striped YUV decoding, libjpeg-turbo for MJPEG, and tracing
 # rustcv-camera = { version = "0.5", features = ["parallel", "turbojpeg", "tracing"] }
 ```
 
