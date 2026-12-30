@@ -362,6 +362,8 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         @try {
             struct AvfCameraOpaque *cam = self.cam;
             if (!cam || !cam->sync_obj) return;
+            if (!sampleBuffer || !CMSampleBufferIsValid(sampleBuffer) ||
+                !CMSampleBufferDataIsReady(sampleBuffer)) return;
 
             CVImageBufferRef imgBuf = CMSampleBufferGetImageBuffer(sampleBuffer);
             if (!imgBuf) return;
@@ -1293,6 +1295,9 @@ int avf_camera_dequeue_timeout(struct AvfCameraOpaque *cam,
                                uint64_t *out_exposure_us)
 {
     if (!cam || !cam->sync_obj) return AVF_ERR_STOPPED;
+    if (!buf || !out_len || !out_width || !out_height || !out_seq || !out_ts_us) {
+        return AVF_ERR_SESSION;
+    }
     AvfCameraSync *sync = (__bridge AvfCameraSync *)cam->sync_obj;
 
     // Track deadline using monotonic CLOCK_UPTIME_RAW (immune to wall-clock jumps) and
@@ -1348,8 +1353,11 @@ int avf_camera_dequeue_timeout(struct AvfCameraOpaque *cam,
         return AVF_ERR_TIMEOUT;
     }
 
-    uint32_t copy_len =
-        cam->frame_data_len < buf_cap ? cam->frame_data_len : buf_cap;
+    if (!cam->frame_data || buf_cap < cam->frame_data_len) {
+        pthread_mutex_unlock(&sync->mutex);
+        return AVF_ERR_SESSION;
+    }
+    uint32_t copy_len = cam->frame_data_len;
     memcpy(buf, cam->frame_data, copy_len);
 
     *out_len    = copy_len;

@@ -100,6 +100,10 @@ void avf_camera_cancel(AvfCameraOpaque *cam);
 void avf_camera_reset_cancel(AvfCameraOpaque *cam);
 
 /// Block up to `timeout_ms` (`< 0` = wait indefinitely) for the next BGRA32 frame.
+/// `buf` and all output pointers except `out_exposure_us` must be non-NULL.
+/// Missing required buffer/output pointers or insufficient `buf_cap` return
+/// `AVF_ERR_SESSION` without modifying outputs or consuming the pending frame.
+/// Success copies the entire frame.
 int avf_camera_dequeue_timeout(AvfCameraOpaque *cam,
                                int64_t timeout_ms,
                                uint8_t *buf, uint32_t buf_cap,

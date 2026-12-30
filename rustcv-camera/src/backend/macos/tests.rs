@@ -6,6 +6,9 @@ use std::sync::OnceLock;
 
 const AVF_ERR_SESSION: c_int = -3;
 
+#[path = "dequeue_tests.rs"]
+mod dequeue_validation_tests;
+
 // ─── Internal Issue #18 FFI helpers (implemented in bridge.m) ────────────────
 
 extern "C" {
@@ -354,7 +357,7 @@ mod objc_mock {
 
     #[link(name = "objc", kind = "dylib")]
     extern "C" {
-        fn objc_getClass(name: *const c_char) -> Class;
+        pub(super) fn objc_getClass(name: *const c_char) -> Class;
         fn objc_allocateClassPair(
             superclass: Class,
             name: *const c_char,
@@ -372,7 +375,7 @@ mod objc_mock {
         fn ivar_getOffset(ivar: Ivar) -> isize;
         fn class_addMethod(cls: Class, name: Sel, imp: Imp, types: *const c_char) -> i8;
         fn sel_registerName(name: *const c_char) -> Sel;
-        fn objc_msgSend();
+        pub(super) fn objc_msgSend();
         fn objc_autoreleasePoolPush() -> *mut c_void;
         fn objc_autoreleasePoolPop(pool: *mut c_void);
     }
@@ -408,7 +411,7 @@ mod objc_mock {
     // SAFETY: See above.
     unsafe impl Sync for MockClass {}
 
-    fn sel(name: &CStr) -> Sel {
+    pub(super) fn sel(name: &CStr) -> Sel {
         // SAFETY: `name` is a valid NUL-terminated C string.
         unsafe { sel_registerName(name.as_ptr()) }
     }
@@ -2309,7 +2312,7 @@ mod runloop_and_staging_tests {
             unlock_fn: AvfPixelBufferLockFn,
         ) -> c_int;
 
-        fn avf_camera_ingest_pixel_buffer_for_test(
+        pub(super) fn avf_camera_ingest_pixel_buffer_for_test(
             cam: *mut sys::AvfCameraOpaque,
             img_buf_ptr: *mut c_void,
             ts_us: u64,
@@ -2373,7 +2376,7 @@ mod runloop_and_staging_tests {
         CVPixelBufferUnlockBaseAddress(pixel_buffer, flags)
     }
 
-    fn create_started_mock_cam(
+    pub(super) fn create_started_mock_cam(
         target_w: u32,
         target_h: u32,
     ) -> (
