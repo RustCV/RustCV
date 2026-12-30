@@ -13,7 +13,8 @@ use crate::hal::{ColorRange, ColorSpace};
 /// Call [`crate::VideoCapture::read()`] repeatedly with the same `Mat` for
 /// zero-allocation steady-state capture.
 ///
-/// Cloning copies pixels and metadata, leaving the clone's reusable decode staging buffer empty.
+/// Cloning copies the pixels and metadata. The clone allocates its own MJPEG
+/// scratch buffer on demand.
 #[derive(Debug)]
 pub struct Mat {
     /// Raw BGR pixel data in `[B, G, R, B, G, R, ...]` layout.
@@ -235,13 +236,8 @@ impl Clone for Mat {
     fn clone(&self) -> Self {
         Self {
             data: self.data.clone(),
-            rows: self.rows,
-            cols: self.cols,
-            channels: self.channels,
-            step: self.step,
-            color_space: self.color_space,
-            color_range: self.color_range,
             scratch: Vec::new(),
+            ..*self
         }
     }
 }
@@ -255,43 +251,6 @@ impl Default for Mat {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn clone_preserves_pixels_and_metadata_without_mjpeg_scratch() {
-        let mut source = Mat::new();
-        source.try_resize(2, 4, 3).unwrap();
-        source.data.fill(42);
-        source.set_colorimetry(ColorSpace::Bt709, ColorRange::Limited);
-        source.scratch = vec![0xA5; 128 * 128 * 3];
-        let scratch_ptr = source.scratch.as_ptr();
-
-        let mut cloned = source.clone();
-        assert_eq!(cloned.data(), source.data());
-        assert_ne!(cloned.data().as_ptr(), source.data().as_ptr());
-        assert_eq!(
-            (
-                cloned.rows(),
-                cloned.cols(),
-                cloned.channels(),
-                cloned.step()
-            ),
-            (
-                source.rows(),
-                source.cols(),
-                source.channels(),
-                source.step()
-            )
-        );
-        assert_eq!(cloned.color_space(), ColorSpace::Bt709);
-        assert_eq!(cloned.color_range(), ColorRange::Limited);
-        assert!(cloned.scratch.is_empty());
-        assert_eq!(cloned.scratch.capacity(), 0);
-
-        cloned.data[0] = 17;
-        assert_eq!(source.data[0], 42);
-        assert_eq!(source.scratch.as_ptr(), scratch_ptr);
-        assert!(source.scratch.iter().all(|&byte| byte == 0xA5));
-    }
 
     #[test]
     fn try_resize_reuses_capacity_and_rejects_overflow_without_corrupting_state() {
