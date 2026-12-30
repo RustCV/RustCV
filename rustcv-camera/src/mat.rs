@@ -12,7 +12,10 @@ use crate::hal::{ColorRange, ColorSpace};
 /// The internal `Vec<u8>` is reused across frames to avoid per-frame allocation.
 /// Call [`crate::VideoCapture::read()`] repeatedly with the same `Mat` for
 /// zero-allocation steady-state capture.
-#[derive(Debug, Clone)]
+///
+/// Cloning copies the pixels and metadata. The clone allocates its own MJPEG
+/// scratch buffer on demand.
+#[derive(Debug)]
 pub struct Mat {
     /// Raw BGR pixel data in `[B, G, R, B, G, R, ...]` layout.
     pub(crate) data: Vec<u8>,
@@ -226,6 +229,16 @@ impl Mat {
     /// Total number of pixels (`rows * cols`, saturating on overflow).
     pub fn total(&self) -> usize {
         (self.rows as usize).saturating_mul(self.cols as usize)
+    }
+}
+
+impl Clone for Mat {
+    fn clone(&self) -> Self {
+        Self {
+            data: self.data.clone(),
+            scratch: Vec::new(),
+            ..*self
+        }
     }
 }
 

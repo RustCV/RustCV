@@ -1945,6 +1945,31 @@ mod tests {
     }
 
     #[test]
+    fn mat_clone_skips_mjpeg_scratch_after_bgr_reuse() {
+        let jpeg = build_solid_jpeg(128, 128, &[1, 2, 3], &[76, 85, 255], true, false);
+        let mut mat = Frame::from_slice(&jpeg, 128, 128, 0, PixelFormat::Mjpeg, 0, 0)
+            .decode_bgr()
+            .unwrap();
+        let pixels = [42; 16 * 4 * 3];
+        Frame::from_slice(&pixels, 16, 4, 0, PixelFormat::Bgr24, 1, 0)
+            .with_colorimetry(ColorSpace::Bt709, ColorRange::Limited)
+            .decode_into(&mut mat)
+            .unwrap();
+
+        let mut copy = mat.clone();
+        assert!(!mat.scratch.is_empty());
+        assert_eq!(copy.scratch.capacity(), 0);
+        assert_eq!(copy.data(), pixels);
+        assert_eq!((copy.cols(), copy.rows()), (16, 4));
+        assert_eq!((copy.channels(), copy.step()), (3, 48));
+        assert_eq!(copy.color_space(), ColorSpace::Bt709);
+        assert_eq!(copy.color_range(), ColorRange::Limited);
+
+        copy.data_mut()[0] = 17;
+        assert_eq!(mat.data()[0], 42);
+    }
+
+    #[test]
     fn mjpeg_decode_into_cross_size_and_cross_format_reuse() {
         let ycbcr_small = build_solid_jpeg(8, 8, &[1, 2, 3], &[76, 85, 255], true, false);
         let ycbcr_large = build_solid_jpeg(16, 8, &[1, 2, 3], &[29, 255, 107], true, false);
