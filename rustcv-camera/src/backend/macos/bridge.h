@@ -26,6 +26,7 @@ typedef struct AvfCameraOpaque AvfCameraOpaque;
 #define AVF_ERR_CANCELLED           (-6)
 #define AVF_ERR_CONTROL_UNSUPPORTED (-7)
 #define AVF_ERR_DISCONNECTED        (-8)
+#define AVF_ERR_LIMIT               (-9)
 
 /// Permission status values matching `rustcv_camera::PermissionStatus`.
 #define AVF_PERM_GRANTED         0
@@ -81,8 +82,14 @@ int avf_list_devices(AvfDeviceList *out_list);
 void avf_free_device_list(AvfDeviceList *list);
 
 /// Open a camera by numeric index string (e.g. `"0"`) or stable `AVCaptureDevice.uniqueID`.
+///
+/// `max_width`, `max_height`, and `max_source_bytes` bound the selected native capture format
+/// and the CoreVideo source buffers (`width * height * 4`). The effective native format is
+/// checked before capture starts, including when session preset fallback is needed.
 int avf_camera_open_by_id(const char *device_id,
                           uint32_t width, uint32_t height, uint32_t fps,
+                          uint32_t max_width, uint32_t max_height,
+                          uint64_t max_source_bytes,
                           uint32_t *actual_width, uint32_t *actual_height,
                           uint32_t *actual_fps,
                           AvfCameraOpaque **out_cam);

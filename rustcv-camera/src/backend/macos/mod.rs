@@ -13,7 +13,7 @@ use std::os::raw::{c_char, c_int, c_uint};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::config::{CameraConfig, ResolvedConfig};
+use crate::config::{CameraConfig, FrameDecodeLimits, ResolvedConfig};
 use crate::error::{CameraError, Result};
 use crate::hal::{
     monotonic_now_us, CameraBackend, CameraControls, CameraMode, CancelHandle, ClockDomain,
@@ -68,6 +68,9 @@ mod sys {
             width: c_uint,
             height: c_uint,
             fps: c_uint,
+            max_width: c_uint,
+            max_height: c_uint,
+            max_source_bytes: u64,
             actual_width: *mut c_uint,
             actual_height: *mut c_uint,
             actual_fps: *mut c_uint,
@@ -106,11 +109,13 @@ mod sys {
 const AVF_OK: c_int = 0;
 const AVF_ERR_PERMISSION: c_int = -1;
 const AVF_ERR_DEVICE_NOT_FOUND: c_int = -2;
+const AVF_ERR_SESSION: c_int = -3;
 const AVF_ERR_STOPPED: c_int = -4;
 const AVF_ERR_TIMEOUT: c_int = -5;
 const AVF_ERR_CANCELLED: c_int = -6;
 const AVF_ERR_CONTROL_UNSUPPORTED: c_int = -7;
 const AVF_ERR_DISCONNECTED: c_int = -8;
+const AVF_ERR_LIMIT: c_int = -9;
 
 const AVF_PERM_GRANTED: c_int = 0;
 const AVF_PERM_DENIED: c_int = 1;
@@ -230,6 +235,8 @@ pub struct AvfBackend {
     timeout: Option<Duration>,
     /// Reusable BGRA32 staging buffer borrowed by returned [`RawFrame`]s.
     frame_buf: Vec<u8>,
+    /// Decode limits from the active `open()` configuration (enforced on dequeue metadata).
+    decode_limits: FrameDecodeLimits,
     /// Per-stream `(raw_pts_us, host_arrival_us)` anchor normalizing PTS onto process epoch.
     ts_anchor: Option<(u64, u64)>,
 }
@@ -265,6 +272,7 @@ impl AvfBackend {
             cancel,
             timeout: None,
             frame_buf: Vec::new(),
+            decode_limits: FrameDecodeLimits::default(),
             ts_anchor: None,
         }
     }
@@ -285,8 +293,44 @@ impl AvfBackend {
     }
 }
 
-impl CameraBackend for AvfBackend {
-    fn open(&mut self, device: &str, config: &CameraConfig) -> Result<ResolvedConfig> {
+/// Return packed BGRA32 bytes within decode limits and the bridge's 32-bit capacity.
+fn validate_bgra_dimensions(width: u32, height: u32, limits: FrameDecodeLimits) -> Result<usize> {
+    if width == 0 || height == 0 {
+        return Err(CameraError::DecodeError(format!(
+            "invalid zero frame dimensions: {width}x{height}"
+        )));
+    }
+    if width > limits.max_width || height > limits.max_height {
+        return Err(CameraError::DecodeError(format!(
+            "frame dimensions {width}x{height} exceed decode limit {}x{}",
+            limits.max_width, limits.max_height
+        )));
+    }
+    let pixels = u64::from(width) * u64::from(height);
+    // The bridge stores buffer capacities in uint32_t.
+    if pixels > u64::from(u32::MAX / 4) {
+        return Err(CameraError::DecodeError(format!(
+            "BGRA32 buffer size for {width}x{height} exceeds bridge limit"
+        )));
+    }
+    let bytes = (pixels * 4) as usize;
+    let native_budget = native_bgra_budget_bytes(limits);
+    if bytes > native_budget {
+        return Err(CameraError::DecodeError(format!(
+            "BGRA32 buffer size ({bytes} bytes) exceeds native buffer budget ({native_budget} bytes derived from max_output_bytes={})",
+            limits.max_output_bytes
+        )));
+    }
+    Ok(bytes)
+}
+
+/// Per-buffer native BGRA32 ceiling derived from the documented BGR24 output budget.
+fn native_bgra_budget_bytes(limits: FrameDecodeLimits) -> usize {
+    limits.max_output_bytes.saturating_div(3).saturating_mul(4)
+}
+
+impl AvfBackend {
+    fn open_inner(&mut self, device: &str, config: &CameraConfig) -> Result<ResolvedConfig> {
         // AVFoundation delivers CoreVideo-converted packed BGRA32 frames to Rust.
         if let Some(pf) = config.requested_pixel_format() {
             if pf != PixelFormat::Bgra32 {
@@ -294,15 +338,18 @@ impl CameraBackend for AvfBackend {
             }
         }
 
-        self.release_current();
-        self.cancel.reset();
-        self.timeout = config.timeout_duration();
+        let limits = config.decode_limits_config();
+        let width_req = config.requested_width().unwrap_or(640);
+        let height_req = config.requested_height().unwrap_or(480);
+        // Validate before the bridge allocates native buffers.
+        validate_bgra_dimensions(width_req, height_req, limits)?;
+        let max_source_bytes = u64::try_from(native_bgra_budget_bytes(limits)).unwrap_or(u64::MAX);
 
         let c_device = CString::new(device).map_err(|_| {
             CameraError::DeviceNotFound(format!("invalid device identifier: {device}"))
         })?;
-        let width = config.requested_width().unwrap_or(640) as c_uint;
-        let height = config.requested_height().unwrap_or(480) as c_uint;
+        let width = width_req as c_uint;
+        let height = height_req as c_uint;
         let fps: c_uint = if config.is_max_fps() {
             0
         } else {
@@ -321,6 +368,9 @@ impl CameraBackend for AvfBackend {
                 width,
                 height,
                 fps,
+                limits.max_width,
+                limits.max_height,
+                max_source_bytes,
                 &mut actual_w,
                 &mut actual_h,
                 &mut actual_fps,
@@ -330,6 +380,12 @@ impl CameraBackend for AvfBackend {
 
         match ret {
             AVF_OK => {}
+            AVF_ERR_LIMIT => {
+                return Err(CameraError::DecodeError(
+                    "AVFoundation selected capture format exceeds configured FrameDecodeLimits"
+                        .to_string(),
+                ));
+            }
             AVF_ERR_PERMISSION => {
                 return Err(CameraError::PermissionDenied(
                     "camera access denied — allow camera in System Settings > Privacy & Security > Camera (and ensure NSCameraUsageDescription is set in Info.plist)".to_string(),
@@ -347,11 +403,37 @@ impl CameraBackend for AvfBackend {
             }
         }
 
+        // Validate bridge dimensions before allocating the Rust buffer.
+        let frame_bytes = match validate_bgra_dimensions(actual_w, actual_h, limits) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                // SAFETY: `cam_ptr` is a live handle returned by `avf_camera_open_by_id`.
+                unsafe { sys::avf_camera_free(cam_ptr) };
+                return Err(err);
+            }
+        };
+
+        // Release oversized capacity before fallible allocation.
+        if self.frame_buf.capacity() > frame_bytes {
+            self.frame_buf = Vec::new();
+        }
+        if frame_bytes > self.frame_buf.len()
+            && self
+                .frame_buf
+                .try_reserve_exact(frame_bytes - self.frame_buf.len())
+                .is_err()
+        {
+            // SAFETY: `cam_ptr` is a live handle returned by `avf_camera_open_by_id`.
+            unsafe { sys::avf_camera_free(cam_ptr) };
+            return Err(CameraError::BufferAllocationFailed);
+        }
+        self.frame_buf.resize(frame_bytes, 0);
+
         self.cam = cam_ptr;
+        self.decode_limits = limits;
         if let Ok(mut guard) = self.cancel_ptr.lock() {
             *guard = Some(CancelPtr(cam_ptr));
         }
-        self.frame_buf.resize((actual_w * actual_h * 4) as usize, 0);
 
         Ok(ResolvedConfig {
             width: actual_w,
@@ -360,6 +442,21 @@ impl CameraBackend for AvfBackend {
             pixel_format: PixelFormat::Bgra32,
             buffer_count: 1,
         })
+    }
+}
+
+impl CameraBackend for AvfBackend {
+    fn open(&mut self, device: &str, config: &CameraConfig) -> Result<ResolvedConfig> {
+        // Re-open must release the old handle even when validation fails.
+        self.release_current();
+        self.cancel.reset();
+        self.timeout = config.timeout_duration();
+
+        let result = self.open_inner(device, config);
+        if result.is_err() {
+            self.frame_buf = Vec::new();
+        }
+        result
     }
 
     fn start(&mut self) -> Result<()> {
@@ -375,6 +472,10 @@ impl CameraBackend for AvfBackend {
         };
         match rc {
             AVF_OK => Ok(()),
+            AVF_ERR_LIMIT => Err(CameraError::DecodeError(
+                "AVFoundation active capture format exceeds configured FrameDecodeLimits"
+                    .to_string(),
+            )),
             AVF_ERR_DISCONNECTED => Err(CameraError::Disconnected(
                 "AVFoundation camera disconnected before start".to_string(),
             )),
@@ -437,6 +538,16 @@ impl CameraBackend for AvfBackend {
 
         match ret {
             AVF_OK => {}
+            AVF_ERR_LIMIT => {
+                return Err(CameraError::DecodeError(
+                    "AVFoundation frame rejected by configured FrameDecodeLimits".to_string(),
+                ));
+            }
+            AVF_ERR_SESSION => {
+                return Err(CameraError::DecodeError(
+                    "AVFoundation frame copy or pixel-buffer validation failed".to_string(),
+                ));
+            }
             AVF_ERR_TIMEOUT => return Err(CameraError::Timeout),
             AVF_ERR_CANCELLED => return Err(CameraError::Cancelled),
             AVF_ERR_DISCONNECTED => {
@@ -450,6 +561,13 @@ impl CameraBackend for AvfBackend {
                     "AVFoundation dequeue error (code {code})"
                 ))));
             }
+        }
+
+        let expected_len = validate_bgra_dimensions(out_w, out_h, self.decode_limits)?;
+        if out_len as usize != expected_len {
+            return Err(CameraError::DecodeError(format!(
+                "AVFoundation frame length mismatch: got {out_len} bytes, expected {expected_len} bytes for {out_w}x{out_h}"
+            )));
         }
 
         let host_arrival = monotonic_now_us();
