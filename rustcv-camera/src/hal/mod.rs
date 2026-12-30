@@ -274,6 +274,11 @@ impl CancelHandle {
     /// prunable wakers are removed under the mutex and dropped outside it, and live
     /// `wake` callbacks are always invoked **outside** the mutex to prevent re-entrant
     /// deadlocks and lock-order inversions.
+    ///
+    /// # Panics
+    ///
+    /// If a callback panics, the remaining callbacks in the snapshot are still invoked
+    /// before propagating the panic.
     pub fn cancel(&self) {
         let (snapshot, dead): (Vec<WakeFn>, Vec<WakerEntry>) = {
             let mut guard = match self.inner.wakers.lock() {
@@ -287,8 +292,24 @@ impl CancelHandle {
         };
         drop(dead);
 
-        for wake in snapshot {
-            wake();
+        // Retain caught payloads until notification finishes: even dropping a panic
+        // payload (or the last Arc to a callback) can itself panic.
+        let mut first_panic = None;
+        let mut later_panics = Vec::new();
+        for wake in &snapshot {
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wake()))
+            {
+                if first_panic.is_none() {
+                    first_panic = Some(payload);
+                } else {
+                    later_panics.push(payload);
+                }
+            }
+        }
+        // Release later payloads while not unwinding from the first callback panic.
+        drop(later_panics);
+        if let Some(payload) = first_panic {
+            std::panic::resume_unwind(payload);
         }
     }
 

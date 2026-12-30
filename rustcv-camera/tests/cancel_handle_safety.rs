@@ -35,6 +35,77 @@ where
 }
 
 #[test]
+fn cancel_notifies_remaining_wakers_before_resuming_panic() {
+    for scoped in [false, true] {
+        let handle = CancelHandle::new();
+        let first_guard = if scoped {
+            Some(handle.register_waker_scoped(|| panic!("first waker panic")))
+        } else {
+            handle.register_waker(|| panic!("first waker panic"));
+            None
+        };
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let recording = move || {
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+        };
+        let recording_guard = if scoped {
+            Some(handle.register_waker_scoped(recording))
+        } else {
+            handle.register_waker(recording);
+            None
+        };
+
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle.cancel()))
+            .expect_err("the original callback panic must propagate");
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"first waker panic"));
+        assert!(handle.is_cancelled());
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "scoped={scoped}");
+        drop((first_guard, recording_guard));
+    }
+}
+
+#[test]
+fn cancel_preserves_first_panic_and_notifies_past_multiple_panics() {
+    let handle = CancelHandle::new();
+    handle.register_waker(|| panic!("first waker panic"));
+    handle.register_waker(|| panic!("second waker panic"));
+    let called = Arc::new(AtomicBool::new(false));
+    let called_clone = Arc::clone(&called);
+    handle.register_waker(move || called_clone.store(true, Ordering::SeqCst));
+
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle.cancel()))
+        .expect_err("the first callback panic must propagate");
+    assert_eq!(panic.downcast_ref::<&str>(), Some(&"first waker panic"));
+    assert!(called.load(Ordering::SeqCst));
+}
+
+#[test]
+fn cancel_defers_dropping_secondary_panic_payloads_until_after_notifications() {
+    struct PanickingPayload;
+
+    impl Drop for PanickingPayload {
+        fn drop(&mut self) {
+            panic!("panic payload destructor");
+        }
+    }
+
+    let handle = CancelHandle::new();
+    handle.register_waker(|| panic!("first waker panic"));
+    handle.register_waker(|| std::panic::panic_any(PanickingPayload));
+    let called = Arc::new(AtomicBool::new(false));
+    let called_clone = Arc::clone(&called);
+    handle.register_waker(move || called_clone.store(true, Ordering::SeqCst));
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle.cancel()));
+    assert!(result.is_err());
+    assert!(
+        called.load(Ordering::SeqCst),
+        "dropping a caught panic payload must not skip remaining notifications"
+    );
+}
+
+#[test]
 fn concurrent_cancel_and_register_never_double_fires() {
     const ITERATIONS: usize = 500;
 
