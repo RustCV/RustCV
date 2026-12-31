@@ -31,6 +31,8 @@
 @public
     pthread_mutex_t mutex;
     pthread_cond_t  cond;
+    int mutex_initialized;
+    int cond_initialized;
     int has_frame;
     int stopped;
     int cancelled;
@@ -43,19 +45,31 @@
 - (instancetype)init {
     self = [super init];
     if (self) {
-        pthread_mutex_init(&mutex, NULL);
-        pthread_cond_init(&cond, NULL);
-        has_frame    = 0;
-        stopped      = 1;
-        cancelled    = 0;
-        disconnected = 0;
+        mutex_initialized = 0;
+        cond_initialized  = 0;
+        has_frame         = 0;
+        stopped           = 1;
+        cancelled         = 0;
+        disconnected      = 0;
+        if (pthread_mutex_init(&mutex, NULL) != 0) {
+            return nil;
+        }
+        mutex_initialized = 1;
+        if (pthread_cond_init(&cond, NULL) != 0) {
+            return nil;
+        }
+        cond_initialized = 1;
     }
     return self;
 }
 
 - (void)dealloc {
-    pthread_mutex_destroy(&mutex);
-    pthread_cond_destroy(&cond);
+    if (cond_initialized) {
+        pthread_cond_destroy(&cond);
+    }
+    if (mutex_initialized) {
+        pthread_mutex_destroy(&mutex);
+    }
 }
 
 @end
@@ -1409,6 +1423,36 @@ void avf_camera_reset_cancel(struct AvfCameraOpaque *cam)
     pthread_mutex_unlock(&sync->mutex);
 }
 
+/// Read `CLOCK_UPTIME_RAW` into `*out_ns` (nanoseconds), returning 0 on success
+/// and -1 if `clock_gettime` fails or reports negative time components.
+static int avf_monotonic_now_ns(uint64_t *out_ns)
+{
+    struct timespec now_ts = {0};
+    if (clock_gettime(CLOCK_UPTIME_RAW, &now_ts) != 0 ||
+        now_ts.tv_sec < 0 || now_ts.tv_nsec < 0) {
+        return -1;
+    }
+    *out_ns = (uint64_t)now_ts.tv_sec * 1000000000ULL + (uint64_t)now_ts.tv_nsec;
+    return 0;
+}
+
+/// Classify a `pthread_cond_timedwait_relative_np` / `pthread_cond_wait` return code:
+/// - `0`: signalled or spurious wakeup (re-check predicate)
+/// - `1`: `ETIMEDOUT` (break wait loop)
+/// - `-1`: fatal pthread error (e.g. `EINVAL`; abort wait loop to prevent CPU spin)
+///
+/// Exported for deterministic unit testing in `tests.rs`.
+int avf_classify_cond_wait_rc(int rc)
+{
+    if (rc == 0) {
+        return 0;
+    }
+    if (rc == ETIMEDOUT) {
+        return 1;
+    }
+    return -1;
+}
+
 int avf_camera_dequeue_timeout(struct AvfCameraOpaque *cam,
                                int64_t timeout_ms,
                                uint8_t *buf, uint32_t buf_cap,
@@ -1430,9 +1474,10 @@ int avf_camera_dequeue_timeout(struct AvfCameraOpaque *cam,
     int64_t clamped_ms = timeout_ms > MAX_TIMEOUT_MS ? MAX_TIMEOUT_MS : timeout_ms;
     uint64_t deadline_ns = 0;
     if (use_timeout) {
-        struct timespec now_ts;
-        clock_gettime(CLOCK_UPTIME_RAW, &now_ts);
-        uint64_t now_ns = (uint64_t)now_ts.tv_sec * 1000000000ULL + (uint64_t)now_ts.tv_nsec;
+        uint64_t now_ns = 0;
+        if (avf_monotonic_now_ns(&now_ns) != 0) {
+            return AVF_ERR_SESSION;
+        }
         deadline_ns = now_ns + (uint64_t)clamped_ms * 1000000ULL;
     }
 
@@ -1440,9 +1485,11 @@ int avf_camera_dequeue_timeout(struct AvfCameraOpaque *cam,
 
     while (!sync->has_frame && !sync->stopped && !sync->cancelled && !sync->disconnected) {
         if (use_timeout) {
-            struct timespec now_ts;
-            clock_gettime(CLOCK_UPTIME_RAW, &now_ts);
-            uint64_t now_ns = (uint64_t)now_ts.tv_sec * 1000000000ULL + (uint64_t)now_ts.tv_nsec;
+            uint64_t now_ns = 0;
+            if (avf_monotonic_now_ns(&now_ns) != 0) {
+                pthread_mutex_unlock(&sync->mutex);
+                return AVF_ERR_SESSION;
+            }
             if (now_ns >= deadline_ns) {
                 break;
             }
@@ -1451,11 +1498,20 @@ int avf_camera_dequeue_timeout(struct AvfCameraOpaque *cam,
             rel.tv_sec  = (time_t)(rem_ns / 1000000000ULL);
             rel.tv_nsec = (long)(rem_ns % 1000000000ULL);
             int rc = pthread_cond_timedwait_relative_np(&sync->cond, &sync->mutex, &rel);
-            if (rc == ETIMEDOUT) {
+            int action = avf_classify_cond_wait_rc(rc);
+            if (action == 1) {
                 break;
             }
+            if (action < 0) {
+                pthread_mutex_unlock(&sync->mutex);
+                return AVF_ERR_SESSION;
+            }
         } else {
-            pthread_cond_wait(&sync->cond, &sync->mutex);
+            int rc = pthread_cond_wait(&sync->cond, &sync->mutex);
+            if (rc != 0) {
+                pthread_mutex_unlock(&sync->mutex);
+                return AVF_ERR_SESSION;
+            }
         }
     }
 
