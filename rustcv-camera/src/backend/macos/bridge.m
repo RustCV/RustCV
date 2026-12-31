@@ -1019,12 +1019,24 @@ int avf_camera_open_by_id(const char *device_id,
 
             [session commitConfiguration];
 
+            // Release the device configuration lock before returning to Rust:
+            // `AvfBackend` is `Send`, so keeping `lockForConfiguration:` held across FFI
+            // calls would allow cross-thread `unlockForConfiguration`, conflict with
+            // `avf_set_auto_*` control setters, and retain the exclusive lock indefinitely
+            // if `start()` is never called. `avf_camera_start()` re-acquires the lock and
+            // re-applies `configured_format` around `[session startRunning]` on the calling
+            // thread, unlocking in its `@finally` block.
+            if (config_lock_held && device) {
+                @try {
+                    [device unlockForConfiguration];
+                } @catch (NSException *ignored) {
+                    (void)ignored;
+                }
+                config_lock_held = 0;
+            }
+
             cam = (struct AvfCameraOpaque *)calloc(1, sizeof(struct AvfCameraOpaque));
             if (!cam) {
-                if (config_lock_held && device) {
-                    @try { [device unlockForConfiguration]; } @catch (NSException *ignored) { (void)ignored; }
-                    config_lock_held = 0;
-                }
                 return AVF_ERR_SESSION;
             }
 
@@ -1032,10 +1044,6 @@ int avf_camera_open_by_id(const char *device_id,
             if (!syncObj) {
                 free(cam);
                 cam = NULL;
-                if (config_lock_held && device) {
-                    @try { [device unlockForConfiguration]; } @catch (NSException *ignored) { (void)ignored; }
-                    config_lock_held = 0;
-                }
                 return AVF_ERR_SESSION;
             }
 
@@ -1049,10 +1057,6 @@ int avf_camera_open_by_id(const char *device_id,
             if (!cam->frame_data) {
                 free(cam);
                 cam = NULL;
-                if (config_lock_held && device) {
-                    @try { [device unlockForConfiguration]; } @catch (NSException *ignored) { (void)ignored; }
-                    config_lock_held = 0;
-                }
                 return AVF_ERR_SESSION;
             }
             cam->frame_data_cap = buf_size;
@@ -1264,6 +1268,17 @@ void avf_camera_stop(struct AvfCameraOpaque *cam)
         } @catch (NSException *ex) {
             (void)ex;
         }
+
+        // Defense-in-depth: never leave a device configuration lock retained across stop.
+        if (cam->config_lock_held && cam->device) {
+            @try {
+                AVCaptureDevice *device = (__bridge AVCaptureDevice *)cam->device;
+                [device unlockForConfiguration];
+            } @catch (NSException *ignored) {
+                (void)ignored;
+            }
+            cam->config_lock_held = 0;
+        }
     }
 }
 
@@ -1379,7 +1394,7 @@ int avf_set_auto_exposure(struct AvfCameraOpaque *cam, int enabled)
     if (!cam || !cam->device) return AVF_ERR_CONTROL_UNSUPPORTED;
     @autoreleasepool {
         AVCaptureDevice *dev = (__bridge AVCaptureDevice *)cam->device;
-        BOOL locked = NO;
+        BOOL acquired_lock = NO;
         @try {
             AVCaptureExposureMode mode = enabled
                 ? AVCaptureExposureModeContinuousAutoExposure
@@ -1387,10 +1402,13 @@ int avf_set_auto_exposure(struct AvfCameraOpaque *cam, int enabled)
             if (![dev isExposureModeSupported:mode]) {
                 return AVF_ERR_CONTROL_UNSUPPORTED;
             }
-            NSError *err = nil;
-            locked = [dev lockForConfiguration:&err];
-            if (!locked) {
-                return AVF_ERR_SESSION;
+            // Avoid nested lockForConfiguration / premature unlock if a lock is already held.
+            if (!cam->config_lock_held) {
+                NSError *err = nil;
+                acquired_lock = [dev lockForConfiguration:&err];
+                if (!acquired_lock) {
+                    return AVF_ERR_SESSION;
+                }
             }
             dev.exposureMode = mode;
             return AVF_OK;
@@ -1398,7 +1416,7 @@ int avf_set_auto_exposure(struct AvfCameraOpaque *cam, int enabled)
             (void)ex;
             return AVF_ERR_SESSION;
         } @finally {
-            if (locked) {
+            if (acquired_lock) {
                 @try {
                     [dev unlockForConfiguration];
                 } @catch (NSException *ignored) {
@@ -1447,7 +1465,7 @@ int avf_set_auto_focus(struct AvfCameraOpaque *cam, int enabled)
     if (!cam || !cam->device) return AVF_ERR_CONTROL_UNSUPPORTED;
     @autoreleasepool {
         AVCaptureDevice *dev = (__bridge AVCaptureDevice *)cam->device;
-        BOOL locked = NO;
+        BOOL acquired_lock = NO;
         @try {
             AVCaptureFocusMode mode = enabled
                 ? AVCaptureFocusModeContinuousAutoFocus
@@ -1455,10 +1473,13 @@ int avf_set_auto_focus(struct AvfCameraOpaque *cam, int enabled)
             if (![dev isFocusModeSupported:mode]) {
                 return AVF_ERR_CONTROL_UNSUPPORTED;
             }
-            NSError *err = nil;
-            locked = [dev lockForConfiguration:&err];
-            if (!locked) {
-                return AVF_ERR_SESSION;
+            // Avoid nested lockForConfiguration / premature unlock if a lock is already held.
+            if (!cam->config_lock_held) {
+                NSError *err = nil;
+                acquired_lock = [dev lockForConfiguration:&err];
+                if (!acquired_lock) {
+                    return AVF_ERR_SESSION;
+                }
             }
             dev.focusMode = mode;
             return AVF_OK;
@@ -1466,7 +1487,7 @@ int avf_set_auto_focus(struct AvfCameraOpaque *cam, int enabled)
             (void)ex;
             return AVF_ERR_SESSION;
         } @finally {
-            if (locked) {
+            if (acquired_lock) {
                 @try {
                     [dev unlockForConfiguration];
                 } @catch (NSException *ignored) {
@@ -1482,7 +1503,7 @@ int avf_set_auto_white_balance(struct AvfCameraOpaque *cam, int enabled)
     if (!cam || !cam->device) return AVF_ERR_CONTROL_UNSUPPORTED;
     @autoreleasepool {
         AVCaptureDevice *dev = (__bridge AVCaptureDevice *)cam->device;
-        BOOL locked = NO;
+        BOOL acquired_lock = NO;
         @try {
             AVCaptureWhiteBalanceMode mode = enabled
                 ? AVCaptureWhiteBalanceModeContinuousAutoWhiteBalance
@@ -1490,10 +1511,13 @@ int avf_set_auto_white_balance(struct AvfCameraOpaque *cam, int enabled)
             if (![dev isWhiteBalanceModeSupported:mode]) {
                 return AVF_ERR_CONTROL_UNSUPPORTED;
             }
-            NSError *err = nil;
-            locked = [dev lockForConfiguration:&err];
-            if (!locked) {
-                return AVF_ERR_SESSION;
+            // Avoid nested lockForConfiguration / premature unlock if a lock is already held.
+            if (!cam->config_lock_held) {
+                NSError *err = nil;
+                acquired_lock = [dev lockForConfiguration:&err];
+                if (!acquired_lock) {
+                    return AVF_ERR_SESSION;
+                }
             }
             dev.whiteBalanceMode = mode;
             return AVF_OK;
@@ -1501,7 +1525,7 @@ int avf_set_auto_white_balance(struct AvfCameraOpaque *cam, int enabled)
             (void)ex;
             return AVF_ERR_SESSION;
         } @finally {
-            if (locked) {
+            if (acquired_lock) {
                 @try {
                     [dev unlockForConfiguration];
                 } @catch (NSException *ignored) {
