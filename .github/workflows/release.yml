@@ -34,12 +34,28 @@ jobs:
       - name: Resolve Release Metadata & Verify Cargo.toml Version
         id: meta
         shell: bash
+        env:
+          # Pass workflow metadata and untrusted dispatch inputs strictly via environment
+          # variables (never inline `${{ ... }}` in `run:`) to prevent shell script injection.
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.tag }}"
+          set -euo pipefail
+
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${INPUT_TAG}"
           else
             TAG="${GITHUB_REF_NAME}"
           fi
+
+          # Strictly validate SemVer release tag syntax against the full string (rejecting
+          # shell metacharacters, newlines / GITHUB_OUTPUT injection, and `..` sequences).
+          SEMVER_TAG_RE='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          if [[ "${TAG}" == *$'\n'* ]] || [[ ! "${TAG}" =~ ${SEMVER_TAG_RE} ]]; then
+            echo "ERROR: Invalid release tag format: ${TAG}" >&2
+            exit 1
+          fi
+
           VERSION="${TAG#v}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
