@@ -3,6 +3,25 @@ title: Changelog
 description: Release notes, architecture milestones, and migration guides for RustCV.
 ---
 
+## 0.5.1 (2026-12-31)
+
+Lockstep patch release of `rustcv` (`0.5.1`), `rustcv-camera` (`0.5.1`), `rustcv-doctor` (`0.5.1`), and `rustcv-simulation` (`0.5.1`) focusing on cross-platform soundness, memory/resource-limit hardening, zero-allocation MJPEG decoding, and release security. Fully SemVer-compatible with `v0.5.0`.
+
+### Performance & Camera Decoding
+- **Zero-Allocation Direct YCbCr → BGR MJPEG Decode** (`#15`, `#16`): Direct `YCbCr → BGR` decoding into reusable `Mat` backing storage on the default `zune-jpeg` backend with strict UVC parity (`strict_mode(true)`).
+- **MJPEG Resource-Limit & Pre-Decode Hardening** (`#78`, `#79`, `#87`, `#145`): Pre-decode EOI validation, `SOF`/limit validation before Annex K Huffman repair allocation, and exact progressive/multi-scan working-set accounting across both `zune-jpeg` and `turbojpeg`.
+- **Stream Metadata Atomicity** (`#88`): `Camera::read_decoded()` protects resolved config and drop telemetry from malformed frame headers.
+
+### Platform Backend Soundness & Safety
+- **Windows MSMF** (`#66`, `#72`, `#73`, `#74`, `#75`, `#82`, `#83`, `#109`, `#112`): Off-callback MTA `MFShutdown`, deferred teardown when callbacks exceed drain timeout, monotonic callback generation fencing, `CoTaskMemGuard`, `BufferLockGuard` for `Unlock2D`/`Unlock`, and overflow-checked fallible buffer sizing with `FrameDecodeLimits`.
+- **macOS AVFoundation** (`#58`, `#85`, `#103`, `#104`, `#105`, `#107`, PR `#142`): Full `FrameDecodeLimits` enforcement on capture/staging/vImage scratch, same-thread configuration lock pairing, `CVPixelBufferIsPlanar` + `CVPixelBufferGetDataSize` bounds checks, UB-free float-to-int/FPS helpers, and checked `pthread`/`clock_gettime` error handling.
+- **Linux V4L2** (`#80`, `#81`, `#102`): `O_NONBLOCK` + `fstat(S_IFCHR)` validation, path-traversal prevention on relative device IDs, bounded `VIDIOC_ENUM_*` loops, and deadline-aware `EAGAIN` handling on `VIDIOC_DQBUF`.
+
+### Core Library & Release Hardening
+- **Atomic `imwrite()` & Image Codec Limits** (`#76`, `#148`, `#149`): Sibling temp-file atomic `imwrite()` with pre-filesystem JPEG/BMP dimension checks, TOCTOU-safe `imread_with_limits`, and PNG `eXIf` chunk pre-decode caps.
+- **VideoIO, DLPack, Drawing & Filters** (`#48`, `#57`, `#77`, `#95`, `#96`, `#97`): Panic-safe `MatDecodeGuard` + full layout validation in `videoio`, `512 MiB` default broadcast-stride cap + `*_with_max_bytes` APIs in `core::dlpack`, `65_536`-tile cap in `clahe_into`, font/glyph raster bounds in `drawing`, and `< 3×3` early return in `canny_into`.
+- **Release Workflow Security** (`#59`, `#60`, `#144`): `env:`-isolated inputs, strict SemVer regex validation, and detached tag checkout in `.github/workflows/release.yml`.
+
 ## 0.5.0 (2026-12-28)
 
 Lockstep release of `rustcv` (`0.5.0`), `rustcv-camera` (`0.5.0`), `rustcv-doctor` (`0.5.0`), and `rustcv-simulation` (`0.5.0`, now published on crates.io), paired with the official Python bindings repository [`RustCV/rustcv-python`](https://github.com/RustCV/rustcv-python).

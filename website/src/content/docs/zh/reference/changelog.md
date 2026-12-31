@@ -3,6 +3,25 @@ title: 更新日志
 description: RustCV 版本演进、架构里程碑与升级迁移指南。
 ---
 
+## 0.5.1 (2026-12-31)
+
+`rustcv`（`0.5.1`）、`rustcv-camera`（`0.5.1`）、`rustcv-doctor`（`0.5.1`）与 `rustcv-simulation`（`0.5.1`）同步发布的稳定性与安全加固修订版，与 `v0.5.0` 完全 SemVer 兼容。
+
+### 性能与相机解码
+- **零分配直接 YCbCr → BGR MJPEG 解码**（`#15`、`#16`）：默认 `zune-jpeg` 后端支持直接解码到复用 `Mat` 缓冲区并启用 `strict_mode(true)`，消除中间 RGB 缓冲与稳态堆分配。
+- **MJPEG 解码内存上限与预校验加固**（`#78`、`#79`、`#87`、`#145`）：新增解前 EOI 校验、Huffman 修复前 `SOF`/尺寸上限预校验，以及 `zune-jpeg` 与 `turbojpeg` 双后端的 progressive/multi-scan 工作集精确核算。
+- **相机元信息与丢帧统计原子性**（`#88`）：`Camera::read_decoded()` 拦截畸形帧头，防止污染分辨率/像素格式与丢帧统计。
+
+### 跨平台相机后端安全性与稳定性
+- **Windows MSMF**（`#66`、`#72`、`#73`、`#74`、`#75`、`#82`、`#83`、`#109`、`#112`）：非回调 MTA 线程延迟 `MFShutdown`、回调排空超时后延迟销毁 `IMFMediaSource`、单调 `generation` 回调隔离、`CoTaskMemGuard`、`BufferLockGuard`（`Unlock2D`/`Unlock` RAII 守卫）以及溢出安全的 `FrameDecodeLimits` 可失败分配。
+- **macOS AVFoundation**（`#58`、`#85`、`#103`、`#104`、`#105`、`#107`、PR `#142`）：全链路 `FrameDecodeLimits` 缓冲区/stride/vImage 暂存上限、同线程配置锁配对、`CVPixelBufferIsPlanar` + `CVPixelBufferGetDataSize` 边界校验、无 UB 浮点转整数与 FPS 范围过滤、以及 `pthread`/`clock_gettime` 错误校验。
+- **Linux V4L2**（`#80`、`#81`、`#102`）：`O_NONBLOCK` + `fstat(S_IFCHR)` 字符设备校验、拦截非绝对设备路径遍历、有界 `VIDIOC_ENUM_*` 枚举循环，以及 `VIDIOC_DQBUF` 共享超时 `EAGAIN` 重试。
+
+### 核心库与发布工作流加固
+- **原子 `imwrite()` 与编解码上限**（`#76`、`#148`、`#149`）：`imwrite()` 改用同目录唯一临时文件原子替换（编码失败不再截断已有文件），并补齐 `imread_with_limits` 防 TOCTOU 与 PNG `eXIf` 3x 内存绕过防护。
+- **VideoIO、DLPack、绘图与滤波**（`#48`、`#57`、`#77`、`#95`、`#96`、`#97`）：`videoio` 新增 panic 安全的 `MatDecodeGuard` 与完整布局校验；`core::dlpack` 新增 `512 MiB` 默认广播物化上限与 `*_with_max_bytes` API；`clahe_into` 增加 `65_536` tile 上限；`drawing` 增加字体与字形栅格边界校验；`canny_into` 为 `< 3×3` 图像提前返回。
+- **发布工作流安全**（`#59`、`#60`、`#144`）：加固 `.github/workflows/release.yml` 环境变量隔离、严格 SemVer 校验与 detached tag 检出。
+
 ## 0.5.0 (2026-12-28)
 
 `rustcv`（`0.5.0`）、`rustcv-camera`（`0.5.0`）、`rustcv-doctor`（`0.5.0`）与 `rustcv-simulation`（`0.5.0`，现已开启 crates.io 发布）同步发布，并推出官方 Python 绑定独立仓库 [`RustCV/rustcv-python`](https://github.com/RustCV/rustcv-python)。
