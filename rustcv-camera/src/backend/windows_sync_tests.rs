@@ -923,3 +923,144 @@ fn normalize_stream_timestamp_skips_zero_and_anchors_first_positive_sample() {
     assert_eq!(dom5, ClockDomain::Unknown);
     assert_eq!(ts_anchor, Some((3_600_000_000, 3_000)));
 }
+
+// ─── Issue #73: Timed-Out prepare_shutdown & Deferred Teardown Tests ────────
+
+#[test]
+fn prepare_shutdown_reports_whether_callbacks_drained_before_timeout() {
+    let sync: Arc<MsmfStreamSync<u32>> = Arc::new(MsmfStreamSync::new(None));
+    let reader = Arc::new(42u32);
+    sync.set_reader(&reader);
+    sync.begin_start();
+
+    // Idle stream drains immediately -> returns `true`.
+    assert!(sync.prepare_shutdown_with_timeout(Duration::from_millis(20)));
+
+    // Re-arm and hold a live `CallbackGuard` past the drain timeout -> returns `false`.
+    sync.set_reader(&reader);
+    sync.begin_start();
+    let guard = sync
+        .enter_read_sample()
+        .expect("callback enters while running");
+    assert_eq!(sync.active_callbacks(), 1);
+
+    let drained = sync.prepare_shutdown_with_timeout(Duration::from_millis(15));
+    assert!(
+        !drained,
+        "prepare_shutdown must report false when callbacks remain active after timeout"
+    );
+    assert_eq!(sync.active_callbacks(), 1);
+    assert!(!sync.is_running());
+    assert!(
+        sync.enter_read_sample().is_none(),
+        "new callbacks must be rejected after prepare_shutdown"
+    );
+
+    // Once the active callback exits, a subsequent prepare_shutdown succeeds immediately.
+    drop(guard);
+    assert!(sync.prepare_shutdown_with_timeout(Duration::from_millis(20)));
+}
+
+#[test]
+fn defer_teardown_until_idle_preserves_resources_until_all_callbacks_exit_off_callback_thread() {
+    let sync: Arc<MsmfStreamSync<u32>> = Arc::new(MsmfStreamSync::new(None));
+    let reader = Arc::new(7u32);
+    sync.set_reader(&reader);
+    sync.begin_start();
+
+    // Hold two concurrent callbacks on a simulated MF work queue thread.
+    let (cb_ready_tx, cb_ready_rx) = std::sync::mpsc::channel();
+    let (release_first_tx, release_first_rx) = std::sync::mpsc::channel();
+    let (release_second_tx, release_second_rx) = std::sync::mpsc::channel();
+    let sync_cb = Arc::clone(&sync);
+    let cb_handle = std::thread::spawn(move || {
+        let tid = std::thread::current().id();
+        let g1 = sync_cb.enter_read_sample().expect("callback 1");
+        let g2 = sync_cb.enter_read_sample().expect("callback 2");
+        cb_ready_tx.send(tid).unwrap();
+        release_first_rx.recv().unwrap();
+        drop(g1);
+        release_second_rx.recv().unwrap();
+        drop(g2);
+    });
+    let callback_tid = cb_ready_rx.recv().unwrap();
+
+    // Bounded prepare_shutdown times out because 2 callbacks are active.
+    assert!(!sync.prepare_shutdown_with_timeout(Duration::from_millis(15)));
+
+    let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let teardown_done = Arc::new((Mutex::new(None), Condvar::new()));
+
+    struct OrderDrop {
+        label: &'static str,
+        events: Arc<Mutex<Vec<&'static str>>>,
+    }
+    impl Drop for OrderDrop {
+        fn drop(&mut self) {
+            self.events.lock().unwrap().push(self.label);
+        }
+    }
+
+    let reader_guard = OrderDrop {
+        label: "reader",
+        events: Arc::clone(&events),
+    };
+    let source_guard = OrderDrop {
+        label: "media_source",
+        events: Arc::clone(&events),
+    };
+
+    let caller_tid = std::thread::current().id();
+    let done_clone = Arc::clone(&teardown_done);
+    defer_teardown_until_idle(
+        Arc::clone(&sync),
+        |s| s,
+        (reader_guard, source_guard),
+        move |(reader_guard, source_guard), _sync| {
+            let tid = std::thread::current().id();
+            let name = std::thread::current().name().map(str::to_string);
+            drop(reader_guard);
+            drop(source_guard);
+            let (lock, cv) = &*done_clone;
+            *lock.lock().unwrap() = Some((tid, name));
+            cv.notify_all();
+        },
+    );
+
+    // While both callbacks are active, neither reader nor media_source may be dropped.
+    std::thread::sleep(Duration::from_millis(25));
+    assert!(
+        events.lock().unwrap().is_empty(),
+        "resources must stay alive while 2 callbacks are active"
+    );
+
+    // Drop first callback (1 still active): resources must STILL stay alive.
+    release_first_tx.send(()).unwrap();
+    std::thread::sleep(Duration::from_millis(25));
+    assert!(
+        events.lock().unwrap().is_empty(),
+        "resources must stay alive while 1 callback is still active"
+    );
+
+    // Drop second callback (active_callbacks -> 0): deferred teardown completes in strict order.
+    release_second_tx.send(()).unwrap();
+    cb_handle.join().expect("callback thread join");
+
+    let (lock, cv) = &*teardown_done;
+    let mut info = lock.lock().unwrap();
+    while info.is_none() {
+        info = cv.wait(info).unwrap();
+    }
+    let (cleanup_tid, cleanup_name) = info.take().unwrap();
+
+    assert_eq!(&*events.lock().unwrap(), &["reader", "media_source"]);
+    assert_ne!(
+        cleanup_tid, callback_tid,
+        "deferred teardown must not run on the MF callback thread"
+    );
+    assert_ne!(
+        cleanup_tid, caller_tid,
+        "deferred teardown must run asynchronously off the caller thread"
+    );
+    assert_eq!(cleanup_name.as_deref(), Some("rustcv-msmf-teardown"));
+}
