@@ -438,12 +438,80 @@ fn validate_jpeg_pre_decode_limits(buf: &[u8], limits: &ImageDecodeLimits) -> Re
     Ok(())
 }
 
+/// Validate container-specific dimension/payload ceilings before opening or truncating
+/// any output file on disk.
+fn validate_encode_format_limits(
+    format: image::ImageFormat,
+    img: &image::DynamicImage,
+) -> Result<()> {
+    let w = img.width();
+    let h = img.height();
+    match format {
+        image::ImageFormat::Jpeg => {
+            if w > u32::from(u16::MAX) || h > u32::from(u16::MAX) {
+                return Err(RustCvError::ImageCodec(format!(
+                    "JPEG dimensions {w}x{h} exceed maximum 65535x65535"
+                )));
+            }
+        }
+        image::ImageFormat::Bmp => {
+            let bpp: u64 = match img {
+                image::DynamicImage::ImageLuma8(_) => 1,
+                image::DynamicImage::ImageRgb8(_) => 3,
+                image::DynamicImage::ImageRgba8(_) => 4,
+                _ => 4,
+            };
+            let padded_row = u64::from(w)
+                .checked_mul(bpp)
+                .and_then(|v| v.checked_add(3))
+                .map(|v| v & !3u64);
+            let total_size = padded_row
+                .and_then(|r| r.checked_mul(u64::from(h)))
+                .and_then(|bytes| bytes.checked_add(54));
+            if total_size.is_none_or(|sz| sz > u64::from(u32::MAX)) {
+                return Err(RustCvError::ImageCodec(format!(
+                    "BMP dimensions {w}x{h} exceed 32-bit BMP file size limit"
+                )));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// RAII guard that removes a staging temporary file on error or unwind unless disarmed.
+struct TempFileGuard {
+    path: Option<std::path::PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: std::path::PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn defuse(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// Save a `U8` [`Mat`] (1-channel grayscale, 3-channel `BGR24`, or 4-channel `BGRA32`) to a file.
 ///
 /// The container format is inferred from the file extension (`.png`, `.jpg`/`.jpeg`, `.bmp`).
 /// Row stride padding (`mat.step > mat.row_byte_width()`) is packed transparently via
 /// [`Mat::try_row_bytes`]. When writing a 4-channel `BGRA32` matrix to JPEG, the alpha channel
 /// is dropped automatically because baseline JPEG has no alpha plane.
+///
+/// Writes atomically via a unique sibling temporary file (`create_new(true)`) followed by
+/// `std::fs::rename`, so a failed encode or I/O error never truncates or destroys an existing
+/// file at `path`.
 ///
 /// # Errors
 /// Returns [`RustCvError::InvalidDimensions`] if `mat` is empty or has invalid/truncated row
@@ -452,22 +520,70 @@ fn validate_jpeg_pre_decode_limits(buf: &[u8], limits: &ImageDecodeLimits) -> Re
 /// [`RustCvError::MemoryLimitExceeded`] if allocating the packed staging buffer fails,
 /// [`RustCvError::Io`] if writing the file fails, or [`RustCvError::ImageCodec`] if encoding fails.
 pub fn imwrite<P: AsRef<Path>>(path: P, mat: &Mat) -> Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
     let path_ref = path.as_ref();
+    let format = image::ImageFormat::from_path(path_ref).map_err(map_image_error)?;
     let img = mat_to_dynamic_image(mat)?;
     // Baseline JFIF/JPEG supports only 1-channel grayscale and 3-channel RGB/YCbCr; `image` 0.25
     // rejects `DynamicImage::ImageRgba8` when saving to JPEG rather than silently ignoring alpha.
     // Drop the alpha plane via `into_rgb8()` (non-premultiplied) for OpenCV `cv::imwrite` parity,
     // while PNG and BMP preserve all 4 channels untouched.
-    let img = if matches!(
-        image::ImageFormat::from_path(path_ref),
-        Ok(image::ImageFormat::Jpeg)
-    ) && matches!(img, image::DynamicImage::ImageRgba8(_))
+    let img = if format == image::ImageFormat::Jpeg
+        && matches!(img, image::DynamicImage::ImageRgba8(_))
     {
         image::DynamicImage::ImageRgb8(img.into_rgb8())
     } else {
         img
     };
-    img.save(path_ref).map_err(map_image_error)?;
+
+    // Reject format-invalid dimensions before creating any file on disk.
+    validate_encode_format_limits(format, &img)?;
+
+    let parent = path_ref
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    // Create a unique sibling staging file so existing files at `path_ref` remain untouched
+    // until encoding and flushing complete.
+    let pid = std::process::id();
+    let mut created: Option<(std::fs::File, std::path::PathBuf)> = None;
+    for _ in 0..64 {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".rustcv-imwrite-{pid}-{seq}.tmp"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                created = Some((file, candidate));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(RustCvError::Io(err)),
+        }
+    }
+    let (tmp_file, tmp_path) = created.ok_or_else(|| {
+        RustCvError::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to create unique temporary file for imwrite",
+        ))
+    })?;
+
+    let mut guard = TempFileGuard::new(tmp_path.clone());
+    {
+        let mut writer = std::io::BufWriter::new(tmp_file);
+        img.write_to(&mut writer, format).map_err(map_image_error)?;
+        writer.flush()?;
+    }
+    // `tmp_file` is closed here before `rename` (required on Windows).
+    std::fs::rename(&tmp_path, path_ref)?;
+    guard.defuse();
     Ok(())
 }
 
@@ -1694,5 +1810,54 @@ mod tests {
             imdecode_with_limits(&huge, ImreadMode::Color, &dim_limit),
             Err(RustCvError::MemoryLimitExceeded(_))
         ));
+    }
+
+    #[test]
+    fn imwrite_failure_preserves_existing_file_and_leaves_no_temp_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustcv_issue149_atomic_imwrite_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let out_jpg = dir.join("out.jpg");
+        let original = Mat::new(4, 4, 3);
+        imwrite(&out_jpg, &original).unwrap();
+        let original_bytes = std::fs::read(&out_jpg).unwrap();
+        assert!(!original_bytes.is_empty());
+
+        // 1 x 65536 exceeds JPEG's 65535 dimension limit and must fail WITHOUT truncating `out.jpg`.
+        let invalid_for_jpeg = Mat::new(1, 65_536, 3);
+        let err = imwrite(&out_jpg, &invalid_for_jpeg);
+        assert!(
+            matches!(err, Err(RustCvError::ImageCodec(_))),
+            "expected ImageCodec error for 1x65536 JPEG, got {err:?}"
+        );
+        assert_eq!(
+            std::fs::read(&out_jpg).unwrap(),
+            original_bytes,
+            "existing file bytes must remain completely intact on failed imwrite"
+        );
+
+        // Overwriting an existing PNG atomically succeeds and leaves no temp files behind.
+        let out_png = dir.join("out.png");
+        imwrite(&out_png, &original).unwrap();
+        let replacement = Mat::new(8, 8, 3);
+        imwrite(&out_png, &replacement).unwrap();
+        let decoded = imread(&out_png).unwrap();
+        assert_eq!((decoded.rows, decoded.cols), (8, 8));
+
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            entries.len(),
+            2,
+            "no leftover temporary files may remain in {dir:?}: {entries:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
