@@ -1148,6 +1148,126 @@ impl Drop for ScratchStageGuard<'_> {
     }
 }
 
+/// Extract `(h_samp, v_samp)` per component from the first JPEG `SOF` marker in `src`.
+///
+/// Used to compute exact MCU-rounded DCT coefficient working sets for progressive and
+/// multi-scan baseline JPEGs before `zune-jpeg` allocates its internal coefficient planes.
+#[cfg(not(feature = "turbojpeg"))]
+fn parse_jpeg_sof_sampling(src: &[u8]) -> Option<Vec<(usize, usize)>> {
+    if src.len() < 4 || src[0] != 0xFF || src[1] != 0xD8 {
+        return None;
+    }
+    let mut i = 2usize;
+    while i < src.len() {
+        if src[i] != 0xFF {
+            return None;
+        }
+        while i < src.len() && src[i] == 0xFF {
+            i += 1;
+        }
+        if i >= src.len() {
+            return None;
+        }
+        let marker = src[i];
+        i += 1;
+        match marker {
+            0x00 | 0x01 | 0xD0..=0xD8 => continue,
+            0xD9 | 0xDA => return None,
+            _ => {
+                if i + 2 > src.len() {
+                    return None;
+                }
+                let seg_len = u16::from_be_bytes([src[i], src[i + 1]]) as usize;
+                if seg_len < 2 || i + seg_len > src.len() {
+                    return None;
+                }
+                let payload = &src[i + 2..i + seg_len];
+                i += seg_len;
+                let is_sof =
+                    (0xC0..=0xCF).contains(&marker) && !matches!(marker, 0xC4 | 0xC8 | 0xCC);
+                if is_sof {
+                    if payload.len() < 6 {
+                        return None;
+                    }
+                    let ncomp = payload[5] as usize;
+                    if ncomp == 0 || payload.len() < 6 + ncomp * 3 {
+                        return None;
+                    }
+                    let mut sampling = Vec::with_capacity(ncomp);
+                    for c in 0..ncomp {
+                        let hv = payload[6 + c * 3 + 1];
+                        let hs = usize::from(hv >> 4);
+                        let vs = usize::from(hv & 0x0F);
+                        if hs == 0 || vs == 0 {
+                            return None;
+                        }
+                        sampling.push((hs, vs));
+                    }
+                    return Some(sampling);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Compute `zune-jpeg`'s buffered DCT coefficient working-set size in bytes for progressive
+/// or multi-scan baseline JPEGs, accounting for:
+/// - MCU rounding (`mcu_cols * h_samp * 8` × `mcu_rows * v_samp * 8` per component),
+/// - `i16` coefficients (128 B/block) + `nonzero: Vec<u64>` mask (8 B/block) = 136 B/block
+///   for progressive (`SOF2`) scans, and
+/// - `i32` coefficients (256 B/block) for multi-scan baseline/sequential (`SOF0`/`SOF1`) scans.
+#[cfg(not(feature = "turbojpeg"))]
+fn estimate_zune_coeff_working_set_bytes(
+    width: usize,
+    height: usize,
+    sampling: &[(usize, usize)],
+    is_progressive: bool,
+) -> Result<usize> {
+    let max_h = sampling.iter().map(|&(hs, _)| hs).max().unwrap_or(1).max(1);
+    let max_v = sampling.iter().map(|&(_, vs)| vs).max().unwrap_or(1).max(1);
+    let mcu_w = max_h.checked_mul(8).ok_or_else(|| {
+        CameraError::DecodeError(format!("JPEG MCU width overflow for {width}x{height}"))
+    })?;
+    let mcu_h = max_v.checked_mul(8).ok_or_else(|| {
+        CameraError::DecodeError(format!("JPEG MCU height overflow for {width}x{height}"))
+    })?;
+    let mcu_cols = width.div_ceil(mcu_w);
+    let mcu_rows = height.div_ceil(mcu_h);
+
+    // Progressive: `Vec<i16>` (64 * 2 B) + `nonzero: Vec<u64>` (8 B per 8x8 block) = 136 B/block.
+    // Multi-scan baseline: `Vec<i32>` (64 * 4 B) = 256 B/block.
+    let bytes_per_block: usize = if is_progressive {
+        64 * std::mem::size_of::<i16>() + std::mem::size_of::<u64>()
+    } else {
+        64 * std::mem::size_of::<i32>()
+    };
+
+    let mut total = 0usize;
+    for &(hs, vs) in sampling {
+        let comp_blocks = mcu_cols
+            .checked_mul(hs)
+            .and_then(|v| v.checked_mul(mcu_rows))
+            .and_then(|v| v.checked_mul(vs))
+            .ok_or_else(|| {
+                CameraError::DecodeError(format!(
+                    "JPEG MCU block count overflow for {width}x{height}"
+                ))
+            })?;
+        let plane_bytes = comp_blocks.checked_mul(bytes_per_block).ok_or_else(|| {
+            CameraError::DecodeError(format!(
+                "JPEG coefficient plane size overflow for {width}x{height}"
+            ))
+        })?;
+        total = total.checked_add(plane_bytes).ok_or_else(|| {
+            CameraError::DecodeError(format!(
+                "JPEG coefficient working-set overflow for {width}x{height}"
+            ))
+        })?;
+    }
+    Ok(total)
+}
+
 /// Decode on the calling thread, including when it belongs to a bounded RustCV pool.
 /// Decodes into a reusable staging buffer via `JpegDecoder::decode_into` so steady-state
 /// frames perform zero large heap allocations and truncated/corrupt scans leave `mat` untouched.
@@ -1191,16 +1311,23 @@ fn decode_mjpeg(
     // validate_dims_and_limits checked the packed three-channel size for overflow.
     let expected = width * height * 3;
 
-    // Progressive (SOF2) and multi-scan JPEGs buffer full-image `i16` DCT coefficient planes
-    // inside `zune-jpeg` in addition to the output buffer. Enforce the total working set against
-    // `limits.max_output_bytes` before allocating or decoding.
+    // Progressive (SOF2) and multi-scan baseline JPEGs buffer full-image DCT coefficient planes
+    // inside `zune-jpeg` in addition to the output buffer:
+    // - Progressive: `i16` coefficients (128 B/block) + `nonzero: Vec<u64>` mask (8 B/block).
+    // - Multi-scan baseline: `i32` coefficients (256 B/block).
+    // Enforce the MCU-rounded working set against `limits.max_output_bytes` before decoding.
     let info = decoder
         .info()
         .ok_or_else(|| CameraError::DecodeError("missing JPEG image info".into()))?;
-    let buffers_coeffs =
-        decoder.buffers_all_coefficients().unwrap_or(false) || info.sof.is_progressive();
+    let is_progressive = info.sof.is_progressive();
+    let buffers_coeffs = decoder.buffers_all_coefficients().unwrap_or(false) || is_progressive;
     if buffers_coeffs {
-        let coeff_bytes = {
+        let mcu_coeff_bytes = if let Some(sampling) = parse_jpeg_sof_sampling(src) {
+            estimate_zune_coeff_working_set_bytes(width, height, &sampling, is_progressive)?
+        } else {
+            0
+        };
+        let layout_coeff_bytes = {
             let raw = decoder.raw_output();
             let layout = raw.layout().ok_or_else(|| {
                 CameraError::DecodeError(format!(
@@ -1213,14 +1340,39 @@ fn decode_mjpeg(
                 .min(layout.len());
             let mut total_coeff_bytes = 0usize;
             for plane in &layout[..comp_count] {
-                let plane_bytes = plane
-                    .byte_size
-                    .checked_mul(std::mem::size_of::<i16>())
-                    .ok_or_else(|| {
+                let plane_bytes = if is_progressive {
+                    let coeffs = plane
+                        .byte_size
+                        .checked_mul(std::mem::size_of::<i16>())
+                        .ok_or_else(|| {
+                            CameraError::DecodeError(format!(
+                                "JPEG coefficient plane size overflow for {width}x{height}"
+                            ))
+                        })?;
+                    let mask = plane
+                        .byte_size
+                        .div_ceil(64)
+                        .checked_mul(std::mem::size_of::<u64>())
+                        .ok_or_else(|| {
+                            CameraError::DecodeError(format!(
+                                "JPEG nonzero mask size overflow for {width}x{height}"
+                            ))
+                        })?;
+                    coeffs.checked_add(mask).ok_or_else(|| {
                         CameraError::DecodeError(format!(
-                            "JPEG coefficient plane size overflow for {width}x{height}"
+                            "JPEG progressive plane size overflow for {width}x{height}"
                         ))
-                    })?;
+                    })?
+                } else {
+                    plane
+                        .byte_size
+                        .checked_mul(std::mem::size_of::<i32>())
+                        .ok_or_else(|| {
+                            CameraError::DecodeError(format!(
+                                "JPEG multi-scan plane size overflow for {width}x{height}"
+                            ))
+                        })?
+                };
                 total_coeff_bytes =
                     total_coeff_bytes.checked_add(plane_bytes).ok_or_else(|| {
                         CameraError::DecodeError(format!(
@@ -1230,6 +1382,7 @@ fn decode_mjpeg(
             }
             total_coeff_bytes
         };
+        let coeff_bytes = mcu_coeff_bytes.max(layout_coeff_bytes);
         let total_working_set = expected.checked_add(coeff_bytes).ok_or_else(|| {
             CameraError::DecodeError(format!(
                 "JPEG working-set size overflow for {width}x{height}"
@@ -1258,12 +1411,15 @@ fn decode_mjpeg(
     // Decode into a reusable staging buffer before mutating `mat` so a truncated/corrupt scan
     // leaves the previous frame (pixels, dimensions, and backing capacity) completely intact,
     // and any scratch growth triggered solely for a rejected frame is reclaimed on drop.
+    // Drop `decoder` immediately after `decode_into` so buffered progressive/multi-scan DCT
+    // planes are freed before `mat.try_resize` allocates or copies.
     if let Some(scratch) = scratch_opt {
         let mut stage = ScratchStageGuard::new(scratch);
         try_resize_vec(&mut stage.buf, expected)?;
         decoder
             .decode_into(&mut stage.buf[..expected])
             .map_err(|e| CameraError::DecodeError(format!("JPEG decode: {e}")))?;
+        drop(decoder);
         stage.commit();
         drop(stage);
 
@@ -1279,6 +1435,7 @@ fn decode_mjpeg(
         decoder
             .decode_into(&mut stage.buf[..expected])
             .map_err(|e| CameraError::DecodeError(format!("JPEG decode: {e}")))?;
+        drop(decoder);
         stage.commit();
         drop(stage);
 
@@ -2650,5 +2807,65 @@ mod tests {
             warmed_mat.scratch.capacity()
         );
         assert_eq!((warmed_mat.cols(), warmed_mat.rows()), (8, 8));
+    }
+
+    #[test]
+    #[cfg(not(feature = "turbojpeg"))]
+    fn zune_working_set_accounts_for_i32_multiscan_nonzero_mask_and_mcu_rounding() {
+        // 1. MCU rounding for odd-dimension high-sampling 17x13 (4x4 Y, 1x1 Cb/Cr):
+        //    mcu_w = 32, mcu_h = 32 -> mcu_cols = 1, mcu_rows = 1 -> 16 + 1 + 1 = 18 blocks.
+        let mcu_prog =
+            estimate_zune_coeff_working_set_bytes(17, 13, &[(4, 4), (1, 1), (1, 1)], true).unwrap();
+        assert_eq!(mcu_prog, 18 * (64 * 2 + 8));
+        let mcu_ms =
+            estimate_zune_coeff_working_set_bytes(17, 13, &[(4, 4), (1, 1), (1, 1)], false)
+                .unwrap();
+        assert_eq!(mcu_ms, 18 * (64 * 4));
+
+        // 2. Multi-scan baseline SOF0 (ns=1 < 3) for 64x64 4:4:4:
+        //    output = 12,288 B; old i16 estimate = 24,576 B (total 36,864 B);
+        //    actual i32 working set = 49,152 B (total 61,440 B).
+        //    A limit of 45,000 B (> 36,864 B, < 61,440 B) must reject it.
+        let mut multiscan = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 67, 0x00];
+        multiscan.extend_from_slice(&[1u8; 64]);
+        multiscan.extend_from_slice(&[
+            0xFF, 0xC0, 0x00, 17, 8, 0x00, 64, 0x00, 64, 3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0,
+        ]);
+        multiscan.extend_from_slice(&MJPEG_ANNEX_K_DHT);
+        multiscan.extend_from_slice(&[
+            0xFF, 0xDA, 0x00, 8, 1, 1, 0x00, 0, 63, 0, // SOS with ns=1 (< 3 components)
+            0x00, 0xFF, 0xD9,
+        ]);
+        let mut mat = Mat::new();
+        let ms_limits = FrameDecodeLimits::default().with_max_output_bytes(45_000);
+        let err = Frame::from_slice(&multiscan, 64, 64, 0, PixelFormat::Mjpeg, 0, 0)
+            .decode_into_with_limits(&mut mat, ms_limits)
+            .unwrap_err();
+        assert!(
+            matches!(err, CameraError::DecodeError(ref msg) if msg.contains("working set")),
+            "expected working-set rejection for i32 multi-scan SOF0, got {err:?}"
+        );
+
+        // 3. Progressive SOF2 for 64x64 4:4:4:
+        //    output = 12,288 B; i16 coeffs = 24,576 B; nonzero u64 mask = 192 * 8 = 1,536 B;
+        //    total = 38,400 B. A limit of 37,500 B (> 36,864 B without mask, < 38,400 B) must reject.
+        let mut prog = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 67, 0x00];
+        prog.extend_from_slice(&[1u8; 64]);
+        prog.extend_from_slice(&[
+            0xFF, 0xC2, 0x00, 17, 8, 0x00, 64, 0x00, 64, 3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0,
+        ]);
+        prog.extend_from_slice(&MJPEG_ANNEX_K_DHT);
+        prog.extend_from_slice(&[
+            0xFF, 0xDA, 0x00, 12, 3, 1, 0x00, 2, 0x00, 3, 0x00, 0, 0, 0, // Progressive DC SOS
+            0x00, 0xFF, 0xD9,
+        ]);
+        let prog_limits = FrameDecodeLimits::default().with_max_output_bytes(37_500);
+        let err = Frame::from_slice(&prog, 64, 64, 0, PixelFormat::Mjpeg, 0, 0)
+            .decode_into_with_limits(&mut mat, prog_limits)
+            .unwrap_err();
+        assert!(
+            matches!(err, CameraError::DecodeError(ref msg) if msg.contains("working set")),
+            "expected working-set rejection including nonzero u64 mask, got {err:?}"
+        );
     }
 }
