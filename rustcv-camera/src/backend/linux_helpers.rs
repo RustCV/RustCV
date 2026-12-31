@@ -16,6 +16,8 @@ pub(crate) const V4L2_CAP_VIDEO_CAPTURE: u32 = 0x0000_0001;
 /// V4L2 multi-planar video capture capability flag (`V4L2_CAP_VIDEO_CAPTURE_MPLANE`).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) const V4L2_CAP_VIDEO_CAPTURE_MPLANE: u32 = 0x0000_1000;
+/// Streaming I/O is required for the mmap capture queue.
+pub(crate) const V4L2_CAP_STREAMING: u32 = 0x0400_0000;
 /// V4L2 per-device capabilities override flag (`V4L2_CAP_DEVICE_CAPS`).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) const V4L2_CAP_DEVICE_CAPS: u32 = 0x8000_0000;
@@ -74,14 +76,14 @@ pub(crate) fn bounded_v4l2_enum<T, FQuery, FVisit>(
 ///
 /// - If `*pending_queue` is `None`, returns `Ok(())` without calling `queue_fn`.
 /// - If `queue_fn` succeeds, clears `*pending_queue` to `None`.
-/// - If `queue_fn` fails with `enodev_errno`, sets `*streaming = false`, clears
+/// - If `queue_fn` fails with `enodev_errno`, calls `on_disconnect`, clears
 ///   `*pending_queue` to `None`, and returns [`CameraError::Disconnected`].
-/// - On any other (transient) `queue_fn` failure, `*pending_queue` and `*streaming`
+/// - On any other (transient) `queue_fn` failure, `*pending_queue` and the stream
 ///   are left untouched so the next `dequeue()` retries re-queueing without leaking
 ///   the buffer slot.
 pub(crate) fn requeue_pending_buffer<F>(
     pending_queue: &mut Option<usize>,
-    streaming: &mut bool,
+    on_disconnect: impl FnOnce(),
     enodev_errno: i32,
     queue_fn: F,
 ) -> Result<()>
@@ -105,7 +107,7 @@ where
             Ok(())
         }
         Err(e) if e.raw_os_error() == Some(enodev_errno) => {
-            *streaming = false;
+            on_disconnect();
             *pending_queue = None;
             Err(CameraError::Disconnected(
                 "V4L2 device disconnected".to_string(),
@@ -209,6 +211,7 @@ pub(crate) struct PollProbeResult {
 
 /// Platform-agnostic V4L2 poll loop supporting non-blocking `Duration::ZERO` probes,
 /// `EINTR` retries, cancellation priority, and `cancel_efd` error detection.
+/// `drain_cancel_fn` drains the wakeup and returns the current cancellation flag.
 #[allow(dead_code)]
 pub(crate) fn poll_readable_with<P, D>(
     has_cancel: bool,
@@ -219,24 +222,21 @@ pub(crate) fn poll_readable_with<P, D>(
 ) -> io::Result<LinuxPollOutcome>
 where
     P: FnMut(i32) -> io::Result<Option<PollProbeResult>>,
-    D: FnMut(),
+    D: FnMut() -> io::Result<bool>,
 {
-    let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
+    let timer = timeout.map(|limit| (Instant::now(), limit));
     let mut probed_once = false;
 
     loop {
-        let timeout_ms: i32 = match deadline {
-            Some(dl) => {
-                let now = Instant::now();
-                if now >= dl {
-                    if probed_once {
-                        return Ok(LinuxPollOutcome::Timeout);
-                    }
-                    0
-                } else {
-                    let rem_ms = dl.saturating_duration_since(now).as_millis();
-                    i32::try_from(rem_ms.max(1)).unwrap_or(i32::MAX)
+        let timeout_ms = match timer {
+            Some((start, limit)) => {
+                let remaining = limit.saturating_sub(start.elapsed());
+                if remaining.is_zero() && probed_once {
+                    return Ok(LinuxPollOutcome::Timeout);
                 }
+                // Round up fractional milliseconds and split waits longer than poll(2) allows.
+                let ms = remaining.as_nanos().div_ceil(1_000_000);
+                i32::try_from(ms).unwrap_or(i32::MAX)
             }
             None => -1,
         };
@@ -244,13 +244,14 @@ where
         probed_once = true;
         let res = match poll_fn(timeout_ms) {
             Ok(Some(res)) => res,
+            Ok(None) if timeout_ms == i32::MAX => continue,
             Ok(None) => return Ok(LinuxPollOutcome::Timeout),
             Err(e) if e.raw_os_error() == Some(eintr_errno) => continue,
             Err(e) => return Err(e),
         };
 
-        if has_cancel && res.cancel_ready {
-            drain_cancel_fn();
+        // An earlier cancel() can finish writing its wakeup after reset().
+        if has_cancel && res.cancel_ready && drain_cancel_fn()? {
             return Ok(LinuxPollOutcome::Cancelled);
         }
         if has_cancel && res.cancel_error {
@@ -278,7 +279,7 @@ where
 pub(crate) fn dequeue_with_poll_and_eagain<T, FIsCancelled, FPoll, FDqbuf>(
     timeout: Option<Duration>,
     enodev_errno: i32,
-    streaming: &mut bool,
+    on_disconnect: impl FnOnce(),
     mut is_cancelled: FIsCancelled,
     mut poll_fn: FPoll,
     mut dqbuf_fn: FDqbuf,
@@ -288,7 +289,7 @@ where
     FPoll: FnMut(Option<Duration>) -> io::Result<LinuxPollOutcome>,
     FDqbuf: FnMut() -> io::Result<T>,
 {
-    let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
+    let timer = timeout.map(|limit| (Instant::now(), limit));
     let mut attempted_once = false;
 
     loop {
@@ -296,16 +297,10 @@ where
             return Err(CameraError::Cancelled);
         }
 
-        let remaining = match deadline {
-            Some(dl) => {
-                let rem = dl.saturating_duration_since(Instant::now());
-                if rem.is_zero() && attempted_once {
-                    return Err(CameraError::Timeout);
-                }
-                Some(rem)
-            }
-            None => None,
-        };
+        let remaining = timer.map(|(start, limit)| limit.saturating_sub(start.elapsed()));
+        if attempted_once && remaining == Some(Duration::ZERO) {
+            return Err(CameraError::Timeout);
+        }
         attempted_once = true;
 
         match poll_fn(remaining)? {
@@ -313,7 +308,7 @@ where
             LinuxPollOutcome::Timeout => return Err(CameraError::Timeout),
             LinuxPollOutcome::Cancelled => return Err(CameraError::Cancelled),
             LinuxPollOutcome::Disconnected => {
-                *streaming = false;
+                on_disconnect();
                 return Err(CameraError::Disconnected(
                     "V4L2 device hung up or disconnected".to_string(),
                 ));
@@ -326,14 +321,9 @@ where
 
         match dqbuf_fn() {
             Ok(buf) => return Ok(buf),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                if deadline.is_some_and(|dl| Instant::now() >= dl) {
-                    return Err(CameraError::Timeout);
-                }
-                continue;
-            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
             Err(e) if e.raw_os_error() == Some(enodev_errno) => {
-                *streaming = false;
+                on_disconnect();
                 return Err(CameraError::Disconnected(
                     "V4L2 device disconnected".to_string(),
                 ));
@@ -359,7 +349,9 @@ pub(crate) const fn effective_cap_flags(capabilities: u32, device_caps: u32) -> 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) const fn capture_buf_type_for_caps(capabilities: u32, device_caps: u32) -> Option<u32> {
     let flags = effective_cap_flags(capabilities, device_caps);
-    if (flags & V4L2_CAP_VIDEO_CAPTURE) != 0 {
+    if flags & V4L2_CAP_STREAMING == 0 {
+        None
+    } else if (flags & V4L2_CAP_VIDEO_CAPTURE) != 0 {
         Some(V4L2_BUF_TYPE_VIDEO_CAPTURE)
     } else if (flags & V4L2_CAP_VIDEO_CAPTURE_MPLANE) != 0 {
         Some(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
@@ -452,7 +444,7 @@ where
         Ok(None) => {
             close_fn(fd);
             Err(CameraError::DeviceNotFound(
-                "device does not support video capture".to_string(),
+                "device does not support streaming video capture".to_string(),
             ))
         }
         Err(e) => {

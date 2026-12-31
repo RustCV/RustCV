@@ -3,12 +3,16 @@
 //! All `ioctl` syscalls automatically retry on `EINTR`, devices are opened with `O_CLOEXEC`,
 //! and every `unsafe` block documents its safety invariants.
 
-use std::io;
+use std::fs::File;
+use std::io::{self, Read, Write};
 use std::mem;
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::time::Duration;
 
 use v4l2_sys_mit::*;
+
+use crate::backend::linux_helpers::{poll_readable_with, LinuxPollOutcome, PollProbeResult};
+use crate::hal::CancelHandle;
 
 // ─── V4L2 ioctl command numbers ─────────────────────────────────────────────
 
@@ -178,6 +182,16 @@ pub struct AppliedFormat {
     pub quantization: u32,
 }
 
+fn check_buffer_type(expected: u32, actual: u32) -> io::Result<()> {
+    if actual != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("V4L2 driver returned buffer type {actual}, expected {expected}"),
+        ));
+    }
+    Ok(())
+}
+
 /// Apply a video capture format (`VIDIOC_S_FMT`) and return the driver-adjusted format.
 pub fn set_format(
     fd: RawFd,
@@ -219,6 +233,7 @@ pub fn set_format(
         v4l2_ioctl(fd, VIDIOC_S_FMT, (&mut fmt as *mut v4l2_format).cast())?;
     }
 
+    check_buffer_type(buf_type, fmt.type_)?;
     if fmt.type_ == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE {
         // SAFETY: `fmt.type_` is `V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE`, selecting `pix_mp`.
         let pix_mp = unsafe { &fmt.fmt.pix_mp };
@@ -268,6 +283,7 @@ pub fn get_fps_parm(fd: RawFd, buf_type: u32) -> io::Result<v4l2_streamparm> {
             (&mut parm as *mut v4l2_streamparm).cast(),
         )?;
     }
+    check_buffer_type(buf_type, parm.type_)?;
     Ok(parm)
 }
 
@@ -295,6 +311,7 @@ pub fn set_frame_interval(
             (&mut parm as *mut v4l2_streamparm).cast(),
         )?;
     }
+    check_buffer_type(buf_type, parm.type_)?;
     Ok(parm)
 }
 
@@ -399,11 +416,18 @@ pub fn query_buffer_mmap(fd: RawFd, buf_type: u32, index: u32) -> io::Result<(us
         v4l2_ioctl(fd, VIDIOC_QUERYBUF, (&mut buf as *mut v4l2_buffer).cast())?;
     }
 
+    check_buffer_type(buf_type, buf.type_)?;
+    if buf.memory != V4L2_MEMORY_MMAP || buf.index != index {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "V4L2 QUERYBUF returned a different memory type or buffer index",
+        ));
+    }
     if buf_type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE {
-        if buf.length < 1 {
+        if buf.length != 1 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "V4L2 QUERYBUF returned 0 planes for MPLANE buffer",
+                format!("V4L2 QUERYBUF returned {} planes, expected 1", buf.length),
             ));
         }
         let length = planes[0].length as usize;
@@ -459,16 +483,20 @@ pub fn dequeue_buffer_info(fd: RawFd, buf_type: u32) -> io::Result<DequeuedBuffe
         v4l2_ioctl(fd, VIDIOC_DQBUF, (&mut buf as *mut v4l2_buffer).cast())?;
     }
 
-    let (bytesused, data_offset) = if buf_type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE {
-        if buf.length < 1 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "V4L2 DQBUF returned 0 planes for MPLANE buffer",
-            ));
-        }
-        (planes[0].bytesused, planes[0].data_offset)
-    } else {
-        (buf.bytesused, 0)
+    Ok(normalize_dequeued_buffer(buf_type, &buf, &planes[0]))
+}
+
+fn normalize_dequeued_buffer(
+    buf_type: u32,
+    buf: &v4l2_buffer,
+    plane: &v4l2_plane,
+) -> DequeuedBuffer {
+    // DQBUF transferred ownership even if the plane count is wrong. Report an empty
+    // payload so the normal corrupt-frame path returns this index to the driver.
+    let (bytesused, data_offset) = match buf_type {
+        V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE if buf.length != 1 => (0, 0),
+        V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE => (plane.bytesused, plane.data_offset),
+        _ => (buf.bytesused, 0),
     };
 
     #[allow(clippy::useless_conversion)]
@@ -476,7 +504,7 @@ pub fn dequeue_buffer_info(fd: RawFd, buf_type: u32) -> io::Result<DequeuedBuffe
     #[allow(clippy::useless_conversion)]
     let tv_usec = i64::from(buf.timestamp.tv_usec);
 
-    Ok(DequeuedBuffer {
+    DequeuedBuffer {
         index: buf.index,
         bytesused,
         data_offset,
@@ -484,7 +512,7 @@ pub fn dequeue_buffer_info(fd: RawFd, buf_type: u32) -> io::Result<DequeuedBuffe
         sequence: buf.sequence,
         tv_sec,
         tv_usec,
-    })
+    }
 }
 
 // ─── Stream control ─────────────────────────────────────────────────────────
@@ -511,61 +539,42 @@ pub fn stream_off(fd: RawFd, buf_type: u32) -> io::Result<()> {
 
 // ─── Polling & eventfd cancellation ─────────────────────────────────────────
 
-/// Outcome of waiting for either a readable V4L2 frame or a cancellation wakeup.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PollOutcome {
-    /// Device file descriptor is readable; non-blocking `VIDIOC_DQBUF` may be attempted.
-    Ready,
-    /// Timeout expired before any frame became ready.
-    Timeout,
-    /// Cancellation eventfd was signaled by [`crate::hal::CancelHandle`].
-    Cancelled,
-    /// Device hung up or reported a fatal poll error (`POLLERR | POLLHUP | POLLNVAL`).
-    Disconnected,
-}
-
 /// Create a non-blocking, close-on-exec `eventfd` for waking `poll()`.
-pub fn create_eventfd() -> io::Result<RawFd> {
+pub fn create_eventfd() -> io::Result<File> {
     // SAFETY: `eventfd` is a standard Linux syscall with no pointer arguments.
     let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
     if fd == -1 {
         Err(io::Error::last_os_error())
     } else {
-        Ok(fd)
+        // SAFETY: eventfd returned a fresh descriptor, now owned by File.
+        Ok(unsafe { File::from_raw_fd(fd) })
     }
 }
 
 /// Write `1u64` to an `eventfd` to wake any thread blocked in `poll()`.
-pub fn signal_eventfd(efd: RawFd) {
-    if efd < 0 {
-        return;
-    }
-    let val: u64 = 1;
-    // SAFETY: `val` is a valid 8-byte aligned integer as required by `eventfd(2)`.
-    let _ = unsafe { libc::write(efd, (&val as *const u64).cast(), mem::size_of::<u64>()) };
+pub fn signal_eventfd(mut efd: &File) {
+    // write_all retries EINTR. A saturated counter is already readable.
+    let _ = efd.write_all(&1u64.to_ne_bytes());
 }
 
 /// Drain any pending counter value from an `eventfd`.
-pub fn drain_eventfd(efd: RawFd) {
-    if efd < 0 {
-        return;
+pub fn drain_eventfd(mut efd: &File) -> io::Result<()> {
+    // read_exact retries EINTR. One read drains the entire non-semaphore counter.
+    match efd.read_exact(&mut [0; 8]) {
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(()),
+        result => result,
     }
-    let mut val: u64 = 0;
-    // SAFETY: `val` is a valid 8-byte writable buffer as required by `eventfd(2)`.
-    let _ = unsafe { libc::read(efd, (&mut val as *mut u64).cast(), mem::size_of::<u64>()) };
 }
 
-/// Poll `dev_fd` for readability alongside optional `cancel_efd` up to `timeout`.
+/// Poll the capture device and cancellation eventfd under a shared timeout.
 pub fn poll_readable(
     dev_fd: RawFd,
-    cancel_efd: RawFd,
+    cancel_efd: &File,
+    cancel: &CancelHandle,
     timeout: Option<Duration>,
-) -> io::Result<PollOutcome> {
-    use crate::backend::linux_helpers::{poll_readable_with, LinuxPollOutcome, PollProbeResult};
-
-    let has_cancel = cancel_efd >= 0;
-    let outcome = poll_readable_with(
-        has_cancel,
+) -> io::Result<LinuxPollOutcome> {
+    poll_readable_with(
+        true,
         timeout,
         libc::EINTR,
         |timeout_ms| {
@@ -576,15 +585,13 @@ pub fn poll_readable(
                     revents: 0,
                 },
                 libc::pollfd {
-                    fd: cancel_efd,
+                    fd: cancel_efd.as_raw_fd(),
                     events: libc::POLLIN,
                     revents: 0,
                 },
             ];
-            let nfds: libc::nfds_t = if has_cancel { 2 } else { 1 };
-
-            // SAFETY: `fds` has length 2 >= `nfds`, and all descriptors are valid or ignored (`< 0`).
-            let rc = unsafe { libc::poll(fds.as_mut_ptr(), nfds, timeout_ms) };
+            // SAFETY: both pollfd entries remain valid for the call.
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout_ms) };
             if rc == 0 {
                 return Ok(None);
             }
@@ -596,19 +603,15 @@ pub fn poll_readable(
             Ok(Some(PollProbeResult {
                 dev_ready: (fds[0].revents & libc::POLLIN) != 0,
                 dev_error: (fds[0].revents & err_mask) != 0,
-                cancel_ready: has_cancel && (fds[1].revents & libc::POLLIN) != 0,
-                cancel_error: has_cancel && (fds[1].revents & err_mask) != 0,
+                cancel_ready: (fds[1].revents & libc::POLLIN) != 0,
+                cancel_error: (fds[1].revents & err_mask) != 0,
             }))
         },
-        || drain_eventfd(cancel_efd),
-    )?;
-
-    Ok(match outcome {
-        LinuxPollOutcome::Ready => PollOutcome::Ready,
-        LinuxPollOutcome::Timeout => PollOutcome::Timeout,
-        LinuxPollOutcome::Cancelled => PollOutcome::Cancelled,
-        LinuxPollOutcome::Disconnected => PollOutcome::Disconnected,
-    })
+        || {
+            drain_eventfd(cancel_efd)?;
+            Ok(cancel.is_cancelled())
+        },
+    )
 }
 
 // ─── Device open/close ──────────────────────────────────────────────────────
@@ -719,6 +722,27 @@ pub fn munmap_buffer(ptr: *mut u8, length: usize) {
         // SAFETY: `ptr` and `length` match the prior `mmap_buffer` call and are unmapped once.
         unsafe {
             libc::munmap(ptr.cast::<libc::c_void>(), length);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_mplane_count_preserves_index_for_requeue() {
+        // SAFETY: these V4L2 structures accept all-zero initialization.
+        let (mut buf, mut plane): (v4l2_buffer, v4l2_plane) = unsafe { mem::zeroed() };
+        buf.index = 3;
+        plane.bytesused = 512;
+        plane.data_offset = 16;
+        for count in [0, 1, 2] {
+            buf.length = count;
+            let frame = normalize_dequeued_buffer(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, &buf, &plane);
+            assert_eq!(frame.index, 3);
+            let payload = if count == 1 { (512, 16) } else { (0, 0) };
+            assert_eq!((frame.bytesused, frame.data_offset), payload);
         }
     }
 }

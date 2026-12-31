@@ -48,10 +48,15 @@ fn requeue_pending_buffer_noop_when_none() {
         let mut streaming = initial_streaming;
         let mut called = false;
 
-        let res = requeue_pending_buffer(&mut pending_queue, &mut streaming, TEST_ENODEV, |_| {
-            called = true;
-            Ok(())
-        });
+        let res = requeue_pending_buffer(
+            &mut pending_queue,
+            || streaming = false,
+            TEST_ENODEV,
+            |_| {
+                called = true;
+                Ok(())
+            },
+        );
 
         assert!(
             res.is_ok(),
@@ -73,11 +78,15 @@ fn requeue_pending_buffer_clears_pending_and_keeps_streaming_on_success() {
         let mut streaming = true;
         let mut queued = Vec::new();
 
-        let res =
-            requeue_pending_buffer(&mut pending_queue, &mut streaming, TEST_ENODEV, |buf_idx| {
+        let res = requeue_pending_buffer(
+            &mut pending_queue,
+            || streaming = false,
+            TEST_ENODEV,
+            |buf_idx| {
                 queued.push(buf_idx);
                 Ok(())
-            });
+            },
+        );
 
         assert!(res.is_ok(), "expected Ok(()) for index {idx}, got {res:?}");
         assert_eq!(queued, vec![idx as u32]);
@@ -94,10 +103,15 @@ fn requeue_pending_buffer_enodev_disconnects_and_clears_state() {
     let mut streaming = true;
     let mut queued = Vec::new();
 
-    let res = requeue_pending_buffer(&mut pending_queue, &mut streaming, TEST_ENODEV, |buf_idx| {
-        queued.push(buf_idx);
-        Err(io::Error::from_raw_os_error(TEST_ENODEV))
-    });
+    let res = requeue_pending_buffer(
+        &mut pending_queue,
+        || streaming = false,
+        TEST_ENODEV,
+        |buf_idx| {
+            queued.push(buf_idx);
+            Err(io::Error::from_raw_os_error(TEST_ENODEV))
+        },
+    );
 
     assert!(
         matches!(res, Err(CameraError::Disconnected(_))),
@@ -126,11 +140,15 @@ fn requeue_pending_buffer_transient_errors_preserve_pending_and_recover_on_retry
         let mut streaming = true;
         let mut queued = Vec::new();
 
-        let err_res =
-            requeue_pending_buffer(&mut pending_queue, &mut streaming, TEST_ENODEV, |buf_idx| {
+        let err_res = requeue_pending_buffer(
+            &mut pending_queue,
+            || streaming = false,
+            TEST_ENODEV,
+            |buf_idx| {
                 queued.push(buf_idx);
                 Err(io::Error::from_raw_os_error(errno))
-            });
+            },
+        );
 
         match err_res {
             Err(CameraError::Io(ref e)) => {
@@ -153,11 +171,15 @@ fn requeue_pending_buffer_transient_errors_preserve_pending_and_recover_on_retry
 
         // Simulate next dequeue() retrying requeue_pending_buffer where QBUF succeeds.
         let mut retried = Vec::new();
-        let retry_res =
-            requeue_pending_buffer(&mut pending_queue, &mut streaming, TEST_ENODEV, |buf_idx| {
+        let retry_res = requeue_pending_buffer(
+            &mut pending_queue,
+            || streaming = false,
+            TEST_ENODEV,
+            |buf_idx| {
                 retried.push(buf_idx);
                 Ok(())
-            });
+            },
+        );
 
         assert!(
             retry_res.is_ok(),
@@ -182,11 +204,15 @@ fn requeue_pending_buffer_multiple_transient_errors_then_enodev() {
         (TEST_EIO, "EIO"),
     ] {
         let mut passed_idx = None;
-        let res =
-            requeue_pending_buffer(&mut pending_queue, &mut streaming, TEST_ENODEV, |buf_idx| {
+        let res = requeue_pending_buffer(
+            &mut pending_queue,
+            || streaming = false,
+            TEST_ENODEV,
+            |buf_idx| {
                 passed_idx = Some(buf_idx);
                 Err(io::Error::from_raw_os_error(errno))
-            });
+            },
+        );
         assert!(
             matches!(res, Err(CameraError::Io(ref e)) if e.raw_os_error() == Some(errno)),
             "expected Io({label}), got {res:?}"
@@ -197,11 +223,15 @@ fn requeue_pending_buffer_multiple_transient_errors_then_enodev() {
     }
 
     let mut final_idx = None;
-    let disconnect_res =
-        requeue_pending_buffer(&mut pending_queue, &mut streaming, TEST_ENODEV, |buf_idx| {
+    let disconnect_res = requeue_pending_buffer(
+        &mut pending_queue,
+        || streaming = false,
+        TEST_ENODEV,
+        |buf_idx| {
             final_idx = Some(buf_idx);
             Err(io::Error::from_raw_os_error(TEST_ENODEV))
-        });
+        },
+    );
 
     assert!(
         matches!(disconnect_res, Err(CameraError::Disconnected(_))),
@@ -212,10 +242,15 @@ fn requeue_pending_buffer_multiple_transient_errors_then_enodev() {
     assert_eq!(pending_queue, None);
 
     let mut called_after_disconnect = false;
-    let after_res = requeue_pending_buffer(&mut pending_queue, &mut streaming, TEST_ENODEV, |_| {
-        called_after_disconnect = true;
-        Ok(())
-    });
+    let after_res = requeue_pending_buffer(
+        &mut pending_queue,
+        || streaming = false,
+        TEST_ENODEV,
+        |_| {
+            called_after_disconnect = true;
+            Ok(())
+        },
+    );
     assert!(after_res.is_ok());
     assert!(!called_after_disconnect);
     assert!(!streaming);
@@ -240,8 +275,11 @@ fn requeue_pending_buffer_multi_buffer_ring_recovers_without_starvation() {
     while successful_frames < SUCCESSFUL_ITERATIONS {
         assert_ring_invariants(&driver_queue, pending_queue, BUFFER_COUNT);
 
-        let requeue_res =
-            requeue_pending_buffer(&mut pending_queue, &mut streaming, TEST_ENODEV, |buf_idx| {
+        let requeue_res = requeue_pending_buffer(
+            &mut pending_queue,
+            || streaming = false,
+            TEST_ENODEV,
+            |buf_idx| {
                 if buf_idx == 2 {
                     index2_requeue_attempts += 1;
                     // Inject transient QBUF failures on index 2 (first and fifth re-queue attempts).
@@ -251,7 +289,8 @@ fn requeue_pending_buffer_multi_buffer_ring_recovers_without_starvation() {
                 }
                 driver_queue.push_back(buf_idx as usize);
                 Ok(())
-            });
+            },
+        );
 
         match requeue_res {
             Ok(()) => {
@@ -302,10 +341,15 @@ fn requeue_pending_buffer_index_overflow_returns_io_without_calling_queue_fn() {
     let mut streaming = true;
     let mut called = false;
 
-    let res = requeue_pending_buffer(&mut pending_queue, &mut streaming, TEST_ENODEV, |_| {
-        called = true;
-        Ok(())
-    });
+    let res = requeue_pending_buffer(
+        &mut pending_queue,
+        || streaming = false,
+        TEST_ENODEV,
+        |_| {
+            called = true;
+            Ok(())
+        },
+    );
 
     assert!(
         matches!(res, Err(CameraError::Io(_))),
@@ -526,6 +570,7 @@ fn poll_readable_zero_timeout_probes_once_before_returning_timeout() {
             },
             || {
                 drain_calls += 1;
+                Ok(true)
             },
         )
         .unwrap_or_else(|e| panic!("{label} case failed unexpectedly: {e:?}"));
@@ -568,6 +613,7 @@ fn poll_readable_cancel_efd_error_fails_without_spinning_and_prefers_ready_cance
         },
         || {
             error_drains += 1;
+            Ok(true)
         },
     )
     .expect_err("expected BrokenPipe error when cancel_efd reports POLLERR/POLLHUP/POLLNVAL");
@@ -594,6 +640,7 @@ fn poll_readable_cancel_efd_error_fails_without_spinning_and_prefers_ready_cance
         },
         || {
             cancel_drains += 1;
+            Ok(true)
         },
     )
     .expect("cancel_ready must take precedence over cancel_error");
@@ -630,6 +677,7 @@ fn poll_readable_cancel_efd_error_fails_without_spinning_and_prefers_ready_cance
         },
         || {
             no_cancel_drains += 1;
+            Ok(true)
         },
     )
     .expect("has_cancel == false must ignore cancel_error");
@@ -736,6 +784,43 @@ fn poll_readable_handles_dev_disconnect_eintr_and_spurious_wakeup_bounds() {
     assert_eq!(spurious_timeouts, vec![0]);
 }
 
+#[test]
+fn finite_timeouts_span_multiple_poll_calls_even_when_instant_would_overflow() {
+    for timeout in [Duration::MAX, Duration::from_secs(3_000_000)] {
+        let mut probes = 0;
+        let mut streaming = true;
+        let frame = dequeue_with_poll_and_eagain(
+            Some(timeout),
+            TEST_ENODEV,
+            || streaming = false,
+            || false,
+            |remaining| {
+                poll_readable_with(
+                    false,
+                    remaining,
+                    TEST_EINTR,
+                    |ms| {
+                        assert_eq!(ms, i32::MAX);
+                        probes += 1;
+                        if probes == 1 {
+                            return Ok(None);
+                        }
+                        Ok(Some(PollProbeResult {
+                            dev_ready: true,
+                            ..Default::default()
+                        }))
+                    },
+                    || unreachable!(),
+                )
+            },
+            || Ok(42),
+        );
+        assert_eq!(frame.unwrap(), 42);
+        assert_eq!(probes, 2);
+        assert!(streaming);
+    }
+}
+
 // ─── 7. Issue #42: MPLANE Caps, Stepwise Modes, Open FD Leak & Format Check ─
 
 #[test]
@@ -743,21 +828,24 @@ fn capture_buf_type_for_caps_supports_single_and_multi_planar_with_device_caps()
     const V4L2_CAP_VIDEO_OUTPUT: u32 = 0x0000_0002;
     const V4L2_CAP_META_CAPTURE: u32 = 0x0080_0000;
 
-    // 1. Single-planar capture only -> V4L2_BUF_TYPE_VIDEO_CAPTURE
+    // 1. Single-planar streaming capture -> V4L2_BUF_TYPE_VIDEO_CAPTURE
     assert_eq!(
-        capture_buf_type_for_caps(V4L2_CAP_VIDEO_CAPTURE, 0),
+        capture_buf_type_for_caps(V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING, 0),
         Some(V4L2_BUF_TYPE_VIDEO_CAPTURE)
     );
 
     // 2. Multi-planar-only capture (SoC ISPs) -> V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE
     assert_eq!(
-        capture_buf_type_for_caps(V4L2_CAP_VIDEO_CAPTURE_MPLANE, 0),
+        capture_buf_type_for_caps(V4L2_CAP_VIDEO_CAPTURE_MPLANE | V4L2_CAP_STREAMING, 0),
         Some(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
     );
 
     // 3. Both single- and multi-planar set -> prefers single-planar
     assert_eq!(
-        capture_buf_type_for_caps(V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_VIDEO_CAPTURE_MPLANE, 0),
+        capture_buf_type_for_caps(
+            V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_VIDEO_CAPTURE_MPLANE | V4L2_CAP_STREAMING,
+            0
+        ),
         Some(V4L2_BUF_TYPE_VIDEO_CAPTURE)
     );
 
@@ -765,14 +853,14 @@ fn capture_buf_type_for_caps_supports_single_and_multi_planar_with_device_caps()
     assert_eq!(
         capture_buf_type_for_caps(
             V4L2_CAP_DEVICE_CAPS | V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_META_CAPTURE,
-            V4L2_CAP_META_CAPTURE
+            V4L2_CAP_META_CAPTURE | V4L2_CAP_STREAMING
         ),
         None
     );
     assert_eq!(
         capture_buf_type_for_caps(
             V4L2_CAP_DEVICE_CAPS | V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_VIDEO_CAPTURE_MPLANE,
-            V4L2_CAP_VIDEO_CAPTURE_MPLANE
+            V4L2_CAP_VIDEO_CAPTURE_MPLANE | V4L2_CAP_STREAMING
         ),
         Some(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
     );
@@ -961,7 +1049,7 @@ fn dequeue_with_poll_and_eagain_retries_transient_would_block_then_succeeds() {
     let buf = dequeue_with_poll_and_eagain(
         Some(Duration::from_millis(500)),
         TEST_ENODEV,
-        &mut streaming,
+        || streaming = false,
         || false,
         |_rem| {
             poll_calls += 1;
@@ -991,7 +1079,7 @@ fn dequeue_with_poll_and_eagain_honors_shared_deadline_and_zero_timeout() {
     let err = dequeue_with_poll_and_eagain::<u32, _, _, _>(
         Some(Duration::from_millis(20)),
         TEST_ENODEV,
-        &mut streaming,
+        || streaming = false,
         || false,
         |_rem| {
             std::thread::sleep(Duration::from_millis(8));
@@ -1007,7 +1095,7 @@ fn dequeue_with_poll_and_eagain_honors_shared_deadline_and_zero_timeout() {
     let err_zero = dequeue_with_poll_and_eagain::<u32, _, _, _>(
         Some(Duration::ZERO),
         TEST_ENODEV,
-        &mut streaming,
+        || streaming = false,
         || false,
         |rem| {
             zero_polls += 1;
@@ -1029,7 +1117,7 @@ fn dequeue_with_poll_and_eagain_honors_cancel_race_and_disconnect() {
     let err = dequeue_with_poll_and_eagain::<u32, _, _, _>(
         Some(Duration::from_secs(5)),
         TEST_ENODEV,
-        &mut streaming,
+        || streaming = false,
         || cancelled.get(),
         |_rem| {
             cancelled.set(true);
@@ -1048,7 +1136,7 @@ fn dequeue_with_poll_and_eagain_honors_cancel_race_and_disconnect() {
     let err_enodev = dequeue_with_poll_and_eagain::<u32, _, _, _>(
         None,
         TEST_ENODEV,
-        &mut streaming,
+        || streaming = false,
         || false,
         |_rem| Ok(LinuxPollOutcome::Ready),
         || Err(io::Error::from_raw_os_error(TEST_ENODEV)),
@@ -1061,7 +1149,7 @@ fn dequeue_with_poll_and_eagain_honors_cancel_race_and_disconnect() {
     let err_poll_disc = dequeue_with_poll_and_eagain::<u32, _, _, _>(
         None,
         TEST_ENODEV,
-        &mut streaming,
+        || streaming = false,
         || false,
         |_rem| Ok(LinuxPollOutcome::Disconnected),
         || Ok(1),

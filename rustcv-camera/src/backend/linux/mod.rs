@@ -10,7 +10,7 @@
 use std::fs;
 use std::io;
 use std::os::fd::RawFd;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 mod sys;
@@ -89,16 +89,8 @@ fn map_v4l2_quantization(quant: u32, colorspace: u32, is_rgb: bool) -> ColorRang
         1 => ColorRange::Full,
         // V4L2_QUANTIZATION_LIM_RANGE = 2
         2 => ColorRange::Limited,
-        // V4L2_QUANTIZATION_DEFAULT = 0: follows kernel `V4L2_MAP_QUANTIZATION_DEFAULT`:
-        // RGB defaults to Full (except BT.2020 = Limited); YUV defaults to Limited (except JPEG = Full).
-        _ if is_rgb => {
-            if colorspace == 10 {
-                ColorRange::Limited
-            } else {
-                ColorRange::Full
-            }
-        }
-        _ if colorspace == 7 => ColorRange::Full,
+        // V4L2_MAP_QUANTIZATION_DEFAULT defaults RGB and JPEG to full range.
+        _ if is_rgb || colorspace == 7 => ColorRange::Full,
         _ => ColorRange::Limited,
     }
 }
@@ -200,10 +192,13 @@ fn fps_bounds_from_cap(fps_cap: &FpsCapability) -> (u32, u32) {
         FpsCapability::Range {
             min_milli_fps,
             max_milli_fps,
-        } => (
-            ((min_milli_fps + 500) / 1000) as u32,
-            ((max_milli_fps + 500) / 1000) as u32,
-        ),
+        } => {
+            let round =
+                |milli: u64| (milli.saturating_add(500) / 1000).min(u64::from(u32::MAX)) as u32;
+            let min_fps = round(*min_milli_fps);
+            let max_fps = round(*max_milli_fps);
+            (min_fps.min(max_fps), min_fps.max(max_fps))
+        }
         _ => (0, 0),
     }
 }
@@ -280,13 +275,32 @@ fn enumerate_modes_for_fd(fd: RawFd, buf_type: u32) -> Vec<CameraMode> {
 
 // ─── V4l2Backend ────────────────────────────────────────────────────────────
 
+// Bound both the request and the driver response before reserving userspace memory.
+// Allow room above the traditional VIDEO_MAX_FRAME (32) for newer drivers.
+const MAX_V4L2_BUFFERS: u32 = 64;
+
+fn request_capture_buffers(
+    count: u32,
+    request: impl FnOnce(u32) -> io::Result<u32>,
+) -> Result<u32> {
+    let actual = request(count.clamp(2, MAX_V4L2_BUFFERS))?;
+    if !(2..=MAX_V4L2_BUFFERS).contains(&actual) {
+        return Err(CameraError::BufferAllocationFailed);
+    }
+    Ok(actual)
+}
+
+fn stop_queue(fd: RawFd, buf_type: u32, streaming: &mut bool) {
+    // A disconnected source can leave a live kernel queue, e.g. after HDMI signal loss.
+    let _ = v4l2_sys::stream_off(fd, buf_type);
+    *streaming = false;
+}
+
 /// Linux V4L2 synchronous zero-copy capture backend.
 pub struct V4l2Backend {
     fd: RawFd,
     buf_type: u32,
-    /// Shared `eventfd` slot cleared before closing so cross-thread `CancelHandle` wakers stay safe.
-    cancel_efd_slot: Arc<Mutex<Option<RawFd>>>,
-    cancel_efd: RawFd,
+    cancel_efd: Option<Arc<fs::File>>,
     cancel: CancelHandle,
     buffers: Vec<MmapBuffer>,
     pending_queue: Option<usize>,
@@ -310,25 +324,11 @@ impl Default for V4l2Backend {
 impl V4l2Backend {
     /// Create a new uninitialized V4L2 backend.
     pub fn new() -> Self {
-        let cancel_efd = v4l2_sys::create_eventfd().unwrap_or(-1);
-        let cancel_efd_slot = Arc::new(Mutex::new((cancel_efd >= 0).then_some(cancel_efd)));
-        let cancel = CancelHandle::new();
-
-        let wake_slot = Arc::clone(&cancel_efd_slot);
-        cancel.register_waker(move || {
-            if let Ok(guard) = wake_slot.lock() {
-                if let Some(efd) = *guard {
-                    v4l2_sys::signal_eventfd(efd);
-                }
-            }
-        });
-
         Self {
             fd: -1,
             buf_type: v4l2_sys::V4L2_BUF_TYPE_VIDEO_CAPTURE,
-            cancel_efd_slot,
-            cancel_efd,
-            cancel,
+            cancel_efd: None,
+            cancel: CancelHandle::new(),
             buffers: Vec::new(),
             pending_queue: None,
             width: 0,
@@ -341,6 +341,25 @@ impl V4l2Backend {
             streaming: false,
             ts_anchor: None,
         }
+    }
+
+    fn reset_cancellation(&mut self) -> io::Result<()> {
+        self.cancel.reset();
+        if let Some(efd) = &self.cancel_efd {
+            return v4l2_sys::drain_eventfd(efd);
+        }
+
+        // Allocate during open so a missing wakeup descriptor fails the operation.
+        // A concurrent callback keeps the file alive only for the duration of its write.
+        let efd = Arc::new(v4l2_sys::create_eventfd()?);
+        let weak = Arc::downgrade(&efd);
+        self.cancel.register_waker(move || {
+            if let Some(efd) = weak.upgrade() {
+                v4l2_sys::signal_eventfd(&efd);
+            }
+        });
+        self.cancel_efd = Some(efd);
+        Ok(())
     }
 
     fn release_device(&mut self) {
@@ -508,6 +527,12 @@ impl V4l2Backend {
             selected.height,
             selected.pixel_format.to_fourcc(),
         )?;
+        if applied.width == 0 || applied.height == 0 {
+            return Err(CameraError::ResolutionNotSupported(
+                applied.width,
+                applied.height,
+            ));
+        }
         self.width = applied.width;
         self.height = applied.height;
         self.bytes_per_line = applied.bytes_per_line;
@@ -544,15 +569,36 @@ impl V4l2Backend {
         ))
     }
 
-    fn allocate_buffers(&mut self, count: u32) -> Result<()> {
-        let req = v4l2_sys::request_buffers(self.fd, self.buf_type, count)?;
-        let actual_count = req.count;
+    fn requeue_pending(&mut self) -> Result<()> {
+        let fd = self.fd;
+        let buf_type = self.buf_type;
+        crate::backend::linux_helpers::requeue_pending_buffer(
+            &mut self.pending_queue,
+            || stop_queue(fd, buf_type, &mut self.streaming),
+            libc::ENODEV,
+            |idx| v4l2_sys::queue_buffer(fd, buf_type, idx),
+        )
+    }
 
-        if actual_count < 2 {
-            return Err(CameraError::BufferAllocationFailed);
+    fn gain_control(&self) -> Result<v4l2_sys_mit::v4l2_queryctrl> {
+        let qc = v4l2_sys::query_control(self.fd, v4l2_sys::V4L2_CID_GAIN)
+            .map_err(|e| map_ctrl_err("gain", e))?;
+        if (qc.flags & V4L2_CTRL_FLAG_DISABLED) != 0 {
+            return Err(CameraError::ControlNotSupported(
+                "V4L2 control 'gain' is disabled".to_string(),
+            ));
         }
+        Ok(qc)
+    }
 
-        let mut buffers = Vec::with_capacity(actual_count as usize);
+    fn allocate_buffers(&mut self, count: u32) -> Result<()> {
+        let actual_count = request_capture_buffers(count, |requested| {
+            v4l2_sys::request_buffers(self.fd, self.buf_type, requested).map(|req| req.count)
+        })?;
+        let mut buffers = Vec::new();
+        buffers
+            .try_reserve_exact(actual_count as usize)
+            .map_err(|_| CameraError::BufferAllocationFailed)?;
         for i in 0..actual_count {
             let (length, offset) = v4l2_sys::query_buffer_mmap(self.fd, self.buf_type, i)?;
             let ptr = v4l2_sys::mmap_buffer(self.fd, length, offset)?;
@@ -567,8 +613,7 @@ impl V4l2Backend {
 impl CameraBackend for V4l2Backend {
     fn open(&mut self, device: &str, config: &CameraConfig) -> Result<ResolvedConfig> {
         self.release_device();
-        self.cancel.reset();
-        v4l2_sys::drain_eventfd(self.cancel_efd);
+        self.reset_cancellation()?;
         self.timeout = config.timeout_duration();
 
         let path = crate::backend::linux_helpers::resolve_v4l2_device_path(device)?;
@@ -626,9 +671,8 @@ impl CameraBackend for V4l2Backend {
         if self.fd < 0 || self.buffers.is_empty() {
             return Err(CameraError::StreamNotStarted);
         }
-        self.cancel.reset();
+        self.reset_cancellation()?;
         self.ts_anchor = None;
-        v4l2_sys::drain_eventfd(self.cancel_efd);
 
         for i in 0..self.buffers.len() {
             if let Err(e) = v4l2_sys::queue_buffer(self.fd, self.buf_type, i as u32) {
@@ -648,8 +692,7 @@ impl CameraBackend for V4l2Backend {
         if !self.streaming {
             return Ok(());
         }
-        let _ = v4l2_sys::stream_off(self.fd, self.buf_type);
-        self.streaming = false;
+        stop_queue(self.fd, self.buf_type, &mut self.streaming);
         self.pending_queue = None;
         Ok(())
     }
@@ -664,39 +707,21 @@ impl CameraBackend for V4l2Backend {
 
         let fd = self.fd;
         let buf_type = self.buf_type;
-        crate::backend::linux_helpers::requeue_pending_buffer(
-            &mut self.pending_queue,
-            &mut self.streaming,
-            libc::ENODEV,
-            |idx| v4l2_sys::queue_buffer(fd, buf_type, idx),
-        )?;
+        self.requeue_pending()?;
 
         // Poll non-blocking device readability alongside cancellation eventfd and configured
         // timeout, retrying `EAGAIN`/`WouldBlock` from `VIDIOC_DQBUF` against a shared deadline.
-        let cancel_efd = self.cancel_efd;
-        let timeout = self.timeout;
+        let cancel_efd = self
+            .cancel_efd
+            .as_deref()
+            .ok_or(CameraError::StreamNotStarted)?;
         let cancel = &self.cancel;
         let v4l2_buf = crate::backend::linux_helpers::dequeue_with_poll_and_eagain(
-            timeout,
+            self.timeout,
             libc::ENODEV,
-            &mut self.streaming,
+            || stop_queue(fd, buf_type, &mut self.streaming),
             || cancel.is_cancelled(),
-            |rem| {
-                v4l2_sys::poll_readable(fd, cancel_efd, rem).map(|outcome| match outcome {
-                    v4l2_sys::PollOutcome::Ready => {
-                        crate::backend::linux_helpers::LinuxPollOutcome::Ready
-                    }
-                    v4l2_sys::PollOutcome::Timeout => {
-                        crate::backend::linux_helpers::LinuxPollOutcome::Timeout
-                    }
-                    v4l2_sys::PollOutcome::Cancelled => {
-                        crate::backend::linux_helpers::LinuxPollOutcome::Cancelled
-                    }
-                    v4l2_sys::PollOutcome::Disconnected => {
-                        crate::backend::linux_helpers::LinuxPollOutcome::Disconnected
-                    }
-                })
-            },
+            |rem| v4l2_sys::poll_readable(fd, cancel_efd, cancel, rem),
             || v4l2_sys::dequeue_buffer_info(fd, buf_type),
         )?;
         let host_arrival = monotonic_now_us();
@@ -714,42 +739,30 @@ impl CameraBackend for V4l2Backend {
             )));
         }
 
+        self.pending_queue = Some(index);
         let buf = &self.buffers[index];
-        if (v4l2_buf.flags & v4l2_sys::V4L2_BUF_FLAG_ERROR) != 0
-            || bytesused == 0
+        let invalid = if (v4l2_buf.flags & v4l2_sys::V4L2_BUF_FLAG_ERROR) != 0
             || data_offset >= bytesused
         {
-            if let Err(e) = v4l2_sys::queue_buffer(self.fd, self.buf_type, index as u32) {
-                if e.raw_os_error() == Some(libc::ENODEV) {
-                    self.streaming = false;
-                    return Err(CameraError::Disconnected(
-                        "V4L2 device disconnected".to_string(),
-                    ));
-                }
-                self.pending_queue = Some(index);
-            }
-            return Err(CameraError::DecodeError(format!(
+            Some(format!(
                 "V4L2 driver flagged corrupt/empty frame (flags=0x{:x}, bytesused={bytesused}, data_offset={data_offset})",
                 v4l2_buf.flags
-            )));
-        }
-        if bytesused > buf.length {
-            if let Err(e) = v4l2_sys::queue_buffer(self.fd, self.buf_type, index as u32) {
-                if e.raw_os_error() == Some(libc::ENODEV) {
-                    self.streaming = false;
-                    return Err(CameraError::Disconnected(
-                        "V4L2 device disconnected".to_string(),
-                    ));
-                }
-                self.pending_queue = Some(index);
-            }
-            return Err(CameraError::DecodeError(format!(
+            ))
+        } else if bytesused > buf.length {
+            Some(format!(
                 "V4L2 bytesused ({bytesused}) exceeds mapped buffer length ({})",
                 buf.length
-            )));
+            ))
+        } else {
+            None
+        };
+        if let Some(message) = invalid {
+            // A transient QBUF failure leaves the index pending for the next dequeue.
+            if let Err(err @ CameraError::Disconnected(_)) = self.requeue_pending() {
+                return Err(err);
+            }
+            return Err(CameraError::DecodeError(message));
         }
-
-        self.pending_queue = Some(index);
 
         // SAFETY: `index < self.buffers.len()`, `data_offset < bytesused <= buf.length`, and
         // `buf.ptr` remains mapped and exclusively owned by userspace until re-queued on next `dequeue()`.
@@ -821,7 +834,10 @@ impl CameraControls for V4l2Backend {
                 v4l2_sys::V4L2_CID_EXPOSURE_AUTO,
                 v4l2_sys::V4L2_EXPOSURE_APERTURE_PRIORITY,
             )
-            .or_else(|_| {
+            .or_else(|err| {
+                if !matches!(err.raw_os_error(), Some(libc::EINVAL | libc::ERANGE)) {
+                    return Err(err);
+                }
                 v4l2_sys::set_control(
                     self.fd,
                     v4l2_sys::V4L2_CID_EXPOSURE_AUTO,
@@ -884,13 +900,7 @@ impl CameraControls for V4l2Backend {
     }
 
     fn set_gain(&mut self, gain: f32) -> Result<()> {
-        let qc = v4l2_sys::query_control(self.fd, v4l2_sys::V4L2_CID_GAIN)
-            .map_err(|e| map_ctrl_err("gain", e))?;
-        if (qc.flags & V4L2_CTRL_FLAG_DISABLED) != 0 {
-            return Err(CameraError::ControlNotSupported(
-                "V4L2 control 'gain' is disabled".to_string(),
-            ));
-        }
+        let qc = self.gain_control()?;
         let raw = crate::backend::control_helpers::snap_normalized_control_value(
             gain, qc.minimum, qc.maximum, qc.step,
         );
@@ -899,8 +909,7 @@ impl CameraControls for V4l2Backend {
     }
 
     fn gain(&self) -> Result<f32> {
-        let qc = v4l2_sys::query_control(self.fd, v4l2_sys::V4L2_CID_GAIN)
-            .map_err(|e| map_ctrl_err("gain", e))?;
+        let qc = self.gain_control()?;
         let raw = v4l2_sys::get_control(self.fd, v4l2_sys::V4L2_CID_GAIN)
             .map_err(|e| map_ctrl_err("gain", e))?;
         let span = (i64::from(qc.maximum) - i64::from(qc.minimum)).max(1) as f64;
@@ -987,10 +996,91 @@ impl CameraControls for V4l2Backend {
 impl Drop for V4l2Backend {
     fn drop(&mut self) {
         self.release_device();
-        if let Ok(mut guard) = self.cancel_efd_slot.lock() {
-            *guard = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eventfd_ignores_stale_wakeups_and_prioritizes_active_cancellation() {
+        use crate::backend::linux_helpers::LinuxPollOutcome;
+        use std::os::fd::AsRawFd;
+
+        let mut backend = V4l2Backend::new();
+        let cancel = backend.cancel_handle().unwrap();
+        backend.reset_cancellation().unwrap();
+        let device = v4l2_sys::create_eventfd().unwrap();
+        let probe = || {
+            v4l2_sys::poll_readable(
+                device.as_raw_fd(),
+                backend.cancel_efd.as_deref().unwrap(),
+                &cancel,
+                Some(Duration::ZERO),
+            )
+            .unwrap()
+        };
+
+        cancel.cancel();
+        cancel.reset();
+        assert_eq!(probe(), LinuxPollOutcome::Timeout);
+
+        v4l2_sys::signal_eventfd(&device);
+        cancel.cancel();
+        cancel.reset();
+        assert_eq!(probe(), LinuxPollOutcome::Ready);
+        cancel.cancel();
+        assert_eq!(probe(), LinuxPollOutcome::Cancelled);
+        backend.reset_cancellation().unwrap();
+        assert!(!cancel.is_cancelled());
+    }
+
+    #[test]
+    fn buffer_requests_are_bounded_and_driver_counts_are_checked() {
+        assert_eq!(request_capture_buffers(0, Ok).unwrap(), 2);
+        assert_eq!(
+            request_capture_buffers(u32::MAX, Ok).unwrap(),
+            MAX_V4L2_BUFFERS
+        );
+        assert_eq!(request_capture_buffers(5, |_| Ok(3)).unwrap(), 3);
+        for count in [0, 1, MAX_V4L2_BUFFERS + 1, u32::MAX] {
+            assert!(matches!(
+                request_capture_buffers(5, |_| Ok(count)),
+                Err(CameraError::BufferAllocationFailed)
+            ));
         }
-        v4l2_sys::close_fd(self.cancel_efd);
-        self.cancel_efd = -1;
+    }
+
+    #[test]
+    fn capture_requires_streaming_on_the_actual_node() {
+        use v4l2_sys_mit::{V4L2_CAP_DEVICE_CAPS, V4L2_CAP_STREAMING, V4L2_CAP_VIDEO_CAPTURE};
+        // SAFETY: a zeroed capability record has valid integer and byte-array fields.
+        let mut caps: v4l2_sys_mit::v4l2_capability = unsafe { std::mem::zeroed() };
+        caps.capabilities = V4L2_CAP_DEVICE_CAPS | V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING;
+        caps.device_caps = V4L2_CAP_VIDEO_CAPTURE;
+        assert_eq!(capture_buf_type(&caps), None);
+        caps.device_caps |= V4L2_CAP_STREAMING;
+        assert_eq!(
+            capture_buf_type(&caps),
+            Some(v4l2_sys::V4L2_BUF_TYPE_VIDEO_CAPTURE)
+        );
+    }
+
+    #[test]
+    fn advertised_fps_range_orders_inverted_intervals() {
+        let range = FpsCapability::Range {
+            min_milli_fps: 59_940,
+            max_milli_fps: 29_970,
+        };
+        assert_eq!(fps_bounds_from_cap(&range), (30, 60));
+    }
+
+    #[test]
+    fn default_quantization_matches_v4l2_for_bt2020_and_jpeg() {
+        assert_eq!(map_v4l2_quantization(0, 10, true), ColorRange::Full);
+        assert_eq!(map_v4l2_quantization(0, 10, false), ColorRange::Limited);
+        assert_eq!(map_v4l2_quantization(0, 7, false), ColorRange::Full);
+        assert_eq!(map_v4l2_quantization(2, 10, true), ColorRange::Limited);
     }
 }
