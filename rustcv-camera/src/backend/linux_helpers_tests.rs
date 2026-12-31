@@ -949,3 +949,123 @@ fn validate_applied_pixel_format_rejects_silent_driver_override() {
     assert!(validate_applied_pixel_format(Some(PixelFormat::Mjpeg), PixelFormat::Mjpeg).is_ok());
     assert!(validate_applied_pixel_format(None, PixelFormat::Yuyv).is_ok());
 }
+
+// ─── Issue #80: Non-Blocking V4L2 Dequeue with EAGAIN Retry & Deadline ──────
+
+#[test]
+fn dequeue_with_poll_and_eagain_retries_transient_would_block_then_succeeds() {
+    let mut streaming = true;
+    let mut poll_calls = 0usize;
+    let mut dqbuf_calls = 0usize;
+
+    let buf = dequeue_with_poll_and_eagain(
+        Some(Duration::from_millis(500)),
+        TEST_ENODEV,
+        &mut streaming,
+        || false,
+        |_rem| {
+            poll_calls += 1;
+            Ok(LinuxPollOutcome::Ready)
+        },
+        || {
+            dqbuf_calls += 1;
+            if dqbuf_calls <= 2 {
+                Err(io::Error::from(io::ErrorKind::WouldBlock))
+            } else {
+                Ok(99u32)
+            }
+        },
+    )
+    .expect("transient WouldBlock should retry and succeed");
+
+    assert_eq!(buf, 99);
+    assert_eq!(poll_calls, 3);
+    assert_eq!(dqbuf_calls, 3);
+    assert!(streaming);
+}
+
+#[test]
+fn dequeue_with_poll_and_eagain_honors_shared_deadline_and_zero_timeout() {
+    // 1. Finite deadline expires across repeated WouldBlock retries.
+    let mut streaming = true;
+    let err = dequeue_with_poll_and_eagain::<u32, _, _, _>(
+        Some(Duration::from_millis(20)),
+        TEST_ENODEV,
+        &mut streaming,
+        || false,
+        |_rem| {
+            std::thread::sleep(Duration::from_millis(8));
+            Ok(LinuxPollOutcome::Ready)
+        },
+        || Err(io::Error::from(io::ErrorKind::WouldBlock)),
+    );
+    assert!(matches!(err, Err(CameraError::Timeout)));
+    assert!(streaming);
+
+    // 2. Zero timeout performs exactly one non-blocking probe and returns Timeout on WouldBlock.
+    let mut zero_polls = 0usize;
+    let err_zero = dequeue_with_poll_and_eagain::<u32, _, _, _>(
+        Some(Duration::ZERO),
+        TEST_ENODEV,
+        &mut streaming,
+        || false,
+        |rem| {
+            zero_polls += 1;
+            assert_eq!(rem, Some(Duration::ZERO));
+            Ok(LinuxPollOutcome::Ready)
+        },
+        || Err(io::Error::from(io::ErrorKind::WouldBlock)),
+    );
+    assert!(matches!(err_zero, Err(CameraError::Timeout)));
+    assert_eq!(zero_polls, 1);
+}
+
+#[test]
+fn dequeue_with_poll_and_eagain_honors_cancel_race_and_disconnect() {
+    // 1. Cancel racing between poll() -> Ready and dqbuf() aborts before calling dqbuf().
+    let mut streaming = true;
+    let cancelled = std::cell::Cell::new(false);
+    let mut dqbuf_called = false;
+    let err = dequeue_with_poll_and_eagain::<u32, _, _, _>(
+        Some(Duration::from_secs(5)),
+        TEST_ENODEV,
+        &mut streaming,
+        || cancelled.get(),
+        |_rem| {
+            cancelled.set(true);
+            Ok(LinuxPollOutcome::Ready)
+        },
+        || {
+            dqbuf_called = true;
+            Ok(1)
+        },
+    );
+    assert!(matches!(err, Err(CameraError::Cancelled)));
+    assert!(!dqbuf_called);
+    assert!(streaming);
+
+    // 2. ENODEV from dqbuf() marks streaming = false and returns Disconnected.
+    let err_enodev = dequeue_with_poll_and_eagain::<u32, _, _, _>(
+        None,
+        TEST_ENODEV,
+        &mut streaming,
+        || false,
+        |_rem| Ok(LinuxPollOutcome::Ready),
+        || Err(io::Error::from_raw_os_error(TEST_ENODEV)),
+    );
+    assert!(matches!(err_enodev, Err(CameraError::Disconnected(_))));
+    assert!(!streaming);
+
+    // 3. Disconnected from poll() marks streaming = false and returns Disconnected.
+    streaming = true;
+    let err_poll_disc = dequeue_with_poll_and_eagain::<u32, _, _, _>(
+        None,
+        TEST_ENODEV,
+        &mut streaming,
+        || false,
+        |_rem| Ok(LinuxPollOutcome::Disconnected),
+        || Ok(1),
+    );
+    assert!(matches!(err_poll_disc, Err(CameraError::Disconnected(_))));
+    assert!(!streaming);
+}
