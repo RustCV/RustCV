@@ -778,19 +778,117 @@ impl std::fmt::Debug for Font {
     }
 }
 
+/// Maximum per-axis pixel dimension (8,192 px) permitted for a single outlined TTF glyph.
+const MAX_GLYPH_RASTER_DIM: u64 = 8_192;
+
+/// Maximum total pixel area (`16 Mi` pixels = `64 MiB` of `f32` rasterizer coverage storage)
+/// permitted for a single outlined TTF glyph.
+///
+/// Prevents crafted TTF metrics or extreme `font_scale` values from triggering terabyte OOM
+/// aborts or 32-bit/`wasm32` `usize` overflows inside `ab_glyph_rasterizer::Rasterizer::new`.
+const MAX_GLYPH_RASTER_PIXELS: u64 = 16 * 1024 * 1024;
+
+/// Validate vertical font metrics (`height_unscaled = ascender - descender` and `units_per_em`)
+/// to reject degenerate or crafted TTFs whose tiny/zero/negative `height_unscaled` would explode
+/// `ab_glyph`'s `scale / height_unscaled` factor into `inf`/`NaN` or gigantic glyph bounding boxes.
+#[cfg_attr(not(feature = "ttf-font"), allow(dead_code))]
+fn validate_font_metrics(
+    height_unscaled: f32,
+    units_per_em: Option<f32>,
+) -> crate::error::Result<()> {
+    if !height_unscaled.is_finite() || height_unscaled < 1.0 {
+        return Err(crate::error::RustCvError::UnsupportedFormat(format!(
+            "font has invalid vertical metrics (height_unscaled={height_unscaled})"
+        )));
+    }
+    if let Some(upem) = units_per_em {
+        if !upem.is_finite() || upem <= 0.0 || height_unscaled < upem * 0.1 {
+            return Err(crate::error::RustCvError::UnsupportedFormat(format!(
+                "font has degenerate vertical metrics (height_unscaled={height_unscaled}, units_per_em={upem})"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Verify that an outlined glyph's pixel bounding box is finite, overlaps `[0, cols) × [0, rows)`,
+/// and fits within [`MAX_GLYPH_RASTER_DIM`], [`MAX_GLYPH_RASTER_PIXELS`], and `isize::MAX` bytes
+/// before invoking `ab_glyph::OutlinedGlyph::draw` (which allocates `vec![0.0f32; w * h + 4]`).
+#[cfg_attr(not(feature = "ttf-font"), allow(dead_code))]
+fn glyph_raster_bounds_safe(
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+    canvas_cols: i32,
+    canvas_rows: i32,
+) -> bool {
+    if !min_x.is_finite()
+        || !min_y.is_finite()
+        || !max_x.is_finite()
+        || !max_y.is_finite()
+        || max_x <= min_x
+        || max_y <= min_y
+        || max_x <= 0.0
+        || min_x >= canvas_cols as f32
+        || max_y <= 0.0
+        || min_y >= canvas_rows as f32
+    {
+        return false;
+    }
+
+    let gw_f = max_x.ceil() - min_x.floor();
+    let gh_f = max_y.ceil() - min_y.floor();
+    if !gw_f.is_finite()
+        || !gh_f.is_finite()
+        || gw_f <= 0.0
+        || gh_f <= 0.0
+        || gw_f > MAX_GLYPH_RASTER_DIM as f32
+        || gh_f > MAX_GLYPH_RASTER_DIM as f32
+    {
+        return false;
+    }
+
+    let gw = gw_f as u64;
+    let gh = gh_f as u64;
+    if gw == 0 || gh == 0 || gw > MAX_GLYPH_RASTER_DIM || gh > MAX_GLYPH_RASTER_DIM {
+        return false;
+    }
+
+    let Some(pixels) = gw.checked_mul(gh) else {
+        return false;
+    };
+    if pixels > MAX_GLYPH_RASTER_PIXELS {
+        return false;
+    }
+
+    // `ab_glyph_rasterizer::Rasterizer::new(w, h)` allocates `vec![0.0f32; w * h + 4]`.
+    pixels
+        .checked_add(4)
+        .and_then(|elems| elems.checked_mul(std::mem::size_of::<f32>() as u64))
+        .is_some_and(|bytes| bytes <= isize::MAX as u64)
+}
+
 #[cfg(feature = "ttf-font")]
 impl Font {
     /// Parse a TrueType/OpenType font from owned bytes.
     ///
+    /// Validates vertical font metrics (`height_unscaled` and `units_per_em`) so degenerate or
+    /// crafted fonts cannot trigger unbounded glyph rasterizer allocations during rendering.
+    ///
     /// # Errors
     ///
-    /// Returns [`RustCvError::UnsupportedFormat`] if `bytes` is not a valid TrueType/OpenType font.
+    /// Returns [`RustCvError::UnsupportedFormat`] if `bytes` is not a valid TrueType/OpenType font
+    /// or has degenerate vertical metrics.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
+        use ab_glyph::Font as _;
+
         let inner = ab_glyph::FontVec::try_from_vec(bytes).map_err(|_| {
             RustCvError::UnsupportedFormat(
                 "failed to parse TrueType/OpenType font bytes".to_string(),
             )
         })?;
+        validate_font_metrics(inner.height_unscaled(), inner.units_per_em())?;
         Ok(Self {
             inner: std::sync::Arc::new(inner),
         })
@@ -831,8 +929,9 @@ pub fn put_text_with_font(
         return;
     }
 
-    // Clamp rasterized pixel height relative to canvas size to prevent excessive glyph buffers.
-    let max_px = (mat.cols.max(mat.rows).max(1) as f32) * 4.0;
+    // Clamp rasterized pixel height relative to canvas size and `MAX_GLYPH_RASTER_DIM`
+    // to prevent excessive glyph rasterizer allocations on very large canvases.
+    let max_px = ((mat.cols.max(mat.rows).max(1) as f32) * 4.0).min(MAX_GLYPH_RASTER_DIM as f32);
     let scale = PxScale::from((font_scale * 20.0).min(max_px));
     let scaled_font = font.inner.as_scaled(scale);
     let cols = mat.cols;
@@ -855,21 +954,29 @@ pub fn put_text_with_font(
         if let Some(prev) = prev_glyph {
             caret_x += scaled_font.kern(prev, glyph_id);
         }
+        let advance = scaled_font.h_advance(glyph_id);
+        if !caret_x.is_finite() || !advance.is_finite() {
+            break;
+        }
+        // Conservative right-edge early exit when advancing rightward well past the canvas,
+        // avoiding unnecessary outline heap allocations on long off-screen strings.
+        if advance >= 0.0 && caret_x > (cols as f32) + max_px {
+            break;
+        }
         let glyph = glyph_id.with_scale_and_position(scale, ab_glyph::point(caret_x, baseline_y));
-        caret_x += scaled_font.h_advance(glyph_id);
+        caret_x += advance;
         prev_glyph = Some(glyph_id);
 
         if let Some(outlined) = font.inner.outline_glyph(glyph) {
             let bounds = outlined.px_bounds();
-            if !bounds.min.x.is_finite()
-                || !bounds.min.y.is_finite()
-                || !bounds.max.x.is_finite()
-                || !bounds.max.y.is_finite()
-                || bounds.max.x <= 0.0
-                || bounds.min.x >= cols as f32
-                || bounds.max.y <= 0.0
-                || bounds.min.y >= rows as f32
-            {
+            if !glyph_raster_bounds_safe(
+                bounds.min.x,
+                bounds.min.y,
+                bounds.max.x,
+                bounds.max.y,
+                cols,
+                rows,
+            ) {
                 continue;
             }
             let base_x = bounds.min.x.floor() as i64;
@@ -1078,5 +1185,72 @@ mod tests {
             set_pixel(&mut chw, 3, 3, color);
             assert_eq!(chw.data, before);
         }
+    }
+
+    #[test]
+    fn validate_font_metrics_rejects_degenerate_and_crafted_heights() {
+        use crate::error::RustCvError;
+
+        for bad_h in [
+            0.0f32,
+            -100.0,
+            0.5,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ] {
+            assert!(
+                matches!(
+                    validate_font_metrics(bad_h, Some(1000.0)),
+                    Err(RustCvError::UnsupportedFormat(_))
+                ),
+                "expected rejection for height_unscaled={bad_h}"
+            );
+        }
+        // Crafted TTF: ascender=1, descender=0 with units_per_em=1000 (ratio 0.001 < 0.1).
+        assert!(matches!(
+            validate_font_metrics(1.0, Some(1000.0)),
+            Err(RustCvError::UnsupportedFormat(_))
+        ));
+        assert!(matches!(
+            validate_font_metrics(100.0, Some(0.0)),
+            Err(RustCvError::UnsupportedFormat(_))
+        ));
+
+        // Normal fonts pass cleanly.
+        assert!(validate_font_metrics(1200.0, Some(1000.0)).is_ok());
+        assert!(validate_font_metrics(2048.0, Some(2048.0)).is_ok());
+        assert!(validate_font_metrics(1000.0, None).is_ok());
+    }
+
+    #[test]
+    fn glyph_raster_bounds_safe_caps_huge_and_non_finite_glyphs() {
+        // Normal visible glyph passes.
+        assert!(glyph_raster_bounds_safe(10.2, 20.5, 30.8, 50.1, 640, 480));
+        // Exact max area (4096 x 4096 = 16 Mi pixels) passes.
+        assert!(glyph_raster_bounds_safe(0.0, 0.0, 4096.0, 4096.0, 64, 64));
+
+        // Non-finite or inverted or off-screen rejected.
+        assert!(!glyph_raster_bounds_safe(f32::NAN, 0.0, 10.0, 10.0, 64, 64));
+        assert!(!glyph_raster_bounds_safe(
+            0.0,
+            0.0,
+            f32::INFINITY,
+            10.0,
+            64,
+            64
+        ));
+        assert!(!glyph_raster_bounds_safe(10.0, 0.0, 5.0, 10.0, 64, 64));
+        assert!(!glyph_raster_bounds_safe(64.0, 0.0, 80.0, 10.0, 64, 64));
+        assert!(!glyph_raster_bounds_safe(-20.0, 0.0, 0.0, 10.0, 64, 64));
+
+        // Crafted 655,340 x 655,340 glyph overlapping a 64x64 canvas (1.72 TB OOM) rejected.
+        assert!(!glyph_raster_bounds_safe(
+            0.0, 0.0, 655_340.0, 655_340.0, 64, 64
+        ));
+        // Exceeds per-axis dim cap (8193 x 10) rejected.
+        assert!(!glyph_raster_bounds_safe(0.0, 0.0, 8193.0, 10.0, 64, 64));
+        // Exceeds total pixel cap (8192 x 8192 = 67M > 16M) rejected.
+        assert!(!glyph_raster_bounds_safe(0.0, 0.0, 8192.0, 8192.0, 64, 64));
     }
 }
