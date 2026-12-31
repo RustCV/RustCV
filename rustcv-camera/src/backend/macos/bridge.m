@@ -37,6 +37,7 @@
     int stopped;
     int cancelled;
     int disconnected;
+    int last_error;
 }
 @end
 
@@ -51,6 +52,7 @@
         stopped           = 1;
         cancelled         = 0;
         disconnected      = 0;
+        last_error        = 0;
         if (pthread_mutex_init(&mutex, NULL) != 0) {
             return nil;
         }
@@ -92,6 +94,10 @@ struct AvfCameraOpaque {
     uint32_t  configured_fps;
     double    configured_clamped_fps;
     int config_lock_held;            // 1 if [device lockForConfiguration] is held until startRunning
+    uint32_t  max_source_width;      // native-source dimension limits from FrameDecodeLimits
+    uint32_t  max_source_height;
+    uint64_t  max_source_bytes;      // packed source budget; row alignment gets bounded headroom
+    int       source_limits_enforced; // 1 for real opens, 0 for unlimited test mocks
 
     uint8_t  *frame_data;
     uint32_t  frame_data_len;
@@ -112,6 +118,9 @@ struct AvfCameraOpaque {
 };
 
 // ─── CoreVideo Pixel Buffer Copy Helper ──────────────────────────────────────
+
+static uint64_t avf_bgra_bytes(uint32_t width, uint32_t height);
+static uint64_t avf_source_row_limit(uint64_t max_source_bytes, uint32_t height);
 
 typedef int32_t (*AvfPixelBufferLockFn)(void *pixel_buffer, uint64_t flags);
 
@@ -218,16 +227,19 @@ int avf_validate_pixel_buffer_span(size_t hw_w,
     return AVF_OK;
 }
 
-int avf_copy_cv_pixel_buffer_bgra_with_scratch(void *img_buf_ptr,
-                                               uint32_t target_w,
-                                               uint32_t target_h,
-                                               uint8_t **io_buf,
-                                               uint32_t *io_cap,
-                                               uint32_t *out_len,
-                                               void **io_vimage_buf,
-                                               size_t *io_vimage_cap,
-                                               AvfPixelBufferLockFn lock_fn,
-                                               AvfPixelBufferLockFn unlock_fn)
+static int avf_copy_cv_pixel_buffer_bgra_with_scratch_impl(void *img_buf_ptr,
+                                                            uint32_t target_w,
+                                                            uint32_t target_h,
+                                                            uint8_t **io_buf,
+                                                            uint32_t *io_cap,
+                                                            uint32_t *out_len,
+                                                            void **io_vimage_buf,
+                                                            size_t *io_vimage_cap,
+                                                            AvfPixelBufferLockFn lock_fn,
+                                                            AvfPixelBufferLockFn unlock_fn,
+                                                            uint32_t max_source_width,
+                                                            uint32_t max_source_height,
+                                                            uint64_t max_source_bytes)
 {
     @autoreleasepool {
         uint64_t px_count = (uint64_t)target_w * (uint64_t)target_h;
@@ -236,6 +248,9 @@ int avf_copy_cv_pixel_buffer_bgra_with_scratch(void *img_buf_ptr,
             return AVF_ERR_SESSION;
         }
         uint64_t out_cap64 = px_count * 4ULL;
+        if (out_cap64 > max_source_bytes) {
+            return AVF_ERR_LIMIT;
+        }
 
         CVImageBufferRef imgBuf = (CVImageBufferRef)img_buf_ptr;
         // Verify CoreVideo delivered a non-planar BGRA32 pixel buffer before locking:
@@ -273,6 +288,16 @@ int avf_copy_cv_pixel_buffer_bgra_with_scratch(void *img_buf_ptr,
             uint32_t hw_w = (uint32_t)hw_w_sz;
             uint32_t hw_h = (uint32_t)hw_h_sz;
 
+            // Charge source stride to the budget, allowing up to 63 extra bytes/row.
+            if (hw_w > max_source_width || hw_h > max_source_height) {
+                return AVF_ERR_LIMIT;
+            }
+            uint64_t hw_px = (uint64_t)hw_w * (uint64_t)hw_h;
+            if (hw_px > max_source_bytes / 4ULL ||
+                (uint64_t)row_bytes > avf_source_row_limit(max_source_bytes, hw_h)) {
+                return AVF_ERR_LIMIT;
+            }
+
             uint32_t out_cap = (uint32_t)out_cap64;
             if (out_cap > *io_cap || !*io_buf) {
                 uint32_t prev_cap = *io_buf ? *io_cap : 0;
@@ -308,6 +333,13 @@ int avf_copy_cv_pixel_buffer_bgra_with_scratch(void *img_buf_ptr,
                         return AVF_ERR_SESSION;
                     }
                     size_t needed = (size_t)temp_sz_or_err;
+                    // Fixed headroom covers vImage filter tables and tiny-frame overhead.
+                    uint64_t scratch_limit = max_source_bytes > UINT64_MAX - 65536ULL
+                                                 ? UINT64_MAX
+                                                 : max_source_bytes + 65536ULL;
+                    if ((uint64_t)needed > scratch_limit) {
+                        return AVF_ERR_LIMIT;
+                    }
                     if (needed > 0) {
                         if (needed > *io_vimage_cap || !*io_vimage_buf) {
                             void *grown_temp = realloc(*io_vimage_buf, needed);
@@ -349,6 +381,32 @@ int avf_copy_cv_pixel_buffer_bgra_with_scratch(void *img_buf_ptr,
             }
         }
     }
+}
+
+int avf_copy_cv_pixel_buffer_bgra_with_scratch(void *img_buf_ptr,
+                                               uint32_t target_w,
+                                               uint32_t target_h,
+                                               uint8_t **io_buf,
+                                               uint32_t *io_cap,
+                                               uint32_t *out_len,
+                                               void **io_vimage_buf,
+                                               size_t *io_vimage_cap,
+                                               AvfPixelBufferLockFn lock_fn,
+                                               AvfPixelBufferLockFn unlock_fn)
+{
+    return avf_copy_cv_pixel_buffer_bgra_with_scratch_impl(img_buf_ptr,
+                                                           target_w,
+                                                           target_h,
+                                                           io_buf,
+                                                           io_cap,
+                                                           out_len,
+                                                           io_vimage_buf,
+                                                           io_vimage_cap,
+                                                           lock_fn,
+                                                           unlock_fn,
+                                                           UINT32_MAX,
+                                                           UINT32_MAX,
+                                                           UINT64_MAX);
 }
 
 int avf_copy_cv_pixel_buffer_bgra(void *img_buf_ptr,
@@ -398,7 +456,7 @@ static int avf_camera_ingest_pixel_buffer(struct AvfCameraOpaque *cam,
         pthread_mutex_unlock(&sync->mutex);
 
         uint32_t copied_len = 0;
-        int copy_rc = avf_copy_cv_pixel_buffer_bgra_with_scratch(
+        int copy_rc = avf_copy_cv_pixel_buffer_bgra_with_scratch_impl(
             img_buf_ptr,
             out_w,
             out_h,
@@ -408,8 +466,17 @@ static int avf_camera_ingest_pixel_buffer(struct AvfCameraOpaque *cam,
             &cam->vimage_temp_buf,
             &cam->vimage_temp_cap,
             lock_fn,
-            unlock_fn);
+            unlock_fn,
+            cam->max_source_width,
+            cam->max_source_height,
+            cam->max_source_bytes);
         if (copy_rc != AVF_OK) {
+            pthread_mutex_lock(&sync->mutex);
+            if (!sync->stopped && !sync->disconnected && !sync->cancelled) {
+                sync->last_error = copy_rc;
+                pthread_cond_broadcast(&sync->cond);
+            }
+            pthread_mutex_unlock(&sync->mutex);
             return copy_rc;
         }
 
@@ -822,7 +889,27 @@ static AVFrameRateRange *pick_best_fps_range(AVCaptureDeviceFormat *fmt,
 
 // ─── Internal Negotiation / Exception-Safe Configuration Helpers ─────────────
 
-int avf_apply_session_preset_fallback(void *session_ptr, uint32_t width, uint32_t height)
+// Packed BGRA32 byte size (overflow-safe).
+static uint64_t avf_bgra_bytes(uint32_t width, uint32_t height)
+{
+    uint64_t px = (uint64_t)width * (uint64_t)height;
+    if (px > UINT64_MAX / 4ULL) return UINT64_MAX;
+    return px * 4ULL;
+}
+
+// Divide before alignment to avoid overflowing row_bytes * height.
+static uint64_t avf_source_row_limit(uint64_t max_source_bytes, uint32_t height)
+{
+    if (height == 0) return 0;
+    uint64_t row = max_source_bytes / (uint64_t)height;
+    if (row > UINT64_MAX - 63ULL) return UINT64_MAX;
+    return (row + 63ULL) & ~63ULL;
+}
+
+static int avf_apply_session_preset_fallback_limited(void *session_ptr, uint32_t width,
+                                                      uint32_t height, uint32_t max_width,
+                                                      uint32_t max_height,
+                                                      uint64_t max_source_bytes)
 {
     if (!session_ptr) return AVF_ERR_SESSION;
 
@@ -842,10 +929,17 @@ int avf_apply_session_preset_fallback(void *session_ptr, uint32_t width, uint32_
 
             NSString *chosenPreset = nil;
             BOOL foundPreset = NO;
+            BOOL sawLimitedPreset = NO;
             int64_t bestPresetScore = INT64_MAX;
 
             for (size_t i = 0; i < sizeof(kPresets) / sizeof(kPresets[0]); i++) {
                 if (![session canSetSessionPreset:kPresets[i].preset]) continue;
+                uint64_t preset_bytes = avf_bgra_bytes(kPresets[i].w, kPresets[i].h);
+                if (kPresets[i].w > max_width || kPresets[i].h > max_height ||
+                    preset_bytes > max_source_bytes) {
+                    sawLimitedPreset = YES;
+                    continue;
+                }
                 int64_t dw = llabs((int64_t)kPresets[i].w - (int64_t)width);
                 int64_t dh = llabs((int64_t)kPresets[i].h - (int64_t)height);
                 if (dw + dh < bestPresetScore) {
@@ -855,13 +949,16 @@ int avf_apply_session_preset_fallback(void *session_ptr, uint32_t width, uint32_
                 }
             }
 
-            if (!foundPreset && [session canSetSessionPreset:AVCaptureSessionPresetHigh]) {
+            // PresetHigh has unknown dimensions; allow it only for the unbounded wrapper.
+            if (!foundPreset && max_width == UINT32_MAX && max_height == UINT32_MAX &&
+                max_source_bytes == UINT64_MAX &&
+                [session canSetSessionPreset:AVCaptureSessionPresetHigh]) {
                 chosenPreset = AVCaptureSessionPresetHigh;
                 foundPreset  = YES;
             }
 
             if (!foundPreset) {
-                return AVF_ERR_SESSION;
+                return sawLimitedPreset ? AVF_ERR_LIMIT : AVF_ERR_SESSION;
             }
 
             session.sessionPreset = chosenPreset;
@@ -871,6 +968,16 @@ int avf_apply_session_preset_fallback(void *session_ptr, uint32_t width, uint32_
             return AVF_ERR_SESSION;
         }
     }
+}
+
+int avf_apply_session_preset_fallback(void *session_ptr, uint32_t width, uint32_t height)
+{
+    return avf_apply_session_preset_fallback_limited(session_ptr,
+                                                     width,
+                                                     height,
+                                                     UINT32_MAX,
+                                                     UINT32_MAX,
+                                                     UINT64_MAX);
 }
 
 int avf_configure_device_format(void *device_ptr,
@@ -968,10 +1075,30 @@ int avf_configure_device_format(void *device_ptr,
     }
 }
 
+static int avf_device_active_format_within_limits(AVCaptureDevice *device,
+                                                 uint32_t max_width,
+                                                 uint32_t max_height,
+                                                 uint64_t max_source_bytes)
+{
+    if (!device) return 0;
+    AVCaptureDeviceFormat *activeFormat = device.activeFormat;
+    if (!activeFormat) return 0;
+    CMFormatDescriptionRef desc = activeFormat.formatDescription;
+    if (!desc) return 0;
+    CMVideoDimensions dim = CMVideoFormatDescriptionGetDimensions(desc);
+    if (dim.width <= 0 || dim.height <= 0) return 0;
+    if ((uint32_t)dim.width > max_width || (uint32_t)dim.height > max_height) return 0;
+    uint64_t bytes =
+        avf_bgra_bytes((uint32_t)dim.width, (uint32_t)dim.height);
+    return bytes <= max_source_bytes;
+}
+
 // ─── C API ───────────────────────────────────────────────────────────────────
 
 int avf_camera_open_by_id(const char *device_id,
                           uint32_t width, uint32_t height, uint32_t fps,
+                          uint32_t max_width, uint32_t max_height,
+                          uint64_t max_source_bytes,
                           uint32_t *actual_width, uint32_t *actual_height,
                           uint32_t *actual_fps,
                           struct AvfCameraOpaque **out_cam)
@@ -980,6 +1107,10 @@ int avf_camera_open_by_id(const char *device_id,
     if (px_count == 0 || px_count > (uint64_t)(UINT32_MAX / 4U) || !device_id ||
         !actual_width || !actual_height || !out_cam) {
         return AVF_ERR_SESSION;
+    }
+    if (width > max_width || height > max_height ||
+        px_count > max_source_bytes / 4ULL) {
+        return AVF_ERR_LIMIT;
     }
     uint64_t buf_size64 = px_count * 4ULL;
 
@@ -1054,12 +1185,22 @@ int avf_camera_open_by_id(const char *device_id,
             CMTime bestDuration = kCMTimeInvalid;
             double bestClampedFps = max_fps_mode ? 30.0 : target_fps;
             AvfModeKey bestKey = { INT64_MAX, INT64_MAX, INT_MAX, INT_MAX, INT64_MAX, INT64_MAX };
+            int saw_limited_format = 0;
+            int saw_in_limit_format = 0;
 
             for (AVCaptureDeviceFormat *fmt in device.formats) {
                 CMFormatDescriptionRef desc = fmt.formatDescription;
                 if (!desc) continue;
                 CMVideoDimensions dim = CMVideoFormatDescriptionGetDimensions(desc);
                 if (dim.width <= 0 || dim.height <= 0) continue;
+                uint64_t src_bytes =
+                    avf_bgra_bytes((uint32_t)dim.width, (uint32_t)dim.height);
+                if ((uint32_t)dim.width > max_width || (uint32_t)dim.height > max_height ||
+                    src_bytes > max_source_bytes) {
+                    saw_limited_format = 1;
+                    continue;
+                }
+                saw_in_limit_format = 1;
 
                 double fmtClampedFps = 30.0;
                 CMTime fmtDuration = kCMTimeInvalid;
@@ -1133,9 +1274,20 @@ int avf_camera_open_by_id(const char *device_id,
             }
 
             if (!format_ok) {
-                if (avf_apply_session_preset_fallback((__bridge void *)session, width, height) != AVF_OK) {
+                int fallback_rc = avf_apply_session_preset_fallback_limited(
+                    (__bridge void *)session,
+                    width,
+                    height,
+                    max_width,
+                    max_height,
+                    max_source_bytes);
+                if (fallback_rc != AVF_OK) {
                     [session commitConfiguration];
-                    return AVF_ERR_SESSION;
+                    // Preserve configuration errors when an in-limit format existed.
+                    return (bestFormat == nil && !saw_in_limit_format &&
+                            (fallback_rc == AVF_ERR_LIMIT || saw_limited_format))
+                               ? AVF_ERR_LIMIT
+                               : AVF_ERR_SESSION;
                 }
             }
 
@@ -1155,6 +1307,14 @@ int avf_camera_open_by_id(const char *device_id,
                     (void)ignored;
                 }
                 config_lock_held = 0;
+            }
+
+            // Preset output dimensions do not bound the native source format.
+            if (!avf_device_active_format_within_limits(device,
+                                                        max_width,
+                                                        max_height,
+                                                        max_source_bytes)) {
+                return AVF_ERR_LIMIT;
             }
 
             cam = (struct AvfCameraOpaque *)calloc(1, sizeof(struct AvfCameraOpaque));
@@ -1182,6 +1342,10 @@ int avf_camera_open_by_id(const char *device_id,
                 return AVF_ERR_SESSION;
             }
             cam->frame_data_cap = buf_size;
+            cam->max_source_width = max_width;
+            cam->max_source_height = max_height;
+            cam->max_source_bytes = max_source_bytes;
+            cam->source_limits_enforced = 1;
 
             // Retain `syncObj` onto `cam` before wiring delegate and notification observers.
             cam->sync_obj = CFBridgingRetain(syncObj);
@@ -1287,14 +1451,19 @@ int avf_camera_start(struct AvfCameraOpaque *cam)
     @autoreleasepool {
         AvfCameraSync *sync = (__bridge AvfCameraSync *)cam->sync_obj;
 
-        pthread_mutex_lock(&sync->mutex);
-        if (sync->disconnected) {
-            pthread_mutex_unlock(&sync->mutex);
-            return AVF_ERR_DISCONNECTED;
-        }
-        pthread_mutex_unlock(&sync->mutex);
-
         @try {
+            pthread_mutex_lock(&sync->mutex);
+            int was_disconnected = sync->disconnected;
+            if (!was_disconnected) {
+                // Discard any queued frame/error from a previous stream before starting.
+                sync->has_frame  = 0;
+                sync->last_error = 0;
+            }
+            pthread_mutex_unlock(&sync->mutex);
+            if (was_disconnected) {
+                return AVF_ERR_DISCONNECTED;
+            }
+
             if (cam->device) {
                 AVCaptureDevice *device = (__bridge AVCaptureDevice *)cam->device;
                 if (!device.isConnected) {
@@ -1331,12 +1500,30 @@ int avf_camera_start(struct AvfCameraOpaque *cam)
                 }
             }
 
+            if (cam->source_limits_enforced) {
+                AVCaptureDevice *device = (__bridge AVCaptureDevice *)cam->device;
+                if (!avf_device_active_format_within_limits(device,
+                                                            cam->max_source_width,
+                                                            cam->max_source_height,
+                                                            cam->max_source_bytes)) {
+                    AVCaptureSession *session =
+                        (__bridge AVCaptureSession *)cam->session;
+                    if (session.isRunning) {
+                        [session stopRunning];
+                    }
+                    pthread_mutex_lock(&sync->mutex);
+                    sync->stopped = 1;
+                    pthread_cond_broadcast(&sync->cond);
+                    pthread_mutex_unlock(&sync->mutex);
+                    return AVF_ERR_LIMIT;
+                }
+            }
+
             pthread_mutex_lock(&sync->mutex);
             if (sync->disconnected) {
                 pthread_mutex_unlock(&sync->mutex);
                 return AVF_ERR_DISCONNECTED;
             }
-            sync->has_frame = 0;
             sync->stopped   = 0;
             sync->cancelled = 0;
             pthread_mutex_unlock(&sync->mutex);
@@ -1350,9 +1537,33 @@ int avf_camera_start(struct AvfCameraOpaque *cam)
                 pthread_mutex_unlock(&sync->mutex);
                 return AVF_ERR_SESSION;
             }
+            if (cam->source_limits_enforced) {
+                AVCaptureDevice *device = (__bridge AVCaptureDevice *)cam->device;
+                if (!avf_device_active_format_within_limits(device,
+                                                            cam->max_source_width,
+                                                            cam->max_source_height,
+                                                            cam->max_source_bytes)) {
+                    [session stopRunning];
+                    pthread_mutex_lock(&sync->mutex);
+                    sync->stopped = 1;
+                    pthread_cond_broadcast(&sync->cond);
+                    pthread_mutex_unlock(&sync->mutex);
+                    return AVF_ERR_LIMIT;
+                }
+            }
             return AVF_OK;
         } @catch (NSException *ex) {
             (void)ex;
+            if (cam->session) {
+                AVCaptureSession *session = (__bridge AVCaptureSession *)cam->session;
+                @try {
+                    if (session.isRunning) {
+                        [session stopRunning];
+                    }
+                } @catch (NSException *ignored) {
+                    (void)ignored;
+                }
+            }
             pthread_mutex_lock(&sync->mutex);
             sync->stopped = 1;
             pthread_cond_broadcast(&sync->cond);
@@ -1483,7 +1694,8 @@ int avf_camera_dequeue_timeout(struct AvfCameraOpaque *cam,
 
     pthread_mutex_lock(&sync->mutex);
 
-    while (!sync->has_frame && !sync->stopped && !sync->cancelled && !sync->disconnected) {
+    while (!sync->has_frame && !sync->stopped && !sync->cancelled &&
+           !sync->disconnected && sync->last_error == 0) {
         if (use_timeout) {
             uint64_t now_ns = 0;
             if (avf_monotonic_now_ns(&now_ns) != 0) {
@@ -1518,6 +1730,12 @@ int avf_camera_dequeue_timeout(struct AvfCameraOpaque *cam,
     if (sync->cancelled) {
         pthread_mutex_unlock(&sync->mutex);
         return AVF_ERR_CANCELLED;
+    }
+    if (sync->last_error != 0) {
+        int pending_error = sync->last_error;
+        sync->last_error = 0;
+        pthread_mutex_unlock(&sync->mutex);
+        return pending_error;
     }
     if (sync->disconnected && !sync->has_frame) {
         pthread_mutex_unlock(&sync->mutex);
@@ -1838,11 +2056,15 @@ struct AvfCameraOpaque *avf_camera_create_with_mocks(void *session_ptr,
             free(cam);
             return NULL;
         }
-        cam->frame_data_cap = buf_size;
-        cam->target_w       = width;
-        cam->target_h       = height;
-        cam->width          = width;
-        cam->height         = height;
+        cam->frame_data_cap    = buf_size;
+        cam->max_source_width  = UINT32_MAX;
+        cam->max_source_height = UINT32_MAX;
+        cam->max_source_bytes  = UINT64_MAX;
+        cam->source_limits_enforced = 0;
+        cam->target_w         = width;
+        cam->target_h         = height;
+        cam->width            = width;
+        cam->height           = height;
 
         cam->sync_obj = CFBridgingRetain(syncObj);
         cam->session  = CFBridgingRetain((__bridge id)session_ptr);
@@ -1862,6 +2084,17 @@ struct AvfCameraOpaque *avf_camera_create_with_mocks(void *session_ptr,
 
         return cam;
     }
+}
+
+void avf_camera_set_source_limits_for_test(struct AvfCameraOpaque *cam,
+                                           uint32_t max_width, uint32_t max_height,
+                                           uint64_t max_source_bytes)
+{
+    if (!cam) return;
+    cam->max_source_width  = max_width;
+    cam->max_source_height = max_height;
+    cam->max_source_bytes  = max_source_bytes;
+    cam->source_limits_enforced = 1;
 }
 
 void avf_camera_mark_disconnected_for_test(struct AvfCameraOpaque *cam)

@@ -1,4 +1,5 @@
 use super::*;
+use crate::FrameDecodeLimits;
 use std::ffi::{c_void, CStr, CString};
 use std::os::raw::{c_char, c_int, c_uint};
 use std::ptr;
@@ -90,6 +91,9 @@ fn avf_camera_open_by_id_rejects_invalid_dimensions_and_null_device_id() {
                 w,
                 h,
                 30,
+                u32::MAX,
+                u32::MAX,
+                u64::MAX,
                 &mut actual_w,
                 &mut actual_h,
                 &mut actual_fps,
@@ -98,6 +102,102 @@ fn avf_camera_open_by_id_rejects_invalid_dimensions_and_null_device_id() {
         };
         assert_eq!(rc, AVF_ERR_SESSION, "expected AVF_ERR_SESSION for {label}");
         assert!(cam.is_null(), "cam must remain null for {label}");
+    }
+}
+
+#[test]
+fn avf_backend_open_validates_limits_before_device_lookup() {
+    let limits = FrameDecodeLimits::default();
+    let dimensions = limits.with_max_dimensions(320, 240);
+    let bytes = 640 * 480 * 3;
+    for (explicit_resolution, limits, rejected) in [
+        (false, dimensions, true),
+        (true, dimensions, true),
+        (true, limits.with_max_output_bytes(bytes - 1), true),
+        (true, limits.with_max_output_bytes(bytes), false),
+    ] {
+        let mut config = CameraConfig::new().decode_limits(limits);
+        if explicit_resolution {
+            config = config.resolution(640, 480);
+        }
+        let err = AvfBackend::new()
+            .open("nonexistent-device-for-limit-test", &config)
+            .unwrap_err();
+        assert!(
+            matches!(
+                (&err, rejected),
+                (CameraError::DecodeError(_), true) | (CameraError::DeviceNotFound(_), false)
+            ),
+            "rejected={rejected}: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn bgra_limit_validation_enforces_bounds_and_bridge_ceiling() {
+    let limits = FrameDecodeLimits::default();
+    let exact = limits
+        .with_max_dimensions(640, 480)
+        .with_max_output_bytes(640 * 480 * 3);
+    let short = exact.with_max_output_bytes(exact.max_output_bytes - 1);
+    let bgra_budget = limits.with_max_output_bytes(640 * 480 * 4);
+    let unbounded = FrameDecodeLimits {
+        max_width: u32::MAX,
+        max_height: u32::MAX,
+        max_output_bytes: usize::MAX,
+    };
+    let bridge_max = u32::MAX / 4;
+    for ((w, h), limits, valid) in [
+        ((640, 480), limits, true),
+        ((0, 480), limits, false),
+        ((640, 0), limits, false),
+        ((limits.max_width + 1, 1), limits, false),
+        ((1, limits.max_height + 1), limits, false),
+        ((640, 480), exact, true),
+        ((640, 480), short, false),
+        ((640, 480), bgra_budget, true),
+        ((bridge_max, 1), unbounded, true),
+        ((bridge_max + 1, 1), unbounded, false),
+        ((u32::MAX, u32::MAX), unbounded, false),
+    ] {
+        let result = validate_bgra_dimensions(w, h, limits);
+        if valid {
+            assert_eq!(result.unwrap(), w as usize * h as usize * 4);
+        } else {
+            assert!(
+                matches!(result, Err(CameraError::DecodeError(_))),
+                "{w}x{h}: {result:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn avf_camera_open_by_id_rejects_limits_before_device_lookup() {
+    for (max_w, max_h, bytes) in [
+        (320, 240, u64::MAX),
+        (u32::MAX, u32::MAX, 640 * 480 * 4 - 1),
+    ] {
+        let (mut w, mut h) = (0, 0);
+        let mut cam = ptr::null_mut();
+        // SAFETY: Valid C string and output pointers; FPS output is optional.
+        let rc = unsafe {
+            sys::avf_camera_open_by_id(
+                c"nonexistent-device-for-limit-test".as_ptr(),
+                640,
+                480,
+                30,
+                max_w,
+                max_h,
+                bytes,
+                &mut w,
+                &mut h,
+                ptr::null_mut(),
+                &mut cam,
+            )
+        };
+        assert_eq!(rc, AVF_ERR_LIMIT);
+        assert!(cam.is_null());
     }
 }
 
@@ -135,6 +235,9 @@ fn avf_backend_and_ffi_reject_nonexistent_and_interior_nul_devices() {
                 640,
                 480,
                 30,
+                u32::MAX,
+                u32::MAX,
+                u64::MAX,
                 &mut actual_w,
                 &mut actual_h,
                 &mut actual_fps,
@@ -382,6 +485,15 @@ mod objc_mock {
 
     extern "C" {
         static NSInvalidArgumentException: Id;
+        fn CMVideoFormatDescriptionCreate(
+            allocator: *const c_void,
+            codec_type: u32,
+            width: i32,
+            height: i32,
+            extensions: *const c_void,
+            description_out: *mut *mut c_void,
+        ) -> i32;
+        fn CFRelease(value: *const c_void);
     }
 
     pub struct AutoreleasePool(*mut c_void);
@@ -745,6 +857,39 @@ mod objc_mock {
     #[derive(Default)]
     pub struct MockFormatState {
         pub auto_vfr_supported: bool,
+        pub format_description: *mut c_void,
+    }
+
+    impl MockFormatState {
+        pub fn with_dimensions(width: i32, height: i32) -> Self {
+            let mut description = ptr::null_mut();
+            // SAFETY: Dimensions are valid and `description` is a writable out-pointer.
+            let rc = unsafe {
+                CMVideoFormatDescriptionCreate(
+                    ptr::null(),
+                    0x4247_5241, // 'BGRA'
+                    width,
+                    height,
+                    ptr::null(),
+                    &mut description,
+                )
+            };
+            assert_eq!(rc, 0);
+            assert!(!description.is_null());
+            Self {
+                auto_vfr_supported: false,
+                format_description: description,
+            }
+        }
+    }
+
+    impl Drop for MockFormatState {
+        fn drop(&mut self) {
+            if !self.format_description.is_null() {
+                // SAFETY: `with_dimensions` owns the CoreMedia create reference.
+                unsafe { CFRelease(self.format_description) };
+            }
+        }
     }
 
     static FORMAT_CLASS: OnceLock<MockClass> = OnceLock::new();
@@ -762,6 +907,15 @@ mod objc_mock {
                 ),
                 0
             );
+            assert_ne!(
+                class_addMethod(
+                    cls,
+                    sel(c"formatDescription"),
+                    mock_format_description as Imp,
+                    c"^v@:".as_ptr(),
+                ),
+                0
+            );
             finish_mock_class(cls)
         })
     }
@@ -776,6 +930,10 @@ mod objc_mock {
     unsafe extern "C" fn mock_is_auto_vfr_supported(this: Id, _cmd: Sel) -> bool {
         let offset = format_class().ivar_offset;
         get_state_mut::<MockFormatState>(this, offset).auto_vfr_supported
+    }
+
+    unsafe extern "C" fn mock_format_description(this: Id, _cmd: Sel) -> *mut c_void {
+        get_state_ref::<MockFormatState>(this, format_class().ivar_offset).format_description
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1324,6 +1482,7 @@ fn configure_device_format_disables_vfr_resets_durations_and_keeps_lock() {
         format_class(),
         MockFormatState {
             auto_vfr_supported: true,
+            ..Default::default()
         },
     );
     // Start with higher-FPS (1/60s) active durations + autoVideoFrameRateEnabled = YES,
@@ -1627,6 +1786,18 @@ mod corevideo_tests {
             pixel_buffer_attributes: *const c_void,
             pixel_buffer_out: *mut *mut c_void,
         ) -> i32;
+        fn CVPixelBufferCreateWithBytes(
+            allocator: *const c_void,
+            width: usize,
+            height: usize,
+            pixel_format_type: u32,
+            base_address: *mut c_void,
+            bytes_per_row: usize,
+            release_callback: unsafe extern "C" fn(*mut c_void, *const c_void),
+            release_refcon: *mut c_void,
+            pixel_buffer_attributes: *const c_void,
+            pixel_buffer_out: *mut *mut c_void,
+        ) -> i32;
         fn CVPixelBufferRelease(pixel_buffer: *mut c_void);
         pub(super) fn CVPixelBufferLockBaseAddress(
             pixel_buffer: *mut c_void,
@@ -1696,6 +1867,14 @@ mod corevideo_tests {
 
     pub(super) struct CvPixelBufferGuard(*mut c_void);
 
+    unsafe extern "C" fn release_pixel_buffer_bytes(
+        _refcon: *mut c_void,
+        base_address: *const c_void,
+    ) {
+        // SAFETY: `create_with_stride` transfers a malloc allocation to CoreVideo.
+        unsafe { free(base_address.cast_mut()) };
+    }
+
     impl CvPixelBufferGuard {
         pub(super) fn create(width: usize, height: usize, pixel_format: u32) -> Self {
             let mut buf: *mut c_void = ptr::null_mut();
@@ -1714,6 +1893,36 @@ mod corevideo_tests {
                 rc, K_CV_RETURN_SUCCESS,
                 "CVPixelBufferCreate({width}x{height}, 0x{pixel_format:08x}) failed: {rc}"
             );
+            assert!(!buf.is_null());
+            Self(buf)
+        }
+
+        pub(super) fn create_with_stride(width: usize, height: usize, stride: usize) -> Self {
+            assert!(stride >= width * 4);
+            // SAFETY: The allocation covers every row and is released by CoreVideo's callback.
+            let bytes = unsafe { malloc(stride.checked_mul(height).unwrap()) };
+            assert!(!bytes.is_null());
+            let mut buf = ptr::null_mut();
+            // SAFETY: The backing allocation remains valid until `CVPixelBufferRelease`.
+            let rc = unsafe {
+                CVPixelBufferCreateWithBytes(
+                    ptr::null(),
+                    width,
+                    height,
+                    K_CV_PIXEL_FORMAT_TYPE_32_BGRA,
+                    bytes,
+                    stride,
+                    release_pixel_buffer_bytes,
+                    ptr::null_mut(),
+                    ptr::null(),
+                    &mut buf,
+                )
+            };
+            if rc != K_CV_RETURN_SUCCESS {
+                // SAFETY: CoreVideo did not take ownership on failure.
+                unsafe { free(bytes) };
+            }
+            assert_eq!(rc, K_CV_RETURN_SUCCESS);
             assert!(!buf.is_null());
             Self(buf)
         }
@@ -2173,6 +2382,13 @@ mod lifecycle_tests {
         ) -> *mut sys::AvfCameraOpaque;
 
         fn avf_camera_mark_disconnected_for_test(cam: *mut sys::AvfCameraOpaque);
+
+        fn avf_camera_set_source_limits_for_test(
+            cam: *mut sys::AvfCameraOpaque,
+            max_width: u32,
+            max_height: u32,
+            max_source_bytes: u64,
+        );
     }
 
     pub(super) struct MockAvfCamGuard(*mut sys::AvfCameraOpaque);
@@ -2185,6 +2401,15 @@ mod lifecycle_tests {
 
         pub(super) fn as_ptr(&self) -> *mut sys::AvfCameraOpaque {
             self.0
+        }
+
+        pub(super) fn into_raw(mut self) -> *mut sys::AvfCameraOpaque {
+            std::mem::replace(&mut self.0, ptr::null_mut())
+        }
+
+        pub(super) fn set_limits(&self, width: u32, height: u32, bytes: u64) {
+            // SAFETY: The guard owns the handle; callers set limits outside capture callbacks.
+            unsafe { avf_camera_set_source_limits_for_test(self.0, width, height, bytes) };
         }
     }
 
@@ -2201,7 +2426,7 @@ mod lifecycle_tests {
     fn create_mock_cam(
         session: &MockObj<MockSessionState>,
         device: &MockObj<MockDeviceState>,
-        format: &MockObj<MockFormatState>,
+        format: Option<&MockObj<MockFormatState>>,
         config_lock_held: c_int,
     ) -> MockAvfCamGuard {
         // SAFETY: `session`, `device`, and `format` are live mock ObjC objects whose Rust guards
@@ -2210,8 +2435,8 @@ mod lifecycle_tests {
             avf_camera_create_with_mocks(
                 session.ptr(),
                 device.ptr(),
-                format.ptr(),
-                1,
+                format.map_or(ptr::null_mut(), MockObj::ptr),
+                i32::from(format.is_some()),
                 1,
                 30,
                 0,
@@ -2275,6 +2500,70 @@ mod lifecycle_tests {
     }
 
     #[test]
+    fn preset_fallback_validates_native_format_before_start_running() {
+        let _pool = AutoreleasePool::new();
+        for (dimensions, expected_rc) in [
+            (None, AVF_ERR_LIMIT),
+            (Some((640, 480)), AVF_OK),
+            (Some((1920, 1080)), AVF_ERR_LIMIT),
+        ] {
+            let fmt = MockObj::new(
+                format_class(),
+                dimensions
+                    .map(|(w, h)| MockFormatState::with_dimensions(w, h))
+                    .unwrap_or_default(),
+            );
+            let dev = MockObj::new(
+                device_class(),
+                MockDeviceState {
+                    active_format_ptr: fmt.ptr(),
+                    ..Default::default()
+                },
+            );
+            let session = MockObj::new(
+                session_class(),
+                MockSessionState {
+                    linked_device_ptr: dev.ptr(),
+                    ..Default::default()
+                },
+            );
+            let cam = create_mock_cam(&session, &dev, None, 0);
+            cam.set_limits(640, 480, 640 * 480 * 4);
+
+            // SAFETY: `cam` is a live mock camera handle.
+            let rc = unsafe { avf_camera_start(cam.as_ptr()) };
+            assert_eq!(rc, expected_rc, "unexpected result for {dimensions:?}");
+            assert_eq!(
+                session.state().start_running_calls,
+                usize::from(expected_rc == AVF_OK),
+                "out-of-limit or unknown native format must be rejected before startRunning"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_open_with_invalid_limits_releases_existing_camera() {
+        let _pool = AutoreleasePool::new();
+        let fmt = MockObj::new(format_class(), MockFormatState::default());
+        let dev = MockObj::new(device_class(), MockDeviceState::default());
+        let session = MockObj::new(session_class(), MockSessionState::default());
+        let mut backend = AvfBackend::new();
+        backend.cam = create_mock_cam(&session, &dev, Some(&fmt), 0).into_raw();
+        let cfg = CameraConfig::new()
+            .decode_limits(FrameDecodeLimits::default().with_max_dimensions(320, 240));
+
+        assert!(matches!(
+            backend.open("unused", &cfg),
+            Err(CameraError::DecodeError(_))
+        ));
+        assert!(backend.cam.is_null());
+        assert!(matches!(
+            backend.dequeue(),
+            Err(CameraError::StreamNotStarted)
+        ));
+    }
+
+    #[test]
     fn dequeue_before_start_returns_stopped_immediately_without_hanging() {
         let _pool = AutoreleasePool::new();
         let fmt = MockObj::new(format_class(), MockFormatState::default());
@@ -2286,7 +2575,7 @@ mod lifecycle_tests {
                 ..Default::default()
             },
         );
-        let cam = create_mock_cam(&session, &dev, &fmt, 0);
+        let cam = create_mock_cam(&session, &dev, Some(&fmt), 0);
 
         let rc = dequeue_with_watchdog(cam.as_ptr());
         assert_eq!(rc, AVF_ERR_STOPPED);
@@ -2312,7 +2601,7 @@ mod lifecycle_tests {
                 ..Default::default()
             },
         );
-        let cam = create_mock_cam(&session, &dev, &fmt, 1);
+        let cam = create_mock_cam(&session, &dev, Some(&fmt), 1);
 
         // SAFETY: `cam` is a live mock camera handle; simulates AVCaptureDeviceWasDisconnectedNotification.
         unsafe { avf_camera_mark_disconnected_for_test(cam.as_ptr()) };
@@ -2348,7 +2637,7 @@ mod lifecycle_tests {
                 ..Default::default()
             },
         );
-        let cam = create_mock_cam(&session, &dev, &fmt, 1);
+        let cam = create_mock_cam(&session, &dev, Some(&fmt), 1);
 
         // SAFETY: `cam` is a live mock camera handle whose device reports `isConnected = NO`.
         let start_rc = unsafe { avf_camera_start(cam.as_ptr()) };
@@ -2387,7 +2676,7 @@ mod lifecycle_tests {
                     ..Default::default()
                 },
             );
-            let cam = create_mock_cam(&session, &dev, &fmt, 1);
+            let cam = create_mock_cam(&session, &dev, Some(&fmt), 1);
 
             // SAFETY: `cam` is a live mock camera handle.
             let start_rc = unsafe { avf_camera_start(cam.as_ptr()) };
@@ -2420,6 +2709,7 @@ mod lifecycle_tests {
             format_class(),
             MockFormatState {
                 auto_vfr_supported: true,
+                ..Default::default()
             },
         );
         let clobbered_fmt = MockObj::new(format_class(), MockFormatState::default());
@@ -2441,7 +2731,7 @@ mod lifecycle_tests {
                 ..Default::default()
             },
         );
-        let cam = create_mock_cam(&session, &dev, &mock_fmt, 1);
+        let cam = create_mock_cam(&session, &dev, Some(&mock_fmt), 1);
 
         // 1. First start: config lock from open() is held during startRunning, then unlocked.
         // SAFETY: `cam` is a live mock camera handle.
@@ -2508,7 +2798,7 @@ mod lifecycle_tests {
             },
         );
         // Matches the post-`open_by_id` invariant: `config_lock_held == 0` when returned to Rust.
-        let cam = create_mock_cam(&session, &dev, &fmt, 0);
+        let cam = create_mock_cam(&session, &dev, Some(&fmt), 0);
 
         // Calling control setters before `start()` must cleanly lock/unlock on the caller thread.
         // SAFETY: `cam` is a live mock camera handle.
@@ -2565,7 +2855,7 @@ mod lifecycle_tests {
                 ..Default::default()
             },
         );
-        let cam = create_mock_cam(&session, &dev, &fmt, 1);
+        let cam = create_mock_cam(&session, &dev, Some(&fmt), 1);
 
         // SAFETY: `cam` is a live mock camera handle with `config_lock_held == 1`.
         unsafe {
@@ -2619,7 +2909,7 @@ mod lifecycle_tests {
                 ..Default::default()
             },
         );
-        let cam = create_mock_cam(&session, &dev, &fmt, 0);
+        let cam = create_mock_cam(&session, &dev, Some(&fmt), 0);
         // SAFETY: `cam` is a live mock camera handle.
         assert_eq!(unsafe { avf_camera_start(cam.as_ptr()) }, AVF_OK);
 
@@ -2729,6 +3019,7 @@ mod runloop_and_staging_tests {
             lock_fn: AvfPixelBufferLockFn,
             unlock_fn: AvfPixelBufferLockFn,
         ) -> c_int;
+
     }
 
     struct VimageScratchGuard {
@@ -3107,6 +3398,66 @@ mod runloop_and_staging_tests {
                 dq_rc, AVF_ERR_STOPPED,
                 "dequeue must return AVF_ERR_STOPPED rather than delivering a stale frame"
             );
+        }
+    }
+
+    #[test]
+    fn scaled_ingest_enforces_limits_and_reports_errors() {
+        // Source, target, dimension ceiling, byte budget, expected result.
+        for ((sw, sh), (tw, th), (mw, mh), budget, expected) in [
+            ((160, 120), (158, 118), (160, 120), 76_800, AVF_OK),
+            ((8, 8), (16, 16), (4, 8), 1024, AVF_ERR_LIMIT),
+            ((1024, 1), (1, 1024), (1024, 1024), 4096, AVF_ERR_LIMIT),
+            ((1, 2048), (2048, 1), (2048, 2048), 1_048_576, AVF_OK),
+        ] {
+            let (_fmt, _dev, _session, cam) = create_started_mock_cam(tw, th);
+            cam.set_limits(mw, mh, budget);
+            let source = CvPixelBufferGuard::create(sw, sh, K_CV_PIXEL_FORMAT_TYPE_32_BGRA);
+            let pixel = [0x11, 0x22, 0x33, 0xFF];
+            source.populate_bgra_rows(sw, sh, |_, _| pixel);
+            let rc = run_ingest_with_watchdog(
+                cam.as_ptr(),
+                source.as_ptr(),
+                123_000,
+                0,
+                real_lock_fn,
+                real_unlock_fn,
+            );
+            assert_eq!(rc, expected, "{sw}x{sh} -> {tw}x{th}, budget={budget}");
+
+            let mut backend = AvfBackend::new();
+            backend.cam = cam.into_raw();
+            backend.frame_buf = vec![0; tw as usize * th as usize * 4];
+            backend.timeout = Some(Duration::ZERO);
+            if expected == AVF_OK {
+                let frame = backend.dequeue().unwrap();
+                assert_eq!((frame.width, frame.height), (tw, th));
+                assert_eq!(frame.data, pixel.repeat(tw as usize * th as usize));
+            } else {
+                assert!(matches!(
+                    backend.dequeue(),
+                    Err(CameraError::DecodeError(_))
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn ingest_charges_source_stride_to_byte_budget() {
+        for (stride, expected) in [(128, AVF_OK), (512, AVF_ERR_LIMIT)] {
+            let (_fmt, _dev, _session, cam) = create_started_mock_cam(16, 16);
+            cam.set_limits(16, 16, 4096);
+            let source = CvPixelBufferGuard::create_with_stride(16, 16, stride);
+            source.populate_bgra_rows(16, 16, |_, _| [0x11, 0x22, 0x33, 0xFF]);
+            let rc = run_ingest_with_watchdog(
+                cam.as_ptr(),
+                source.as_ptr(),
+                0,
+                0,
+                real_lock_fn,
+                real_unlock_fn,
+            );
+            assert_eq!(rc, expected, "stride={stride}");
         }
     }
 

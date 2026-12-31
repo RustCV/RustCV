@@ -4,16 +4,21 @@ use std::time::Duration;
 
 use crate::pixel_format::PixelFormat;
 
-/// Resource limits enforced while decoding raw or compressed camera frames into BGR24.
+/// Resource limits for decoding camera frames into BGR24.
 ///
-/// Guards against corrupt driver headers or malicious MJPEG payloads claiming extreme dimensions.
+/// macOS also checks requested and native capture dimensions. Each BGRA32 buffer gets
+/// `(max_output_bytes / 3) * 4` bytes, with up to 63 extra bytes/row for source alignment.
+/// vImage scratch gets the same budget plus 64 KiB. Multiple buffers can coexist.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameDecodeLimits {
     /// Maximum allowed decoded width in pixels (default: `16_384`).
     pub max_width: u32,
     /// Maximum allowed decoded height in pixels (default: `16_384`).
     pub max_height: u32,
-    /// Maximum allowed decoded BGR24 output allocation in bytes (default: `256 MiB`).
+    /// Decoded BGR24 byte ceiling (default: `256 MiB`).
+    ///
+    /// Both `zune-jpeg` and `turbojpeg` enforce progressive/multi-scan working-set limits
+    /// pre-decode. See [`FrameDecodeLimits`] for macOS native buffer budgets.
     pub max_output_bytes: usize,
 }
 
@@ -153,7 +158,7 @@ impl CameraConfig {
         self
     }
 
-    /// Configure decoding dimension and memory ceilings enforced by [`crate::Camera::read_decoded`].
+    /// Configure frame limits for [`crate::Camera::read_decoded`] and macOS capture buffers.
     pub fn decode_limits(mut self, limits: FrameDecodeLimits) -> Self {
         self.decode_limits = limits;
         self
