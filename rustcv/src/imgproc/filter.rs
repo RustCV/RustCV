@@ -1316,7 +1316,8 @@ pub fn clahe(src: &Mat, clip_limit: f32, tile_grid_size: (i32, i32)) -> Result<M
 ///
 /// # Errors
 ///
-/// Returns the same validation and allocation errors as [`clahe`].
+/// Returns the same validation and allocation errors as [`clahe`], plus
+/// [`RustCvError::MemoryLimitExceeded`] if `tiles_x * tiles_y > 65_536` (`16 MiB` LUT cap).
 pub fn clahe_into(
     src: &Mat,
     dst: &mut Mat,
@@ -1324,12 +1325,24 @@ pub fn clahe_into(
     tile_grid_size: (i32, i32),
     scratch: &mut ScratchBuf,
 ) -> Result<()> {
+    // Each tile requires a 256-byte CDF LUT in `ScratchBuf`, so `65_536` tiles (e.g. `256x256`)
+    // bounds LUT scratch memory to `16 MiB` and prevents `256x` memory amplification DoS.
+    const MAX_CLAHE_TILES: usize = 65_536;
+
     validate_u8_single_channel(src, "clahe")?;
 
     let (tiles_x, tiles_y) = tile_grid_size;
     if tiles_x < 1 || tiles_y < 1 {
         return Err(RustCvError::InvalidDimensions(format!(
             "clahe requires tile_grid_size >= (1, 1), got ({tiles_x}, {tiles_y})"
+        )));
+    }
+    if (tiles_x as usize)
+        .checked_mul(tiles_y as usize)
+        .is_none_or(|tiles| tiles > MAX_CLAHE_TILES)
+    {
+        return Err(RustCvError::MemoryLimitExceeded(format!(
+            "clahe tile_grid_size ({tiles_x}x{tiles_y}) exceeds maximum {MAX_CLAHE_TILES} tiles"
         )));
     }
     if !clip_limit.is_finite() || clip_limit < 0.0 {
@@ -2067,6 +2080,31 @@ mod tests {
             clahe(&grad, f32::INFINITY, (4, 4)),
             Err(RustCvError::InvalidDimensions(_))
         ));
+    }
+
+    #[test]
+    fn clahe_rejects_excessive_tile_grid_size_without_allocating_scratch() {
+        let src = make_strided_u8(16, 16, 1, 0);
+        let mut dst = Mat::empty();
+        let mut scratch = ScratchBuf::new();
+
+        for bad_grid in [(1024, 1024), (257, 256), (i32::MAX, i32::MAX)] {
+            let err = clahe_into(&src, &mut dst, 2.0, bad_grid, &mut scratch);
+            assert!(
+                matches!(err, Err(RustCvError::MemoryLimitExceeded(_))),
+                "expected MemoryLimitExceeded for {bad_grid:?}, got {err:?}"
+            );
+            assert_eq!(
+                scratch.capacity(),
+                0,
+                "rejected tile_grid_size {bad_grid:?} must not allocate scratch memory"
+            );
+            assert!(dst.is_empty());
+        }
+
+        // Boundary 256x256 (= 65_536 == MAX_CLAHE_TILES) is accepted cleanly.
+        clahe_into(&src, &mut dst, 2.0, (256, 256), &mut scratch).unwrap();
+        assert_eq!((dst.rows, dst.cols, dst.channels), (16, 16, 1));
     }
 
     #[test]
