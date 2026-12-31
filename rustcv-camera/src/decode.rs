@@ -433,7 +433,7 @@ fn decode_frame_with_limits_inner(
                     frame.data().len()
                 )));
             }
-            let repaired = ensure_mjpeg_huffman_tables(frame.data());
+            let repaired = ensure_mjpeg_huffman_tables_with_limits(frame.data(), Some(limits));
             #[cfg(feature = "turbojpeg")]
             decode_mjpeg(&repaired, mat, limits, decompressor, scratch)?;
             #[cfg(not(feature = "turbojpeg"))]
@@ -688,12 +688,24 @@ const MJPEG_ANNEX_K_DHT: [u8; 420] = [
 /// Returns `Cow::Borrowed(src)` with zero allocation for compliant JPEGs; only allocates and
 /// inserts the standard Annex K Huffman table immediately before `SOS` when a valid SOI JPEG omits `DHT`.
 pub fn ensure_mjpeg_huffman_tables(src: &[u8]) -> Cow<'_, [u8]> {
+    ensure_mjpeg_huffman_tables_with_limits(src, None)
+}
+
+/// Internal helper for [`ensure_mjpeg_huffman_tables`] that validates `SOF` presence,
+/// optional [`FrameDecodeLimits`] dimension/output ceilings, and trailing `EOI` framing
+/// before allocating a repaired copy. Malformed or oversized payloads return
+/// `Cow::Borrowed(src)` with zero allocation so downstream decoding rejects them cleanly.
+fn ensure_mjpeg_huffman_tables_with_limits(
+    src: &[u8],
+    limits: Option<FrameDecodeLimits>,
+) -> Cow<'_, [u8]> {
     if src.len() < 4 || src[0] != 0xFF || src[1] != 0xD8 {
         return Cow::Borrowed(src);
     }
 
     let mut pos = 2usize;
     let mut has_dht = false;
+    let mut sof_dims: Option<(u32, u32)> = None;
     let mut sos_offset = None;
 
     while pos + 1 < src.len() {
@@ -726,6 +738,22 @@ pub fn ensure_mjpeg_huffman_tables(src: &[u8]) -> Cow<'_, [u8]> {
                 sos_offset = Some(marker_start);
                 break;
             }
+            // SOF0..=SOF3, SOF5..=SOF7, SOF9..=SOF11, SOF13..=SOF15: capture frame dimensions.
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => {
+                if pos + 2 > src.len() {
+                    break;
+                }
+                let seg_len = u16::from_be_bytes([src[pos], src[pos + 1]]) as usize;
+                if seg_len < 7 || pos + seg_len > src.len() {
+                    break;
+                }
+                let h = u32::from(u16::from_be_bytes([src[pos + 3], src[pos + 4]]));
+                let w = u32::from(u16::from_be_bytes([src[pos + 5], src[pos + 6]]));
+                if w > 0 && h > 0 && sof_dims.is_none() {
+                    sof_dims = Some((w, h));
+                }
+                pos += seg_len;
+            }
             // Variable-length marker segment.
             _ => {
                 if pos + 2 > src.len() {
@@ -744,21 +772,32 @@ pub fn ensure_mjpeg_huffman_tables(src: &[u8]) -> Cow<'_, [u8]> {
         return Cow::Borrowed(src);
     }
 
-    if let Some(sos) = sos_offset {
-        let Some(needed) = src.len().checked_add(MJPEG_ANNEX_K_DHT.len()) else {
+    let Some(sos) = sos_offset else {
+        return Cow::Borrowed(src);
+    };
+    if let Some(lim) = limits {
+        let Some((w, h)) = sof_dims else {
             return Cow::Borrowed(src);
         };
-        let mut repaired = Vec::new();
-        if repaired.try_reserve_exact(needed).is_err() {
+        if validate_dims_and_limits(w, h, lim).is_err() {
             return Cow::Borrowed(src);
         }
-        repaired.extend_from_slice(&src[..sos]);
-        repaired.extend_from_slice(&MJPEG_ANNEX_K_DHT);
-        repaired.extend_from_slice(&src[sos..]);
-        Cow::Owned(repaired)
-    } else {
-        Cow::Borrowed(src)
     }
+    if !has_eoi_after_sos(src) {
+        return Cow::Borrowed(src);
+    }
+
+    let Some(needed) = src.len().checked_add(MJPEG_ANNEX_K_DHT.len()) else {
+        return Cow::Borrowed(src);
+    };
+    let mut repaired = Vec::new();
+    if repaired.try_reserve_exact(needed).is_err() {
+        return Cow::Borrowed(src);
+    }
+    repaired.extend_from_slice(&src[..sos]);
+    repaired.extend_from_slice(&MJPEG_ANNEX_K_DHT);
+    repaired.extend_from_slice(&src[sos..]);
+    Cow::Owned(repaired)
 }
 
 // ─── MJPEG decode ───────────────────────────────────────────────────────────
