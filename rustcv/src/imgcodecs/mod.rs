@@ -147,23 +147,75 @@ pub fn imread_with_mode<P: AsRef<Path>>(path: P, mode: ImreadMode) -> Result<Mat
     imread_with_limits(path, mode, &ImageDecodeLimits::default())
 }
 
+/// Generous header/metadata slack (64 KiB) added on top of `ImageDecodeLimits::max_alloc_bytes`
+/// when capping raw container input bytes, so tiny images with normal BMP/PNG/EXIF headers
+/// remain accepted while unbounded multi-hundred-MiB file reads are blocked upfront.
+const MAX_CONTAINER_HEADER_SLACK: u64 = 64 * 1024;
+
+#[inline]
+fn max_input_bytes_for_limits(limits: &ImageDecodeLimits) -> u64 {
+    limits
+        .max_alloc_bytes
+        .saturating_add(MAX_CONTAINER_HEADER_SLACK)
+}
+
 /// Read an image file with explicit [`ImreadMode`] and [`ImageDecodeLimits`].
 ///
-/// Container format is sniffed from magic bytes via `with_guessed_format()`. Automatically
+/// Verifies the path refers to a regular file, enforces a bounded raw-file read cap derived
+/// from `limits.max_alloc_bytes` (preventing `image::codecs::jpeg::JpegDecoder::new()` from
+/// reading arbitrarily large files into RAM), sniffs the container format from magic bytes,
+/// enforces pre-decode JPEG progressive/multi-scan working-set limits, and automatically
 /// applies EXIF orientation (`1`–`8`).
 ///
 /// # Errors
-/// Returns [`RustCvError::Io`] if opening or reading the file fails,
-/// [`RustCvError::MemoryLimitExceeded`] if the image violates `limits` (before or after EXIF
-/// orientation, or after channel conversion), [`RustCvError::InvalidDimensions`] if output
-/// dimensions overflow `i32`, or [`RustCvError::ImageCodec`] on decode failure.
+/// Returns [`RustCvError::Io`] if opening or reading the file fails (or the path is not a
+/// regular file), [`RustCvError::MemoryLimitExceeded`] if the raw file size, JPEG working set,
+/// or decoded raster violates `limits` (before or after EXIF orientation, or after channel
+/// conversion), [`RustCvError::InvalidDimensions`] if output dimensions overflow `i32`, or
+/// [`RustCvError::ImageCodec`] on decode failure.
 pub fn imread_with_limits<P: AsRef<Path>>(
     path: P,
     mode: ImreadMode,
     limits: &ImageDecodeLimits,
 ) -> Result<Mat> {
-    let reader = image::ImageReader::open(path)?.with_guessed_format()?;
-    decode_reader(reader, mode, limits)
+    use std::io::Read;
+
+    let file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(RustCvError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "imread requires a regular file",
+        )));
+    }
+    let max_input = max_input_bytes_for_limits(limits);
+    if meta.len() > max_input {
+        return Err(RustCvError::MemoryLimitExceeded(format!(
+            "image file size {} bytes exceeds configured input cap {max_input} bytes",
+            meta.len()
+        )));
+    }
+
+    // Read through `Read::take(max_input + 1)` so a file growing concurrently on disk
+    // (TOCTOU) cannot bypass the metadata size check.
+    let cap_plus_one = max_input.saturating_add(1);
+    let mut buf = Vec::new();
+    let reserve_hint = usize::try_from(meta.len()).unwrap_or(0);
+    if reserve_hint > 0 && reserve_hint <= isize::MAX as usize {
+        buf.try_reserve_exact(reserve_hint).map_err(|_| {
+            RustCvError::MemoryLimitExceeded(format!(
+                "failed to reserve {reserve_hint} bytes to read image file"
+            ))
+        })?;
+    }
+    file.take(cap_plus_one).read_to_end(&mut buf)?;
+    if (buf.len() as u64) > max_input {
+        return Err(RustCvError::MemoryLimitExceeded(format!(
+            "image file grew beyond configured input cap {max_input} bytes during read"
+        )));
+    }
+
+    imdecode_with_limits(&buf, mode, limits)
 }
 
 /// Decode an image from an in-memory byte slice using [`ImageDecodeLimits::default()`].
@@ -180,17 +232,34 @@ pub fn imdecode(buf: &[u8], mode: ImreadMode) -> Result<Mat> {
 
 /// Decode an image from an in-memory byte slice with explicit [`ImageDecodeLimits`].
 ///
-/// Automatically detects the container format (PNG, JPEG, BMP) and applies EXIF orientation (`1`–`8`).
+/// Automatically detects the container format (PNG, JPEG, BMP), enforces pre-decode raw-input
+/// and JPEG progressive/multi-scan working-set limits, and applies EXIF orientation (`1`–`8`).
 ///
 /// # Errors
-/// Returns [`RustCvError::MemoryLimitExceeded`] if the image violates `limits` (before or after
-/// EXIF orientation, or after channel conversion), [`RustCvError::InvalidDimensions`] if output
-/// dimensions overflow `i32`, or [`RustCvError::ImageCodec`] if the buffer cannot be decoded.
+/// Returns [`RustCvError::MemoryLimitExceeded`] if the raw input size, JPEG working set, or
+/// decoded raster violates `limits` (before or after EXIF orientation, or after channel
+/// conversion), [`RustCvError::InvalidDimensions`] if output dimensions overflow `i32`, or
+/// [`RustCvError::ImageCodec`] if the buffer cannot be decoded.
 pub fn imdecode_with_limits(
     buf: &[u8],
     mode: ImreadMode,
     limits: &ImageDecodeLimits,
 ) -> Result<Mat> {
+    let max_input = max_input_bytes_for_limits(limits);
+    if (buf.len() as u64) > max_input {
+        return Err(RustCvError::MemoryLimitExceeded(format!(
+            "encoded image buffer ({} bytes) exceeds configured input cap {max_input} bytes",
+            buf.len()
+        )));
+    }
+
+    // `image` 0.25's `JpegDecoder` ignores `Limits::max_alloc` for progressive/multi-scan DCT
+    // coefficient planes and re-parses headers with `usize::MAX`. Enforce dimension and full
+    // working-set limits directly on the JPEG header before handing `buf` to `image`.
+    if buf.starts_with(&[0xFF, 0xD8]) {
+        validate_jpeg_pre_decode_limits(buf, limits)?;
+    }
+
     let reader = image::ImageReader::new(Cursor::new(buf))
         .with_guessed_format()
         .map_err(|e| RustCvError::ImageCodec(e.to_string()))?;
@@ -201,6 +270,172 @@ pub fn imdecode_with_limits(
         RustCvError::Io(io_err) => RustCvError::ImageCodec(io_err.to_string()),
         other => other,
     })
+}
+
+/// Pre-decode JPEG header & DCT working-set check run before `image::codecs::jpeg::JpegDecoder`.
+///
+/// Parses markers up to `SOF` and the first `SOS` to:
+/// 1. Reject dimensions exceeding `limits.max_width` / `limits.max_height` before `JpegDecoder`
+///    allocates or parses with `usize::MAX`.
+/// 2. Enforce `limits.max_alloc_bytes` against `output_bytes + coeff_bytes` for progressive
+///    (`SOF2`/`SOF10`: `i16` coefficients + 1-byte/block nonzero mask) and multi-scan baseline
+///    (`ns < num_components`: `i32` coefficients per MCU-rounded component plane).
+fn validate_jpeg_pre_decode_limits(buf: &[u8], limits: &ImageDecodeLimits) -> Result<()> {
+    struct JpegSofInfo {
+        marker: u8,
+        width: u32,
+        height: u32,
+        sampling: Vec<(u32, u32)>,
+    }
+
+    let mut i = 2usize;
+    let mut sof_info: Option<JpegSofInfo> = None;
+    let mut first_sos_components: Option<u8> = None;
+
+    while i < buf.len() {
+        if buf[i] != 0xFF {
+            break;
+        }
+        while i < buf.len() && buf[i] == 0xFF {
+            i += 1;
+        }
+        if i >= buf.len() {
+            break;
+        }
+        let marker = buf[i];
+        i += 1;
+
+        match marker {
+            0x00 | 0x01 | 0xD0..=0xD8 => continue,
+            0xD9 => break,
+            _ => {
+                if i + 2 > buf.len() {
+                    break;
+                }
+                let seg_len = u16::from_be_bytes([buf[i], buf[i + 1]]) as usize;
+                if seg_len < 2 || i + seg_len > buf.len() {
+                    break;
+                }
+                let payload = &buf[i + 2..i + seg_len];
+                i += seg_len;
+
+                // SOF0..SOF3, SOF5..SOF7, SOF9..SOF11, SOF13..SOF15 (excluding DHT=0xC4, JPG=0xC8, DAC=0xCC).
+                let is_sof =
+                    (0xC0..=0xCF).contains(&marker) && !matches!(marker, 0xC4 | 0xC8 | 0xCC);
+                if is_sof && sof_info.is_none() {
+                    if payload.len() < 6 {
+                        break;
+                    }
+                    let h = u32::from(u16::from_be_bytes([payload[1], payload[2]]));
+                    let w = u32::from(u16::from_be_bytes([payload[3], payload[4]]));
+                    let ncomp = payload[5] as usize;
+                    if ncomp == 0 || payload.len() < 6 + ncomp * 3 {
+                        break;
+                    }
+                    validate_decoded_dimensions(w, h, limits, "JPEG image dimensions")?;
+                    let mut sampling = Vec::with_capacity(ncomp);
+                    for c in 0..ncomp {
+                        let hv = payload[6 + c * 3 + 1];
+                        let hs = u32::from(hv >> 4);
+                        let vs = u32::from(hv & 0x0F);
+                        if hs == 0 || vs == 0 {
+                            break;
+                        }
+                        sampling.push((hs, vs));
+                    }
+                    if sampling.len() == ncomp {
+                        sof_info = Some(JpegSofInfo {
+                            marker,
+                            width: w,
+                            height: h,
+                            sampling,
+                        });
+                    }
+                } else if marker == 0xDA {
+                    if !payload.is_empty() {
+                        first_sos_components = Some(payload[0]);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    let Some(JpegSofInfo {
+        marker: sof_marker,
+        width: w,
+        height: h,
+        sampling,
+    }) = sof_info
+    else {
+        return Ok(());
+    };
+    let ncomp = sampling.len();
+    let out_channels: u64 = if ncomp == 1 { 1 } else { 3 };
+    let output_bytes = u64::from(w)
+        .checked_mul(u64::from(h))
+        .and_then(|px| px.checked_mul(out_channels))
+        .ok_or_else(|| {
+            RustCvError::MemoryLimitExceeded(format!(
+                "JPEG output buffer size overflow for {w}x{h}"
+            ))
+        })?;
+    if output_bytes > limits.max_alloc_bytes {
+        return Err(RustCvError::MemoryLimitExceeded(format!(
+            "JPEG decoded buffer size {output_bytes} bytes exceeds configured limit {} bytes",
+            limits.max_alloc_bytes
+        )));
+    }
+
+    let is_progressive = matches!(sof_marker, 0xC2 | 0xC6 | 0xCA | 0xCE);
+    let is_multi_scan =
+        !is_progressive && first_sos_components.is_some_and(|ns| usize::from(ns) < ncomp);
+
+    if is_progressive || is_multi_scan {
+        let max_h = sampling.iter().map(|&(hs, _)| hs).max().unwrap_or(1);
+        let max_v = sampling.iter().map(|&(_, vs)| vs).max().unwrap_or(1);
+        let mcu_cols = u64::from(w).div_ceil(8 * u64::from(max_h));
+        let mcu_rows = u64::from(h).div_ceil(8 * u64::from(max_v));
+
+        // Progressive JPEGs buffer `i16` coefficients (128 B/block) + 1 B/block nonzero mask
+        // (= 129 B/block). Multi-scan baseline JPEGs buffer `i32` coefficients (256 B/block).
+        let bytes_per_block: u64 = if is_progressive { 64 * 2 + 1 } else { 64 * 4 };
+        let mut coeff_bytes = 0u64;
+        for &(hs, vs) in &sampling {
+            let comp_blocks = mcu_cols
+                .checked_mul(u64::from(hs))
+                .and_then(|v| v.checked_mul(mcu_rows))
+                .and_then(|v| v.checked_mul(u64::from(vs)))
+                .ok_or_else(|| {
+                    RustCvError::MemoryLimitExceeded(format!(
+                        "JPEG DCT block count overflow for {w}x{h}"
+                    ))
+                })?;
+            let plane_bytes = comp_blocks.checked_mul(bytes_per_block).ok_or_else(|| {
+                RustCvError::MemoryLimitExceeded(format!(
+                    "JPEG coefficient plane size overflow for {w}x{h}"
+                ))
+            })?;
+            coeff_bytes = coeff_bytes.checked_add(plane_bytes).ok_or_else(|| {
+                RustCvError::MemoryLimitExceeded(format!(
+                    "JPEG coefficient working-set overflow for {w}x{h}"
+                ))
+            })?;
+        }
+
+        let total_working_set = output_bytes.checked_add(coeff_bytes).ok_or_else(|| {
+            RustCvError::MemoryLimitExceeded(format!("JPEG working-set size overflow for {w}x{h}"))
+        })?;
+        if total_working_set > limits.max_alloc_bytes {
+            return Err(RustCvError::MemoryLimitExceeded(format!(
+                "progressive/multi-scan JPEG working set ({total_working_set} bytes: \
+                 {output_bytes} output + {coeff_bytes} coefficients) exceeds configured limit {} bytes",
+                limits.max_alloc_bytes
+            )));
+        }
+    }
+
+    Ok(())
 }
 
 /// Save a `U8` [`Mat`] (1-channel grayscale, 3-channel `BGR24`, or 4-channel `BGRA32`) to a file.
@@ -1378,5 +1613,86 @@ mod tests {
                 "expected UnsupportedFormat when encoding {channels}ch CHW Mat"
             );
         }
+    }
+
+    // ─── Issue #76: JPEG Input Cap & Progressive/Multi-Scan Working-Set Limits ─
+
+    fn build_minimal_jpeg_header(sof_marker: u8, width: u16, height: u16, sos_ns: u8) -> Vec<u8> {
+        let mut jpeg = vec![0xFF, 0xD8]; // SOI
+                                         // SOF with 3 components (YCbCr 4:4:4, 1x1 sampling)
+        jpeg.extend_from_slice(&[0xFF, sof_marker, 0x00, 17, 8]);
+        jpeg.extend_from_slice(&height.to_be_bytes());
+        jpeg.extend_from_slice(&width.to_be_bytes());
+        jpeg.extend_from_slice(&[3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0]);
+        // SOS with `sos_ns` components
+        let sos_len = (6 + 2 * usize::from(sos_ns)) as u16;
+        jpeg.extend_from_slice(&[0xFF, 0xDA]);
+        jpeg.extend_from_slice(&sos_len.to_be_bytes());
+        jpeg.push(sos_ns);
+        for c in 1..=sos_ns {
+            jpeg.extend_from_slice(&[c, 0x00]);
+        }
+        jpeg.extend_from_slice(&[0, 63, 0, 0x00, 0xFF, 0xD9]);
+        jpeg
+    }
+
+    #[test]
+    fn jpeg_raw_input_cap_enforced_in_imdecode_and_imread() {
+        let limits = ImageDecodeLimits::default().with_max_alloc_bytes(64 * 1024);
+        let cap = max_input_bytes_for_limits(&limits) as usize;
+        let mut oversized = vec![0xFF, 0xD8];
+        oversized.resize(cap + 1, 0x00);
+
+        // In-memory `imdecode_with_limits` rejects before `JpegDecoder::new()` copies the slice.
+        assert!(matches!(
+            imdecode_with_limits(&oversized, ImreadMode::Color, &limits),
+            Err(RustCvError::MemoryLimitExceeded(_))
+        ));
+
+        // File-based `imread_with_limits` rejects via metadata/bounded read before reading full file.
+        let path = std::env::temp_dir().join(format!(
+            "rustcv_issue76_oversized_{}.jpg",
+            std::process::id()
+        ));
+        std::fs::write(&path, &oversized).unwrap();
+        let res = imread_with_limits(&path, ImreadMode::Color, &limits);
+        let _ = std::fs::remove_file(&path);
+        assert!(matches!(res, Err(RustCvError::MemoryLimitExceeded(_))));
+    }
+
+    #[test]
+    fn imread_with_limits_rejects_non_regular_file() {
+        let dir = std::env::temp_dir();
+        let res = imread_with_limits(&dir, ImreadMode::Color, &ImageDecodeLimits::default());
+        assert!(matches!(res, Err(RustCvError::Io(_))));
+    }
+
+    #[test]
+    fn jpeg_progressive_and_multiscan_working_set_limits_enforced_pre_decode() {
+        // 256x256 3-channel RGB output = 196,608 bytes.
+        // 1. Progressive SOF2: 3 * 1024 blocks * 129 B = 396,288 B -> total = 592,896 B.
+        let prog = build_minimal_jpeg_header(0xC2, 256, 256, 3);
+        let prog_limit = ImageDecodeLimits::default().with_max_alloc_bytes(250_000);
+        assert!(matches!(
+            imdecode_with_limits(&prog, ImreadMode::Color, &prog_limit),
+            Err(RustCvError::MemoryLimitExceeded(_))
+        ));
+
+        // 2. Multi-scan baseline SOF0 (ns=1 < 3): 3 * 1024 blocks * 256 B (i32) = 786,432 B
+        //    -> total = 983,040 B.
+        let multiscan = build_minimal_jpeg_header(0xC0, 256, 256, 1);
+        let ms_limit = ImageDecodeLimits::default().with_max_alloc_bytes(500_000);
+        assert!(matches!(
+            imdecode_with_limits(&multiscan, ImreadMode::Color, &ms_limit),
+            Err(RustCvError::MemoryLimitExceeded(_))
+        ));
+
+        // 3. Oversized dimensions rejected before `JpegDecoder` parses with `usize::MAX`.
+        let huge = build_minimal_jpeg_header(0xC0, 30_000, 30_000, 3);
+        let dim_limit = ImageDecodeLimits::default().with_max_dimensions(1024, 1024);
+        assert!(matches!(
+            imdecode_with_limits(&huge, ImreadMode::Color, &dim_limit),
+            Err(RustCvError::MemoryLimitExceeded(_))
+        ));
     }
 }
