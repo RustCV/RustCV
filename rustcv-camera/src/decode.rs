@@ -1203,8 +1203,8 @@ pub fn yuyv_to_bgr(src: &[u8], dst: &mut [u8], width: usize, height: usize) {
 
 /// Stride-aware YUYV (YUV 4:2:2) to packed BGR24 conversion (BT.601 limited range).
 ///
-/// `width` must be even (`width >= 2` and `width % 2 == 0`); odd widths, `width < 2`, or
-/// `height == 0` return early without modifying `dst`.
+/// A zero stride means packed rows (`2 * width` bytes). A shorter nonzero stride,
+/// an odd width, or a zero dimension leaves `dst` unchanged.
 pub fn yuyv_to_bgr_strided(src: &[u8], dst: &mut [u8], width: usize, height: usize, stride: usize) {
     yuyv_to_bgr_strided_coeffs(
         src,
@@ -1230,7 +1230,14 @@ fn yuyv_to_bgr_strided_coeffs(
     let Some(packed_row_bytes) = width.checked_mul(2) else {
         return;
     };
-    let src_stride = stride.max(packed_row_bytes);
+    let src_stride = if stride == 0 {
+        packed_row_bytes
+    } else {
+        stride
+    };
+    if src_stride < packed_row_bytes {
+        return;
+    }
     let Some(dst_row_bytes) = width.checked_mul(3) else {
         return;
     };
@@ -1261,11 +1268,16 @@ fn yuyv_to_bgr_strided_coeffs(
 // ─── NV12 → BGR ─────────────────────────────────────────────────────────────
 
 /// Convert tightly packed NV12 (YUV 4:2:0 semi-planar) data to BGR24 (BT.601 limited range).
+///
+/// Odd widths leave `dst` unchanged. Use [`nv12_to_bgr_strided`] for padded rows.
 pub fn nv12_to_bgr(src: &[u8], dst: &mut [u8], width: usize, height: usize) {
     nv12_to_bgr_strided(src, dst, width, height, 0);
 }
 
 /// Stride-aware NV12 (YUV 4:2:0 semi-planar) to packed BGR24 conversion (BT.601 limited range).
+///
+/// A zero stride means `width` bytes per row in both planes. If the stride cannot fit
+/// complete UV pairs, `dst` is unchanged. Odd widths require at least `width + 1` bytes.
 pub fn nv12_to_bgr_strided(src: &[u8], dst: &mut [u8], width: usize, height: usize, stride: usize) {
     nv12_to_bgr_strided_coeffs(
         src,
@@ -1291,7 +1303,10 @@ fn nv12_to_bgr_strided_coeffs(
     let Some(uv_row_bytes) = width.div_ceil(2).checked_mul(2) else {
         return;
     };
-    let src_stride = stride.max(uv_row_bytes);
+    let src_stride = if stride == 0 { width } else { stride };
+    if src_stride < uv_row_bytes {
+        return;
+    }
     let Some(y_plane_size) = src_stride.checked_mul(height) else {
         return;
     };
@@ -1343,6 +1358,9 @@ pub fn bgra32_to_bgr(src: &[u8], dst: &mut [u8]) {
 }
 
 /// Stride-aware BGRA32 to packed BGR24 conversion.
+///
+/// A zero stride means packed rows (`4 * width` bytes). A shorter nonzero stride
+/// leaves `dst` unchanged.
 pub fn bgra32_to_bgr_strided(
     src: &[u8],
     dst: &mut [u8],
@@ -1356,7 +1374,10 @@ pub fn bgra32_to_bgr_strided(
     let Some(packed_row) = width.checked_mul(4) else {
         return;
     };
-    let src_stride = stride.max(packed_row);
+    let src_stride = if stride == 0 { packed_row } else { stride };
+    if src_stride < packed_row {
+        return;
+    }
     let Some(dst_row_bytes) = width.checked_mul(3) else {
         return;
     };
@@ -2073,6 +2094,35 @@ mod tests {
         let mut dst = [0u8; 12];
         bgra32_to_bgr_strided(&src, &mut dst, 2, 2, 12);
         assert_eq!(dst, [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]);
+    }
+
+    #[test]
+    fn standalone_converters_reject_short_strides_without_writing() {
+        // Supply enough bytes for packed rows so only the stride is invalid.
+        let src = [128; 32];
+        let mut dst = [0xA5; 24];
+
+        yuyv_to_bgr_strided(&src, &mut dst, 4, 2, 7);
+        assert_eq!(dst, [0xA5; 24]);
+        nv12_to_bgr_strided(&src, &mut dst, 4, 2, 3);
+        assert_eq!(dst, [0xA5; 24]);
+        bgra32_to_bgr_strided(&src, &mut dst, 4, 2, 15);
+        assert_eq!(dst, [0xA5; 24]);
+    }
+
+    #[test]
+    fn odd_width_nv12_requires_an_explicit_stride_that_fits_uv_pairs() {
+        let src = [235, 235, 235, 0, 16, 16, 16, 0, 128, 128, 128, 128];
+        let mut dst = [0xA5; 18];
+
+        nv12_to_bgr(&src, &mut dst, 3, 2);
+        assert_eq!(dst, [0xA5; 18]);
+        nv12_to_bgr_strided(&src, &mut dst, 3, 2, 3);
+        assert_eq!(dst, [0xA5; 18]);
+
+        nv12_to_bgr_strided(&src, &mut dst, 3, 2, 4);
+        assert_eq!(&dst[..9], &[255; 9]);
+        assert_eq!(&dst[9..], &[0; 9]);
     }
 
     #[test]
