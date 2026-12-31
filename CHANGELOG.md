@@ -2,6 +2,43 @@
 
 All notable changes to RustCV are documented in this file.
 
+## [0.5.1] - 2026-12-31
+
+Patch release focusing on cross-platform soundness, memory/resource-limit hardening, zero-allocation MJPEG decoding, and release workflow security. Fully SemVer-compatible with `v0.5.0`.
+
+### Performance & Camera Decoding (`rustcv-camera`)
+- **Zero-Allocation Direct YCbCr → BGR MJPEG Decode ([#15](https://github.com/RustCV/RustCV/pull/15), [#16](https://github.com/RustCV/RustCV/issues/16))**:
+  - Enabled direct `YCbCr → BGR` decoding into reusable `Mat` backing storage on the default `zune-jpeg` backend with strict UVC parity (`strict_mode(true)`), eliminating intermediate RGB buffers and steady-state heap allocations.
+- **MJPEG Resource-Limit & Pre-Decode Hardening ([#78](https://github.com/RustCV/RustCV/issues/78), [#79](https://github.com/RustCV/RustCV/issues/79), [#87](https://github.com/RustCV/RustCV/issues/87), [#145](https://github.com/RustCV/RustCV/issues/145))**:
+  - Enforced pre-decode EOI validation (`has_eoi_after_sos`), `SOF` + `FrameDecodeLimits` checks before Annex K Huffman table repair allocation, and exact MCU-rounded progressive/multi-scan working-set accounting across both `zune-jpeg` and `turbojpeg` (including 4-bpp CMYK staging and `JBLOCK` caps), plus RAII `ScratchStageGuard` rollback.
+- **Stream Metadata & Statistics Atomicity ([#88](https://github.com/RustCV/RustCV/issues/88))**:
+  - Guarded `Camera::read_decoded()` so malformed frame headers (`0x0`, `PixelFormat::Other(_)`, or `seq == u64::MAX`) never overwrite resolved camera geometry/format or saturate `frames_dropped`.
+
+### Platform Backend Soundness & Safety
+- **Windows Media Foundation / MSMF ([#66](https://github.com/RustCV/RustCV/issues/66), [#72](https://github.com/RustCV/RustCV/issues/72), [#73](https://github.com/RustCV/RustCV/issues/73), [#74](https://github.com/RustCV/RustCV/issues/74), [#75](https://github.com/RustCV/RustCV/issues/75), [#82](https://github.com/RustCV/RustCV/issues/82), [#83](https://github.com/RustCV/RustCV/issues/83), [#109](https://github.com/RustCV/RustCV/issues/109), [#112](https://github.com/RustCV/RustCV/issues/112))**:
+  - Replaced `MfRuntime` with a `Mutex + Condvar` state machine and off-callback MTA shutdown thread (`release_mf_deferred`), and switched all `ACTIVE_SCOPED_COM` accesses to `try_with`.
+  - Deferred `IMFSourceReader` / `IMFMediaSource::Shutdown()` teardown when callbacks exceed the drain timeout (`defer_teardown_until_idle`), retained `stopping` on drain timeout, and fenced `OnReadSample` callbacks with a monotonic stream `generation`.
+  - Hardened COM UTF-16 string decoding with `CoTaskMemGuard` + alignment/length checks, removed unbounded `IMF2DBuffer::Lock2D`, added `#[must_use]` RAII `BufferLockGuard` for `Unlock2D()`/`Unlock()`, and replaced saturating buffer math with `checked_calculate_buffer_size`, `FrameDecodeLimits`, and fallible `try_reserve_exact`.
+- **macOS AVFoundation ([#58](https://github.com/RustCV/RustCV/issues/58), [#85](https://github.com/RustCV/RustCV/issues/85), [#103](https://github.com/RustCV/RustCV/issues/103), [#104](https://github.com/RustCV/RustCV/issues/104), [#105](https://github.com/RustCV/RustCV/issues/105), [#107](https://github.com/RustCV/RustCV/issues/107), [#142](https://github.com/RustCV/RustCV/pull/142))**:
+  - Enforced `FrameDecodeLimits` across requested/native capture formats, preset fallback, source stride, vImage scratch, and fallible Rust staging (`PR #142`, thanks `@onenewcode`!).
+  - Released `lockForConfiguration:` immediately after `[session commitConfiguration]` (eliminating cross-thread `Send` unlock hazards and indefinite lock retention) and guarded hardware control setters against nested locking.
+  - Added pre-lock `CVPixelBufferIsPlanar` and post-lock overflow-checked `CVPixelBufferGetDataSize` span validation, bounded all float-to-integer casts and filtered `NaN`/`INFINITY` FPS ranges, and checked `pthread_mutex_init`/`pthread_cond_init`, `clock_gettime`, and fatal condvar wait errors.
+- **Linux V4L2 ([#80](https://github.com/RustCV/RustCV/issues/80), [#81](https://github.com/RustCV/RustCV/issues/81), [#102](https://github.com/RustCV/RustCV/issues/102))**:
+  - Opened device nodes with `O_NONBLOCK` + `fstat(S_IFCHR)` validation and prevented relative path traversal on non-absolute device identifiers (`resolve_v4l2_device_path` / `parse_canonical_u32`).
+  - Bounded all `VIDIOC_ENUM_*` driver enumeration loops via `bounded_v4l2_enum` with `checked_add(1)` and handled transient `EAGAIN` on `VIDIOC_DQBUF` under a shared deadline.
+
+### Core Library Hardening (`rustcv`)
+- **Image Codecs (`rustcv::imgcodecs`) ([#76](https://github.com/RustCV/RustCV/issues/76), [#148](https://github.com/RustCV/RustCV/issues/148), [#149](https://github.com/RustCV/RustCV/issues/149))**:
+  - Made `imwrite()` atomic via unique sibling temporary files (`create_new(true)` + `TempFileGuard` + Windows-safe close-before-rename) with pre-filesystem JPEG/BMP dimension validation so failed encodes never truncate existing files.
+  - Hardened `imread_with_limits` / `imdecode_with_limits` with regular-file checks, TOCTOU-safe `File::take`, JPEG progressive/multi-scan working-set caps, and PNG `eXIf` chunk pre-decode caps.
+- **VideoIO, DLPack, Drawing & Filters ([#48](https://github.com/RustCV/RustCV/issues/48), [#57](https://github.com/RustCV/RustCV/pull/57), [#77](https://github.com/RustCV/RustCV/issues/77), [#95](https://github.com/RustCV/RustCV/issues/95), [#96](https://github.com/RustCV/RustCV/issues/96), [#97](https://github.com/RustCV/RustCV/issues/97))**:
+  - Added panic-safe RAII `MatDecodeGuard` and full `Mat` layout validation across `videoio` decode entry points.
+  - Added default `512 MiB` broadcast-stride materialization cap and explicit `*_with_max_bytes` APIs in `core::dlpack`.
+  - Bounded `clahe_into()` to `MAX_CLAHE_TILES = 65_536` (`16 MiB` LUT cap), validated `Font::from_bytes` metrics and glyph raster bounds in `imgproc::drawing`, and returned early for `< 3×3` images in `canny_into`.
+
+### Release Workflow Security
+- Hardened `.github/workflows/release.yml` ([#59](https://github.com/RustCV/RustCV/issues/59), [#60](https://github.com/RustCV/RustCV/issues/60), [#144](https://github.com/RustCV/RustCV/issues/144)) with `env:`-isolated inputs, strict full-string SemVer regex validation, detached tag checkout, and `--` option terminators for `git describe`.
+
 ## [0.5.0] - 2026-12-28
 
 ### Added
