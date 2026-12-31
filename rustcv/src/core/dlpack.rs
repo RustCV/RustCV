@@ -698,9 +698,20 @@ impl DlPackTensor {
     }
 
     /// Import this CPU DLPack tensor into an owned [`Mat`] with the requested `layout`.
+    ///
+    /// Broadcast (zero-stride) tensors are capped at `512 MiB` by default to prevent
+    /// allocation amplification; use [`Self::to_mat_with_max_bytes`] to supply an explicit
+    /// dense byte ceiling.
     pub fn to_mat(&self, layout: TensorLayout) -> Result<Mat> {
         // SAFETY: `self` owns and validated the underlying CPU `DLTensor`.
         unsafe { mat_from_dl_tensor(self.as_dl_tensor(), layout) }
+    }
+
+    /// Import this CPU DLPack tensor into an owned [`Mat`] while enforcing an explicit
+    /// `max_bytes` ceiling on the materialized dense buffer size.
+    pub fn to_mat_with_max_bytes(&self, layout: TensorLayout, max_bytes: usize) -> Result<Mat> {
+        // SAFETY: `self` owns and validated the underlying CPU `DLTensor`.
+        unsafe { mat_from_dl_tensor_with_max_bytes(self.as_dl_tensor(), layout, max_bytes) }
     }
 }
 
@@ -827,9 +838,20 @@ impl DlPackTensorVersioned {
     }
 
     /// Import this CPU DLPack v1.0 tensor into an owned [`Mat`].
+    ///
+    /// Broadcast (zero-stride) tensors are capped at `512 MiB` by default to prevent
+    /// allocation amplification; use [`Self::to_mat_with_max_bytes`] to supply an explicit
+    /// dense byte ceiling.
     pub fn to_mat(&self, layout: TensorLayout) -> Result<Mat> {
         // SAFETY: `self` owns and validated the underlying CPU `DLTensor`.
         unsafe { mat_from_dl_tensor(self.as_dl_tensor(), layout) }
+    }
+
+    /// Import this CPU DLPack v1.0 tensor into an owned [`Mat`] while enforcing an explicit
+    /// `max_bytes` ceiling on the materialized dense buffer size.
+    pub fn to_mat_with_max_bytes(&self, layout: TensorLayout, max_bytes: usize) -> Result<Mat> {
+        // SAFETY: `self` owns and validated the underlying CPU `DLTensor`.
+        unsafe { mat_from_dl_tensor_with_max_bytes(self.as_dl_tensor(), layout, max_bytes) }
     }
 }
 
@@ -1152,10 +1174,18 @@ pub unsafe fn mat_view_from_dl_tensor<'a>(
     ))
 }
 
+/// Default dense byte ceiling applied when materializing a broadcast (zero-stride)
+/// `DLTensor` through [`mat_from_dl_tensor`] without an explicit `max_bytes` limit.
+const DEFAULT_MAX_BROADCAST_MATERIALIZE_BYTES: usize = 512 * 1024 * 1024;
+
 /// Import a validated CPU [`DLTensor`] into an owned tightly packed [`Mat`] with `layout`.
 ///
 /// Supports arbitrary valid non-negative strides across 2D `[H, W]`, 3D `[H, W, C]` / `[C, H, W]`,
 /// and 4D `[1, H, W, C]` / `[1, C, H, W]` tensors.
+///
+/// When any axis with length `> 1` has stride `0` (broadcast expansion), dense output is
+/// capped at `512 MiB` to prevent allocation amplification from tiny backing buffers. Use
+/// [`mat_from_dl_tensor_with_max_bytes`] to enforce a custom ceiling for any tensor.
 ///
 /// # Safety
 ///
@@ -1163,8 +1193,65 @@ pub unsafe fn mat_view_from_dl_tensor<'a>(
 /// be valid and readable for the duration of this call.
 pub unsafe fn mat_from_dl_tensor(tensor: &DLTensor, layout: TensorLayout) -> Result<Mat> {
     // SAFETY: Caller upholds `DLTensor` descriptor and backing-memory readability.
+    unsafe { mat_from_dl_tensor_inner(tensor, layout, None) }
+}
+
+/// Import a validated CPU [`DLTensor`] into an owned tightly packed [`Mat`] with `layout`,
+/// rejecting any tensor whose materialized dense byte size exceeds `max_bytes`.
+///
+/// # Safety
+///
+/// `tensor.shape`, optional `tensor.strides`, and the CPU memory range spanned by `tensor` must
+/// be valid and readable for the duration of this call.
+pub unsafe fn mat_from_dl_tensor_with_max_bytes(
+    tensor: &DLTensor,
+    layout: TensorLayout,
+    max_bytes: usize,
+) -> Result<Mat> {
+    // SAFETY: Caller upholds `DLTensor` descriptor and backing-memory readability.
+    unsafe { mat_from_dl_tensor_inner(tensor, layout, Some(max_bytes)) }
+}
+
+unsafe fn mat_from_dl_tensor_inner(
+    tensor: &DLTensor,
+    layout: TensorLayout,
+    explicit_max_bytes: Option<usize>,
+) -> Result<Mat> {
+    // SAFETY: Caller upholds `DLTensor` descriptor and backing-memory readability.
     let v = unsafe { validate_cpu_dl_tensor_detail(tensor) }?;
     let axes = interpret_image_axes(&v, layout)?;
+    let elem_size = v.elem_type.byte_size();
+    let ch = usize::from(axes.channels);
+
+    let dense_bytes = axes
+        .rows
+        .checked_mul(axes.cols)
+        .and_then(|px| px.checked_mul(ch))
+        .and_then(|elems| elems.checked_mul(elem_size))
+        .ok_or_else(|| {
+            RustCvError::MemoryLimitExceeded(format!(
+                "DLPack tensor {}x{}x{} ({:?}) dense byte size overflow",
+                axes.cols, axes.rows, axes.channels, v.elem_type
+            ))
+        })?;
+
+    let has_broadcast_stride = (axes.rows > 1 && axes.row_stride == 0)
+        || (axes.cols > 1 && axes.col_stride == 0)
+        || (ch > 1 && axes.ch_stride == 0);
+
+    let effective_limit = match explicit_max_bytes {
+        Some(limit) => Some(limit),
+        None if has_broadcast_stride => Some(DEFAULT_MAX_BROADCAST_MATERIALIZE_BYTES),
+        None => None,
+    };
+    if let Some(limit) = effective_limit {
+        if dense_bytes > limit {
+            return Err(RustCvError::MemoryLimitExceeded(format!(
+                "DLPack tensor {}x{}x{} ({dense_bytes} bytes) exceeds materialization limit ({limit} bytes)",
+                axes.cols, axes.rows, axes.channels
+            )));
+        }
+    }
 
     let mut out = Mat::try_new_with_layout(
         axes.rows as i32,
@@ -1176,8 +1263,6 @@ pub unsafe fn mat_from_dl_tensor(tensor: &DLTensor, layout: TensorLayout) -> Res
 
     // SAFETY: `v.base_ptr` and `v.span_bytes <= isize::MAX` validated above.
     let src_bytes = unsafe { slice::from_raw_parts(v.base_ptr, v.span_bytes) };
-    let elem_size = v.elem_type.byte_size();
-    let ch = usize::from(axes.channels);
 
     match layout {
         TensorLayout::Hwc => {
@@ -1575,5 +1660,76 @@ mod tests {
         assert!(unsafe { DlPackTensor::from_raw(ptr::null_mut()) }.is_err());
         assert!(unsafe { DlPackTensorVersioned::from_raw(ptr::null_mut()) }.is_err());
         assert!(Mat::empty().into_dlpack(false).is_err());
+    }
+
+    #[test]
+    fn broadcast_stride_materialization_enforces_default_and_explicit_byte_caps() {
+        let mut backing = [0xABu8; 1];
+
+        // 1. 1-byte [100_000, 100_000, 1] zero-stride broadcast tensor (~10 GB) rejected by default cap.
+        let mut huge_shape = [100_000i64, 100_000, 1];
+        let mut zero_strides = [0i64, 0, 0];
+        let huge_tensor = DLTensor {
+            data: backing.as_mut_ptr().cast::<c_void>(),
+            device: DLDevice {
+                device_type: DLDeviceType::CPU,
+                device_id: 0,
+            },
+            ndim: 3,
+            dtype: DLDataType::from_element_type(ElementType::U8),
+            shape: huge_shape.as_mut_ptr(),
+            strides: zero_strides.as_mut_ptr(),
+            byte_offset: 0,
+        };
+        // SAFETY: `backing`, `huge_shape`, and `zero_strides` are valid for the duration of the call.
+        let default_err = unsafe { mat_from_dl_tensor(&huge_tensor, TensorLayout::Hwc) };
+        assert!(
+            matches!(default_err, Err(RustCvError::MemoryLimitExceeded(_))),
+            "expected MemoryLimitExceeded for 10 GB broadcast tensor, got {default_err:?}"
+        );
+
+        // 2. Explicit `max_bytes` rejects a 10_000 x 10_000 broadcast tensor (100 MB) under a 1 MiB cap.
+        let mut med_shape = [10_000i64, 10_000, 1];
+        let med_tensor = DLTensor {
+            data: backing.as_mut_ptr().cast::<c_void>(),
+            device: DLDevice {
+                device_type: DLDeviceType::CPU,
+                device_id: 0,
+            },
+            ndim: 3,
+            dtype: DLDataType::from_element_type(ElementType::U8),
+            shape: med_shape.as_mut_ptr(),
+            strides: zero_strides.as_mut_ptr(),
+            byte_offset: 0,
+        };
+        // SAFETY: `backing`, `med_shape`, and `zero_strides` are valid for the duration of the call.
+        let explicit_err = unsafe {
+            mat_from_dl_tensor_with_max_bytes(&med_tensor, TensorLayout::Hwc, 1024 * 1024)
+        };
+        assert!(
+            matches!(explicit_err, Err(RustCvError::MemoryLimitExceeded(_))),
+            "expected MemoryLimitExceeded under 1 MiB cap, got {explicit_err:?}"
+        );
+
+        // 3. Small broadcast tensor within cap succeeds and fills all pixels with 0xAB.
+        let mut small_shape = [4i64, 4, 1];
+        let small_tensor = DLTensor {
+            data: backing.as_mut_ptr().cast::<c_void>(),
+            device: DLDevice {
+                device_type: DLDeviceType::CPU,
+                device_id: 0,
+            },
+            ndim: 3,
+            dtype: DLDataType::from_element_type(ElementType::U8),
+            shape: small_shape.as_mut_ptr(),
+            strides: zero_strides.as_mut_ptr(),
+            byte_offset: 0,
+        };
+        // SAFETY: `backing`, `small_shape`, and `zero_strides` are valid for the duration of the call.
+        let mat =
+            unsafe { mat_from_dl_tensor_with_max_bytes(&small_tensor, TensorLayout::Hwc, 64) }
+                .expect("small broadcast within cap must succeed");
+        assert_eq!((mat.rows, mat.cols, mat.channels), (4, 4, 1));
+        assert!(mat.data.iter().all(|&b| b == 0xAB));
     }
 }
