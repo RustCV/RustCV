@@ -965,23 +965,12 @@ fn decode_mjpeg(
     let (width, height) = validate_dims_and_limits(w, h, limits)?;
 
     let is_cmyk = matches!(header.colorspace, TJColorspace::CMYK | TJColorspace::YCCK);
-    let (tj_format, scratch_pitch, scratch_len) = if is_cmyk {
-        let pitch = width.checked_mul(4).ok_or_else(|| {
-            CameraError::DecodeError(format!("CMYK row stride overflow for {}x{}", w, h))
-        })?;
-        let len = height.checked_mul(pitch).ok_or_else(|| {
-            CameraError::DecodeError(format!("CMYK buffer size overflow for {}x{}", w, h))
-        })?;
-        if len > isize::MAX as usize {
-            return Err(CameraError::DecodeError(format!(
-                "CMYK buffer size {len} exceeds address space limit for {w}x{h}"
-            )));
-        }
-        (TJPixelFormat::CMYK, pitch, len)
+    let (scratch_pitch, scratch_len) =
+        validate_turbojpeg_working_set(src, width, height, is_cmyk, limits)?;
+    let tj_format = if is_cmyk {
+        TJPixelFormat::CMYK
     } else {
-        let pitch = width * 3;
-        let len = height * pitch;
-        (TJPixelFormat::BGR, pitch, len)
+        TJPixelFormat::BGR
     };
 
     if let Some(scratch) = scratch_opt {
@@ -1148,44 +1137,57 @@ impl Drop for ScratchStageGuard<'_> {
     }
 }
 
-/// Extract `(h_samp, v_samp)` per component from the first JPEG `SOF` marker in `src`.
+/// Parsed JPEG `SOF` + first `SOS` metadata used for pre-decode working-set accounting.
+struct JpegScanHeaderInfo {
+    #[cfg_attr(not(feature = "turbojpeg"), allow(dead_code))]
+    sof_marker: u8,
+    sampling: Vec<(usize, usize)>,
+    #[cfg_attr(not(feature = "turbojpeg"), allow(dead_code))]
+    first_sos_components: Option<u8>,
+}
+
+/// Extract `SOF` marker, per-component `(h_samp, v_samp)` factors, and first `SOS` component
+/// count (`Ns`) from `src`.
 ///
-/// Used to compute exact MCU-rounded DCT coefficient working sets for progressive and
-/// multi-scan baseline JPEGs before `zune-jpeg` allocates its internal coefficient planes.
-#[cfg(not(feature = "turbojpeg"))]
-fn parse_jpeg_sof_sampling(src: &[u8]) -> Option<Vec<(usize, usize)>> {
+/// Shared by both `zune-jpeg` and `turbojpeg` working-set checks so progressive (`SOF2`) and
+/// multi-scan baseline (`Ns < num_components`) DCT buffers are bounded before decompression.
+fn parse_jpeg_scan_header_info(src: &[u8]) -> Option<JpegScanHeaderInfo> {
     if src.len() < 4 || src[0] != 0xFF || src[1] != 0xD8 {
         return None;
     }
     let mut i = 2usize;
+    let mut sof_marker = None;
+    let mut sampling: Option<Vec<(usize, usize)>> = None;
+    let mut first_sos_components = None;
+
     while i < src.len() {
         if src[i] != 0xFF {
-            return None;
+            break;
         }
         while i < src.len() && src[i] == 0xFF {
             i += 1;
         }
         if i >= src.len() {
-            return None;
+            break;
         }
         let marker = src[i];
         i += 1;
         match marker {
             0x00 | 0x01 | 0xD0..=0xD8 => continue,
-            0xD9 | 0xDA => return None,
+            0xD9 => break,
             _ => {
                 if i + 2 > src.len() {
-                    return None;
+                    break;
                 }
                 let seg_len = u16::from_be_bytes([src[i], src[i + 1]]) as usize;
                 if seg_len < 2 || i + seg_len > src.len() {
-                    return None;
+                    break;
                 }
                 let payload = &src[i + 2..i + seg_len];
                 i += seg_len;
                 let is_sof =
                     (0xC0..=0xCF).contains(&marker) && !matches!(marker, 0xC4 | 0xC8 | 0xCC);
-                if is_sof {
+                if is_sof && sampling.is_none() {
                     if payload.len() < 6 {
                         return None;
                     }
@@ -1193,7 +1195,7 @@ fn parse_jpeg_sof_sampling(src: &[u8]) -> Option<Vec<(usize, usize)>> {
                     if ncomp == 0 || payload.len() < 6 + ncomp * 3 {
                         return None;
                     }
-                    let mut sampling = Vec::with_capacity(ncomp);
+                    let mut factors = Vec::with_capacity(ncomp);
                     for c in 0..ncomp {
                         let hv = payload[6 + c * 3 + 1];
                         let hs = usize::from(hv >> 4);
@@ -1201,14 +1203,146 @@ fn parse_jpeg_sof_sampling(src: &[u8]) -> Option<Vec<(usize, usize)>> {
                         if hs == 0 || vs == 0 {
                             return None;
                         }
-                        sampling.push((hs, vs));
+                        factors.push((hs, vs));
                     }
-                    return Some(sampling);
+                    sof_marker = Some(marker);
+                    sampling = Some(factors);
+                } else if marker == 0xDA {
+                    if !payload.is_empty() {
+                        first_sos_components = Some(payload[0]);
+                    }
+                    break;
                 }
             }
         }
     }
-    None
+
+    Some(JpegScanHeaderInfo {
+        sof_marker: sof_marker?,
+        sampling: sampling?,
+        first_sos_components,
+    })
+}
+
+/// Validate `turbojpeg` staging-buffer and progressive/multi-scan `libjpeg-turbo` `JBLOCK`
+/// (`i16[64]` = 128 B/block) working-set limits before allocating `scratch` or calling
+/// `Decompressor::decompress()`.
+///
+/// Note: `turbojpeg 1.4.0`'s safe `Decompressor` wrapper does not expose `tj3Set`
+/// (`TJPARAM_MAXMEMORY`/`TJPARAM_MAXPIXELS`) without breaking the public
+/// `Option<&mut turbojpeg::Decompressor>` API, so this pre-decode check enforces exact
+/// CMYK 4-bpp staging and MCU-rounded progressive/multi-scan coefficient caps upfront.
+#[cfg(any(feature = "turbojpeg", test))]
+fn validate_turbojpeg_working_set(
+    src: &[u8],
+    width: usize,
+    height: usize,
+    is_cmyk: bool,
+    limits: FrameDecodeLimits,
+) -> Result<(usize, usize)> {
+    let bpp = if is_cmyk { 4usize } else { 3usize };
+    let scratch_pitch = width.checked_mul(bpp).ok_or_else(|| {
+        CameraError::DecodeError(format!(
+            "JPEG staging row stride overflow for {width}x{height} ({bpp} bpp)"
+        ))
+    })?;
+    let scratch_len = height.checked_mul(scratch_pitch).ok_or_else(|| {
+        CameraError::DecodeError(format!(
+            "JPEG staging buffer size overflow for {width}x{height} ({bpp} bpp)"
+        ))
+    })?;
+    if scratch_len > isize::MAX as usize {
+        return Err(CameraError::DecodeError(format!(
+            "JPEG staging buffer size {scratch_len} exceeds address space limit for {width}x{height}"
+        )));
+    }
+    if scratch_len > limits.max_output_bytes {
+        return Err(CameraError::DecodeError(format!(
+            "JPEG staging buffer size ({scratch_len} bytes, {bpp} bpp) exceeds limit ({} bytes)",
+            limits.max_output_bytes
+        )));
+    }
+
+    if let Some(scan_info) = parse_jpeg_scan_header_info(src) {
+        let is_progressive = matches!(scan_info.sof_marker, 0xC2 | 0xC6 | 0xCA | 0xCE);
+        let is_multi_scan = !is_progressive
+            && scan_info
+                .first_sos_components
+                .is_some_and(|ns| usize::from(ns) < scan_info.sampling.len());
+        if is_progressive || is_multi_scan {
+            let max_h = scan_info
+                .sampling
+                .iter()
+                .map(|&(hs, _)| hs)
+                .max()
+                .unwrap_or(1)
+                .max(1);
+            let max_v = scan_info
+                .sampling
+                .iter()
+                .map(|&(_, vs)| vs)
+                .max()
+                .unwrap_or(1)
+                .max(1);
+            let mcu_w = max_h.checked_mul(8).ok_or_else(|| {
+                CameraError::DecodeError(format!("JPEG MCU width overflow for {width}x{height}"))
+            })?;
+            let mcu_h = max_v.checked_mul(8).ok_or_else(|| {
+                CameraError::DecodeError(format!("JPEG MCU height overflow for {width}x{height}"))
+            })?;
+            let mcu_cols = width.div_ceil(mcu_w);
+            let mcu_rows = height.div_ceil(mcu_h);
+
+            // `libjpeg-turbo` allocates virtual `JBLOCK` (`short[64]` = 128 B/block) arrays.
+            let bytes_per_jblock = 64 * std::mem::size_of::<i16>();
+            let mut coeff_bytes = 0usize;
+            for &(hs, vs) in &scan_info.sampling {
+                let comp_blocks = mcu_cols
+                    .checked_mul(hs)
+                    .and_then(|v| v.checked_mul(mcu_rows))
+                    .and_then(|v| v.checked_mul(vs))
+                    .ok_or_else(|| {
+                        CameraError::DecodeError(format!(
+                            "JPEG JBLOCK count overflow for {width}x{height}"
+                        ))
+                    })?;
+                let plane_bytes = comp_blocks.checked_mul(bytes_per_jblock).ok_or_else(|| {
+                    CameraError::DecodeError(format!(
+                        "JPEG JBLOCK plane size overflow for {width}x{height}"
+                    ))
+                })?;
+                coeff_bytes = coeff_bytes.checked_add(plane_bytes).ok_or_else(|| {
+                    CameraError::DecodeError(format!(
+                        "JPEG JBLOCK working-set overflow for {width}x{height}"
+                    ))
+                })?;
+            }
+
+            let total_working_set = scratch_len.checked_add(coeff_bytes).ok_or_else(|| {
+                CameraError::DecodeError(format!(
+                    "turbojpeg working-set size overflow for {width}x{height}"
+                ))
+            })?;
+            if total_working_set > limits.max_output_bytes {
+                return Err(CameraError::DecodeError(format!(
+                    "turbojpeg progressive/multi-scan working set ({total_working_set} bytes: \
+                     {scratch_len} staging + {coeff_bytes} JBLOCK coefficients) exceeds limit ({} bytes)",
+                    limits.max_output_bytes
+                )));
+            }
+        }
+    }
+
+    Ok((scratch_pitch, scratch_len))
+}
+
+/// Extract `(h_samp, v_samp)` per component from the first JPEG `SOF` marker in `src`.
+///
+/// Used to compute exact MCU-rounded DCT coefficient working sets for progressive and
+/// multi-scan baseline JPEGs before `zune-jpeg` allocates its internal coefficient planes.
+#[cfg(not(feature = "turbojpeg"))]
+fn parse_jpeg_sof_sampling(src: &[u8]) -> Option<Vec<(usize, usize)>> {
+    parse_jpeg_scan_header_info(src).map(|info| info.sampling)
 }
 
 /// Compute `zune-jpeg`'s buffered DCT coefficient working-set size in bytes for progressive
@@ -2866,6 +3000,63 @@ mod tests {
         assert!(
             matches!(err, CameraError::DecodeError(ref msg) if msg.contains("working set")),
             "expected working-set rejection including nonzero u64 mask, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn turbojpeg_working_set_enforces_cmyk_staging_and_progressive_multiscan_jblocks() {
+        // 1. Baseline 64x64 CMYK (4 bpp = 16,384 B): limit of 12,288 B (64*64*3) must reject!
+        let mut baseline_cmyk = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 20, 8, 0x00, 64, 0x00, 64, 4];
+        for id in 1..=4u8 {
+            baseline_cmyk.extend_from_slice(&[id, 0x11, 0]);
+        }
+        baseline_cmyk.extend_from_slice(&[
+            0xFF, 0xDA, 0x00, 14, 4, 1, 0, 2, 0, 3, 0, 4, 0, 0, 63, 0, 0x00, 0xFF, 0xD9,
+        ]);
+        let bgr_exact = FrameDecodeLimits::default().with_max_output_bytes(64 * 64 * 3);
+        assert!(matches!(
+            validate_turbojpeg_working_set(&baseline_cmyk, 64, 64, true, bgr_exact),
+            Err(CameraError::DecodeError(_))
+        ));
+        // Exact 4-bpp limit succeeds for single-scan baseline CMYK.
+        let cmyk_exact = FrameDecodeLimits::default().with_max_output_bytes(64 * 64 * 4);
+        assert_eq!(
+            validate_turbojpeg_working_set(&baseline_cmyk, 64, 64, true, cmyk_exact).unwrap(),
+            (64 * 4, 64 * 64 * 4)
+        );
+
+        // 2. Progressive SOF2 64x64 CMYK: staging = 16,384 B + JBLOCK = 4 * 64 * 128 = 32,768 B
+        //    -> total = 49,152 B. Limit of 40,000 B must reject; 49,152 B must pass.
+        let mut prog_cmyk = baseline_cmyk.clone();
+        prog_cmyk[3] = 0xC2; // SOF2
+        let under_prog = FrameDecodeLimits::default().with_max_output_bytes(40_000);
+        assert!(matches!(
+            validate_turbojpeg_working_set(&prog_cmyk, 64, 64, true, under_prog),
+            Err(CameraError::DecodeError(ref msg)) if msg.contains("working set")
+        ));
+        let exact_prog = FrameDecodeLimits::default().with_max_output_bytes(49_152);
+        assert_eq!(
+            validate_turbojpeg_working_set(&prog_cmyk, 64, 64, true, exact_prog).unwrap(),
+            (64 * 4, 16_384)
+        );
+
+        // 3. Multi-scan baseline SOF0 64x64 YCbCr (ns=1 < 3):
+        //    staging = 12,288 B + JBLOCK = 3 * 64 * 128 = 24,576 B -> total = 36,864 B.
+        let mut multiscan_ycbcr = vec![
+            0xFF, 0xD8, 0xFF, 0xC0, 0x00, 17, 8, 0x00, 64, 0x00, 64, 3, 1, 0x11, 0, 2, 0x11, 0, 3,
+            0x11, 0,
+        ];
+        multiscan_ycbcr
+            .extend_from_slice(&[0xFF, 0xDA, 0x00, 8, 1, 1, 0, 0, 63, 0, 0x00, 0xFF, 0xD9]);
+        let under_ms = FrameDecodeLimits::default().with_max_output_bytes(30_000);
+        assert!(matches!(
+            validate_turbojpeg_working_set(&multiscan_ycbcr, 64, 64, false, under_ms),
+            Err(CameraError::DecodeError(ref msg)) if msg.contains("working set")
+        ));
+        let exact_ms = FrameDecodeLimits::default().with_max_output_bytes(36_864);
+        assert_eq!(
+            validate_turbojpeg_working_set(&multiscan_ycbcr, 64, 64, false, exact_ms).unwrap(),
+            (64 * 3, 12_288)
         );
     }
 }
