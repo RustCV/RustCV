@@ -56,6 +56,15 @@ jobs:
             exit 1
           fi
 
+          # Verify the target Git tag exists and resolves to a commit, then check it out
+          # before reading Cargo.toml, CHANGELOG.md, or cliff.toml so workflow_dispatch
+          # against historical tags never reads main's working tree.
+          if ! git rev-parse -q --verify "refs/tags/${TAG}^{commit}" >/dev/null; then
+            echo "ERROR: Git tag '${TAG}' does not exist or does not point to a commit" >&2
+            exit 1
+          fi
+          git checkout --detach "refs/tags/${TAG}"
+
           VERSION="${TAG#v}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
