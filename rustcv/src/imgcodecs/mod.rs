@@ -260,6 +260,13 @@ pub fn imdecode_with_limits(
         validate_jpeg_pre_decode_limits(buf, limits)?;
     }
 
+    // `png` 0.18 + `image` 0.25 hold up to 3 concurrent copies of a PNG `eXIf` chunk during
+    // `decoder.orientation()` without charging `Limits::max_alloc` for the clones. Cap `eXIf`
+    // chunk sizes before handing `buf` to `image`.
+    if buf.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        validate_png_pre_decode_limits(buf, limits)?;
+    }
+
     let reader = image::ImageReader::new(Cursor::new(buf))
         .with_guessed_format()
         .map_err(|e| RustCvError::ImageCodec(e.to_string()))?;
@@ -270,6 +277,45 @@ pub fn imdecode_with_limits(
         RustCvError::Io(io_err) => RustCvError::ImageCodec(io_err.to_string()),
         other => other,
     })
+}
+
+/// Pre-decode PNG chunk scan run before `image::codecs::png::PngDecoder`.
+///
+/// In `png 0.18` + `image 0.25`, parsing a PNG `eXIf` chunk via `decoder.orientation()`
+/// holds three simultaneous copies (`raw_bytes`, `info.exif_metadata`, and `exif_metadata()`'s
+/// `Vec<u8>` clone) without charging `Limits::max_alloc` for the second and third copies.
+/// Rejecting any `eXIf` chunk exceeding `min(limits.max_alloc_bytes / 4, 16 MiB)` prevents
+/// a `~3x max_alloc_bytes` peak RAM bypass while allowing all legitimate EXIF blocks.
+fn validate_png_pre_decode_limits(buf: &[u8], limits: &ImageDecodeLimits) -> Result<()> {
+    const MAX_PNG_EXIF_CHUNK_BYTES: u64 = 16 * 1024 * 1024;
+    let exif_cap = (limits.max_alloc_bytes / 4).min(MAX_PNG_EXIF_CHUNK_BYTES);
+
+    let mut pos = 8usize;
+    while pos + 12 <= buf.len() {
+        let chunk_len = u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]);
+        let chunk_type = &buf[pos + 4..pos + 8];
+        if chunk_type == b"eXIf" && u64::from(chunk_len) > exif_cap {
+            return Err(RustCvError::MemoryLimitExceeded(format!(
+                "PNG eXIf chunk size ({chunk_len} bytes) exceeds metadata cap ({exif_cap} bytes \
+                 derived from max_alloc_bytes={})",
+                limits.max_alloc_bytes
+            )));
+        }
+        if chunk_type == b"IEND" {
+            break;
+        }
+        let Some(next) = pos
+            .checked_add(12)
+            .and_then(|v| v.checked_add(chunk_len as usize))
+        else {
+            break;
+        };
+        if next > buf.len() {
+            break;
+        }
+        pos = next;
+    }
+    Ok(())
 }
 
 /// Pre-decode JPEG header & DCT working-set check run before `image::codecs::jpeg::JpegDecoder`.
@@ -1859,5 +1905,39 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn png_oversized_exif_chunk_rejected_before_triple_clone() {
+        let base_png = imencode(ImageFormat::Png, &Mat::new(1, 1, 3)).unwrap();
+        assert!(base_png.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
+        // IHDR is always 8 (sig) + 4 (len) + 4 ("IHDR") + 13 (data) + 4 (crc) = 33 bytes.
+        let ihdr_end = 33;
+
+        let make_png_with_exif = |exif_len: usize| -> Vec<u8> {
+            let mut out = Vec::with_capacity(base_png.len() + 12 + exif_len);
+            out.extend_from_slice(&base_png[..ihdr_end]);
+            out.extend_from_slice(&(exif_len as u32).to_be_bytes());
+            out.extend_from_slice(b"eXIf");
+            out.resize(out.len() + exif_len, 0u8);
+            // CRC placeholder (pre-decode check rejects oversized eXIf before CRC parsing).
+            out.extend_from_slice(&[0u8; 4]);
+            out.extend_from_slice(&base_png[ihdr_end..]);
+            out
+        };
+
+        let limits = ImageDecodeLimits::default().with_max_alloc_bytes(1_000_000);
+
+        // 300 KiB eXIf exceeds `max_alloc_bytes / 4` (250 KiB) -> rejected pre-decode.
+        let oversized_png = make_png_with_exif(300_000);
+        let err = imdecode_with_limits(&oversized_png, ImreadMode::Color, &limits);
+        assert!(
+            matches!(err, Err(RustCvError::MemoryLimitExceeded(_))),
+            "expected MemoryLimitExceeded for oversized PNG eXIf chunk, got {err:?}"
+        );
+
+        // Base PNG without oversized eXIf still decodes cleanly under the same limit.
+        let decoded = imdecode_with_limits(&base_png, ImreadMode::Color, &limits).unwrap();
+        assert_eq!((decoded.rows, decoded.cols), (1, 1));
     }
 }
