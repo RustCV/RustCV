@@ -17,4 +17,4 @@ default = []
 turbojpeg = ["rustcv-camera/turbojpeg"]
 
 [dependencies]
-rustcv-camera = { version = "0.5.0", path = "../rustcv-camera" }
+rustcv-camera = { version = "0.5.1", path = "../rustcv-camera" }
