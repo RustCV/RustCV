@@ -10,6 +10,31 @@ use crate::config::FrameDecodeLimits;
 use crate::error::{CameraError, Result};
 use crate::pixel_format::PixelFormat;
 
+/// RAII guard guaranteeing that a locked Media Foundation buffer (`IMF2DBuffer2::Unlock2D`
+/// or `IMFMediaBuffer::Unlock`) is unlocked on every exit path—normal return, `Err`, or
+/// panic unwind—preventing permanently locked driver surfaces.
+#[must_use = "dropping BufferLockGuard immediately unlocks the media buffer"]
+pub(crate) struct BufferLockGuard<F: FnOnce()> {
+    on_unlock: Option<F>,
+}
+
+impl<F: FnOnce()> BufferLockGuard<F> {
+    /// Wrap a lock-release closure to execute automatically when this guard is dropped.
+    pub(crate) fn new(on_unlock: F) -> Self {
+        Self {
+            on_unlock: Some(on_unlock),
+        }
+    }
+}
+
+impl<F: FnOnce()> Drop for BufferLockGuard<F> {
+    fn drop(&mut self) {
+        if let Some(unlock) = self.on_unlock.take() {
+            unlock();
+        }
+    }
+}
+
 /// Result of probing a single Media Foundation presentation stream descriptor.
 pub(crate) enum StreamProbe<H> {
     /// Stream reports major type `MFMediaType_Video` and yields its media-type handler.

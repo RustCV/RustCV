@@ -32,7 +32,8 @@ use windows_core::{implement, Interface, GUID, HSTRING, PWSTR};
 use crate::backend::windows_buffer::{
     checked_calculate_buffer_size, copy_2d_rows_bounded_with_limit,
     copy_flat_buffer_strided_with_limit, max_payload_bytes_for_format, resolve_default_stride,
-    select_first_video_stream, try_resize_frame_buf, validate_frame_allocation, StreamProbe,
+    select_first_video_stream, try_resize_frame_buf, validate_frame_allocation, BufferLockGuard,
+    StreamProbe,
 };
 use crate::backend::windows_com::{
     decode_cotaskmem_utf16, run_in_mta, ComInitStatus, ComOps, MfRuntime, MtaActor, ScopedCom,
@@ -751,7 +752,11 @@ impl MsmfActorState {
                             &mut buf_len,
                         )
                         .map_err(win_err)?;
-                    let copy_res = copy_2d_rows_bounded_with_limit(
+                    let _unlock_2d = BufferLockGuard::new(|| {
+                        // SAFETY: `Lock2DSize` succeeded above and `buffer2d` outlives `_unlock_2d`.
+                        let _ = unsafe { buffer2d.Unlock2D() };
+                    });
+                    return copy_2d_rows_bounded_with_limit(
                         scanline0.cast_const(),
                         pitch,
                         (buf_start.cast_const(), buf_len as usize),
@@ -761,8 +766,6 @@ impl MsmfActorState {
                         pixel_format,
                         max_bytes,
                     );
-                    let _ = buffer2d.Unlock2D();
-                    return copy_res;
                 }
             }
 
@@ -770,7 +773,11 @@ impl MsmfActorState {
             buffer
                 .Lock(&mut ptr, None, Some(&mut len))
                 .map_err(win_err)?;
-            let copy_res = copy_flat_buffer_strided_with_limit(
+            let _unlock_flat = BufferLockGuard::new(|| {
+                // SAFETY: `Lock` succeeded above and `buffer` outlives `_unlock_flat`.
+                let _ = unsafe { buffer.Unlock() };
+            });
+            copy_flat_buffer_strided_with_limit(
                 ptr.cast_const(),
                 len as usize,
                 frame_buf,
@@ -779,9 +786,7 @@ impl MsmfActorState {
                 default_stride,
                 pixel_format,
                 max_bytes,
-            );
-            let _ = buffer.Unlock();
-            copy_res
+            )
         }
     }
 
