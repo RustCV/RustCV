@@ -341,7 +341,8 @@ impl CancelHandle {
     where
         F: Fn() + Send + Sync + 'static,
     {
-        let _ = self.register_waker_inner(|| true, waker);
+        let (_id, fire_now, dead, arc_wake) = self.push_waker_inner(|| true, waker);
+        finish_unscoped_registration(fire_now, dead, arc_wake);
     }
 
     /// Register a scoped wakeup callback and return an RAII [`CancelWakerGuard`] that
@@ -359,12 +360,21 @@ impl CancelHandle {
     {
         let alive = Arc::new(AtomicBool::new(true));
         let alive_check = Arc::clone(&alive);
-        let id = self.register_waker_inner(move || alive_check.load(Ordering::Acquire), waker);
-        CancelWakerGuard {
+        let (id, fire_now, dead, arc_wake) =
+            self.push_waker_inner(move || alive_check.load(Ordering::Acquire), waker);
+        // Build the guard before dropping pruned entries or invoking the waker. If either
+        // panics, unwinding drops the guard, which marks this entry inactive and removes it
+        // instead of leaking a live entry that would fire on later `cancel()` cycles.
+        let guard = CancelWakerGuard {
             id,
             alive,
             inner: Arc::clone(&self.inner),
+        };
+        drop(dead);
+        if fire_now {
+            arc_wake();
         }
+        guard
     }
 
     /// Register a prunable wakeup callback paired with a lock-free, side-effect-free `is_alive`
@@ -374,10 +384,13 @@ impl CancelHandle {
         A: Fn() -> bool + Send + Sync + 'static,
         F: Fn() + Send + Sync + 'static,
     {
-        let _ = self.register_waker_inner(is_alive, wake);
+        let (_id, fire_now, dead, arc_wake) = self.push_waker_inner(is_alive, wake);
+        finish_unscoped_registration(fire_now, dead, arc_wake);
     }
 
-    fn register_waker_inner<A, F>(&self, is_alive: A, wake: F) -> u64
+    /// Push a new waker entry and return its id, whether the handle is currently cancelled,
+    /// the pruned dead entries (to drop outside the mutex), and the wake callback.
+    fn push_waker_inner<A, F>(&self, is_alive: A, wake: F) -> (u64, bool, Vec<WakerEntry>, WakeFn)
     where
         A: Fn() -> bool + Send + Sync + 'static,
         F: Fn() + Send + Sync + 'static,
@@ -399,11 +412,31 @@ impl CancelHandle {
             let fire_now = self.inner.cancelled.load(Ordering::Acquire);
             (fire_now, dead)
         };
-        drop(dead);
-        if fire_now {
-            arc_wake();
+        (id, fire_now, dead, arc_wake)
+    }
+}
+
+/// Finish an unscoped registration: drop pruned entries outside the mutex and invoke the
+/// wake callback if the handle is already cancelled. A panic while dropping pruned entries
+/// must not suppress the immediate `arc_wake()` call; the first panic is propagated after.
+fn finish_unscoped_registration(fire_now: bool, dead: Vec<WakerEntry>, arc_wake: WakeFn) {
+    let mut dead_panic = None;
+    if !dead.is_empty() {
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(dead)))
+        {
+            dead_panic = Some(payload);
         }
-        id
+    }
+    if fire_now {
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| arc_wake()))
+        {
+            if dead_panic.is_none() {
+                dead_panic = Some(payload);
+            }
+        }
+    }
+    if let Some(payload) = dead_panic {
+        std::panic::resume_unwind(payload);
     }
 }
 
@@ -542,6 +575,79 @@ mod tests {
         drop(keep);
         handle.cancel();
         assert_eq!(live_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(handle.inner.wakers.lock().unwrap().len(), 1);
+    }
+
+    struct PanicOnDrop;
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            panic!("dead waker drop panic");
+        }
+    }
+
+    #[test]
+    fn scoped_waker_removed_when_immediate_wake_panics() {
+        let handle = CancelHandle::new();
+        handle.cancel();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            handle.register_waker_scoped(move || {
+                hits_c.fetch_add(1, Ordering::SeqCst);
+                panic!("waker panic");
+            })
+        }));
+        assert!(result.is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        // The entry pushed before the panic must not remain live.
+        handle.reset();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle.cancel()));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(handle.inner.wakers.lock().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn scoped_waker_removed_when_dead_drop_panics() {
+        let handle = CancelHandle::new();
+        // Register a dead prunable waker whose captured state panics on Drop.
+        let dead_payload = PanicOnDrop;
+        handle.register_prunable_waker(
+            || false,
+            move || {
+                let _ = &dead_payload;
+            },
+        );
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            handle.register_waker_scoped(|| {})
+        }));
+        assert!(result.is_err());
+        // The newly registered scoped entry must be gone, not live forever.
+        assert_eq!(handle.inner.wakers.lock().unwrap().len(), 0);
+        handle.reset();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle.cancel()));
+        assert_eq!(handle.inner.wakers.lock().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn unscoped_waker_fires_when_dead_drop_panics() {
+        let handle = CancelHandle::new();
+        handle.cancel();
+        let dead_payload = PanicOnDrop;
+        handle.register_prunable_waker(
+            || false,
+            move || {
+                let _ = &dead_payload;
+            },
+        );
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            handle.register_waker(move || {
+                hits_c.fetch_add(1, Ordering::SeqCst);
+            })
+        }));
+        assert!(result.is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
         assert_eq!(handle.inner.wakers.lock().unwrap().len(), 1);
     }
 }
