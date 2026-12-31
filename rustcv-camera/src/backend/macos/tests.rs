@@ -2021,6 +2021,75 @@ mod corevideo_tests {
             assert_eq!(out_len, 0xDEAD, "out_len must remain untouched for {label}");
         }
     }
+
+    #[test]
+    fn validate_pixel_buffer_span_rejects_planar_overflow_and_truncated_backing_data() {
+        extern "C" {
+            fn avf_validate_pixel_buffer_span(
+                hw_w: usize,
+                hw_h: usize,
+                row_bytes: usize,
+                data_size: usize,
+                is_planar: c_int,
+            ) -> c_int;
+        }
+
+        // Exact fit for 4x3 BGRA with padded stride (32 B/row):
+        // required = (3 - 1) * 32 + 4 * 4 = 80 bytes.
+        // SAFETY: Pure arithmetic validation helper with no pointer dereferences.
+        unsafe {
+            assert_eq!(avf_validate_pixel_buffer_span(4, 3, 32, 80, 0), AVF_OK);
+            assert_eq!(avf_validate_pixel_buffer_span(4, 3, 32, 96, 0), AVF_OK);
+            assert_eq!(
+                avf_validate_pixel_buffer_span(4, 3, 32, 79, 0),
+                AVF_ERR_SESSION,
+                "truncated data_size by 1 byte must be rejected"
+            );
+            assert_eq!(
+                avf_validate_pixel_buffer_span(4, 3, 32, 0, 0),
+                AVF_ERR_SESSION,
+                "zero data_size must be rejected"
+            );
+            assert_eq!(
+                avf_validate_pixel_buffer_span(4, 3, 32, 96, 1),
+                AVF_ERR_SESSION,
+                "planar buffer must be rejected"
+            );
+            assert_eq!(
+                avf_validate_pixel_buffer_span(4, 1, 16, 16, 0),
+                AVF_OK,
+                "single-row exact fit must succeed"
+            );
+            assert_eq!(
+                avf_validate_pixel_buffer_span(4, 1, 16, 15, 0),
+                AVF_ERR_SESSION,
+                "single-row truncated data_size must be rejected"
+            );
+            assert_eq!(
+                avf_validate_pixel_buffer_span(4, 3, 15, 100, 0),
+                AVF_ERR_SESSION,
+                "row_bytes < hw_w * 4 must be rejected"
+            );
+            assert_eq!(
+                avf_validate_pixel_buffer_span(0, 3, 16, 100, 0),
+                AVF_ERR_SESSION
+            );
+            assert_eq!(
+                avf_validate_pixel_buffer_span(4, 0, 16, 100, 0),
+                AVF_ERR_SESSION
+            );
+            assert_eq!(
+                avf_validate_pixel_buffer_span(usize::MAX / 4 + 1, 2, usize::MAX, usize::MAX, 0),
+                AVF_ERR_SESSION,
+                "hw_w * 4 overflow must be rejected"
+            );
+            assert_eq!(
+                avf_validate_pixel_buffer_span(4, 3, usize::MAX / 2, usize::MAX, 0),
+                AVF_ERR_SESSION,
+                "(hw_h - 1) * row_bytes + row_min overflow must be rejected"
+            );
+        }
+    }
 }
 
 // ─── Part 4: Session Lifecycle State Machine Tests (Issue #29) ──────────────
