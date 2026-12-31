@@ -169,50 +169,156 @@ fn resolve_default_stride_handles_positive_negative_and_fallbacks() {
 
 #[test]
 fn calculate_buffer_size_all_supported_formats() {
-    let cases: &[(u32, u32, PixelFormat, (usize, usize), &str)] = &[
+    let cases: &[(u32, u32, PixelFormat, Option<(usize, usize)>, &str)] = &[
         (
             640,
             480,
             PixelFormat::Nv12,
-            (640, 640 * 480 + 640 * 240),
+            Some((640, 640 * 480 + 640 * 240)),
             "Nv12 even height",
         ),
         (
             6,
             5,
             PixelFormat::Nv12,
-            (6, 6 * 5 + 6 * 3),
+            Some((6, 6 * 5 + 6 * 3)),
             "Nv12 odd height div_ceil",
         ),
         (
             640,
             480,
             PixelFormat::P010,
-            (1280, 1280 * 480 + 1280 * 240),
+            Some((1280, 1280 * 480 + 1280 * 240)),
             "P010 even height",
         ),
         (
             6,
             5,
             PixelFormat::P010,
-            (12, 12 * 5 + 12 * 3),
+            Some((12, 12 * 5 + 12 * 3)),
             "P010 odd height div_ceil",
         ),
-        (640, 480, PixelFormat::Yuyv, (1280, 1280 * 480), "Yuyv"),
-        (640, 480, PixelFormat::Bgr24, (1920, 1920 * 480), "Bgr24"),
-        (640, 480, PixelFormat::Bgra32, (2560, 2560 * 480), "Bgra32"),
+        (
+            640,
+            480,
+            PixelFormat::Yuyv,
+            Some((1280, 1280 * 480)),
+            "Yuyv",
+        ),
+        (
+            640,
+            480,
+            PixelFormat::Bgr24,
+            Some((1920, 1920 * 480)),
+            "Bgr24",
+        ),
+        (
+            640,
+            480,
+            PixelFormat::Bgra32,
+            Some((2560, 2560 * 480)),
+            "Bgra32",
+        ),
         (
             640,
             480,
             PixelFormat::Mjpeg,
-            (0, 640 * 480 * 3),
-            "Mjpeg compressed",
+            Some((0, 0)),
+            "Mjpeg avoids upfront 3*w*h allocation",
+        ),
+        (
+            u32::MAX,
+            u32::MAX,
+            PixelFormat::Bgra32,
+            None,
+            "u32::MAX x u32::MAX Bgra32 overflows",
+        ),
+        (
+            0x4000_0001,
+            1,
+            PixelFormat::Bgra32,
+            None,
+            "0x4000_0001 x 1 Bgra32 exceeds i32::MAX stride",
         ),
     ];
 
     for &(w, h, fmt, expected, label) in cases {
-        assert_eq!(calculate_buffer_size(w, h, fmt), expected, "{label}");
+        assert_eq!(
+            checked_calculate_buffer_size(w, h, fmt),
+            expected,
+            "{label}"
+        );
     }
+}
+
+#[test]
+fn validate_frame_allocation_and_copy_limits_enforce_decode_limits() {
+    let limits = FrameDecodeLimits::default();
+
+    // Oversized 65536x65536 exceeds max_width/max_height and max_output_bytes.
+    assert!(matches!(
+        validate_frame_allocation(65_536, 65_536, PixelFormat::Bgra32, limits),
+        Err(CameraError::DecodeError(_))
+    ));
+
+    // Zero dimensions rejected.
+    assert!(matches!(
+        validate_frame_allocation(0, 480, PixelFormat::Yuyv, limits),
+        Err(CameraError::DecodeError(_))
+    ));
+
+    // Valid Mjpeg within limits returns (0, 0) without allocating w*h*3 upfront.
+    assert_eq!(
+        validate_frame_allocation(1920, 1080, PixelFormat::Mjpeg, limits).unwrap(),
+        (0, 0)
+    );
+
+    // Tight byte budget rejects raw frame exceeding max_output_bytes.
+    let tight = FrameDecodeLimits::default().with_max_output_bytes(1024);
+    assert!(matches!(
+        validate_frame_allocation(64, 64, PixelFormat::Bgr24, tight),
+        Err(CameraError::DecodeError(_))
+    ));
+
+    // Oversized compressed MJPEG payload rejected without resizing `frame_buf`.
+    let oversized_mjpeg = vec![0xAAu8; 2048];
+    let mut frame_buf = Vec::new();
+    // SAFETY: `oversized_mjpeg` is valid for reads over its full length.
+    let err = unsafe {
+        copy_flat_buffer_strided_with_limit(
+            oversized_mjpeg.as_ptr(),
+            oversized_mjpeg.len(),
+            &mut frame_buf,
+            480,
+            0,
+            0,
+            PixelFormat::Mjpeg,
+            max_payload_bytes_for_format(tight, PixelFormat::Mjpeg),
+        )
+    };
+    assert!(matches!(err, Err(CameraError::DecodeError(_))));
+    assert!(
+        frame_buf.is_empty(),
+        "frame_buf must remain unallocated on limit rejection"
+    );
+
+    // Oversized 2D copy rejected without resizing `frame_buf`.
+    let src_2d = vec![0x55u8; 64 * 64 * 3];
+    // SAFETY: `src_2d` is valid for reads over `src_2d.len()`.
+    let err_2d = unsafe {
+        copy_2d_rows_bounded_with_limit(
+            src_2d.as_ptr(),
+            64 * 3,
+            (src_2d.as_ptr(), src_2d.len()),
+            &mut frame_buf,
+            64,
+            64 * 3,
+            PixelFormat::Bgr24,
+            max_payload_bytes_for_format(tight, PixelFormat::Bgr24),
+        )
+    };
+    assert!(matches!(err_2d, Err(CameraError::DecodeError(_))));
+    assert!(frame_buf.is_empty());
 }
 
 // ─── 2. copy_2d_rows_bounded (IMF2DBuffer2::Lock2DSize) ─────────────────────
