@@ -1134,3 +1134,45 @@ fn bounded_v4l2_enum_caps_non_terminating_drivers_and_honors_break_and_err() {
     );
     assert_eq!(zero_queries, 0);
 }
+
+#[test]
+fn resolve_v4l2_device_path_rejects_traversal_and_non_canonical_indices() {
+    assert_eq!(resolve_v4l2_device_path("0").unwrap(), "/dev/video0");
+    assert_eq!(resolve_v4l2_device_path("12").unwrap(), "/dev/video12");
+    assert_eq!(
+        resolve_v4l2_device_path("/dev/video0").unwrap(),
+        "/dev/video0"
+    );
+    assert_eq!(
+        resolve_v4l2_device_path("/dev/v4l/by-id/usb-cam").unwrap(),
+        "/dev/v4l/by-id/usb-cam"
+    );
+
+    for bad in [
+        "",
+        "0/../tty0",
+        "0/../../etc/passwd",
+        "0/foo",
+        "+0",
+        "-1",
+        "00",
+        "01",
+        "video0",
+        "999999999999",
+        "/dev/video0\0",
+        "0\0",
+    ] {
+        let err = resolve_v4l2_device_path(bad);
+        assert!(
+            matches!(err, Err(CameraError::DeviceNotFound(_))),
+            "expected DeviceNotFound for '{bad:?}', got {err:?}"
+        );
+    }
+
+    assert_eq!(parse_canonical_u32("0"), Some(0));
+    assert_eq!(parse_canonical_u32("42"), Some(42));
+    assert_eq!(parse_canonical_u32("+0"), None);
+    assert_eq!(parse_canonical_u32("00"), None);
+    assert_eq!(parse_canonical_u32("01"), None);
+    assert_eq!(parse_canonical_u32(""), None);
+}
