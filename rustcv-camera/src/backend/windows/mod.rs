@@ -37,7 +37,7 @@ use crate::backend::windows_com::{
     decode_cotaskmem_utf16, run_in_mta, ComInitStatus, ComOps, MfRuntime, MtaActor, ScopedCom,
 };
 use crate::backend::windows_sync::{
-    MediaTypeSnapshot, MfSessionToken, MsmfSampleQueue, MsmfStreamSync,
+    defer_teardown_until_idle, MediaTypeSnapshot, MfSessionToken, MsmfSampleQueue, MsmfStreamSync,
 };
 use crate::config::{CameraConfig, ResolvedConfig};
 use crate::error::{CameraError, Result};
@@ -300,6 +300,14 @@ impl Drop for MediaSourceGuard {
     }
 }
 
+/// Transfer wrapper allowing an MTA-created [`MediaSourceGuard`] to be moved onto a dedicated
+/// MTA teardown helper thread when `prepare_shutdown()` times out with callbacks still active.
+struct DeferredMediaSource(MediaSourceGuard);
+
+// SAFETY: `MediaSourceGuard` is created exclusively inside the process's MTA COM apartment
+// and is only dropped inside an active MTA `ScopedCom` scope after all active callbacks drain.
+unsafe impl Send for DeferredMediaSource {}
+
 struct SharedState {
     samples: MsmfSampleQueue<SendableSample>,
     sync: MsmfStreamSync<SendableSourceReader>,
@@ -476,12 +484,49 @@ impl MsmfActorState {
 
     fn release_current(&mut self) {
         self.stop();
-        if let Some(shared) = &self.shared {
-            shared.sync.prepare_shutdown();
+        let drained = self
+            .shared
+            .as_ref()
+            .is_none_or(|shared| shared.sync.prepare_shutdown());
+        let reader = self.reader.take();
+        let media_source = self.media_source.take();
+        let shared = self.shared.take();
+
+        if drained {
+            // All callbacks have exited: tear down in strict COM order
+            // (reader -> media_source::Shutdown -> shared).
+            drop(reader);
+            drop(media_source);
+            drop(shared);
+            return;
         }
-        self.reader = None;
-        self.media_source = None;
-        self.shared = None;
+
+        #[cfg(feature = "tracing")]
+        tracing::warn!(
+            "MSMF callback drain exceeded timeout; deferring reader/media_source teardown until callbacks exit"
+        );
+
+        // Callbacks are still active on MF work queue threads: never call
+        // `IMFMediaSource::Shutdown()` concurrently with live callbacks. Hand ownership to a
+        // dedicated MTA helper thread that waits until `active_callbacks == 0` before dropping
+        // `reader`, `media_source`, and `shared` in strict order.
+        if let Some(shared) = shared {
+            let deferred_source = media_source.map(DeferredMediaSource);
+            defer_teardown_until_idle(
+                shared,
+                |s| &s.sync,
+                (reader, deferred_source),
+                |(reader, deferred_source), shared| {
+                    let _com = ScopedCom::acquire(&WIN32_COM_OPS);
+                    drop(reader);
+                    drop(deferred_source);
+                    drop(shared);
+                },
+            );
+        } else {
+            drop(reader);
+            drop(media_source);
+        }
     }
 
     fn open(

@@ -396,9 +396,19 @@ impl<R> MsmfStreamSync<R> {
     }
 
     /// Clear the weak reader reference, reject future `OnReadSample` callbacks, and wait
-    /// (bounded) for all in-flight callbacks to exit before dropping `IMFSourceReader` and
-    /// shutting down `IMFMediaSource`.
-    pub(crate) fn prepare_shutdown(&self) {
+    /// up to `CALLBACK_DRAIN_TIMEOUT` (2 s) for all in-flight callbacks to exit.
+    ///
+    /// Returns `true` if `active_callbacks == 0` was reached before the timeout, or `false`
+    /// if one or more callbacks are still running on Media Foundation work queue threads.
+    /// Callers must **not** call `IMFMediaSource::Shutdown()` synchronously when this returns
+    /// `false`; use [`defer_teardown_until_idle`] instead.
+    pub(crate) fn prepare_shutdown(&self) -> bool {
+        self.prepare_shutdown_with_timeout(CALLBACK_DRAIN_TIMEOUT)
+    }
+
+    /// Parameterized variant of [`Self::prepare_shutdown`] with an explicit drain timeout
+    /// (used by unit tests to exercise timeout paths without waiting 2 seconds).
+    pub(crate) fn prepare_shutdown_with_timeout(&self, timeout: Duration) -> bool {
         let mut state = self
             .state
             .lock()
@@ -406,7 +416,27 @@ impl<R> MsmfStreamSync<R> {
         state.reader = Weak::new();
         state.is_running = false;
         state.stopping = true;
-        let _state = self.wait_for_idle(state);
+        let state = self.wait_for_idle_for(state, timeout);
+        state.active_callbacks == 0
+    }
+
+    /// Block until `active_callbacks == 0` (unbounded wait).
+    ///
+    /// Intended to be invoked on a dedicated non-callback teardown helper thread (via
+    /// [`defer_teardown_until_idle`]) after [`Self::prepare_shutdown`] timed out, ensuring
+    /// `IMFSourceReader` and `IMFMediaSource::Shutdown()` are never torn down concurrently
+    /// with an active `OnReadSample` callback.
+    pub(crate) fn wait_until_idle(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while state.active_callbacks > 0 {
+            state = self
+                .idle_cvar
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
     }
 
     /// Return the current number of active callbacks (for diagnostics and tests).
@@ -420,9 +450,17 @@ impl<R> MsmfStreamSync<R> {
 
     fn wait_for_idle<'a>(
         &self,
-        mut state: MutexGuard<'a, StreamLifecycleState<R>>,
+        state: MutexGuard<'a, StreamLifecycleState<R>>,
     ) -> MutexGuard<'a, StreamLifecycleState<R>> {
-        let deadline = Instant::now() + CALLBACK_DRAIN_TIMEOUT;
+        self.wait_for_idle_for(state, CALLBACK_DRAIN_TIMEOUT)
+    }
+
+    fn wait_for_idle_for<'a>(
+        &self,
+        mut state: MutexGuard<'a, StreamLifecycleState<R>>,
+        timeout: Duration,
+    ) -> MutexGuard<'a, StreamLifecycleState<R>> {
+        let deadline = Instant::now() + timeout;
         while state.active_callbacks > 0 {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -439,6 +477,61 @@ impl<R> MsmfStreamSync<R> {
         }
         state
     }
+}
+
+/// RAII guard used by [`defer_teardown_until_idle`] so `wait_until_idle()` + `cleanup`
+/// execute both on the spawned `"rustcv-msmf-teardown"` thread and on `spawn()` failure.
+struct DeferredTeardownGuard<S, R, T, F>
+where
+    F: FnOnce(T, Arc<S>),
+{
+    owner: Option<Arc<S>>,
+    get_sync: fn(&S) -> &MsmfStreamSync<R>,
+    payload: Option<(T, F)>,
+}
+
+impl<S, R, T, F> Drop for DeferredTeardownGuard<S, R, T, F>
+where
+    F: FnOnce(T, Arc<S>),
+{
+    fn drop(&mut self) {
+        if let (Some(owner), Some((resources, cleanup))) = (self.owner.take(), self.payload.take())
+        {
+            (self.get_sync)(&owner).wait_until_idle();
+            cleanup(resources, owner);
+        }
+    }
+}
+
+/// Defer COM/stream teardown resources onto a dedicated non-callback helper thread
+/// (`"rustcv-msmf-teardown"`) until `active_callbacks == 0`, then invoke `cleanup(resources, owner)`.
+///
+/// Called when [`MsmfStreamSync::prepare_shutdown`] returns `false` because a stalled driver
+/// kept an `OnReadSample` callback active past `CALLBACK_DRAIN_TIMEOUT`. If spawning the
+/// helper thread fails, dropping the unexecuted closure still waits for `wait_until_idle()`
+/// on the caller thread (never an MF work queue thread) before running `cleanup`, guaranteeing
+/// `IMFMediaSource::Shutdown()` never races with an active callback.
+pub(crate) fn defer_teardown_until_idle<S, R, T, F>(
+    owner: Arc<S>,
+    get_sync: fn(&S) -> &MsmfStreamSync<R>,
+    resources: T,
+    cleanup: F,
+) where
+    S: Send + Sync + 'static,
+    R: Send + Sync + 'static,
+    T: Send + 'static,
+    F: FnOnce(T, Arc<S>) + Send + 'static,
+{
+    let guard = DeferredTeardownGuard {
+        owner: Some(owner),
+        get_sync,
+        payload: Some((resources, cleanup)),
+    };
+    let _ = std::thread::Builder::new()
+        .name("rustcv-msmf-teardown".to_string())
+        .spawn(move || {
+            drop(guard);
+        });
 }
 
 /// Normalize a stream-relative MSMF timestamp (in microseconds) onto the host monotonic
