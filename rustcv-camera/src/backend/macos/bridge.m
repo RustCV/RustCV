@@ -111,6 +111,65 @@ static int32_t avf_cv_unlock_adapter(void *buf, uint64_t flags)
     return (int32_t)CVPixelBufferUnlockBaseAddress((CVPixelBufferRef)buf, (CVOptionFlags)flags);
 }
 
+// ─── Overflow-Safe Float-to-Integer & FPS Range Helpers (Issue #104) ─────────
+
+/// Convert presentation timestamp seconds to microseconds without C UB on
+/// `NaN`, negative, or out-of-range (`>= 2^64` us) floating-point values.
+uint64_t avf_pts_seconds_to_us(double pts_sec)
+{
+    if (!isfinite(pts_sec) || pts_sec <= 0.0) {
+        return 0ULL;
+    }
+    double us = pts_sec * 1000000.0;
+    // 2^64 is exact in IEEE-754 double; any value >= 2^64 cannot convert to uint64_t.
+    if (!isfinite(us) || us >= 18446744073709551616.0) {
+        return UINT64_MAX;
+    }
+    return (uint64_t)us;
+}
+
+/// Return non-zero iff `[min_fps, max_fps]` is a finite, positive, ordered FPS range.
+int avf_is_valid_fps_range(double min_fps, double max_fps)
+{
+    return isfinite(min_fps) && isfinite(max_fps) &&
+           min_fps >= 0.0 && max_fps > 0.0 && min_fps <= max_fps;
+}
+
+/// Round and clamp an FPS value safely into `[1, UINT32_MAX]`.
+uint32_t avf_clamp_fps_u32(double fps)
+{
+    if (!isfinite(fps) || fps <= 1.0) {
+        return 1U;
+    }
+    if (fps >= (double)UINT32_MAX) {
+        return UINT32_MAX;
+    }
+    return (uint32_t)llround(fps);
+}
+
+/// Round and clamp an FPS value safely into `[1, INT32_MAX]`.
+int32_t avf_clamp_fps_i32(double fps)
+{
+    if (!isfinite(fps) || fps <= 1.0) {
+        return 1;
+    }
+    if (fps >= (double)INT32_MAX) {
+        return INT32_MAX;
+    }
+    return (int32_t)llround(fps);
+}
+
+/// Convert FPS to milli-FPS bounded to `[0, UINT32_MAX * 1000]` so downstream
+/// `+ 500`, negation, and `llabs` differences can never overflow `int64_t`.
+int64_t avf_fps_to_milli(double fps)
+{
+    if (!isfinite(fps) || fps <= 0.0) {
+        return 0LL;
+    }
+    double clamped = fmin(fps, (double)UINT32_MAX);
+    return (int64_t)llround(clamped * 1000.0);
+}
+
 /// Validate that a locked `CVPixelBuffer` is non-planar and that its backing
 /// allocation (`data_size`) covers the full overflow-checked BGRA32 byte span
 /// `(hw_h - 1) * row_bytes + hw_w * 4`.
@@ -411,10 +470,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
             CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
             uint64_t ts = 0ULL;
             if (CMTIME_IS_NUMERIC(pts)) {
-                double ptsSec = CMTimeGetSeconds(pts);
-                if (isfinite(ptsSec) && ptsSec > 0.0) {
-                    ts = (uint64_t)(ptsSec * 1000000.0);
-                }
+                ts = avf_pts_seconds_to_us(CMTimeGetSeconds(pts));
             }
 
             // Note: AVCaptureDevice.exposureDuration is iOS-only (API_UNAVAILABLE on macOS).
@@ -608,16 +664,23 @@ int avf_list_devices(AvfDeviceList *out_list)
                             double min_fps = INFINITY;
                             double max_fps = 0.0;
                             for (AVFrameRateRange *r in fmt.videoSupportedFrameRateRanges) {
+                                if (!avf_is_valid_fps_range(r.minFrameRate, r.maxFrameRate)) {
+                                    continue;
+                                }
                                 if (r.minFrameRate < min_fps) min_fps = r.minFrameRate;
                                 if (r.maxFrameRate > max_fps) max_fps = r.maxFrameRate;
                             }
-                            if (max_fps <= 0.0) continue;
-                            if (!isfinite(min_fps)) min_fps = max_fps;
+                            if (!isfinite(max_fps) || max_fps <= 0.0) continue;
+                            if (!isfinite(min_fps) || min_fps > max_fps) min_fps = max_fps;
+
+                            uint32_t min_u32 = avf_clamp_fps_u32(min_fps);
+                            uint32_t max_u32 = avf_clamp_fps_u32(max_fps);
+                            if (min_u32 > max_u32) min_u32 = max_u32;
 
                             modes[m_count].width   = (uint32_t)dim.width;
                             modes[m_count].height  = (uint32_t)dim.height;
-                            modes[m_count].min_fps = (uint32_t)fmax(1.0, llround(min_fps));
-                            modes[m_count].max_fps = (uint32_t)fmax(1.0, llround(max_fps));
+                            modes[m_count].min_fps = min_u32;
+                            modes[m_count].max_fps = max_u32;
                             m_count++;
                         }
                         arr[i].modes      = modes;
@@ -689,6 +752,9 @@ static AVFrameRateRange *pick_best_fps_range(AVCaptureDeviceFormat *fmt,
     if (target_fps <= 0.0) {
         double highestMax = -1.0;
         for (AVFrameRateRange *range in fmt.videoSupportedFrameRateRanges) {
+            if (!avf_is_valid_fps_range(range.minFrameRate, range.maxFrameRate)) {
+                continue;
+            }
             if (range.maxFrameRate > highestMax) {
                 highestMax  = range.maxFrameRate;
                 bestClamped = range.maxFrameRate;
@@ -705,6 +771,9 @@ static AVFrameRateRange *pick_best_fps_range(AVCaptureDeviceFormat *fmt,
     bestClamped = target_fps;
 
     for (AVFrameRateRange *range in fmt.videoSupportedFrameRateRanges) {
+        if (!avf_is_valid_fps_range(range.minFrameRate, range.maxFrameRate)) {
+            continue;
+        }
         double clamped = fmin(fmax(target_fps, range.minFrameRate), range.maxFrameRate);
         double err = fabs(clamped - target_fps);
         if (err < bestErr - 1e-6 ||
@@ -723,8 +792,7 @@ static AVFrameRateRange *pick_best_fps_range(AVCaptureDeviceFormat *fmt,
     if (bestRange.maxFrameRate - bestRange.minFrameRate < 0.01) {
         chosen = bestRange.minFrameDuration;
     } else {
-        int32_t clamped_int = (int32_t)llround(bestClamped);
-        if (clamped_int < 1) clamped_int = 1;
+        int32_t clamped_int = avf_clamp_fps_i32(bestClamped);
         chosen = CMTimeMake(1, clamped_int);
         if (CMTimeCompare(chosen, bestRange.minFrameDuration) < 0) {
             chosen = bestRange.minFrameDuration;
@@ -859,13 +927,13 @@ int avf_configure_device_format(void *device_ptr,
             CMTime appliedMin = device.activeVideoMinFrameDuration;
             if (CMTIME_IS_VALID(appliedMin) && appliedMin.value > 0 && appliedMin.timescale > 0) {
                 double appliedFps = (double)appliedMin.timescale / (double)appliedMin.value;
-                if (appliedFps >= 0.5 && appliedFps < 100000.0) {
-                    negotiated_fps = (uint32_t)llround(appliedFps);
+                if (isfinite(appliedFps) && appliedFps >= 0.5 && appliedFps < 100000.0) {
+                    negotiated_fps = avf_clamp_fps_u32(appliedFps);
                 } else {
-                    negotiated_fps = (uint32_t)fmax(1.0, llround(best_clamped_fps));
+                    negotiated_fps = avf_clamp_fps_u32(best_clamped_fps);
                 }
             } else {
-                negotiated_fps = (uint32_t)fmax(1.0, llround(best_clamped_fps));
+                negotiated_fps = avf_clamp_fps_u32(best_clamped_fps);
             }
 
             *out_config_lock_held = 1;
@@ -967,7 +1035,7 @@ int avf_camera_open_by_id(const char *device_id,
 
             int max_fps_mode = (fps == 0);
             double target_fps = max_fps_mode ? 0.0 : (double)fps;
-            int64_t target_milli = (int64_t)llround(target_fps * 1000.0);
+            int64_t target_milli = avf_fps_to_milli(target_fps);
             AVCaptureDeviceFormat *bestFormat = nil;
             CMTime bestDuration = kCMTimeInvalid;
             double bestClampedFps = max_fps_mode ? 30.0 : target_fps;
@@ -988,7 +1056,7 @@ int avf_camera_open_by_id(const char *device_id,
                 int64_t dw = llabs((int64_t)dim.width  - (int64_t)width);
                 int64_t dh = llabs((int64_t)dim.height - (int64_t)height);
                 int64_t res_err = dw + dh;
-                int64_t fps_milli = (int64_t)llround(fmax(0.0, fmtClampedFps) * 1000.0);
+                int64_t fps_milli = avf_fps_to_milli(fmtClampedFps);
 
                 FourCharCode sub = CMFormatDescriptionGetMediaSubType(desc);
                 int fmt_pen = 2;
