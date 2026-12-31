@@ -26,6 +26,49 @@ pub(crate) const V4L2_BUF_TYPE_VIDEO_CAPTURE: u32 = 1;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) const V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE: u32 = 9;
 
+/// Upper bound on `VIDIOC_ENUM_FMT` iterations per device node to prevent hangs/OOM on
+/// non-conformant or virtual V4L2 drivers that never return `EINVAL`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) const MAX_V4L2_ENUM_FORMATS: u32 = 256;
+
+/// Upper bound on `VIDIOC_ENUM_FRAMESIZES` iterations per pixel format.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) const MAX_V4L2_ENUM_FRAME_SIZES: u32 = 1024;
+
+/// Upper bound on `VIDIOC_ENUM_FRAMEINTERVALS` iterations per `(format, width, height)`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) const MAX_V4L2_ENUM_FRAME_INTERVALS: u32 = 256;
+
+/// Iterate a V4L2 `VIDIOC_ENUM_*` ioctl from index `0` with a hard iteration cap and
+/// checked `u32` increment so buggy or virtual drivers can never cause infinite loops,
+/// debug overflow panics, or unbounded `Vec` OOM growth.
+///
+/// Stops on the first `Err` from `query_fn`, on `ControlFlow::Break(())` from `visit_fn`,
+/// when `max_items` have been queried, or if `idx.checked_add(1)` would overflow `u32`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn bounded_v4l2_enum<T, FQuery, FVisit>(
+    max_items: u32,
+    mut query_fn: FQuery,
+    mut visit_fn: FVisit,
+) where
+    FQuery: FnMut(u32) -> io::Result<T>,
+    FVisit: FnMut(T) -> std::ops::ControlFlow<()>,
+{
+    let mut idx = 0u32;
+    while idx < max_items {
+        let Ok(item) = query_fn(idx) else {
+            break;
+        };
+        if visit_fn(item).is_break() {
+            break;
+        }
+        let Some(next) = idx.checked_add(1) else {
+            break;
+        };
+        idx = next;
+    }
+}
+
 /// Re-queue a previously dequeued V4L2 buffer index back to the driver before the
 /// next `poll()` / `VIDIOC_DQBUF`.
 ///

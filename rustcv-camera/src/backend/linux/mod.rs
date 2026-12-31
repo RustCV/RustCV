@@ -209,64 +209,72 @@ fn fps_bounds_from_cap(fps_cap: &FpsCapability) -> (u32, u32) {
 }
 
 fn enumerate_modes_for_fd(fd: RawFd, buf_type: u32) -> Vec<CameraMode> {
-    let mut modes = Vec::new();
-    let mut fmt_idx = 0;
-    while let Ok(desc) = v4l2_sys::enum_formats(fd, buf_type, fmt_idx) {
-        let pf = PixelFormat::from_fourcc(desc.pixelformat);
-        fmt_idx += 1;
+    use crate::backend::linux_helpers::{
+        bounded_v4l2_enum, MAX_V4L2_ENUM_FORMATS, MAX_V4L2_ENUM_FRAME_SIZES,
+    };
+    use std::ops::ControlFlow;
 
-        let mut size_idx = 0;
-        while let Ok(size) = v4l2_sys::enum_frame_sizes(fd, desc.pixelformat, size_idx) {
-            match size.type_ {
-                1 => {
-                    // SAFETY: `size.type_ == 1` selects `V4L2_FRMSIZE_TYPE_DISCRETE`.
-                    let d = unsafe { &size.__bindgen_anon_1.discrete };
-                    if d.width > 0 && d.height > 0 {
-                        let fps_cap = V4l2Backend::enumerate_fps_for_mode(
-                            fd,
-                            desc.pixelformat,
-                            d.width,
-                            d.height,
-                        );
-                        let (min_fps, max_fps) = fps_bounds_from_cap(&fps_cap);
-                        modes.push(CameraMode {
-                            width: d.width,
-                            height: d.height,
-                            min_fps,
-                            max_fps,
-                            pixel_format: pf,
-                        });
+    let mut modes = Vec::new();
+    bounded_v4l2_enum(
+        MAX_V4L2_ENUM_FORMATS,
+        |fmt_idx| v4l2_sys::enum_formats(fd, buf_type, fmt_idx),
+        |desc| {
+            let pf = PixelFormat::from_fourcc(desc.pixelformat);
+            bounded_v4l2_enum(
+                MAX_V4L2_ENUM_FRAME_SIZES,
+                |size_idx| v4l2_sys::enum_frame_sizes(fd, desc.pixelformat, size_idx),
+                |size| match size.type_ {
+                    1 => {
+                        // SAFETY: `size.type_ == 1` selects `V4L2_FRMSIZE_TYPE_DISCRETE`.
+                        let d = unsafe { &size.__bindgen_anon_1.discrete };
+                        if d.width > 0 && d.height > 0 {
+                            let fps_cap = V4l2Backend::enumerate_fps_for_mode(
+                                fd,
+                                desc.pixelformat,
+                                d.width,
+                                d.height,
+                            );
+                            let (min_fps, max_fps) = fps_bounds_from_cap(&fps_cap);
+                            modes.push(CameraMode {
+                                width: d.width,
+                                height: d.height,
+                                min_fps,
+                                max_fps,
+                                pixel_format: pf,
+                            });
+                        }
+                        ControlFlow::Continue(())
                     }
-                }
-                2 | 3 => {
-                    // SAFETY: `size.type_ == 2 | 3` selects `CONTINUOUS`/`STEPWISE`.
-                    let sw = unsafe { &size.__bindgen_anon_1.stepwise };
-                    for (w, h) in crate::backend::linux_helpers::synthesize_stepwise_resolutions(
-                        sw.min_width,
-                        sw.max_width,
-                        sw.step_width,
-                        sw.min_height,
-                        sw.max_height,
-                        sw.step_height,
-                    ) {
-                        let fps_cap =
-                            V4l2Backend::enumerate_fps_for_mode(fd, desc.pixelformat, w, h);
-                        let (min_fps, max_fps) = fps_bounds_from_cap(&fps_cap);
-                        modes.push(CameraMode {
-                            width: w,
-                            height: h,
-                            min_fps,
-                            max_fps,
-                            pixel_format: pf,
-                        });
+                    2 | 3 => {
+                        // SAFETY: `size.type_ == 2 | 3` selects `CONTINUOUS`/`STEPWISE`.
+                        let sw = unsafe { &size.__bindgen_anon_1.stepwise };
+                        for (w, h) in crate::backend::linux_helpers::synthesize_stepwise_resolutions(
+                            sw.min_width,
+                            sw.max_width,
+                            sw.step_width,
+                            sw.min_height,
+                            sw.max_height,
+                            sw.step_height,
+                        ) {
+                            let fps_cap =
+                                V4l2Backend::enumerate_fps_for_mode(fd, desc.pixelformat, w, h);
+                            let (min_fps, max_fps) = fps_bounds_from_cap(&fps_cap);
+                            modes.push(CameraMode {
+                                width: w,
+                                height: h,
+                                min_fps,
+                                max_fps,
+                                pixel_format: pf,
+                            });
+                        }
+                        ControlFlow::Break(())
                     }
-                    break;
-                }
-                _ => break,
-            }
-            size_idx += 1;
-        }
-    }
+                    _ => ControlFlow::Break(()),
+                },
+            );
+            ControlFlow::Continue(())
+        },
+    );
     modes
 }
 
@@ -350,16 +358,23 @@ impl V4l2Backend {
     }
 
     fn enumerate_fps_for_mode(fd: RawFd, fourcc: u32, width: u32, height: u32) -> FpsCapability {
+        use crate::backend::linux_helpers::{bounded_v4l2_enum, MAX_V4L2_ENUM_FRAME_INTERVALS};
+        use std::ops::ControlFlow;
+
         let mut discrete_rates = Vec::new();
-        let mut idx = 0u32;
-        while let Ok(ival) = v4l2_sys::enum_frame_intervals(fd, fourcc, width, height, idx) {
-            match ival.type_ {
+        let mut range_result: Option<FpsCapability> = None;
+
+        bounded_v4l2_enum(
+            MAX_V4L2_ENUM_FRAME_INTERVALS,
+            |idx| v4l2_sys::enum_frame_intervals(fd, fourcc, width, height, idx),
+            |ival| match ival.type_ {
                 1 => {
                     // SAFETY: `ival.type_ == 1` selects `V4L2_FRMIVAL_TYPE_DISCRETE`.
                     let d = unsafe { ival.__bindgen_anon_1.discrete };
                     if let Some(rate) = FrameRate::from_v4l2_interval(d.numerator, d.denominator) {
                         discrete_rates.push(rate);
                     }
+                    ControlFlow::Continue(())
                 }
                 2 | 3 => {
                     // SAFETY: `ival.type_ == 2 | 3` selects `CONTINUOUS`/`STEPWISE`.
@@ -370,23 +385,25 @@ impl V4l2Backend {
                     let min_fps =
                         FrameRate::from_v4l2_interval(sw.max.numerator, sw.max.denominator)
                             .map(FrameRate::milli_fps);
-                    if let (Some(min_milli_fps), Some(max_milli_fps)) = (min_fps, max_fps) {
-                        return FpsCapability::Range {
+                    range_result = Some(match (min_fps, max_fps) {
+                        (Some(min_milli_fps), Some(max_milli_fps)) => FpsCapability::Range {
                             min_milli_fps,
                             max_milli_fps,
-                        };
-                    }
-                    if let Some(max_milli_fps) = max_fps {
-                        return FpsCapability::Range {
+                        },
+                        (None, Some(max_milli_fps)) => FpsCapability::Range {
                             min_milli_fps: max_milli_fps,
                             max_milli_fps,
-                        };
-                    }
-                    return FpsCapability::Unknown;
+                        },
+                        _ => FpsCapability::Unknown,
+                    });
+                    ControlFlow::Break(())
                 }
-                _ => {}
-            }
-            idx += 1;
+                _ => ControlFlow::Break(()),
+            },
+        );
+
+        if let Some(cap) = range_result {
+            return cap;
         }
         if discrete_rates.is_empty() {
             FpsCapability::Unknown
@@ -399,75 +416,88 @@ impl V4l2Backend {
         &mut self,
         config: &CameraConfig,
     ) -> Result<(ResolvedConfig, Option<FrameRate>)> {
+        use crate::backend::linux_helpers::{
+            bounded_v4l2_enum, MAX_V4L2_ENUM_FORMATS, MAX_V4L2_ENUM_FRAME_SIZES,
+        };
+        use std::ops::ControlFlow;
+
         let fd = self.fd;
         let buf_type = self.buf_type;
         let target_w = config.requested_width().unwrap_or(DEFAULT_WIDTH);
         let target_h = config.requested_height().unwrap_or(DEFAULT_HEIGHT);
 
         let mut candidates = Vec::new();
-        let mut fmt_idx = 0;
-        while let Ok(desc) = v4l2_sys::enum_formats(fd, buf_type, fmt_idx) {
-            let pf = PixelFormat::from_fourcc(desc.pixelformat);
-            fmt_idx += 1;
-
-            if let Some(req_pf) = config.requested_pixel_format() {
-                if pf != req_pf {
-                    continue;
+        bounded_v4l2_enum(
+            MAX_V4L2_ENUM_FORMATS,
+            |fmt_idx| v4l2_sys::enum_formats(fd, buf_type, fmt_idx),
+            |desc| {
+                let pf = PixelFormat::from_fourcc(desc.pixelformat);
+                if let Some(req_pf) = config.requested_pixel_format() {
+                    if pf != req_pf {
+                        return ControlFlow::Continue(());
+                    }
+                } else if matches!(pf, PixelFormat::Other(_)) {
+                    return ControlFlow::Continue(());
                 }
-            } else if matches!(pf, PixelFormat::Other(_)) {
-                continue;
-            }
 
-            let mut size_idx = 0;
-            while let Ok(size) = v4l2_sys::enum_frame_sizes(fd, desc.pixelformat, size_idx) {
-                match size.type_ {
-                    1 => {
-                        // SAFETY: `size.type_ == 1` selects `discrete`.
-                        let discrete = unsafe { &size.__bindgen_anon_1.discrete };
-                        if discrete.width > 0 && discrete.height > 0 {
-                            let fps_caps = Self::enumerate_fps_for_mode(
-                                fd,
-                                desc.pixelformat,
-                                discrete.width,
-                                discrete.height,
+                bounded_v4l2_enum(
+                    MAX_V4L2_ENUM_FRAME_SIZES,
+                    |size_idx| v4l2_sys::enum_frame_sizes(fd, desc.pixelformat, size_idx),
+                    |size| match size.type_ {
+                        1 => {
+                            // SAFETY: `size.type_ == 1` selects `discrete`.
+                            let discrete = unsafe { &size.__bindgen_anon_1.discrete };
+                            if discrete.width > 0 && discrete.height > 0 {
+                                let fps_caps = Self::enumerate_fps_for_mode(
+                                    fd,
+                                    desc.pixelformat,
+                                    discrete.width,
+                                    discrete.height,
+                                );
+                                candidates.push(ModeCandidate {
+                                    index: candidates.len(),
+                                    pixel_format: pf,
+                                    width: discrete.width,
+                                    height: discrete.height,
+                                    fps_caps,
+                                });
+                            }
+                            ControlFlow::Continue(())
+                        }
+                        2 | 3 => {
+                            // SAFETY: `size.type_ == 2 | 3` selects `stepwise`.
+                            let sw = unsafe { &size.__bindgen_anon_1.stepwise };
+                            let w = clamp_stepwise_dim(
+                                target_w,
+                                sw.min_width,
+                                sw.max_width,
+                                sw.step_width,
                             );
-                            candidates.push(ModeCandidate {
-                                index: candidates.len(),
-                                pixel_format: pf,
-                                width: discrete.width,
-                                height: discrete.height,
-                                fps_caps,
-                            });
+                            let h = clamp_stepwise_dim(
+                                target_h,
+                                sw.min_height,
+                                sw.max_height,
+                                sw.step_height,
+                            );
+                            if w > 0 && h > 0 {
+                                let fps_caps =
+                                    Self::enumerate_fps_for_mode(fd, desc.pixelformat, w, h);
+                                candidates.push(ModeCandidate {
+                                    index: candidates.len(),
+                                    pixel_format: pf,
+                                    width: w,
+                                    height: h,
+                                    fps_caps,
+                                });
+                            }
+                            ControlFlow::Break(())
                         }
-                    }
-                    2 | 3 => {
-                        // SAFETY: `size.type_ == 2 | 3` selects `stepwise`.
-                        let sw = unsafe { &size.__bindgen_anon_1.stepwise };
-                        let w =
-                            clamp_stepwise_dim(target_w, sw.min_width, sw.max_width, sw.step_width);
-                        let h = clamp_stepwise_dim(
-                            target_h,
-                            sw.min_height,
-                            sw.max_height,
-                            sw.step_height,
-                        );
-                        if w > 0 && h > 0 {
-                            let fps_caps = Self::enumerate_fps_for_mode(fd, desc.pixelformat, w, h);
-                            candidates.push(ModeCandidate {
-                                index: candidates.len(),
-                                pixel_format: pf,
-                                width: w,
-                                height: h,
-                                fps_caps,
-                            });
-                        }
-                        break;
-                    }
-                    _ => {}
-                }
-                size_idx += 1;
-            }
-        }
+                        _ => ControlFlow::Break(()),
+                    },
+                );
+                ControlFlow::Continue(())
+            },
+        );
 
         let selected = select_best_mode(&candidates, config, cfg!(feature = "turbojpeg"))?;
 
