@@ -151,7 +151,7 @@ impl CameraBackend for LifecycleMockBackend {
                         stride,
                         pixel_format,
                         sequence: seq,
-                        sensor_timestamp_us: seq * 33_333,
+                        sensor_timestamp_us: seq.saturating_mul(33_333),
                         host_arrival_timestamp_us: arrival_us,
                         clock_domain: ClockDomain::Monotonic,
                         color_space: ColorSpace::Srgb,
@@ -922,4 +922,80 @@ fn backend_mod_defines_unsupported_target_fallback_for_platform_backend_and_hook
             "`{fn_sig}` fallback arm under `{fallback_cfg}` must have a non-empty body"
         );
     }
+}
+
+#[test]
+fn failed_decode_with_invalid_metadata_preserves_config_and_stats() {
+    let starts = Arc::new(AtomicUsize::new(0));
+    let stops = Arc::new(AtomicUsize::new(0));
+    let mut backend = LifecycleMockBackend::new(
+        4,
+        4,
+        PixelFormat::Bgr24,
+        Arc::clone(&starts),
+        Arc::clone(&stops),
+    );
+    // 1. Valid 4x4 BGR24 frame (seq = 1).
+    backend.push_frame_with_meta(
+        4,
+        4,
+        PixelFormat::Bgr24,
+        vec![0x11; 4 * 4 * 3],
+        Some(1),
+        Some(10_000),
+    );
+    // 2. Corrupt frame with bogus 0x0 dims, unsupported PixelFormat::Other, and seq = u64::MAX.
+    backend.push_frame_with_meta(
+        0,
+        0,
+        PixelFormat::Other(0xDEAD_BEEF),
+        vec![0xFF; 16],
+        Some(u64::MAX),
+        Some(20_000),
+    );
+    // 3. Subsequent valid 4x4 BGR24 frame (seq = 2).
+    backend.push_frame_with_meta(
+        4,
+        4,
+        PixelFormat::Bgr24,
+        vec![0x22; 4 * 4 * 3],
+        Some(2),
+        Some(30_000),
+    );
+
+    let mut cam = Camera::from_backend(
+        backend,
+        "mock-issue88",
+        CameraConfig::new().resolution(4, 4),
+    )
+    .expect("open mock");
+    let mut mat = Mat::new();
+
+    assert!(cam.read_decoded(&mut mat).expect("frame 1 succeeds"));
+    assert_eq!(
+        (cam.width(), cam.height(), cam.pixel_format()),
+        (4, 4, PixelFormat::Bgr24)
+    );
+    assert_eq!(cam.stats().last_sequence, Some(1));
+    assert_eq!(cam.stats().frames_dropped, 0);
+
+    // Frame 2 must fail without polluting config, last_sequence, or frames_dropped.
+    let err = cam
+        .read_decoded(&mut mat)
+        .expect_err("bogus frame 2 must fail");
+    assert!(matches!(err, CameraError::DecodeError(_)));
+    assert_eq!(
+        (cam.width(), cam.height(), cam.pixel_format()),
+        (4, 4, PixelFormat::Bgr24),
+        "failed decode must not overwrite resolved config"
+    );
+    assert_eq!(cam.stats().decode_errors, 1);
+    assert_eq!(cam.stats().last_sequence, Some(1));
+    assert_eq!(cam.stats().frames_dropped, 0);
+
+    // Frame 3 continues cleanly with zero false drop count.
+    assert!(cam.read_decoded(&mut mat).expect("frame 3 succeeds"));
+    assert_eq!(cam.stats().frames_delivered, 2);
+    assert_eq!(cam.stats().frames_dropped, 0);
+    assert_eq!(cam.stats().last_sequence, Some(2));
 }
