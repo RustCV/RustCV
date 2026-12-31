@@ -2,7 +2,7 @@
 
 Cross-platform, synchronous, zero-copy camera capture engine and pluggable `CameraBackend` HAL powering [RustCV](https://github.com/RustCV/RustCV) ([rustcv.org](https://rustcv.org)).
 
-## Features (`v0.5.0`)
+## Features (`v0.5`)
 
 - **Cross-Architecture SIMD & Bounded Parallel Decoding**: Bit-exact (`0 LSB`) ARM64 NEON, x86_64 AVX2, and RISC-V 64 branchless scalar `YUYV`/`NV12` decoders (`rustcv_camera::simd_backend()`), plus optional `parallel` feature sharing a bounded Rayon pool with `rustcv`.
 - **Pluggable Zero-Cost Camera HAL (`hal::CameraBackend`)**: `Camera<B: CameraBackend = PlatformBackend>` delivers zero-overhead static dispatch for native OS drivers while `impl CameraBackend for Box<dyn CameraBackend>` enables heterogeneous multi-camera containers and external vendor SDK crates (RealSense, Orbbec, ZED, GigE/GenICam, custom RTOS BSPs).
@@ -10,7 +10,7 @@ Cross-platform, synchronous, zero-copy camera capture engine and pluggable `Came
 - **Timeouts, Graceful Cancellation & Disconnect Safety**: `CameraConfig::timeout(Duration)` and cross-thread `CancelHandle` unblock `next_frame()` / `read_decoded()` cleanly via Linux `poll + eventfd`, macOS `pthread_cond_timedwait`, and Windows `FrameSlot` (`hrstatus` USB disconnect detection).
 - **Dual Timestamps, Colorimetry & Stream Telemetry**: Every `Frame` carries `sensor_timestamp_us`, `host_arrival_timestamp_us`, `ClockDomain`, `ColorSpace`/`ColorRange`, and optional `FrameMetadata`; `Camera::stats()` reports delivered frames, sequence-gap drops, and decode errors.
 - **Synchronous Hardware Controls (`CameraControls`)**: Exposure, gain, focus, and white balance across Linux V4L2 (`VIDIOC_G_CTRL`/`S_CTRL`/`QUERYCTRL`), Windows MSMF (`IAMCameraControl`/`IAMVideoProcAmp`), and macOS AVFoundation (`AVCaptureDevice`).
-- **Hardened Colorimetry-Aware Decoding**: Built-in `YUYV`, `NV12`, `BGRA32`, `RGB24`, `BGR24`, and `MJPEG` decoders respecting `BT.601`/`BT.709` + `Limited`/`Full` ranges, enforcing `FrameDecodeLimits`, and automatically injecting ISO/IEC 10918-1 Annex K Huffman tables (`DHT`) for non-compliant UVC MJPEG cameras.
+- **Hardened Zero-Alloc & Colorimetry-Aware Decoding**: Built-in `YUYV`, `NV12`, `BGRA32`, `RGB24`, `BGR24`, and direct zero-allocation `YCbCr → BGR` `MJPEG` decoders respecting `BT.601`/`BT.709` + `Limited`/`Full` ranges, enforcing cross-platform `FrameDecodeLimits` (capture buffers, progressive/multi-scan working sets, and pre-decode EOI checks), and automatically injecting ISO/IEC 10918-1 Annex K Huffman tables (`DHT`) for non-compliant UVC MJPEG cameras.
 - **Atomic Resolution Hot-Reload**: `set_resolution(width, height)` automatically rolls back to the previous working configuration if re-opening fails.
 
 ## Quick Start
