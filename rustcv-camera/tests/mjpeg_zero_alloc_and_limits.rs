@@ -838,3 +838,63 @@ fn truncated_large_header_mjpeg_without_eoi_allocates_zero_staging_bytes() {
     assert_eq!(mat.data().as_ptr(), snap_ptr);
     assert_eq!(mat.data(), snap_bytes.as_slice());
 }
+
+#[test]
+fn soi_sos_garbage_and_oversized_sof_do_not_allocate_huffman_repair_buffer() {
+    let scope = AllocScope::new();
+    let mut mat = Mat::new();
+
+    // 1. 1 MiB garbage buffer starting with SOI + SOS, lacking both SOF and EOI.
+    let mut garbage_no_eoi = vec![0u8; 1024 * 1024];
+    garbage_no_eoi[..6].copy_from_slice(&[0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02]);
+
+    // 2. 1 MiB garbage buffer starting with SOI + SOS and trailing EOI, still lacking SOF.
+    let mut garbage_with_eoi = garbage_no_eoi.clone();
+    let len = garbage_with_eoi.len();
+    garbage_with_eoi[len - 2..].copy_from_slice(&[0xFF, 0xD9]);
+
+    // 3. 1 MiB DHT-less buffer with SOF0 declaring 4096x4096 + SOS + EOI, exceeding 640x480 limits.
+    let mut oversized_sof = vec![0u8; 1024 * 1024];
+    let header: &[u8] = &[
+        0xFF, 0xD8, // SOI
+        0xFF, 0xC0, 0x00, 17, 8, 0x10, 0x00, 0x10, 0x00, 3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0,
+        0xFF, 0xDA, 0x00, 12, 3, 1, 0x00, 2, 0x00, 3, 0x00, 0, 63, 0, // SOS
+    ];
+    oversized_sof[..header.len()].copy_from_slice(header);
+    oversized_sof[len - 2..].copy_from_slice(&[0xFF, 0xD9]);
+
+    let strict_limits = FrameDecodeLimits::default().with_max_dimensions(640, 480);
+
+    for (payload, limits, label) in [
+        (
+            &garbage_no_eoi,
+            FrameDecodeLimits::default(),
+            "SOI+SOS without SOF/EOI",
+        ),
+        (
+            &garbage_with_eoi,
+            FrameDecodeLimits::default(),
+            "SOI+SOS+EOI without SOF",
+        ),
+        (
+            &oversized_sof,
+            strict_limits,
+            "SOF exceeding max_dimensions",
+        ),
+    ] {
+        let frame = Frame::from_slice(payload, 640, 480, 0, PixelFormat::Mjpeg, 1, 0);
+        scope.reset_and_enable();
+        let res = frame.decode_into_with_limits(&mut mat, limits);
+        let (large_allocs, large_reallocs, alloc_bytes) = scope.stop_and_read();
+
+        assert!(
+            matches!(res, Err(CameraError::DecodeError(_))),
+            "{label}: expected DecodeError, got {res:?}"
+        );
+        assert_eq!(
+            (large_allocs, large_reallocs, alloc_bytes),
+            (0, 0, 0),
+            "{label}: must not allocate 1 MiB Huffman repair copy: allocs={large_allocs}, reallocs={large_reallocs}, bytes={alloc_bytes}"
+        );
+    }
+}
