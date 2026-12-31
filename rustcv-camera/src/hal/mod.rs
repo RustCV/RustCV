@@ -139,7 +139,8 @@ pub struct StreamStats {
     /// Total frame dequeue and pixel decoding failures ([`crate::error::CameraError::DecodeError`])
     /// observed during [`crate::Camera::next_frame`] and [`crate::Camera::read_decoded`].
     pub decode_errors: u64,
-    /// Sequence number of the most recently delivered frame, if any.
+    /// Sequence number of the most recently dequeued frame with valid header metadata, if any
+    /// (also updated on payload decode errors so subsequent frames are not double-counted as dropped).
     pub last_sequence: Option<u64>,
     /// Host monotonic arrival timestamp (microseconds) of the most recently delivered frame.
     pub last_host_arrival_us: u64,

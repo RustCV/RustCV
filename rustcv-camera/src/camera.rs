@@ -325,9 +325,13 @@ impl<B: CameraBackend> Camera<B> {
             }
         };
         let frame = Frame::from_raw(raw);
-        sync_resolved_from_frame(&mut self.config, &mut self.streaming, &frame);
         let seq = frame.sequence();
         let arrival_us = frame.host_arrival_timestamp_us();
+        let metadata_valid = frame.width() > 0
+            && frame.height() > 0
+            && frame.width() <= limits.max_width
+            && frame.height() <= limits.max_height
+            && !matches!(frame.pixel_format(), PixelFormat::Other(_));
 
         #[cfg(feature = "turbojpeg")]
         let decode_res = {
@@ -335,7 +339,6 @@ impl<B: CameraBackend> Camera<B> {
                 match turbojpeg::Decompressor::new() {
                     Ok(dec) => self.decompressor = Some(dec),
                     Err(e) => {
-                        record_frame_stats(&mut self.stats, seq, arrival_us, false);
                         self.stats.decode_errors = self.stats.decode_errors.saturating_add(1);
                         return Err(crate::error::CameraError::DecodeError(format!(
                             "turbojpeg init: {}",
@@ -363,13 +366,24 @@ impl<B: CameraBackend> Camera<B> {
         );
 
         if let Err(err) = decode_res {
-            record_frame_stats(&mut self.stats, seq, arrival_us, false);
+            // Only synchronize resolved geometry/format and advance `last_sequence` on payload
+            // decode errors when the frame header carries valid, within-limits metadata and a
+            // non-sentinel sequence number; malformed headers (e.g. 0x0, u32::MAX, Other(_),
+            // or seq == u64::MAX) must never pollute `self.config` or saturate `frames_dropped`.
+            if metadata_valid {
+                sync_resolved_from_frame(&mut self.config, &mut self.streaming, &frame);
+                if seq < u64::MAX {
+                    record_frame_stats(&mut self.stats, seq, arrival_us, false);
+                }
+            }
             self.stats.decode_errors = self.stats.decode_errors.saturating_add(1);
             #[cfg(feature = "tracing")]
             tracing::warn!(device = %self.device_id, %err, "frame decode failed");
             return Err(err);
         }
 
+        // Synchronize resolved geometry/format after validation and decoding succeed.
+        sync_resolved_from_frame(&mut self.config, &mut self.streaming, &frame);
         record_frame_stats(&mut self.stats, seq, arrival_us, true);
         Ok(true)
     }
