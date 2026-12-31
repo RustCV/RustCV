@@ -225,6 +225,81 @@ where
     }
 }
 
+/// Poll a non-blocking (`O_NONBLOCK`) V4L2 descriptor and invoke `dqbuf_fn`, retrying
+/// transient `WouldBlock` (`EAGAIN`) errors against a single shared deadline while honoring
+/// `is_cancelled` between `poll()` and `VIDIOC_DQBUF`.
+///
+/// Guarantees that spurious `poll()` wakeups, `POLLIN | POLLERR` states, or cancellation
+/// racing with `VIDIOC_DQBUF` can never block indefinitely inside the kernel.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn dequeue_with_poll_and_eagain<T, FIsCancelled, FPoll, FDqbuf>(
+    timeout: Option<Duration>,
+    enodev_errno: i32,
+    streaming: &mut bool,
+    mut is_cancelled: FIsCancelled,
+    mut poll_fn: FPoll,
+    mut dqbuf_fn: FDqbuf,
+) -> Result<T>
+where
+    FIsCancelled: FnMut() -> bool,
+    FPoll: FnMut(Option<Duration>) -> io::Result<LinuxPollOutcome>,
+    FDqbuf: FnMut() -> io::Result<T>,
+{
+    let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
+    let mut attempted_once = false;
+
+    loop {
+        if is_cancelled() {
+            return Err(CameraError::Cancelled);
+        }
+
+        let remaining = match deadline {
+            Some(dl) => {
+                let rem = dl.saturating_duration_since(Instant::now());
+                if rem.is_zero() && attempted_once {
+                    return Err(CameraError::Timeout);
+                }
+                Some(rem)
+            }
+            None => None,
+        };
+        attempted_once = true;
+
+        match poll_fn(remaining)? {
+            LinuxPollOutcome::Ready => {}
+            LinuxPollOutcome::Timeout => return Err(CameraError::Timeout),
+            LinuxPollOutcome::Cancelled => return Err(CameraError::Cancelled),
+            LinuxPollOutcome::Disconnected => {
+                *streaming = false;
+                return Err(CameraError::Disconnected(
+                    "V4L2 device hung up or disconnected".to_string(),
+                ));
+            }
+        }
+
+        if is_cancelled() {
+            return Err(CameraError::Cancelled);
+        }
+
+        match dqbuf_fn() {
+            Ok(buf) => return Ok(buf),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    return Err(CameraError::Timeout);
+                }
+                continue;
+            }
+            Err(e) if e.raw_os_error() == Some(enodev_errno) => {
+                *streaming = false;
+                return Err(CameraError::Disconnected(
+                    "V4L2 device disconnected".to_string(),
+                ));
+            }
+            Err(e) => return Err(CameraError::Io(e)),
+        }
+    }
+}
+
 /// Resolve the effective V4L2 capability bitmask, honoring `V4L2_CAP_DEVICE_CAPS`
 /// when set by the driver.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]

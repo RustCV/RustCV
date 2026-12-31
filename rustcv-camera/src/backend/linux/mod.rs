@@ -645,27 +645,34 @@ impl CameraBackend for V4l2Backend {
             |idx| v4l2_sys::queue_buffer(fd, buf_type, idx),
         )?;
 
-        // Poll device readability alongside cancellation eventfd and configured timeout.
-        match v4l2_sys::poll_readable(self.fd, self.cancel_efd, self.timeout)? {
-            v4l2_sys::PollOutcome::Ready => {}
-            v4l2_sys::PollOutcome::Timeout => return Err(CameraError::Timeout),
-            v4l2_sys::PollOutcome::Cancelled => return Err(CameraError::Cancelled),
-            v4l2_sys::PollOutcome::Disconnected => {
-                self.streaming = false;
-                return Err(CameraError::Disconnected(
-                    "V4L2 device hung up or disconnected".to_string(),
-                ));
-            }
-        }
-
-        let v4l2_buf = v4l2_sys::dequeue_buffer_info(self.fd, self.buf_type).map_err(|e| {
-            if e.raw_os_error() == Some(libc::ENODEV) {
-                self.streaming = false;
-                CameraError::Disconnected("V4L2 device disconnected".to_string())
-            } else {
-                CameraError::Io(e)
-            }
-        })?;
+        // Poll non-blocking device readability alongside cancellation eventfd and configured
+        // timeout, retrying `EAGAIN`/`WouldBlock` from `VIDIOC_DQBUF` against a shared deadline.
+        let cancel_efd = self.cancel_efd;
+        let timeout = self.timeout;
+        let cancel = &self.cancel;
+        let v4l2_buf = crate::backend::linux_helpers::dequeue_with_poll_and_eagain(
+            timeout,
+            libc::ENODEV,
+            &mut self.streaming,
+            || cancel.is_cancelled(),
+            |rem| {
+                v4l2_sys::poll_readable(fd, cancel_efd, rem).map(|outcome| match outcome {
+                    v4l2_sys::PollOutcome::Ready => {
+                        crate::backend::linux_helpers::LinuxPollOutcome::Ready
+                    }
+                    v4l2_sys::PollOutcome::Timeout => {
+                        crate::backend::linux_helpers::LinuxPollOutcome::Timeout
+                    }
+                    v4l2_sys::PollOutcome::Cancelled => {
+                        crate::backend::linux_helpers::LinuxPollOutcome::Cancelled
+                    }
+                    v4l2_sys::PollOutcome::Disconnected => {
+                        crate::backend::linux_helpers::LinuxPollOutcome::Disconnected
+                    }
+                })
+            },
+            || v4l2_sys::dequeue_buffer_info(fd, buf_type),
+        )?;
         let host_arrival = monotonic_now_us();
 
         let index = v4l2_buf.index as usize;

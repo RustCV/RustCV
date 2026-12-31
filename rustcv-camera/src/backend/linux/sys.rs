@@ -514,7 +514,7 @@ pub fn stream_off(fd: RawFd, buf_type: u32) -> io::Result<()> {
 /// Outcome of waiting for either a readable V4L2 frame or a cancellation wakeup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PollOutcome {
-    /// Device file descriptor is readable; `VIDIOC_DQBUF` will succeed immediately.
+    /// Device file descriptor is readable; non-blocking `VIDIOC_DQBUF` may be attempted.
     Ready,
     /// Timeout expired before any frame became ready.
     Timeout,
@@ -613,19 +613,52 @@ pub fn poll_readable(
 
 // ─── Device open/close ──────────────────────────────────────────────────────
 
-/// Open a V4L2 device node (e.g., `/dev/video0`) with `O_RDWR | O_CLOEXEC`, retrying `EINTR`.
+/// Open a V4L2 device node (e.g., `/dev/video0`) with `O_RDWR | O_NONBLOCK | O_CLOEXEC`,
+/// retrying `EINTR` and verifying the opened descriptor is a character device (`S_IFCHR`).
+///
+/// Using `O_NONBLOCK` prevents both `open()` (on FIFOs/blocking nodes) and `VIDIOC_DQBUF`
+/// (after spurious `poll()` wakeups or `POLLIN | POLLERR`) from blocking indefinitely inside
+/// the kernel and bypassing `CameraConfig::timeout` / `CancelHandle`.
 pub fn open_device(path: &str) -> io::Result<RawFd> {
     let c_path =
         std::ffi::CString::new(path).map_err(|_| io::Error::other("invalid device path"))?;
-    crate::backend::linux_helpers::open_device_with_eintr(libc::EINTR, || {
+    let fd = crate::backend::linux_helpers::open_device_with_eintr(libc::EINTR, || {
         // SAFETY: `c_path` is a valid NUL-terminated string.
-        let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+        let fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
         if fd == -1 {
             Err(io::Error::last_os_error())
         } else {
             Ok(fd)
         }
-    })
+    })?;
+
+    // SAFETY: `stat` is a POD C struct valid when zero-initialized; `fd` is a valid open descriptor.
+    let mut stat: libc::stat = unsafe { mem::zeroed() };
+    let fstat_rc = unsafe { libc::fstat(fd, &mut stat) };
+    if fstat_rc != 0 {
+        let err = io::Error::last_os_error();
+        // SAFETY: `fd` is an owned open descriptor.
+        unsafe {
+            libc::close(fd);
+        }
+        return Err(err);
+    }
+    if (stat.st_mode & libc::S_IFMT) != libc::S_IFCHR {
+        // SAFETY: `fd` is an owned open descriptor.
+        unsafe {
+            libc::close(fd);
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("V4L2 device path '{path}' is not a character device"),
+        ));
+    }
+    Ok(fd)
 }
 
 /// Close a file descriptor cleanly.
