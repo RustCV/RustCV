@@ -340,6 +340,121 @@ impl<S: 'static> Drop for MtaActor<S> {
     }
 }
 
+// ─── Safe CoTaskMem UTF-16 Decoding & RAII Guard ─────────────────────────────
+
+/// RAII guard that releases a non-null COM task-memory pointer (`CoTaskMemFree`) on drop,
+/// including across stack unwinds (e.g., OOM panics during UTF-16 conversion).
+///
+/// Null pointers are ignored so callers can construct the guard unconditionally after a
+/// Win32 FFI call without risking a free on `NULL`.
+pub(crate) struct CoTaskMemGuard<T, F: FnOnce(*mut T)> {
+    ptr: *mut T,
+    free_fn: Option<F>,
+}
+
+impl<T, F: FnOnce(*mut T)> CoTaskMemGuard<T, F> {
+    /// Wrap a raw pointer and its release callback.
+    ///
+    /// If `ptr` is null, `free_fn` will never be invoked when the guard is dropped.
+    pub(crate) fn new(ptr: *mut T, free_fn: F) -> Self {
+        Self {
+            ptr,
+            free_fn: Some(free_fn),
+        }
+    }
+}
+
+impl<T, F: FnOnce(*mut T)> Drop for CoTaskMemGuard<T, F> {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            if let Some(free_fn) = self.free_fn.take() {
+                free_fn(self.ptr);
+            }
+        }
+    }
+}
+
+/// Validate that `length` UTF-16 code units fit within `max_bytes` (typically `isize::MAX`)
+/// without arithmetic overflow, satisfying Rust's `std::slice::from_raw_parts` byte-length
+/// precondition on both 32-bit and 64-bit targets.
+#[inline]
+pub(crate) fn validate_utf16_slice_len(length: u32, max_bytes: usize) -> Option<usize> {
+    let len = usize::try_from(length).ok()?;
+    let byte_len = len.checked_mul(std::mem::size_of::<u16>())?;
+    if byte_len > max_bytes {
+        return None;
+    }
+    Some(len)
+}
+
+/// Decode a `CoTaskMem`-allocated UTF-16 string buffer returned by Win32 COM APIs such as
+/// `IMFActivate::GetAllocatedString`, ensuring `free_fn` runs on every exit path and unwind.
+///
+/// Returns an empty `String` without constructing a slice when:
+/// - `ptr` is null (avoids `std::slice::from_raw_parts(null, 0)` immediate UB),
+/// - `ptr` is not aligned to `align_of::<u16>()`,
+/// - `length == 0`, or
+/// - `length * size_of::<u16>()` overflows or exceeds `isize::MAX` (relevant on 32-bit Windows).
+///
+/// Any embedded or trailing UTF-16 NUL terminator (`0x0000`) included in `length` is trimmed
+/// at the first `0u16` so device symbolic links and friendly names are never corrupted.
+///
+/// # Safety
+///
+/// - Any non-null, `u16`-aligned `ptr` must be valid to pass to `free_fn` once (including when
+///   `length == 0` or `length * size_of::<u16>() > isize::MAX`).
+/// - When `ptr` is non-null, `u16`-aligned, and `length > 0` with
+///   `length * size_of::<u16>() <= isize::MAX`, `ptr` must also point to at least `length`
+///   initialized `u16` code units valid for reads for the duration of this call.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) unsafe fn decode_cotaskmem_utf16<F>(ptr: *mut u16, length: u32, free_fn: F) -> String
+where
+    F: FnOnce(*mut u16),
+{
+    // SAFETY: Caller upholds the `decode_cotaskmem_utf16` contract for `isize::MAX`.
+    unsafe { decode_cotaskmem_utf16_with_max_bytes(ptr, length, isize::MAX as usize, free_fn) }
+}
+
+/// Parameterized inner helper for [`decode_cotaskmem_utf16`] so unit tests on 64-bit hosts
+/// can also exercise 32-bit `i32::MAX` slice byte-length rejection deterministically.
+///
+/// # Safety
+///
+/// Same preconditions as [`decode_cotaskmem_utf16`], with `max_bytes <= isize::MAX as usize`.
+pub(crate) unsafe fn decode_cotaskmem_utf16_with_max_bytes<F>(
+    ptr: *mut u16,
+    length: u32,
+    max_bytes: usize,
+    free_fn: F,
+) -> String
+where
+    F: FnOnce(*mut u16),
+{
+    // Reject null or misaligned pointers before installing the RAII guard: `CoTaskMemAlloc`
+    // always returns pointers aligned to at least 8 bytes, so a misaligned pointer cannot be a
+    // valid COM heap allocation and passing it to `CoTaskMemFree` would corrupt the heap.
+    if ptr.is_null() || !ptr.is_aligned() {
+        return String::new();
+    }
+
+    // Install the RAII guard immediately so `free_fn` runs on early returns AND on unwind.
+    let _guard = CoTaskMemGuard::new(ptr, free_fn);
+
+    let capped_max = max_bytes.min(isize::MAX as usize);
+    let Some(len) = validate_utf16_slice_len(length, capped_max) else {
+        return String::new();
+    };
+    if len == 0 {
+        return String::new();
+    }
+
+    // SAFETY: `ptr` is verified non-null and `u16`-aligned, `len > 0`, and
+    // `len * size_of::<u16>() <= isize::MAX`. Caller guarantees `len` initialized `u16` elements.
+    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let nul_pos = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+    String::from_utf16_lossy(&slice[..nul_pos])
+}
+
 #[cfg(test)]
 #[path = "windows_com_tests.rs"]
 mod tests;

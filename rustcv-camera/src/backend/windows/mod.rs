@@ -27,14 +27,14 @@ use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{
     CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED,
 };
-use windows_core::{implement, Interface, GUID, HSTRING};
+use windows_core::{implement, Interface, GUID, HSTRING, PWSTR};
 
 use crate::backend::windows_buffer::{
     calculate_buffer_size, copy_2d_rows_bounded, copy_flat_buffer_strided, resolve_default_stride,
     select_first_video_stream, StreamProbe,
 };
 use crate::backend::windows_com::{
-    run_in_mta, ComInitStatus, ComOps, MfRuntime, MtaActor, ScopedCom,
+    decode_cotaskmem_utf16, run_in_mta, ComInitStatus, ComOps, MfRuntime, MtaActor, ScopedCom,
 };
 use crate::backend::windows_sync::{
     MediaTypeSnapshot, MfSessionToken, MsmfSampleQueue, MsmfStreamSync,
@@ -1341,21 +1341,45 @@ unsafe fn enumerate_device_entries() -> Result<Vec<(String, String)>> {
     Ok(entries)
 }
 
+/// Read a UTF-16 string attribute from an `IMFActivate` via `GetAllocatedString`.
+///
+/// Zero-initializes both FFI out-parameters before the COM call and delegates validation,
+/// embedded/trailing NUL trimming, and unwind-safe `CoTaskMemFree` cleanup to
+/// [`decode_cotaskmem_utf16`].
+///
+/// # Safety
+///
+/// `attr` must be a valid `IMFActivate` COM interface pointer for the current apartment.
 unsafe fn get_attribute_string(attr: &IMFActivate, guid: GUID) -> String {
-    let mut value = MaybeUninit::uninit();
-    let mut length = MaybeUninit::uninit();
-    if attr
-        .GetAllocatedString(&guid, value.as_mut_ptr(), length.as_mut_ptr())
-        .is_err()
-    {
+    let mut value = PWSTR::null();
+    let mut length: u32 = 0;
+    // SAFETY: `attr` is a valid `IMFActivate` pointer for the current apartment, and both
+    // out-parameters are initialized writable stack locals.
+    let hr = unsafe { attr.GetAllocatedString(&guid, &mut value, &mut length) };
+    if hr.is_err() {
+        // Defensive cleanup: if a faulty driver populated a valid aligned `value` before
+        // returning an error, release the CoTaskMem allocation rather than leaking it.
+        if !value.is_null() && value.as_ptr().is_aligned() {
+            // SAFETY: Non-null, `u16`-aligned pointer written by `GetAllocatedString`.
+            unsafe {
+                CoTaskMemFree(Some(value.as_ptr().cast()));
+            }
+        }
         return String::new();
     }
-    let value = value.assume_init();
-    let length = length.assume_init();
-    let slice = std::slice::from_raw_parts(value.as_ptr(), length as usize);
-    let s = String::from_utf16_lossy(slice);
-    CoTaskMemFree(Some(value.as_ptr() as *const _));
-    s
+    // SAFETY: `GetAllocatedString` succeeded, so any non-null, `u16`-aligned `value` is a
+    // `CoTaskMem`-allocated UTF-16 buffer owned by this caller; `decode_cotaskmem_utf16`
+    // validates null, alignment, and byte-length bounds before constructing a slice and
+    // always frees valid non-null aligned pointers via the closure.
+    unsafe {
+        decode_cotaskmem_utf16(value.as_ptr(), length, |ptr| {
+            // SAFETY: `ptr` is the non-null, `u16`-aligned `CoTaskMem` allocation returned
+            // by `GetAllocatedString` above and is freed at most once.
+            unsafe {
+                CoTaskMemFree(Some(ptr.cast()));
+            }
+        })
+    }
 }
 
 unsafe fn create_media_source(sym_link: &str) -> Result<IMFMediaSource> {
