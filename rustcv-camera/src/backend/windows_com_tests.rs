@@ -1092,3 +1092,183 @@ fn concurrent_stress_mixed_apartments_run_in_mta_and_mta_actor() {
     );
     ops.assert_no_violations();
 }
+
+// ─── Issue #74: CoTaskMem UTF-16 FFI Decoding & RAII Guard Tests ────────────
+
+#[test]
+fn cotaskmem_utf16_rejects_null_pointer_without_free_or_ub() {
+    for len in [0u32, 1, 5, u32::MAX] {
+        let mut freed = 0usize;
+        // SAFETY: Null pointer is rejected before any slice construction or dereference.
+        let s = unsafe {
+            decode_cotaskmem_utf16(std::ptr::null_mut(), len, |_| {
+                freed += 1;
+            })
+        };
+        assert!(s.is_empty(), "null ptr with len={len} must yield empty");
+        assert_eq!(freed, 0, "null ptr must never invoke free_fn");
+    }
+}
+
+#[test]
+fn cotaskmem_utf16_zero_length_non_null_frees_without_dereference() {
+    let mut unit: u16 = 0x1234;
+    let expected_ptr = &mut unit as *mut u16;
+    let mut freed_ptr: Option<*mut u16> = None;
+
+    // SAFETY: `len == 0` returns early before constructing a slice; `free_fn` only records ptr.
+    let s = unsafe {
+        decode_cotaskmem_utf16(expected_ptr, 0, |p| {
+            freed_ptr = Some(p);
+        })
+    };
+    assert!(s.is_empty());
+    assert_eq!(
+        freed_ptr,
+        Some(expected_ptr),
+        "non-null zero-length buffer must still be freed"
+    );
+}
+
+#[test]
+fn cotaskmem_utf16_rejects_unaligned_pointer_without_dereference() {
+    let mut raw = [0u8; 8];
+    // Offset by 1 byte to guarantee odd alignment (violates align_of::<u16>() == 2).
+    let unaligned = unsafe { raw.as_mut_ptr().add(1).cast::<u16>() };
+    assert!(!unaligned.is_aligned());
+
+    let mut freed = 0usize;
+    // SAFETY: Unaligned pointer is rejected before any slice construction or dereference.
+    let s = unsafe {
+        decode_cotaskmem_utf16(unaligned, 3, |_| {
+            freed += 1;
+        })
+    };
+    assert!(s.is_empty());
+    assert_eq!(
+        freed, 0,
+        "unaligned pointer cannot be a valid CoTaskMemAlloc allocation and must not be freed"
+    );
+}
+
+#[test]
+fn cotaskmem_utf16_validates_byte_length_against_32bit_and_host_isize_max() {
+    // 32-bit `isize::MAX` = 0x7FFF_FFFF -> max u16 count is 0x3FFF_FFFF (2_147_483_646 bytes).
+    let max_32bit = i32::MAX as usize;
+    assert_eq!(validate_utf16_slice_len(0, max_32bit), Some(0));
+    assert_eq!(
+        validate_utf16_slice_len(0x3FFF_FFFF, max_32bit),
+        Some(0x3FFF_FFFF)
+    );
+    assert_eq!(validate_utf16_slice_len(0x4000_0000, max_32bit), None);
+    assert_eq!(validate_utf16_slice_len(u32::MAX, max_32bit), None);
+
+    // Oversized length must return empty without dereferencing and must still free `ptr`.
+    let mut dummy: u16 = 0;
+    let expected_ptr = &mut dummy as *mut u16;
+    let mut freed = 0usize;
+    // SAFETY: `0x4000_0000 * 2 > i32::MAX`, so the function returns before `from_raw_parts`.
+    let s = unsafe {
+        decode_cotaskmem_utf16_with_max_bytes(expected_ptr, 0x4000_0000, max_32bit, |p| {
+            assert_eq!(p, expected_ptr);
+            freed += 1;
+        })
+    };
+    assert!(s.is_empty());
+    assert_eq!(freed, 1);
+}
+
+#[test]
+fn cotaskmem_utf16_trims_trailing_embedded_and_leading_nuls() {
+    let cases: [(&[u16], &str); 3] = [
+        // Trailing NUL included in `pcchLength`.
+        (&[b'C' as u16, b'a' as u16, b'm' as u16, 0], "Cam"),
+        // Embedded NUL stops decoding early.
+        (
+            &[
+                b'U' as u16,
+                b'S' as u16,
+                b'B' as u16,
+                0,
+                b'X' as u16,
+                b'Y' as u16,
+            ],
+            "USB",
+        ),
+        // Leading NUL yields empty string.
+        (&[0, b'A' as u16, b'B' as u16], ""),
+    ];
+
+    for (units, expected) in cases {
+        let mut buf = units.to_vec();
+        let mut freed = 0usize;
+        // SAFETY: `buf` holds `buf.len()` initialized `u16` elements for the call duration.
+        let decoded = unsafe {
+            decode_cotaskmem_utf16(buf.as_mut_ptr(), buf.len() as u32, |_| {
+                freed += 1;
+            })
+        };
+        assert_eq!(decoded, expected);
+        assert_eq!(freed, 1);
+    }
+}
+
+#[test]
+fn cotaskmem_utf16_decodes_ascii_cjk_surrogate_pairs_and_lone_surrogates() {
+    // Valid ASCII, CJK, and emoji (UTF-16 surrogate pair).
+    for text in ["HD Pro Webcam C920", "高清摄像头 📷"] {
+        let mut buf: Vec<u16> = text.encode_utf16().collect();
+        let mut freed = 0usize;
+        // SAFETY: `buf` holds valid initialized UTF-16 code units.
+        let decoded = unsafe {
+            decode_cotaskmem_utf16(buf.as_mut_ptr(), buf.len() as u32, |_| {
+                freed += 1;
+            })
+        };
+        assert_eq!(decoded, text);
+        assert_eq!(freed, 1);
+    }
+
+    // Lone high surrogate must decode lossily to U+FFFD without panicking.
+    let mut lone = vec![0xD800u16, b'A' as u16];
+    let mut freed = 0usize;
+    // SAFETY: `lone` holds 2 initialized `u16` code units.
+    let decoded = unsafe {
+        decode_cotaskmem_utf16(lone.as_mut_ptr(), lone.len() as u32, |_| {
+            freed += 1;
+        })
+    };
+    assert_eq!(decoded, "\u{FFFD}A");
+    assert_eq!(freed, 1);
+}
+
+#[test]
+fn cotaskmem_guard_frees_on_unwind_and_ignores_null() {
+    let freed_count = Arc::new(AtomicUsize::new(0));
+    let mut val: u16 = 7;
+    let ptr = &mut val as *mut u16;
+
+    // Unwind with non-null pointer must still execute `free_fn` exactly once.
+    let freed_clone = Arc::clone(&freed_count);
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _guard = CoTaskMemGuard::new(ptr, move |p| {
+            assert_eq!(p, ptr);
+            freed_clone.fetch_add(1, Ordering::SeqCst);
+        });
+        panic!("simulated OOM during String::from_utf16_lossy");
+    }));
+    assert!(res.is_err());
+    assert_eq!(freed_count.load(Ordering::SeqCst), 1);
+
+    // Null pointer must never call `free_fn` on normal drop or unwind.
+    let freed_null = Arc::new(AtomicUsize::new(0));
+    let freed_null_clone = Arc::clone(&freed_null);
+    let res_null = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _guard = CoTaskMemGuard::new(std::ptr::null_mut::<u16>(), move |_| {
+            freed_null_clone.fetch_add(1, Ordering::SeqCst);
+        });
+        panic!("simulated unwind with null guard");
+    }));
+    assert!(res_null.is_err());
+    assert_eq!(freed_null.load(Ordering::SeqCst), 0);
+}
