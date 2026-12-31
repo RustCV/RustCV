@@ -791,6 +791,11 @@ mod objc_mock {
         pub lock_succeeds: bool,
         pub lock_count: usize,
         pub unlock_count: usize,
+        pub lock_thread_ids: Vec<std::thread::ThreadId>,
+        pub unlock_thread_ids: Vec<std::thread::ThreadId>,
+        pub exposure_mode: isize,
+        pub focus_mode: isize,
+        pub white_balance_mode: isize,
         pub set_active_format_count: usize,
         pub active_format_ptr: *mut c_void,
         pub auto_vfr_enabled: bool,
@@ -811,6 +816,11 @@ mod objc_mock {
                 lock_succeeds: true,
                 lock_count: 0,
                 unlock_count: 0,
+                lock_thread_ids: Vec::new(),
+                unlock_thread_ids: Vec::new(),
+                exposure_mode: 2,
+                focus_mode: 2,
+                white_balance_mode: 2,
                 set_active_format_count: 0,
                 active_format_ptr: ptr::null_mut(),
                 auto_vfr_enabled: false,
@@ -911,6 +921,60 @@ mod objc_mock {
             ),
             0
         );
+        assert_ne!(
+            class_addMethod(
+                cls,
+                sel(c"isExposureModeSupported:"),
+                mock_is_control_mode_supported as Imp,
+                c"B@:q".as_ptr(),
+            ),
+            0
+        );
+        assert_ne!(
+            class_addMethod(
+                cls,
+                sel(c"setExposureMode:"),
+                mock_set_exposure_mode as Imp,
+                c"v@:q".as_ptr(),
+            ),
+            0
+        );
+        assert_ne!(
+            class_addMethod(
+                cls,
+                sel(c"isFocusModeSupported:"),
+                mock_is_control_mode_supported as Imp,
+                c"B@:q".as_ptr(),
+            ),
+            0
+        );
+        assert_ne!(
+            class_addMethod(
+                cls,
+                sel(c"setFocusMode:"),
+                mock_set_focus_mode as Imp,
+                c"v@:q".as_ptr(),
+            ),
+            0
+        );
+        assert_ne!(
+            class_addMethod(
+                cls,
+                sel(c"isWhiteBalanceModeSupported:"),
+                mock_is_control_mode_supported as Imp,
+                c"B@:q".as_ptr(),
+            ),
+            0
+        );
+        assert_ne!(
+            class_addMethod(
+                cls,
+                sel(c"setWhiteBalanceMode:"),
+                mock_set_white_balance_mode as Imp,
+                c"v@:q".as_ptr(),
+            ),
+            0
+        );
     }
 
     pub fn device_class() -> MockClass {
@@ -967,6 +1031,7 @@ mod objc_mock {
     ) -> bool {
         let state = get_state_mut::<MockDeviceState>(this, device_ivar_offset());
         state.lock_count += 1;
+        state.lock_thread_ids.push(std::thread::current().id());
         if !state.lock_succeeds {
             if !out_err.is_null() {
                 *out_err = ptr::null_mut();
@@ -979,6 +1044,30 @@ mod objc_mock {
     unsafe extern "C" fn mock_unlock_for_configuration(this: Id, _cmd: Sel) {
         let state = get_state_mut::<MockDeviceState>(this, device_ivar_offset());
         state.unlock_count += 1;
+        state.unlock_thread_ids.push(std::thread::current().id());
+    }
+
+    unsafe extern "C" fn mock_is_control_mode_supported(
+        _this: Id,
+        _cmd: Sel,
+        _mode: isize,
+    ) -> bool {
+        true
+    }
+
+    unsafe extern "C" fn mock_set_exposure_mode(this: Id, _cmd: Sel, mode: isize) {
+        let state = get_state_mut::<MockDeviceState>(this, device_ivar_offset());
+        state.exposure_mode = mode;
+    }
+
+    unsafe extern "C" fn mock_set_focus_mode(this: Id, _cmd: Sel, mode: isize) {
+        let state = get_state_mut::<MockDeviceState>(this, device_ivar_offset());
+        state.focus_mode = mode;
+    }
+
+    unsafe extern "C" fn mock_set_white_balance_mode(this: Id, _cmd: Sel, mode: isize) {
+        let state = get_state_mut::<MockDeviceState>(this, device_ivar_offset());
+        state.white_balance_mode = mode;
     }
 
     unsafe extern "C-unwind" fn mock_set_active_format(this: Id, _cmd: Sel, fmt: Id) {
@@ -2280,6 +2369,101 @@ mod lifecycle_tests {
             snap2.set_active_format_count > set_fmt_before_restart,
             "setActiveFormat: must have been invoked before 2nd startRunning"
         );
+    }
+
+    #[test]
+    fn controls_before_start_and_cross_thread_start_preserve_same_thread_lock_pairing() {
+        let _pool = AutoreleasePool::new();
+        let fmt = MockObj::new(format_class(), MockFormatState::default());
+        let dev = MockObj::new(device_class(), MockDeviceState::default());
+        let session = MockObj::new(
+            session_class(),
+            MockSessionState {
+                linked_device_ptr: dev.ptr(),
+                ..Default::default()
+            },
+        );
+        // Matches the post-`open_by_id` invariant: `config_lock_held == 0` when returned to Rust.
+        let cam = create_mock_cam(&session, &dev, &fmt, 0);
+
+        // Calling control setters before `start()` must cleanly lock/unlock on the caller thread.
+        // SAFETY: `cam` is a live mock camera handle.
+        unsafe {
+            assert_eq!(sys::avf_set_auto_exposure(cam.as_ptr(), 0), AVF_OK);
+            assert_eq!(sys::avf_set_auto_focus(cam.as_ptr(), 0), AVF_OK);
+            assert_eq!(sys::avf_set_auto_white_balance(cam.as_ptr(), 0), AVF_OK);
+        }
+        assert_eq!(dev.state().lock_count, 3);
+        assert_eq!(dev.state().unlock_count, 3);
+
+        // Moving the handle to a different thread (mirroring `AvfBackend: Send`) and calling
+        // `start()` + `stop()` must acquire and release the lock strictly on that worker thread.
+        let cam_addr = cam.as_ptr() as usize;
+        let worker_tid = std::thread::spawn(move || {
+            let ptr = cam_addr as *mut sys::AvfCameraOpaque;
+            // SAFETY: `cam` outlives this scoped join and no other thread touches `ptr`.
+            let rc = unsafe { avf_camera_start(ptr) };
+            assert_eq!(rc, AVF_OK);
+            // SAFETY: `ptr` is still valid until `cam` drops after `join()`.
+            unsafe { sys::avf_camera_stop(ptr) };
+            std::thread::current().id()
+        })
+        .join()
+        .expect("worker thread must not panic");
+
+        assert_eq!(dev.state().lock_count, 4);
+        assert_eq!(dev.state().unlock_count, 4);
+        assert_eq!(
+            dev.state().lock_thread_ids,
+            dev.state().unlock_thread_ids,
+            "every lockForConfiguration must be paired with unlockForConfiguration on the same thread"
+        );
+        assert_eq!(dev.state().lock_thread_ids[3], worker_tid);
+        assert_eq!(dev.state().unlock_thread_ids[3], worker_tid);
+        assert_eq!(dev.state().active_format_ptr, fmt.ptr());
+    }
+
+    #[test]
+    fn controls_do_not_nested_lock_or_unlock_when_config_lock_held() {
+        let _pool = AutoreleasePool::new();
+        let fmt = MockObj::new(format_class(), MockFormatState::default());
+        let dev = MockObj::new(
+            device_class(),
+            MockDeviceState {
+                lock_count: 1,
+                ..Default::default()
+            },
+        );
+        let session = MockObj::new(
+            session_class(),
+            MockSessionState {
+                linked_device_ptr: dev.ptr(),
+                ..Default::default()
+            },
+        );
+        let cam = create_mock_cam(&session, &dev, &fmt, 1);
+
+        // SAFETY: `cam` is a live mock camera handle with `config_lock_held == 1`.
+        unsafe {
+            assert_eq!(sys::avf_set_auto_exposure(cam.as_ptr(), 0), AVF_OK);
+            assert_eq!(sys::avf_set_auto_focus(cam.as_ptr(), 0), AVF_OK);
+            assert_eq!(sys::avf_set_auto_white_balance(cam.as_ptr(), 0), AVF_OK);
+        }
+        assert_eq!(
+            dev.state().lock_count,
+            1,
+            "controls must not issue nested lockForConfiguration when config_lock_held == 1"
+        );
+        assert_eq!(
+            dev.state().unlock_count,
+            0,
+            "controls must not prematurely unlock when config_lock_held == 1"
+        );
+
+        // Defense-in-depth: `avf_camera_stop` must release a retained config lock.
+        // SAFETY: `cam` is a live mock camera handle.
+        unsafe { sys::avf_camera_stop(cam.as_ptr()) };
+        assert_eq!(dev.state().unlock_count, 1);
     }
 }
 
