@@ -936,6 +936,12 @@ fn decode_mjpeg(
 
     validate_jpeg_stream_for_turbojpeg(src)?;
 
+    if !has_eoi_after_sos(src) {
+        return Err(CameraError::DecodeError(
+            "JPEG stream missing EOI marker after SOS scan header".to_string(),
+        ));
+    }
+
     let mut owned_decompressor;
     let dec = match decompressor {
         Some(d) => d,
@@ -979,9 +985,10 @@ fn decode_mjpeg(
     };
 
     if let Some(scratch) = scratch_opt {
-        try_resize_vec(scratch, scratch_len)?;
+        let mut stage = ScratchStageGuard::new(scratch);
+        try_resize_vec(&mut stage.buf, scratch_len)?;
         let image = Image {
-            pixels: &mut scratch[..scratch_len],
+            pixels: &mut stage.buf[..scratch_len],
             width: header.width,
             pitch: scratch_pitch,
             height: header.height,
@@ -989,6 +996,8 @@ fn decode_mjpeg(
         };
         dec.decompress(src, image)
             .map_err(|e| CameraError::DecodeError(format!("JPEG decompress: {}", e)))?;
+        stage.commit();
+        drop(stage);
 
         mat.try_resize(h, w, 3)?;
         if is_cmyk {
@@ -997,13 +1006,10 @@ fn decode_mjpeg(
             mat.data_mut().copy_from_slice(&scratch[..scratch_len]);
         }
     } else {
-        let mut guard = ScratchRestore {
-            buf: std::mem::take(&mut mat.scratch),
-            slot: &mut mat.scratch,
-        };
-        try_resize_vec(&mut guard.buf, scratch_len)?;
+        let mut stage = ScratchStageGuard::new(&mut mat.scratch);
+        try_resize_vec(&mut stage.buf, scratch_len)?;
         let image = Image {
-            pixels: &mut guard.buf[..scratch_len],
+            pixels: &mut stage.buf[..scratch_len],
             width: header.width,
             pitch: scratch_pitch,
             height: header.height,
@@ -1011,7 +1017,8 @@ fn decode_mjpeg(
         };
         dec.decompress(src, image)
             .map_err(|e| CameraError::DecodeError(format!("JPEG decompress: {}", e)))?;
-        drop(guard);
+        stage.commit();
+        drop(stage);
 
         mat.try_resize(h, w, 3)?;
         if is_cmyk {
@@ -1022,6 +1029,57 @@ fn decode_mjpeg(
     }
 
     Ok(())
+}
+
+/// Lightweight O(N_input) pre-check verifying that `src` contains a valid `SOS` (`0xFF 0xDA`)
+/// header followed by at least one scan byte and an `EOI` (`0xFF 0xD9`) marker.
+///
+/// Walking markers up to `SOS` prevents an `EOI` inside an embedded APP1/EXIF thumbnail
+/// from satisfying the check, and rejects truncated header-only frames before allocating a
+/// large `W × H × 3` staging buffer.
+fn has_eoi_after_sos(src: &[u8]) -> bool {
+    if src.len() < 4 || src[0] != 0xFF || src[1] != 0xD8 {
+        return false;
+    }
+    let mut i = 2usize;
+    while i < src.len() {
+        if src[i] != 0xFF {
+            return false;
+        }
+        while i < src.len() && src[i] == 0xFF {
+            i += 1;
+        }
+        if i >= src.len() {
+            return false;
+        }
+        let marker = src[i];
+        i += 1;
+
+        match marker {
+            // Stuffed zero byte, TEM, RST0..RST7, SOI have no length payload.
+            0x00 | 0x01 | 0xD0..=0xD8 => continue,
+            // EOI before SOS means no scan data exists.
+            0xD9 => return false,
+            _ => {
+                if i + 2 > src.len() {
+                    return false;
+                }
+                let seg_len = u16::from_be_bytes([src[i], src[i + 1]]) as usize;
+                if seg_len < 2 || i + seg_len > src.len() {
+                    return false;
+                }
+                i += seg_len;
+                if marker == 0xDA {
+                    // Require at least 1 scan byte before the EOI marker (`0xFF 0xD9`).
+                    return src[i..]
+                        .windows(2)
+                        .position(|w| w == [0xFF, 0xD9])
+                        .is_some_and(|pos| pos > 0);
+                }
+            }
+        }
+    }
+    false
 }
 
 fn try_resize_vec(buf: &mut Vec<u8>, needed: usize) -> Result<()> {
@@ -1044,14 +1102,49 @@ fn try_resize_vec(buf: &mut Vec<u8>, needed: usize) -> Result<()> {
     Ok(())
 }
 
-struct ScratchRestore<'a> {
+/// RAII staging guard for a reusable MJPEG scratch buffer (`Camera::mjpeg_scratch` or `Mat::scratch`).
+///
+/// Records the slot's prior capacity before decoding:
+/// - If decoding succeeds and [`Self::commit`] is called, the buffer (including any growth) is
+///   restored to `slot` for zero-allocation steady-state reuse.
+/// - If decoding fails or unwinds without `commit()`, any capacity grown specifically for the
+///   rejected frame is discarded (`Vec::new()` when `prev_cap == 0`, or `shrink_to(prev_cap)`
+///   when pre-warmed) so a single corrupt frame cannot permanently pin up to `max_output_bytes`.
+struct ScratchStageGuard<'a> {
     slot: &'a mut Vec<u8>,
     buf: Vec<u8>,
+    prev_cap: usize,
+    committed: bool,
 }
 
-impl Drop for ScratchRestore<'_> {
+impl<'a> ScratchStageGuard<'a> {
+    fn new(slot: &'a mut Vec<u8>) -> Self {
+        let buf = std::mem::take(slot);
+        let prev_cap = buf.capacity();
+        Self {
+            slot,
+            buf,
+            prev_cap,
+            committed: false,
+        }
+    }
+
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for ScratchStageGuard<'_> {
     fn drop(&mut self) {
-        *self.slot = std::mem::take(&mut self.buf);
+        if self.committed || self.buf.capacity() <= self.prev_cap {
+            *self.slot = std::mem::take(&mut self.buf);
+        } else if self.prev_cap == 0 {
+            *self.slot = Vec::new();
+        } else {
+            self.buf.clear();
+            self.buf.shrink_to(self.prev_cap);
+            *self.slot = std::mem::take(&mut self.buf);
+        }
     }
 }
 
@@ -1069,6 +1162,12 @@ fn decode_mjpeg(
         bytestream::ZCursor, colorspace::ColorSpace as JpegColorSpace, options::DecoderOptions,
     };
     use zune_jpeg::JpegDecoder;
+
+    if !has_eoi_after_sos(src) {
+        return Err(CameraError::DecodeError(
+            "JPEG stream missing EOI marker after SOS scan header".to_string(),
+        ));
+    }
 
     // Start with RGB (supported for YCbCr, grayscale, RGB, and CMYK/YCCK inputs alike),
     // then upgrade YCbCr inputs to direct SIMD BGR output after parsing the header.
@@ -1157,12 +1256,16 @@ fn decode_mjpeg(
     }
 
     // Decode into a reusable staging buffer before mutating `mat` so a truncated/corrupt scan
-    // leaves the previous frame (pixels, dimensions, and backing capacity) completely intact.
+    // leaves the previous frame (pixels, dimensions, and backing capacity) completely intact,
+    // and any scratch growth triggered solely for a rejected frame is reclaimed on drop.
     if let Some(scratch) = scratch_opt {
-        try_resize_vec(scratch, expected)?;
+        let mut stage = ScratchStageGuard::new(scratch);
+        try_resize_vec(&mut stage.buf, expected)?;
         decoder
-            .decode_into(&mut scratch[..expected])
+            .decode_into(&mut stage.buf[..expected])
             .map_err(|e| CameraError::DecodeError(format!("JPEG decode: {e}")))?;
+        stage.commit();
+        drop(stage);
 
         mat.try_resize(h, w, 3)?;
         if direct_bgr {
@@ -1171,15 +1274,13 @@ fn decode_mjpeg(
             rgb_to_bgr(&scratch[..expected], &mut mat.data);
         }
     } else {
-        let mut guard = ScratchRestore {
-            buf: std::mem::take(&mut mat.scratch),
-            slot: &mut mat.scratch,
-        };
-        try_resize_vec(&mut guard.buf, expected)?;
+        let mut stage = ScratchStageGuard::new(&mut mat.scratch);
+        try_resize_vec(&mut stage.buf, expected)?;
         decoder
-            .decode_into(&mut guard.buf[..expected])
+            .decode_into(&mut stage.buf[..expected])
             .map_err(|e| CameraError::DecodeError(format!("JPEG decode: {e}")))?;
-        drop(guard);
+        stage.commit();
+        drop(stage);
 
         mat.try_resize(h, w, 3)?;
         if direct_bgr {
@@ -2430,5 +2531,124 @@ mod tests {
             assert!(matches!(res, Cow::Borrowed(_)));
             assert_eq!(res.as_ref(), invalid);
         }
+    }
+
+    #[test]
+    fn has_eoi_after_sos_accepts_valid_and_rejects_truncated_or_exif_only_eoi() {
+        let valid = build_solid_jpeg(8, 8, &[1, 2, 3], &[76, 85, 255], true, false);
+        assert!(has_eoi_after_sos(&valid));
+
+        // Valid with trailing DMA 0x00 / 0xFF padding after EOI.
+        let mut padded = valid.clone();
+        padded.extend_from_slice(&[0x00; 64]);
+        assert!(has_eoi_after_sos(&padded));
+
+        // Missing EOI after SOS -> rejected before scratch allocation.
+        assert!(!has_eoi_after_sos(&valid[..valid.len() - 2]));
+
+        // Empty scan immediately followed by EOI (0 scan bytes) -> rejected.
+        let sos_pos = valid
+            .windows(2)
+            .position(|w| w == [0xFF, 0xDA])
+            .expect("SOS");
+        let sos_len = u16::from_be_bytes([valid[sos_pos + 2], valid[sos_pos + 3]]) as usize;
+        let mut empty_scan = valid[..sos_pos + 2 + sos_len].to_vec();
+        empty_scan.extend_from_slice(&[0xFF, 0xD9]);
+        assert!(!has_eoi_after_sos(&empty_scan));
+
+        // Embedded EOI inside APP1 EXIF before SOS, with truncated scan after SOS -> rejected.
+        let mut exif_eoi_no_scan_eoi = vec![0xFF, 0xD8];
+        exif_eoi_no_scan_eoi.extend_from_slice(&[0xFF, 0xE1, 0x00, 0x06, 0xFF, 0xD8, 0xFF, 0xD9]);
+        exif_eoi_no_scan_eoi.extend_from_slice(&valid[2..valid.len() - 2]);
+        assert!(!has_eoi_after_sos(&exif_eoi_no_scan_eoi));
+    }
+
+    #[test]
+    fn scratch_stage_guard_reclaims_uncommitted_growth_and_preserves_prewarmed_capacity() {
+        // 1. Fresh slot (prev_cap == 0) grown then dropped uncommitted -> capacity released to 0.
+        let mut fresh = Vec::new();
+        {
+            let mut stage = ScratchStageGuard::new(&mut fresh);
+            try_resize_vec(&mut stage.buf, 1024 * 1024).unwrap();
+            assert!(stage.buf.capacity() >= 1024 * 1024);
+        }
+        assert_eq!(fresh.capacity(), 0);
+        assert!(fresh.is_empty());
+
+        // 2. Pre-warmed slot grown for a rejected frame -> shrunk back to <= prev_cap.
+        let mut warmed = Vec::with_capacity(4096);
+        let prev_cap = warmed.capacity();
+        {
+            let mut stage = ScratchStageGuard::new(&mut warmed);
+            try_resize_vec(&mut stage.buf, 1024 * 1024).unwrap();
+        }
+        assert!(warmed.capacity() <= prev_cap);
+
+        // 3. Pre-warmed slot NOT grown (needed <= prev_cap) -> pointer & capacity preserved.
+        let mut steady = vec![0u8; 4096];
+        let steady_ptr = steady.as_ptr();
+        let steady_cap = steady.capacity();
+        {
+            let mut stage = ScratchStageGuard::new(&mut steady);
+            try_resize_vec(&mut stage.buf, 2048).unwrap();
+        }
+        assert_eq!(steady.as_ptr(), steady_ptr);
+        assert_eq!(steady.capacity(), steady_cap);
+
+        // 4. Committed growth -> retained in slot for steady-state reuse.
+        let mut committed_slot = Vec::new();
+        {
+            let mut stage = ScratchStageGuard::new(&mut committed_slot);
+            try_resize_vec(&mut stage.buf, 8192).unwrap();
+            stage.commit();
+        }
+        assert!(committed_slot.capacity() >= 8192);
+    }
+
+    #[test]
+    #[cfg(not(feature = "turbojpeg"))]
+    fn decode_mjpeg_corrupt_large_header_does_not_pin_scratch_on_mat() {
+        // Construct a tiny ~150-byte corrupt JPEG declaring 2048x2048 (12 MiB) WITH a fake EOI
+        // so it passes `has_eoi_after_sos` and exercises `ScratchStageGuard` rollback.
+        let mut stub = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 67, 0x00];
+        stub.extend_from_slice(&[1u8; 64]);
+        // SOF0: 2048x2048, 3 components (YCbCr 4:4:4)
+        stub.extend_from_slice(&[
+            0xFF, 0xC0, 0x00, 17, 8, 0x08, 0x00, 0x08, 0x00, 3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0,
+        ]);
+        stub.extend_from_slice(&MJPEG_ANNEX_K_DHT);
+        stub.extend_from_slice(&[
+            0xFF, 0xDA, 0x00, 12, 3, 1, 0x00, 2, 0x00, 3, 0x00, 0, 63, 0,    // SOS
+            0x00, // 1 bogus scan byte
+            0xFF, 0xD9, // fake EOI
+        ]);
+
+        // Case A: fresh Mat -> scratch capacity must be 0 after error.
+        let mut fresh_mat = Mat::new();
+        let frame = Frame::from_slice(&stub, 2048, 2048, 0, PixelFormat::Mjpeg, 0, 0);
+        assert!(matches!(
+            frame.decode_into(&mut fresh_mat),
+            Err(CameraError::DecodeError(_))
+        ));
+        assert_eq!(fresh_mat.scratch.capacity(), 0);
+        assert!(fresh_mat.is_empty());
+
+        // Case B: pre-warmed 8x8 Mat -> scratch capacity must not stay pinned at 12 MiB.
+        let small = build_solid_jpeg(8, 8, &[1, 2, 3], &[76, 85, 255], true, false);
+        let mut warmed_mat = Mat::new();
+        Frame::from_slice(&small, 8, 8, 0, PixelFormat::Mjpeg, 0, 0)
+            .decode_into(&mut warmed_mat)
+            .unwrap();
+        let warmed_cap = warmed_mat.scratch.capacity();
+        assert!(matches!(
+            frame.decode_into(&mut warmed_mat),
+            Err(CameraError::DecodeError(_))
+        ));
+        assert!(
+            warmed_mat.scratch.capacity() <= warmed_cap,
+            "corrupt large-header frame permanently inflated scratch from {warmed_cap} to {}",
+            warmed_mat.scratch.capacity()
+        );
+        assert_eq!((warmed_mat.cols(), warmed_mat.rows()), (8, 8));
     }
 }
