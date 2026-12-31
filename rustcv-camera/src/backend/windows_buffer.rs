@@ -2,7 +2,7 @@
 //! frame-buffer copy, and stream-selection helpers.
 //!
 //! Extracted from `backend::windows` so all stride resolution, 2D bounded copy
-//! (`IMF2DBuffer2` / `IMF2DBuffer`), flat strided / bottom-up DIB copy
+//! (`IMF2DBuffer2::Lock2DSize`), flat strided / bottom-up DIB copy
 //! (`IMFMediaBuffer::Lock`), and first-video-stream selection logic is thoroughly
 //! unit-tested on every host OS.
 
@@ -112,27 +112,30 @@ pub(crate) fn resolve_default_stride(
     i32::try_from(packed_stride).unwrap_or(i32::MAX)
 }
 
-/// Copy rows from a locked Media Foundation 2D buffer (`IMF2DBuffer2::Lock2DSize` or
-/// `IMF2DBuffer::Lock2D`) into `frame_buf` as tightly packed top-down rows.
+/// Copy rows from a locked Media Foundation 2D buffer (`IMF2DBuffer2::Lock2DSize`)
+/// into `frame_buf` as tightly packed top-down rows.
 ///
 /// In Media Foundation 2D locks, `scanline0` points to logical top row `0`, and each
 /// subsequent row `r` resides at `scanline0 + r * pitch` (so negative `pitch` walks
 /// downward in address order for bottom-up DIB layouts).
 ///
-/// When `buf_bounds` is `Some((buf_start, buf_len))`, every source row span
+/// `buf_bounds` (`(buf_start, buf_len)`) is mandatory: every source row span
 /// `[row_addr, row_addr + packed_stride)` is validated to stay within
-/// `[buf_start, buf_start + buf_len)` before any copy occurs.
+/// `[buf_start, buf_start + buf_len)` before `frame_buf` is resized or any copy occurs.
+/// Callers without an `IMF2DBuffer2` allocation bound must fall back to
+/// `IMFMediaBuffer::Lock` + [`copy_flat_buffer_strided`] instead of performing unbounded
+/// 2D pointer arithmetic.
 ///
 /// # Safety
-/// - When `height > 0`, `scanline0` must point into a valid locked 2D surface containing
-///   all logical rows (`height`, or `height + height.div_ceil(2)` for `Nv12`/`P010`) at
-///   byte pitch `pitch`.
-/// - When `buf_bounds` is `Some((buf_start, buf_len))`, `[buf_start, buf_start + buf_len)`
-///   must describe the valid readable allocation returned by `Lock2DSize`.
+/// - `[buf_start, buf_start + buf_len)` must describe the valid readable allocation returned
+///   by `IMF2DBuffer2::Lock2DSize` for the duration of this call.
+/// - When `height > 0`, every logical row (`height`, or `height + height.div_ceil(2)` for
+///   `Nv12`/`P010`) validated within `[buf_start, buf_start + buf_len)` must be initialized
+///   and readable at `scanline0 + row * pitch`.
 pub(crate) unsafe fn copy_2d_rows_bounded(
     scanline0: *const u8,
     pitch: i32,
-    buf_bounds: Option<(*const u8, usize)>,
+    buf_bounds: (*const u8, usize),
     frame_buf: &mut Vec<u8>,
     height: u32,
     packed_stride: usize,
@@ -156,21 +159,16 @@ pub(crate) unsafe fn copy_2d_rows_bounded(
         )));
     }
 
-    let bounds = match buf_bounds {
-        Some((buf_start, buf_len)) => {
-            if buf_start.is_null() || buf_len == 0 {
-                return Err(CameraError::DecodeError(
-                    "MSMF 2D buffer returned null pointer or empty buffer".to_string(),
-                ));
-            }
-            let base_addr = buf_start as usize;
-            let end_addr = base_addr.checked_add(buf_len).ok_or_else(|| {
-                CameraError::DecodeError("MSMF 2D buffer end address overflow".to_string())
-            })?;
-            Some((base_addr, end_addr, buf_len))
-        }
-        None => None,
-    };
+    let (buf_start, buf_len) = buf_bounds;
+    if buf_start.is_null() || buf_len == 0 {
+        return Err(CameraError::DecodeError(
+            "MSMF 2D buffer returned null pointer or empty buffer".to_string(),
+        ));
+    }
+    let base_addr = buf_start as usize;
+    let end_addr = base_addr.checked_add(buf_len).ok_or_else(|| {
+        CameraError::DecodeError("MSMF 2D buffer end address overflow".to_string())
+    })?;
 
     let h = height as usize;
     if h == 0 {
@@ -206,12 +204,10 @@ pub(crate) unsafe fn copy_2d_rows_bounded(
         let row_end = row_addr.checked_add(packed_stride).ok_or_else(|| {
             CameraError::DecodeError("MSMF 2D buffer row end overflow".to_string())
         })?;
-        if let Some((base_addr, end_addr, buf_len)) = bounds {
-            if row_addr < base_addr || row_end > end_addr {
-                return Err(CameraError::DecodeError(format!(
-                    "MSMF 2D buffer row {row_idx} out of bounds (buf_len={buf_len})"
-                )));
-            }
+        if row_addr < base_addr || row_end > end_addr {
+            return Err(CameraError::DecodeError(format!(
+                "MSMF 2D buffer row {row_idx} out of bounds (buf_len={buf_len})"
+            )));
         }
         Ok(row_addr as *const u8)
     };

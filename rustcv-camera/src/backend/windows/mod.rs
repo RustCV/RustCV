@@ -672,6 +672,11 @@ impl MsmfActorState {
                 sample.ConvertToContiguousBuffer().map_err(win_err)?
             };
 
+            // Only use the 2D lock fast path when `IMF2DBuffer2::Lock2DSize` is available,
+            // because it supplies explicit `(buf_start, buf_len)` allocation bounds.
+            // Buffers implementing only `IMF2DBuffer` (whose `Lock2D` omits allocation bounds)
+            // fall through to `IMFMediaBuffer::Lock`, which always yields bounded `(ptr, len)`
+            // for `copy_flat_buffer_strided`.
             if stride > 0 && !matches!(pixel_format, PixelFormat::Mjpeg | PixelFormat::Other(_)) {
                 if let Ok(buffer2d) = buffer.cast::<IMF2DBuffer2>() {
                     let (mut scanline0, mut pitch, mut buf_start, mut buf_len) =
@@ -688,25 +693,7 @@ impl MsmfActorState {
                     let copy_res = copy_2d_rows_bounded(
                         scanline0.cast_const(),
                         pitch,
-                        Some((buf_start.cast_const(), buf_len as usize)),
-                        frame_buf,
-                        height,
-                        stride,
-                        pixel_format,
-                    );
-                    let _ = buffer2d.Unlock2D();
-                    return copy_res;
-                }
-
-                if let Ok(buffer2d) = buffer.cast::<IMF2DBuffer>() {
-                    let (mut scanline0, mut pitch) = (std::ptr::null_mut(), 0i32);
-                    buffer2d
-                        .Lock2D(&mut scanline0, &mut pitch)
-                        .map_err(win_err)?;
-                    let copy_res = copy_2d_rows_bounded(
-                        scanline0.cast_const(),
-                        pitch,
-                        None,
+                        (buf_start.cast_const(), buf_len as usize),
                         frame_buf,
                         height,
                         stride,
