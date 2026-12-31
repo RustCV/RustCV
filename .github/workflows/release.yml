@@ -78,8 +78,17 @@ jobs:
             exit 1
           fi
 
-          # Detect previous reachable release tag for exact commit range & Full Changelog link
-          PREV_TAG=$(git describe --tags --abbrev=0 --match 'v[0-9]*' "${TAG}^" 2>/dev/null || true)
+          # Detect previous reachable release tag for exact commit range & Full Changelog link.
+          # Use `--` option terminator and explicit `refs/tags/` namespace, and validate
+          # `PREV_TAG` with the same strict SemVer allowlist so `steps.meta.outputs.range`
+          # cannot inject CLI flags into `git-cliff-action`.
+          PREV_TAG=$(git describe --tags --abbrev=0 --match 'v[0-9]*' -- "refs/tags/${TAG}^" 2>/dev/null || true)
+          if [ -n "${PREV_TAG}" ]; then
+            if [[ "${PREV_TAG}" == *$'\n'* ]] || [[ ! "${PREV_TAG}" =~ ${SEMVER_TAG_RE} ]]; then
+              echo "ERROR: Invalid previous release tag format: ${PREV_TAG}" >&2
+              exit 1
+            fi
+          fi
           echo "prev_tag=${PREV_TAG}" >> "$GITHUB_OUTPUT"
           if [ -n "${PREV_TAG}" ]; then
             echo "range=${PREV_TAG}..${TAG}" >> "$GITHUB_OUTPUT"
