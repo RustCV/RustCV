@@ -788,3 +788,51 @@ fn oversized_dht_less_mjpeg_rejected_before_huffman_repair_without_alloc() {
     assert_eq!(mat.data(), snap_bytes.as_slice());
     assert_eq!((mat.color_space(), mat.color_range()), snap_color);
 }
+
+#[test]
+fn truncated_large_header_mjpeg_without_eoi_allocates_zero_staging_bytes() {
+    let scope = AllocScope::new();
+
+    // Pre-warm a 64x64 Mat so we also confirm existing pixels/pointer stay untouched.
+    let small_jpeg = build_solid_jpeg(64, 64, &[1, 2, 3], &[76, 85, 255], true);
+    let mut mat = Mat::new();
+    Frame::from_slice(&small_jpeg, 64, 64, 0, PixelFormat::Mjpeg, 1, 0)
+        .decode_into(&mut mat)
+        .expect("warmup decode");
+    let snap_ptr = mat.data().as_ptr();
+    let snap_dims = (mat.rows(), mat.cols(), mat.channels(), mat.step());
+    let snap_bytes = mat.data().to_vec();
+
+    // Construct a tiny ~150-byte truncated JPEG declaring 8192x8192 (~192 MiB, within default
+    // 256 MiB FrameDecodeLimits) with SOS + 1 byte and NO trailing EOI.
+    let mut stub_no_eoi = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 67, 0x00];
+    stub_no_eoi.extend_from_slice(&[1u8; 64]);
+    stub_no_eoi.extend_from_slice(&[
+        0xFF, 0xC0, 0x00, 17, 8, 0x20, 0x00, 0x20, 0x00, 3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0,
+    ]);
+    stub_no_eoi.extend_from_slice(&[
+        0xFF, 0xDA, 0x00, 12, 3, 1, 0x00, 2, 0x00, 3, 0x00, 0, 63, 0,    // SOS
+        0x00, // truncated scan, no EOI
+    ]);
+    let bad_frame = Frame::from_slice(&stub_no_eoi, 8192, 8192, 0, PixelFormat::Mjpeg, 2, 0);
+
+    scope.reset_and_enable();
+    let res = bad_frame.decode_into(&mut mat);
+    let (large_allocs, large_reallocs, alloc_bytes) = scope.stop_and_read();
+
+    assert!(
+        matches!(res, Err(CameraError::DecodeError(_))),
+        "expected DecodeError for truncated 8192x8192 MJPEG without EOI, got {res:?}"
+    );
+    assert_eq!(
+        (large_allocs, large_reallocs, alloc_bytes),
+        (0, 0, 0),
+        "truncated 8192x8192 MJPEG without EOI must not allocate 192 MiB staging buffer: allocs={large_allocs}, reallocs={large_reallocs}, bytes={alloc_bytes}"
+    );
+    assert_eq!(
+        (mat.rows(), mat.cols(), mat.channels(), mat.step()),
+        snap_dims
+    );
+    assert_eq!(mat.data().as_ptr(), snap_ptr);
+    assert_eq!(mat.data(), snap_bytes.as_slice());
+}
