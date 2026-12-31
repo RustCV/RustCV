@@ -181,6 +181,14 @@ impl Drop for MfSessionToken {
 struct StreamLifecycleState<R> {
     is_running: bool,
     stopping: bool,
+    /// Set by `stop_with_flush` when callback draining timed out with `active_callbacks > 0`.
+    /// `CallbackGuard::drop` clears `stopping` once `active_callbacks` reaches `0`, unless
+    /// `prepare_shutdown` has since permanently closed the stream.
+    clear_stopping_when_idle: bool,
+    /// Monotonic run generation incremented on every start, stop, and shutdown transition
+    /// so stale `OnReadSample` callbacks from a prior run can never push samples, overwrite
+    /// media-type snapshots, or re-issue `ReadSample` into a newer run.
+    generation: u64,
     active_callbacks: usize,
     reader: Weak<R>,
 }
@@ -189,6 +197,15 @@ struct StreamLifecycleState<R> {
 #[must_use = "dropping CallbackGuard immediately marks the callback inactive"]
 pub(crate) struct CallbackGuard<'a, R> {
     sync: &'a MsmfStreamSync<R>,
+    generation: u64,
+}
+
+impl<R> CallbackGuard<'_, R> {
+    /// Stream run generation captured when this callback entered.
+    #[allow(dead_code)]
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
 }
 
 impl<R> Drop for CallbackGuard<'_, R> {
@@ -200,6 +217,10 @@ impl<R> Drop for CallbackGuard<'_, R> {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.active_callbacks = state.active_callbacks.saturating_sub(1);
         if state.active_callbacks == 0 {
+            if state.clear_stopping_when_idle {
+                state.stopping = false;
+                state.clear_stopping_when_idle = false;
+            }
             self.sync.idle_cvar.notify_all();
         }
     }
@@ -221,6 +242,8 @@ impl<R> MsmfStreamSync<R> {
             state: Mutex::new(StreamLifecycleState {
                 is_running: false,
                 stopping: false,
+                clear_stopping_when_idle: false,
+                generation: 0,
                 active_callbacks: 0,
                 reader: Weak::new(),
             }),
@@ -258,20 +281,25 @@ impl<R> MsmfStreamSync<R> {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.is_running = true;
         state.stopping = false;
+        state.clear_stopping_when_idle = false;
+        state.generation = state.generation.wrapping_add(1);
     }
 
     /// Atomically transition the stream from idle into the running state before issuing
-    /// the initial `ReadSample`. Returns `false` if the stream is already running or stopping.
+    /// the initial `ReadSample`. Returns `false` if the stream is already running, stopping,
+    /// or still has undrained callbacks from a prior run.
     #[allow(dead_code)]
     pub(crate) fn try_begin_start(&self) -> bool {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.is_running || state.stopping {
+        if state.is_running || state.stopping || state.active_callbacks > 0 {
             return false;
         }
         state.is_running = true;
+        state.clear_stopping_when_idle = false;
+        state.generation = state.generation.wrapping_add(1);
         true
     }
 
@@ -291,7 +319,14 @@ impl<R> MsmfStreamSync<R> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.is_running = false;
-        state.stopping = false;
+        if state.active_callbacks == 0 {
+            state.stopping = false;
+            state.clear_stopping_when_idle = false;
+        } else {
+            state.stopping = true;
+            state.clear_stopping_when_idle = true;
+        }
+        state.generation = state.generation.wrapping_add(1);
     }
 
     /// Enter an `OnReadSample` callback if the stream is actively running and not stopping.
@@ -304,7 +339,11 @@ impl<R> MsmfStreamSync<R> {
             return None;
         }
         state.active_callbacks += 1;
-        Some(CallbackGuard { sync: self })
+        let generation = state.generation;
+        Some(CallbackGuard {
+            sync: self,
+            generation,
+        })
     }
 
     /// Enter an unconditional callback (`OnFlush` / `OnEvent`) so shutdown waits for it to exit.
@@ -314,11 +353,25 @@ impl<R> MsmfStreamSync<R> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.active_callbacks += 1;
-        CallbackGuard { sync: self }
+        CallbackGuard {
+            sync: self,
+            generation: 0,
+        }
+    }
+
+    /// Return `true` iff the stream is still running, not stopping, and on `generation`.
+    #[allow(dead_code)]
+    pub(crate) fn is_generation_active(&self, generation: u64) -> bool {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.is_running && !state.stopping && state.generation == generation
     }
 
     /// Upgrade the reader for `ReadSample` re-issuance only if the stream is still running
     /// and not currently stopping.
+    #[allow(dead_code)]
     pub(crate) fn can_reissue_read_sample(&self) -> Option<Arc<R>> {
         let state = self
             .state
@@ -330,8 +383,23 @@ impl<R> MsmfStreamSync<R> {
         state.reader.upgrade()
     }
 
+    /// Upgrade the reader for `ReadSample` re-issuance only if the stream is still running,
+    /// not stopping, and still on the exact `generation` captured by `CallbackGuard`.
+    #[allow(dead_code)]
+    pub(crate) fn can_reissue_read_sample_for(&self, generation: u64) -> Option<Arc<R>> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !state.is_running || state.stopping || state.generation != generation {
+            return None;
+        }
+        state.reader.upgrade()
+    }
+
     /// Atomically transition from running to stopped on stream error so `set_disconnected`
     /// fires at most once and never during `stop_with_flush` / `prepare_shutdown`.
+    #[allow(dead_code)]
     pub(crate) fn mark_error_if_running(&self) -> bool {
         let mut state = self
             .state
@@ -345,10 +413,39 @@ impl<R> MsmfStreamSync<R> {
         }
     }
 
+    /// Generation-checked variant of [`Self::mark_error_if_running`] so a stale callback
+    /// from an earlier stream run can never disconnect a newer run.
+    #[allow(dead_code)]
+    pub(crate) fn mark_error_if_running_for(&self, generation: u64) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.is_running && !state.stopping && state.generation == generation {
+            state.is_running = false;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Stop the stream, drain in-flight callbacks, run `flush_fn` outside locks, await
-    /// `notify_flush` up to `flush_timeout`, and ensure no callback remains active before
-    /// clearing `stopping`.
+    /// `notify_flush` up to `flush_timeout`, and clear `stopping` only if all callbacks
+    /// drained (`active_callbacks == 0`). If a stalled callback is still active after the
+    /// drain timeout, `stopping` stays `true` until the last `CallbackGuard` drops,
+    /// preventing a subsequent `start()` from launching a concurrent `ReadSample` loop.
     pub(crate) fn stop_with_flush(&self, flush_timeout: Duration, flush_fn: impl FnOnce() -> bool) {
+        self.stop_with_flush_with_drain_timeout(CALLBACK_DRAIN_TIMEOUT, flush_timeout, flush_fn);
+    }
+
+    /// Parameterized variant of [`Self::stop_with_flush`] with an explicit callback drain
+    /// timeout (used by unit tests to exercise drain-timeout paths deterministically).
+    pub(crate) fn stop_with_flush_with_drain_timeout(
+        &self,
+        drain_timeout: Duration,
+        flush_timeout: Duration,
+        flush_fn: impl FnOnce() -> bool,
+    ) {
         {
             let mut state = self
                 .state
@@ -356,7 +453,9 @@ impl<R> MsmfStreamSync<R> {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.is_running = false;
             state.stopping = true;
-            let _state = self.wait_for_idle(state);
+            state.clear_stopping_when_idle = false;
+            state.generation = state.generation.wrapping_add(1);
+            let _state = self.wait_for_idle_for(state, drain_timeout);
         }
 
         {
@@ -381,8 +480,16 @@ impl<R> MsmfStreamSync<R> {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state = self.wait_for_idle(state);
-        state.stopping = false;
+        state = self.wait_for_idle_for(state, drain_timeout);
+        if state.active_callbacks == 0 {
+            state.stopping = false;
+            state.clear_stopping_when_idle = false;
+        } else {
+            // Keep `stopping = true` so `try_begin_start()` cannot launch a concurrent
+            // `ReadSample` loop while a stalled callback from the prior run is still active.
+            // `CallbackGuard::drop` clears `stopping` once `active_callbacks` hits `0`.
+            state.clear_stopping_when_idle = true;
+        }
     }
 
     /// Signal completion of an asynchronous `OnFlush` callback.
@@ -416,6 +523,8 @@ impl<R> MsmfStreamSync<R> {
         state.reader = Weak::new();
         state.is_running = false;
         state.stopping = true;
+        state.clear_stopping_when_idle = false;
+        state.generation = state.generation.wrapping_add(1);
         let state = self.wait_for_idle_for(state, timeout);
         state.active_callbacks == 0
     }
@@ -446,13 +555,6 @@ impl<R> MsmfStreamSync<R> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .active_callbacks
-    }
-
-    fn wait_for_idle<'a>(
-        &self,
-        state: MutexGuard<'a, StreamLifecycleState<R>>,
-    ) -> MutexGuard<'a, StreamLifecycleState<R>> {
-        self.wait_for_idle_for(state, CALLBACK_DRAIN_TIMEOUT)
     }
 
     fn wait_for_idle_for<'a>(

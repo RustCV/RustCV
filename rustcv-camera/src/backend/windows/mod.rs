@@ -335,13 +335,14 @@ impl IMFSourceReaderCallback_Impl for MsmfCallback_Impl {
         lltimestamp: i64,
         psample: windows_core::Ref<'_, IMFSample>,
     ) -> windows_core::Result<()> {
-        let Some(_cb_guard) = self.shared.sync.enter_read_sample() else {
+        let Some(cb_guard) = self.shared.sync.enter_read_sample() else {
             return Ok(());
         };
+        let cb_gen = cb_guard.generation();
 
         if hrstatus.is_err() {
             // Wake any blocked `dequeue()` immediately on USB disconnect or stream failure.
-            if self.shared.sync.mark_error_if_running() {
+            if self.shared.sync.mark_error_if_running_for(cb_gen) {
                 self.shared.samples.set_disconnected(format!(
                     "MSMF OnReadSample failed (HRESULT 0x{:08x})",
                     hrstatus.0 as u32
@@ -351,7 +352,7 @@ impl IMFSourceReaderCallback_Impl for MsmfCallback_Impl {
         }
 
         if (dwstreamflags & (MF_SOURCE_READERF_ERROR.0 as u32)) != 0 {
-            if self.shared.sync.mark_error_if_running() {
+            if self.shared.sync.mark_error_if_running_for(cb_gen) {
                 self.shared
                     .samples
                     .set_disconnected("MSMF stream reported MF_SOURCE_READERF_ERROR");
@@ -360,7 +361,7 @@ impl IMFSourceReaderCallback_Impl for MsmfCallback_Impl {
         }
 
         if (dwstreamflags & (MF_SOURCE_READERF_ENDOFSTREAM.0 as u32)) != 0 {
-            if self.shared.sync.mark_error_if_running() {
+            if self.shared.sync.mark_error_if_running_for(cb_gen) {
                 self.shared
                     .samples
                     .set_disconnected("MSMF stream ended unexpectedly (ENDOFSTREAM)");
@@ -372,7 +373,7 @@ impl IMFSourceReaderCallback_Impl for MsmfCallback_Impl {
         {
             self.shared
                 .sync
-                .can_reissue_read_sample()
+                .can_reissue_read_sample_for(cb_gen)
                 .and_then(|reader| {
                     // SAFETY: `reader` is alive via upgraded `Arc` and Media Foundation is active.
                     unsafe {
@@ -386,21 +387,24 @@ impl IMFSourceReaderCallback_Impl for MsmfCallback_Impl {
             None
         };
 
-        if let Some(psample) = psample.as_ref() {
-            let arrival = monotonic_now_us();
-            let seq = self.shared.sequence.fetch_add(1, Ordering::Relaxed) + 1;
-            let _ = self.shared.samples.push_sample(
-                SendableSample(psample.clone()),
-                seq,
-                lltimestamp,
-                arrival,
-                new_mt,
-            );
-        } else if let Some(mt) = new_mt {
-            self.shared.samples.record_pending_media_type(mt);
+        // Guard sample/media-type publication against a stale callback from an earlier run.
+        if self.shared.sync.is_generation_active(cb_gen) {
+            if let Some(psample) = psample.as_ref() {
+                let arrival = monotonic_now_us();
+                let seq = self.shared.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+                let _ = self.shared.samples.push_sample(
+                    SendableSample(psample.clone()),
+                    seq,
+                    lltimestamp,
+                    arrival,
+                    new_mt,
+                );
+            } else if let Some(mt) = new_mt {
+                self.shared.samples.record_pending_media_type(mt);
+            }
         }
 
-        if let Some(reader) = self.shared.sync.can_reissue_read_sample() {
+        if let Some(reader) = self.shared.sync.can_reissue_read_sample_for(cb_gen) {
             // SAFETY: `reader` is alive via upgraded `Arc`; requests the next async sample.
             let next_res = unsafe {
                 reader.0.ReadSample(
@@ -413,7 +417,7 @@ impl IMFSourceReaderCallback_Impl for MsmfCallback_Impl {
                 )
             };
             if let Err(err) = next_res {
-                if self.shared.sync.mark_error_if_running() {
+                if self.shared.sync.mark_error_if_running_for(cb_gen) {
                     self.shared
                         .samples
                         .set_disconnected(format!("MSMF ReadSample re-issue failed: {err}"));
