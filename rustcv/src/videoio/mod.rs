@@ -137,6 +137,55 @@ fn validate_cam_mat_dims(
     Ok((rows, cols, channels))
 }
 
+/// Validate `rustcv_camera::Mat` dimensions, channel count (`1 | 3 | 4`), row stride, and
+/// backing byte length before committing into a `rustcv::Mat`, matching `Mat::from_raw_parts`.
+fn validate_cam_mat_layout(
+    cam_rows: u32,
+    cam_cols: u32,
+    cam_channels: u32,
+    cam_step: usize,
+    data_len: usize,
+) -> Result<(i32, i32, u8)> {
+    let (rows, cols, channels) = validate_cam_mat_dims(cam_rows, cam_cols, cam_channels)?;
+    if !matches!(channels, 1 | 3 | 4) {
+        return Err(RustCvError::UnsupportedChannels {
+            expected: "1, 3, or 4".to_string(),
+            actual: channels,
+        });
+    }
+    if rows <= 0 || cols <= 0 {
+        return Err(RustCvError::InvalidDimensions(format!(
+            "capture frame dimensions must be positive, got {cols}x{rows}"
+        )));
+    }
+    let row_bytes = (cols as usize)
+        .checked_mul(usize::from(channels))
+        .ok_or_else(|| {
+            RustCvError::InvalidDimensions(format!(
+                "capture row byte width overflow for {cols}x{rows}x{channels}"
+            ))
+        })?;
+    if cam_step < row_bytes {
+        return Err(RustCvError::InvalidDimensions(format!(
+            "capture row step ({cam_step}) smaller than packed row width ({row_bytes})"
+        )));
+    }
+    let min_bytes = (rows as usize - 1)
+        .checked_mul(cam_step)
+        .and_then(|v| v.checked_add(row_bytes))
+        .ok_or_else(|| {
+            RustCvError::InvalidDimensions(format!(
+                "capture frame byte span overflow for {cols}x{rows} step={cam_step}"
+            ))
+        })?;
+    if data_len < min_bytes {
+        return Err(RustCvError::InvalidDimensions(format!(
+            "capture buffer too small: got {data_len} bytes, need at least {min_bytes} bytes"
+        )));
+    }
+    Ok((rows, cols, channels))
+}
+
 /// Reset a matrix's geometric metadata and byte length to empty while keeping its backing
 /// `Vec<u8>` capacity intact for zero-allocation reuse.
 fn clear_mat_metadata(mat: &mut Mat) {
@@ -146,6 +195,96 @@ fn clear_mat_metadata(mat: &mut Mat) {
     mat.channels = 0;
     mat.step = 0;
     mat.layout = TensorLayout::Hwc;
+}
+
+/// RAII guard lending `dst.data` to a temporary `rustcv_camera::Mat` while guaranteeing
+/// that:
+/// 1. On panic/unwind, `dst.data` is restored (preserving heap capacity) and `dst`'s
+///    metadata is cleared so `dst` never retains non-zero dimensions with an empty buffer.
+/// 2. On commit, `rows`/`cols`/`channels`/`step`/`data.len()` are validated via
+///    [`validate_cam_mat_layout`] before mutating metadata; if validation fails after
+///    `dst.data` was overwritten, `clear_mat_metadata(dst)` prevents buffer/metadata desync.
+struct MatDecodeGuard<'a> {
+    dst: &'a mut Mat,
+    cam_mat: Option<rustcv_camera::Mat>,
+}
+
+impl<'a> MatDecodeGuard<'a> {
+    fn new(dst: &'a mut Mat) -> Self {
+        let buf = std::mem::take(&mut dst.data);
+        Self {
+            dst,
+            cam_mat: Some(rustcv_camera::Mat::from_buf(buf)),
+        }
+    }
+
+    fn cam_mat_mut(&mut self) -> &mut rustcv_camera::Mat {
+        self.cam_mat
+            .as_mut()
+            .expect("MatDecodeGuard cam_mat present before finish")
+    }
+
+    /// Restore `dst.data` without committing a new frame. When `clear_on_error` is `true`,
+    /// also clears `dst` metadata (preserving `dst.data` capacity).
+    fn restore(mut self, clear_on_error: bool) {
+        if let Some(cam_mat) = self.cam_mat.take() {
+            self.dst.data = cam_mat.into_vec();
+        }
+        if clear_on_error {
+            clear_mat_metadata(self.dst);
+        }
+    }
+
+    /// Restore `dst.data`, validate the decoded frame layout, and commit metadata into `dst`.
+    /// Returns `(rows, cols)` on success; on layout validation error, clears `dst` metadata
+    /// so `dst` never pairs newly written bytes with stale dimensions.
+    fn commit(mut self) -> Result<(i32, i32)> {
+        let cam_mat = self
+            .cam_mat
+            .take()
+            .expect("MatDecodeGuard cam_mat present on commit");
+        let cam_rows = cam_mat.rows();
+        let cam_cols = cam_mat.cols();
+        let cam_channels = cam_mat.channels();
+        let cam_step = cam_mat.step();
+        let cam_cs = cam_mat.color_space();
+        let cam_cr = cam_mat.color_range();
+        self.dst.data = cam_mat.into_vec();
+
+        let (rows, cols, channels) = match validate_cam_mat_layout(
+            cam_rows,
+            cam_cols,
+            cam_channels,
+            cam_step,
+            self.dst.data.len(),
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                clear_mat_metadata(self.dst);
+                return Err(err);
+            }
+        };
+
+        self.dst.rows = rows;
+        self.dst.cols = cols;
+        self.dst.channels = channels;
+        self.dst.step = cam_step;
+        self.dst.elem_type = ElementType::U8;
+        self.dst.layout = TensorLayout::Hwc;
+        self.dst.color_space = cam_cs.into();
+        self.dst.color_range = cam_cr.into();
+        Ok((rows, cols))
+    }
+}
+
+impl Drop for MatDecodeGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(cam_mat) = self.cam_mat.take() {
+            // Unwinding out of backend/decoder: restore buffer capacity and clear stale dims.
+            self.dst.data = cam_mat.into_vec();
+            clear_mat_metadata(self.dst);
+        }
+    }
 }
 
 /// Extension trait adapting [`Camera`] to decode directly into [`Mat`] buffers.
@@ -161,30 +300,23 @@ pub trait CameraExt {
 
 impl<B: CameraBackend> CameraExt for Camera<B> {
     fn read_decoded_mat(&mut self, dst: &mut Mat) -> Result<bool> {
-        let mut cam_mat = rustcv_camera::Mat::from_buf(std::mem::take(&mut dst.data));
-        let read_res = self.read_decoded(&mut cam_mat);
+        let mut guard = MatDecodeGuard::new(dst);
+        let read_res = self.read_decoded(guard.cam_mat_mut());
 
-        let cam_rows = cam_mat.rows();
-        let cam_cols = cam_mat.cols();
-        let cam_channels = cam_mat.channels();
-        let cam_step = cam_mat.step();
-        let cam_cs = cam_mat.color_space();
-        let cam_cr = cam_mat.color_range();
-        dst.data = cam_mat.into_vec();
-
-        let has_frame = read_res?;
-        if has_frame {
-            let (rows, cols, channels) = validate_cam_mat_dims(cam_rows, cam_cols, cam_channels)?;
-            dst.rows = rows;
-            dst.cols = cols;
-            dst.channels = channels;
-            dst.step = cam_step;
-            dst.elem_type = ElementType::U8;
-            dst.layout = TensorLayout::Hwc;
-            dst.color_space = cam_cs.into();
-            dst.color_range = cam_cr.into();
+        match read_res {
+            Ok(true) => {
+                guard.commit()?;
+                Ok(true)
+            }
+            Ok(false) => {
+                guard.restore(false);
+                Ok(false)
+            }
+            Err(err) => {
+                guard.restore(false);
+                Err(err.into())
+            }
         }
-        Ok(has_frame)
     }
 }
 
@@ -221,29 +353,19 @@ impl FrameDecodeExt for Frame<'_> {
     }
 
     fn decode_into_mat_with_limits(&self, dst: &mut Mat, limits: FrameDecodeLimits) -> Result<()> {
-        let mut cam_mat = rustcv_camera::Mat::from_buf(std::mem::take(&mut dst.data));
-        let decode_res = self.decode_into_with_limits(&mut cam_mat, limits);
+        let mut guard = MatDecodeGuard::new(dst);
+        let decode_res = self.decode_into_with_limits(guard.cam_mat_mut(), limits);
 
-        let cam_rows = cam_mat.rows();
-        let cam_cols = cam_mat.cols();
-        let cam_channels = cam_mat.channels();
-        let cam_step = cam_mat.step();
-        let cam_cs = cam_mat.color_space();
-        let cam_cr = cam_mat.color_range();
-        dst.data = cam_mat.into_vec();
-
-        decode_res?;
-
-        let (rows, cols, channels) = validate_cam_mat_dims(cam_rows, cam_cols, cam_channels)?;
-        dst.rows = rows;
-        dst.cols = cols;
-        dst.channels = channels;
-        dst.step = cam_step;
-        dst.elem_type = ElementType::U8;
-        dst.layout = TensorLayout::Hwc;
-        dst.color_space = cam_cs.into();
-        dst.color_range = cam_cr.into();
-        Ok(())
+        match decode_res {
+            Ok(()) => {
+                guard.commit()?;
+                Ok(())
+            }
+            Err(err) => {
+                guard.restore(false);
+                Err(err.into())
+            }
+        }
     }
 
     fn decode_bgr_mat(&self) -> Result<Mat> {
@@ -412,11 +534,11 @@ impl VideoCapture {
             return Ok(false);
         };
 
-        let mut cam_mat = rustcv_camera::Mat::from_buf(std::mem::take(&mut mat.data));
+        let mut guard = MatDecodeGuard::new(mat);
 
         let read_res: Result<bool> = match source {
             CaptureSource::Hardware(cam) => {
-                let res = cam.read_decoded(&mut cam_mat).map_err(Into::into);
+                let res = cam.read_decoded(guard.cam_mat_mut()).map_err(Into::into);
                 if let (Ok(w), Ok(h)) = (
                     dim_to_i32(cam.width(), "width"),
                     dim_to_i32(cam.height(), "height"),
@@ -427,7 +549,7 @@ impl VideoCapture {
                 res
             }
             CaptureSource::Backend(cam) => {
-                let res = cam.read_decoded(&mut cam_mat).map_err(Into::into);
+                let res = cam.read_decoded(guard.cam_mat_mut()).map_err(Into::into);
                 if let (Ok(w), Ok(h)) = (
                     dim_to_i32(cam.width(), "width"),
                     dim_to_i32(cam.height(), "height"),
@@ -439,7 +561,7 @@ impl VideoCapture {
             }
             #[allow(deprecated)]
             CaptureSource::LegacyCustom(src) => match src.next_frame() {
-                Ok(Some(owned)) => match owned.as_frame().decode_into(&mut cam_mat) {
+                Ok(Some(owned)) => match owned.as_frame().decode_into(guard.cam_mat_mut()) {
                     Ok(()) => Ok(true),
                     Err(e) => Err(e.into()),
                 },
@@ -448,45 +570,22 @@ impl VideoCapture {
             },
         };
 
-        // Unconditionally restore backing buffer before propagating any error.
-        let cam_rows = cam_mat.rows();
-        let cam_cols = cam_mat.cols();
-        let cam_channels = cam_mat.channels();
-        let cam_step = cam_mat.step();
-        let cam_cs = cam_mat.color_space();
-        let cam_cr = cam_mat.color_range();
-        mat.data = cam_mat.into_vec();
-
-        let has_frame = match read_res {
-            Ok(has_frame) => has_frame,
-            Err(err) => {
-                clear_mat_metadata(mat);
-                return Err(err);
+        match read_res {
+            Ok(true) => {
+                let (rows, cols) = guard.commit()?;
+                self.width = cols;
+                self.height = rows;
+                Ok(true)
             }
-        };
-
-        if has_frame {
-            let (rows, cols, channels) =
-                match validate_cam_mat_dims(cam_rows, cam_cols, cam_channels) {
-                    Ok(dims) => dims,
-                    Err(err) => {
-                        clear_mat_metadata(mat);
-                        return Err(err);
-                    }
-                };
-
-            mat.rows = rows;
-            mat.cols = cols;
-            mat.channels = channels;
-            mat.step = cam_step;
-            mat.elem_type = ElementType::U8;
-            mat.layout = TensorLayout::Hwc;
-            mat.color_space = cam_cs.into();
-            mat.color_range = cam_cr.into();
-            self.width = cols;
-            self.height = rows;
+            Ok(false) => {
+                guard.restore(false);
+                Ok(false)
+            }
+            Err(err) => {
+                guard.restore(true);
+                Err(err)
+            }
         }
-        Ok(has_frame)
     }
 
     /// Dynamically change the capture resolution (hot-reloading) with rollback on failure.
@@ -869,5 +968,93 @@ mod tests {
         clear_mat_metadata(&mut mat);
         assert_eq!(mat.layout, TensorLayout::Hwc);
         assert!(mat.is_empty());
+    }
+
+    #[test]
+    fn validate_cam_mat_layout_enforces_channels_stride_and_buffer_length() {
+        assert_eq!(
+            validate_cam_mat_layout(4, 8, 3, 24, 4 * 24).unwrap(),
+            (4, 8, 3)
+        );
+        // Unsupported channel count (2).
+        assert!(matches!(
+            validate_cam_mat_layout(4, 8, 2, 16, 4 * 16),
+            Err(RustCvError::UnsupportedChannels { actual: 2, .. })
+        ));
+        // Step smaller than packed row width.
+        assert!(matches!(
+            validate_cam_mat_layout(4, 8, 3, 20, 4 * 24),
+            Err(RustCvError::InvalidDimensions(_))
+        ));
+        // Truncated data buffer.
+        assert!(matches!(
+            validate_cam_mat_layout(4, 8, 3, 24, 4 * 24 - 1),
+            Err(RustCvError::InvalidDimensions(_))
+        ));
+        // Dimension exceeding i32::MAX.
+        assert!(matches!(
+            validate_cam_mat_layout(1, u32::MAX, 3, usize::MAX, usize::MAX),
+            Err(RustCvError::InvalidDimensions(_))
+        ));
+    }
+
+    #[test]
+    fn decode_guard_restores_buffer_capacity_and_clears_metadata_on_panic() {
+        struct PanickingBackend;
+        impl CameraBackend for PanickingBackend {
+            fn open(
+                &mut self,
+                _device: &str,
+                _config: &CameraConfig,
+            ) -> rustcv_camera::Result<rustcv_camera::ResolvedConfig> {
+                Ok(rustcv_camera::ResolvedConfig {
+                    width: 8,
+                    height: 8,
+                    fps: 30,
+                    pixel_format: PixelFormat::Bgr24,
+                    buffer_count: 1,
+                })
+            }
+            fn start(&mut self) -> rustcv_camera::Result<()> {
+                Ok(())
+            }
+            fn stop(&mut self) -> rustcv_camera::Result<()> {
+                Ok(())
+            }
+            fn dequeue(&mut self) -> rustcv_camera::Result<rustcv_camera::hal::RawFrame<'_>> {
+                panic!("simulated backend dequeue panic");
+            }
+        }
+
+        // 1. CameraExt::read_decoded_mat panic safety.
+        let mut cam = Camera::from_backend(PanickingBackend, "panic-cam", CameraConfig::new())
+            .expect("open panicking mock");
+        let mut dst = Mat::new(8, 8, 3);
+        let initial_cap = dst.data.capacity();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = cam.read_decoded_mat(&mut dst);
+        }));
+        assert!(caught.is_err());
+        assert!(
+            dst.is_empty() && dst.data.is_empty(),
+            "dst metadata must be cleared on panic"
+        );
+        assert!(
+            dst.data.capacity() >= initial_cap,
+            "dst backing capacity must be restored on panic"
+        );
+
+        // 2. VideoCapture::read panic safety.
+        let mut cap =
+            VideoCapture::from_backend(PanickingBackend, "panic-cap", CameraConfig::new())
+                .expect("open panicking VideoCapture");
+        let mut dst2 = Mat::new(8, 8, 3);
+        let initial_cap2 = dst2.data.capacity();
+        let caught2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = cap.read(&mut dst2);
+        }));
+        assert!(caught2.is_err());
+        assert!(dst2.is_empty() && dst2.data.is_empty());
+        assert!(dst2.data.capacity() >= initial_cap2);
     }
 }
