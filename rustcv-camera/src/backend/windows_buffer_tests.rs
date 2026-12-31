@@ -321,6 +321,43 @@ fn validate_frame_allocation_and_copy_limits_enforce_decode_limits() {
     assert!(frame_buf.is_empty());
 }
 
+#[test]
+fn buffer_lock_guard_unlocks_on_normal_return_error_and_panic_unwind() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let unlocks = AtomicUsize::new(0);
+
+    // 1. Normal Ok return unlocks exactly once.
+    let ok_res: Result<usize> = {
+        let _guard = BufferLockGuard::new(|| {
+            unlocks.fetch_add(1, Ordering::SeqCst);
+        });
+        Ok(42)
+    };
+    assert_eq!(ok_res.unwrap(), 42);
+    assert_eq!(unlocks.load(Ordering::SeqCst), 1);
+
+    // 2. Early Err return unlocks exactly once.
+    let err_res: Result<usize> = {
+        let _guard = BufferLockGuard::new(|| {
+            unlocks.fetch_add(1, Ordering::SeqCst);
+        });
+        Err(CameraError::DecodeError("simulated copy failure".into()))
+    };
+    assert!(err_res.is_err());
+    assert_eq!(unlocks.load(Ordering::SeqCst), 2);
+
+    // 3. Panic unwind unlocks exactly once.
+    let unwind_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = BufferLockGuard::new(|| {
+            unlocks.fetch_add(1, Ordering::SeqCst);
+        });
+        panic!("simulated copy panic");
+    }));
+    assert!(unwind_res.is_err());
+    assert_eq!(unlocks.load(Ordering::SeqCst), 3);
+}
+
 // ─── 2. copy_2d_rows_bounded (IMF2DBuffer2::Lock2DSize) ─────────────────────
 
 #[test]
