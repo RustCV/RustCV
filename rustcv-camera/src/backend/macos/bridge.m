@@ -900,6 +900,7 @@ static uint64_t avf_bgra_bytes(uint32_t width, uint32_t height)
 // Divide before alignment to avoid overflowing row_bytes * height.
 static uint64_t avf_source_row_limit(uint64_t max_source_bytes, uint32_t height)
 {
+    if (height == 0) return 0;
     uint64_t row = max_source_bytes / (uint64_t)height;
     if (row > UINT64_MAX - 63ULL) return UINT64_MAX;
     return (row + 63ULL) & ~63ULL;
