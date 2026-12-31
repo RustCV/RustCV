@@ -1272,3 +1272,277 @@ fn cotaskmem_guard_frees_on_unwind_and_ignores_null() {
     assert!(res_null.is_err());
     assert_eq!(freed_null.load(Ordering::SeqCst), 0);
 }
+
+// ─── Issue #72: Deferred Non-MF-Thread MFShutdown & Serialization Tests ─────
+
+struct DeferredShutdownOps {
+    co_inits: AtomicUsize,
+    co_uninits: AtomicUsize,
+    mf_startups: AtomicUsize,
+    mf_shutdowns: AtomicUsize,
+    shutdown_thread_id: Mutex<Option<thread::ThreadId>>,
+    shutdown_thread_name: Mutex<Option<String>>,
+    /// Optional barrier/gate to pause inside `mf_shutdown()` and verify non-blocking caller
+    /// return plus `acquire_mf()` serialization behind in-flight shutdown.
+    shutdown_entered: (Mutex<bool>, std::sync::Condvar),
+    allow_shutdown_finish: (Mutex<bool>, std::sync::Condvar),
+    fail_startup_with_panic: AtomicBool,
+    fail_shutdown_with_panic: AtomicBool,
+}
+
+impl DeferredShutdownOps {
+    fn new(block_shutdown: bool) -> Arc<Self> {
+        Arc::new(Self {
+            co_inits: AtomicUsize::new(0),
+            co_uninits: AtomicUsize::new(0),
+            mf_startups: AtomicUsize::new(0),
+            mf_shutdowns: AtomicUsize::new(0),
+            shutdown_thread_id: Mutex::new(None),
+            shutdown_thread_name: Mutex::new(None),
+            shutdown_entered: (Mutex::new(false), std::sync::Condvar::new()),
+            allow_shutdown_finish: (Mutex::new(!block_shutdown), std::sync::Condvar::new()),
+            fail_startup_with_panic: AtomicBool::new(false),
+            fail_shutdown_with_panic: AtomicBool::new(false),
+        })
+    }
+
+    fn wait_shutdown_entered(&self) {
+        let (lock, cv) = &self.shutdown_entered;
+        let mut entered = lock.lock().unwrap();
+        while !*entered {
+            entered = cv.wait(entered).unwrap();
+        }
+    }
+
+    fn release_shutdown(&self) {
+        let (lock, cv) = &self.allow_shutdown_finish;
+        let mut allowed = lock.lock().unwrap();
+        *allowed = true;
+        cv.notify_all();
+    }
+}
+
+impl ComOps for DeferredShutdownOps {
+    fn co_init_mta(&self) -> ComInitStatus {
+        self.co_inits.fetch_add(1, Ordering::SeqCst);
+        ComInitStatus::Owned
+    }
+
+    fn co_uninit(&self) {
+        self.co_uninits.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn mf_startup(&self) -> Result<()> {
+        if self.fail_startup_with_panic.swap(false, Ordering::SeqCst) {
+            panic!("simulated MFStartup panic");
+        }
+        self.mf_startups.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn mf_shutdown(&self) {
+        *self.shutdown_thread_id.lock().unwrap() = Some(thread::current().id());
+        *self.shutdown_thread_name.lock().unwrap() = thread::current().name().map(str::to_string);
+        {
+            let (lock, cv) = &self.shutdown_entered;
+            let mut entered = lock.lock().unwrap();
+            *entered = true;
+            cv.notify_all();
+        }
+        {
+            let (lock, cv) = &self.allow_shutdown_finish;
+            let mut allowed = lock.lock().unwrap();
+            while !*allowed {
+                allowed = cv.wait(allowed).unwrap();
+            }
+        }
+        if self.fail_shutdown_with_panic.swap(false, Ordering::SeqCst) {
+            panic!("simulated MFShutdown panic");
+        }
+        self.mf_shutdowns.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn release_mf_deferred_runs_shutdown_off_callback_thread_and_serializes_next_acquire() {
+    use crate::backend::windows_sync::MfSessionToken;
+
+    let ops = DeferredShutdownOps::new(true);
+    let mf = Arc::new(MfRuntime::<DeferredShutdownOps>::new());
+
+    // Acquire MF on an actor-like thread and wrap release in MfSessionToken.
+    let com = ScopedCom::acquire(&*ops).unwrap();
+    mf.acquire_mf(&ops, &com).unwrap();
+    drop(com);
+
+    let mf_for_token = Arc::clone(&mf);
+    let ops_for_token = Arc::clone(&ops);
+    let token = Arc::new(MfSessionToken::new(move || {
+        MfRuntime::release_mf_deferred(mf_for_token, ops_for_token);
+    }));
+
+    // Drop the final token on a foreign thread simulating an MF work queue thread.
+    // It MUST return immediately even while `mf_shutdown()` is blocked on `allow_shutdown_finish`.
+    let callback_tid = thread::spawn(move || {
+        let tid = thread::current().id();
+        drop(token);
+        tid
+    })
+    .join()
+    .expect("callback thread must return immediately without deadlocking on MFShutdown");
+
+    // Wait until the dedicated helper thread enters `mf_shutdown()`.
+    ops.wait_shutdown_entered();
+    let shutdown_tid = ops
+        .shutdown_thread_id
+        .lock()
+        .unwrap()
+        .expect("shutdown thread id recorded");
+    assert_ne!(
+        shutdown_tid, callback_tid,
+        "MFShutdown must never execute on the MF work queue callback thread"
+    );
+    assert_eq!(
+        ops.shutdown_thread_name.lock().unwrap().as_deref(),
+        Some("rustcv-msmf-shutdown")
+    );
+
+    // A concurrent `acquire_mf()` must wait behind the in-flight deferred `MFShutdown`.
+    let mf_next = Arc::clone(&mf);
+    let ops_next = Arc::clone(&ops);
+    let next_handle = thread::spawn(move || {
+        let com = ScopedCom::acquire(&*ops_next).unwrap();
+        mf_next.acquire_mf(&ops_next, &com).unwrap();
+        mf_next.release_mf(&ops_next);
+    });
+
+    // Give the acquiring thread a brief moment; `mf_startups` must still be 1 while shutdown blocks.
+    thread::sleep(std::time::Duration::from_millis(20));
+    assert_eq!(
+        ops.mf_startups.load(Ordering::SeqCst),
+        1,
+        "next MFStartup must wait for in-flight deferred MFShutdown to complete"
+    );
+
+    // Unblock `mf_shutdown()` -> next acquire/release completes cleanly.
+    ops.release_shutdown();
+    next_handle.join().expect("next acquire_mf join");
+
+    assert_eq!(ops.mf_startups.load(Ordering::SeqCst), 2);
+    assert_eq!(ops.mf_shutdowns.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        ops.co_inits.load(Ordering::SeqCst),
+        ops.co_uninits.load(Ordering::SeqCst),
+        "COM init/uninit must balance across deferred shutdown helper thread"
+    );
+}
+
+#[test]
+fn release_mf_deferred_fast_path_does_not_shutdown_while_refcount_above_one() {
+    let ops = DeferredShutdownOps::new(false);
+    let mf = Arc::new(MfRuntime::<DeferredShutdownOps>::new());
+
+    let com = ScopedCom::acquire(&*ops).unwrap();
+    mf.acquire_mf(&ops, &com).unwrap();
+    mf.acquire_mf(&ops, &com).unwrap();
+    drop(com);
+
+    // 2 -> 1 must not trigger shutdown or spawn a helper thread.
+    MfRuntime::release_mf_deferred(Arc::clone(&mf), Arc::clone(&ops));
+    assert_eq!(ops.mf_shutdowns.load(Ordering::SeqCst), 0);
+    assert!(ops.shutdown_thread_id.lock().unwrap().is_none());
+
+    // 1 -> 0 dispatches shutdown onto the helper thread.
+    let caller_tid = thread::current().id();
+    MfRuntime::release_mf_deferred(Arc::clone(&mf), Arc::clone(&ops));
+    ops.wait_shutdown_entered();
+    let deferred_tid = ops.shutdown_thread_id.lock().unwrap().unwrap();
+    assert_ne!(deferred_tid, caller_tid);
+
+    // Synchronize via a follow-up acquire/release so the helper thread finishes cleanly.
+    let com2 = ScopedCom::acquire(&*ops).unwrap();
+    mf.acquire_mf(&ops, &com2).unwrap();
+    mf.release_mf(&ops);
+    drop(com2);
+
+    assert_eq!(ops.mf_startups.load(Ordering::SeqCst), 2);
+    assert_eq!(ops.mf_shutdowns.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn mf_runtime_recovers_transition_state_after_startup_or_shutdown_panic() {
+    let ops = DeferredShutdownOps::new(false);
+    let mf = Arc::new(MfRuntime::<DeferredShutdownOps>::new());
+
+    // 1. Panic inside `mf_startup()` must not leave `transitioning == true`.
+    ops.fail_startup_with_panic.store(true, Ordering::SeqCst);
+    let mf_p1 = Arc::clone(&mf);
+    let ops_p1 = Arc::clone(&ops);
+    let res1 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let com = ScopedCom::acquire(&*ops_p1).unwrap();
+        let _ = mf_p1.acquire_mf(&ops_p1, &com);
+    }));
+    assert!(res1.is_err());
+
+    // Subsequent acquire succeeds without hanging.
+    let com = ScopedCom::acquire(&*ops).unwrap();
+    mf.acquire_mf(&ops, &com).unwrap();
+
+    // 2. Panic inside `mf_shutdown()` must not leave `transitioning == true`.
+    ops.fail_shutdown_with_panic.store(true, Ordering::SeqCst);
+    let mf_p2 = Arc::clone(&mf);
+    let ops_p2 = Arc::clone(&ops);
+    let res2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        mf_p2.release_mf(&ops_p2);
+    }));
+    assert!(res2.is_err());
+
+    // Subsequent acquire + release succeeds cleanly.
+    mf.acquire_mf(&ops, &com).unwrap();
+    mf.release_mf(&ops);
+    drop(com);
+
+    assert_eq!(ops.mf_startups.load(Ordering::SeqCst), 2);
+    assert_eq!(ops.mf_shutdowns.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn mf_runtime_concurrent_acquire_and_deferred_release_stress() {
+    const THREADS: usize = 8;
+    const CYCLES: usize = 25;
+
+    let ops = DeferredShutdownOps::new(false);
+    let mf = Arc::new(MfRuntime::<DeferredShutdownOps>::new());
+
+    let mut handles = Vec::with_capacity(THREADS);
+    for _ in 0..THREADS {
+        let mf_t = Arc::clone(&mf);
+        let ops_t = Arc::clone(&ops);
+        handles.push(thread::spawn(move || {
+            for _ in 0..CYCLES {
+                let com = ScopedCom::acquire(&*ops_t).unwrap();
+                mf_t.acquire_mf(&ops_t, &com).unwrap();
+                drop(com);
+                MfRuntime::release_mf_deferred(Arc::clone(&mf_t), Arc::clone(&ops_t));
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("stress worker join");
+    }
+
+    // Drain any final in-flight deferred shutdown by acquiring and synchronously releasing once.
+    let com = ScopedCom::acquire(&*ops).unwrap();
+    mf.acquire_mf(&ops, &com).unwrap();
+    mf.release_mf(&ops);
+    drop(com);
+
+    let startups = ops.mf_startups.load(Ordering::SeqCst);
+    let shutdowns = ops.mf_shutdowns.load(Ordering::SeqCst);
+    assert!(startups >= 1);
+    assert_eq!(startups, shutdowns);
+    assert_eq!(
+        ops.co_inits.load(Ordering::SeqCst),
+        ops.co_uninits.load(Ordering::SeqCst)
+    );
+}
