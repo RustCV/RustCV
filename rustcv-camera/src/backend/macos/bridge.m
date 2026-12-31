@@ -111,6 +111,40 @@ static int32_t avf_cv_unlock_adapter(void *buf, uint64_t flags)
     return (int32_t)CVPixelBufferUnlockBaseAddress((CVPixelBufferRef)buf, (CVOptionFlags)flags);
 }
 
+/// Validate that a locked `CVPixelBuffer` is non-planar and that its backing
+/// allocation (`data_size`) covers the full overflow-checked BGRA32 byte span
+/// `(hw_h - 1) * row_bytes + hw_w * 4`.
+///
+/// Exported for deterministic unit testing in `tests.rs`.
+int avf_validate_pixel_buffer_span(size_t hw_w,
+                                   size_t hw_h,
+                                   size_t row_bytes,
+                                   size_t data_size,
+                                   int is_planar)
+{
+    if (is_planar != 0) {
+        return AVF_ERR_SESSION;
+    }
+    if (hw_w == 0 || hw_h == 0 ||
+        hw_w > UINT32_MAX || hw_h > UINT32_MAX ||
+        hw_w > SIZE_MAX / 4) {
+        return AVF_ERR_SESSION;
+    }
+    size_t row_min = hw_w * 4;
+    if (row_bytes < row_min) {
+        return AVF_ERR_SESSION;
+    }
+    size_t rows_before_last = hw_h - 1;
+    if (rows_before_last > (SIZE_MAX - row_min) / row_bytes) {
+        return AVF_ERR_SESSION;
+    }
+    size_t required_bytes = rows_before_last * row_bytes + row_min;
+    if (data_size < required_bytes) {
+        return AVF_ERR_SESSION;
+    }
+    return AVF_OK;
+}
+
 int avf_copy_cv_pixel_buffer_bgra_with_scratch(void *img_buf_ptr,
                                                uint32_t target_w,
                                                uint32_t target_h,
@@ -131,7 +165,12 @@ int avf_copy_cv_pixel_buffer_bgra_with_scratch(void *img_buf_ptr,
         uint64_t out_cap64 = px_count * 4ULL;
 
         CVImageBufferRef imgBuf = (CVImageBufferRef)img_buf_ptr;
-        // Verify CoreVideo delivered the expected BGRA32 pixel format before locking.
+        // Verify CoreVideo delivered a non-planar BGRA32 pixel buffer before locking:
+        // for planar buffers `CVPixelBufferGetBaseAddress()` returns a `CVPlanarPixelBufferInfo*`
+        // header rather than contiguous BGRA pixel bytes.
+        if (CVPixelBufferIsPlanar(imgBuf)) {
+            return AVF_ERR_SESSION;
+        }
         OSType pixFmt = CVPixelBufferGetPixelFormatType(imgBuf);
         if (pixFmt != kCVPixelFormatType_32BGRA) {
             return AVF_ERR_SESSION;
@@ -152,9 +191,10 @@ int avf_copy_cv_pixel_buffer_bgra_with_scratch(void *img_buf_ptr,
             size_t hw_w_sz   = CVPixelBufferGetWidth(imgBuf);
             size_t hw_h_sz   = CVPixelBufferGetHeight(imgBuf);
             size_t row_bytes = CVPixelBufferGetBytesPerRow(imgBuf);
-            if (hw_w_sz == 0 || hw_h_sz == 0 ||
-                hw_w_sz > UINT32_MAX || hw_h_sz > UINT32_MAX ||
-                row_bytes < hw_w_sz * 4) {
+            size_t data_size = CVPixelBufferGetDataSize(imgBuf);
+            if (avf_validate_pixel_buffer_span(
+                    hw_w_sz, hw_h_sz, row_bytes, data_size,
+                    CVPixelBufferIsPlanar(imgBuf) ? 1 : 0) != AVF_OK) {
                 return AVF_ERR_SESSION;
             }
             uint32_t hw_w = (uint32_t)hw_w_sz;
