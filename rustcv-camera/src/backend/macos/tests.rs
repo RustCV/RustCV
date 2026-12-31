@@ -2589,6 +2589,107 @@ mod lifecycle_tests {
         unsafe { sys::avf_camera_stop(cam.as_ptr()) };
         assert_eq!(dev.state().unlock_count, 1);
     }
+
+    #[test]
+    fn cond_wait_rc_classification_and_dequeue_timeouts_handle_zero_positive_and_cancel() {
+        extern "C" {
+            fn avf_classify_cond_wait_rc(rc: c_int) -> c_int;
+        }
+
+        // Darwin `<sys/errno.h>` constants.
+        const DARWIN_EPERM: c_int = 1;
+        const DARWIN_EINVAL: c_int = 22;
+        const DARWIN_ETIMEDOUT: c_int = 60;
+
+        // SAFETY: Pure integer classification helper.
+        unsafe {
+            assert_eq!(avf_classify_cond_wait_rc(0), 0);
+            assert_eq!(avf_classify_cond_wait_rc(DARWIN_ETIMEDOUT), 1);
+            assert_eq!(avf_classify_cond_wait_rc(DARWIN_EINVAL), -1);
+            assert_eq!(avf_classify_cond_wait_rc(DARWIN_EPERM), -1);
+        }
+
+        let _pool = AutoreleasePool::new();
+        let fmt = MockObj::new(format_class(), MockFormatState::default());
+        let dev = MockObj::new(device_class(), MockDeviceState::default());
+        let session = MockObj::new(
+            session_class(),
+            MockSessionState {
+                linked_device_ptr: dev.ptr(),
+                ..Default::default()
+            },
+        );
+        let cam = create_mock_cam(&session, &dev, &fmt, 0);
+        // SAFETY: `cam` is a live mock camera handle.
+        assert_eq!(unsafe { avf_camera_start(cam.as_ptr()) }, AVF_OK);
+
+        let mut buf = [0u8; 64];
+        let mut out_len = 0u32;
+        let mut out_w = 0u32;
+        let mut out_h = 0u32;
+        let mut out_seq = 0u64;
+        let mut out_ts = 0u64;
+        let mut out_exp = 0u64;
+
+        // 0 ms timeout returns AVF_ERR_TIMEOUT immediately.
+        // SAFETY: All pointers are valid stack locals and `cam` is live.
+        let rc_zero = unsafe {
+            sys::avf_camera_dequeue_timeout(
+                cam.as_ptr(),
+                0,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                &mut out_len,
+                &mut out_w,
+                &mut out_h,
+                &mut out_seq,
+                &mut out_ts,
+                &mut out_exp,
+            )
+        };
+        assert_eq!(rc_zero, AVF_ERR_TIMEOUT);
+
+        // Short positive timeout returns AVF_ERR_TIMEOUT promptly.
+        let rc_pos = unsafe {
+            sys::avf_camera_dequeue_timeout(
+                cam.as_ptr(),
+                15,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                &mut out_len,
+                &mut out_w,
+                &mut out_h,
+                &mut out_seq,
+                &mut out_ts,
+                &mut out_exp,
+            )
+        };
+        assert_eq!(rc_pos, AVF_ERR_TIMEOUT);
+
+        // Indefinite wait (`timeout_ms = -1`) wakes cleanly with AVF_ERR_CANCELLED on cancel.
+        let cam_addr = cam.as_ptr() as usize;
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            // SAFETY: `avf_camera_cancel` is thread-safe and `cam` outlives this join.
+            unsafe { sys::avf_camera_cancel(cam_addr as *mut sys::AvfCameraOpaque) };
+        });
+        let rc_cancel = unsafe {
+            sys::avf_camera_dequeue_timeout(
+                cam.as_ptr(),
+                -1,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                &mut out_len,
+                &mut out_w,
+                &mut out_h,
+                &mut out_seq,
+                &mut out_ts,
+                &mut out_exp,
+            )
+        };
+        canceller.join().expect("canceller thread must not panic");
+        assert_eq!(rc_cancel, AVF_ERR_CANCELLED);
+    }
 }
 
 // ─── Part 5: Runloop Re-Entrancy & Lock-Free vImage Staging Tests (Issue #40)
