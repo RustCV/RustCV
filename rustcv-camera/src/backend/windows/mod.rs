@@ -30,8 +30,9 @@ use windows::Win32::System::Com::{
 use windows_core::{implement, Interface, GUID, HSTRING, PWSTR};
 
 use crate::backend::windows_buffer::{
-    calculate_buffer_size, copy_2d_rows_bounded, copy_flat_buffer_strided, resolve_default_stride,
-    select_first_video_stream, StreamProbe,
+    checked_calculate_buffer_size, copy_2d_rows_bounded_with_limit,
+    copy_flat_buffer_strided_with_limit, max_payload_bytes_for_format, resolve_default_stride,
+    select_first_video_stream, try_resize_frame_buf, validate_frame_allocation, StreamProbe,
 };
 use crate::backend::windows_com::{
     decode_cotaskmem_utf16, run_in_mta, ComInitStatus, ComOps, MfRuntime, MtaActor, ScopedCom,
@@ -458,6 +459,7 @@ struct CopyRequest {
     stride: usize,
     default_stride: i32,
     pixel_format: PixelFormat,
+    max_bytes: usize,
 }
 
 /// `!Send` COM-owning state residing exclusively on [`MsmfBackend`]'s dedicated MTA worker thread.
@@ -623,7 +625,12 @@ impl MsmfActorState {
                 config.requested_pixel_format(),
             )
         };
-        let (_, total_size) = calculate_buffer_size(snap.width, snap.height, snap.pixel_format);
+        let (stride, total_size) = validate_frame_allocation(
+            snap.width,
+            snap.height,
+            snap.pixel_format,
+            config.decode_limits_config(),
+        )?;
 
         self.media_source = Some(media_source);
         self.reader = Some(reader_arc);
@@ -639,7 +646,7 @@ impl MsmfActorState {
                 buffer_count: 1,
             },
             shared,
-            stride: snap.stride,
+            stride,
             default_stride: snap.default_stride,
             total_size,
             color_space: snap.color_space,
@@ -699,6 +706,7 @@ impl MsmfActorState {
             req.stride,
             req.default_stride,
             req.pixel_format,
+            req.max_bytes,
         );
         (res, req.buf)
     }
@@ -710,6 +718,7 @@ impl MsmfActorState {
         stride: usize,
         default_stride: i32,
         pixel_format: PixelFormat,
+        max_bytes: usize,
     ) -> Result<usize> {
         // SAFETY: `sample` is a valid COM `IMFSample` returned by Media Foundation.
         unsafe {
@@ -728,7 +737,7 @@ impl MsmfActorState {
             // because it supplies explicit `(buf_start, buf_len)` allocation bounds.
             // Buffers implementing only `IMF2DBuffer` (whose `Lock2D` omits allocation bounds)
             // fall through to `IMFMediaBuffer::Lock`, which always yields bounded `(ptr, len)`
-            // for `copy_flat_buffer_strided`.
+            // for `copy_flat_buffer_strided_with_limit`.
             if stride > 0 && !matches!(pixel_format, PixelFormat::Mjpeg | PixelFormat::Other(_)) {
                 if let Ok(buffer2d) = buffer.cast::<IMF2DBuffer2>() {
                     let (mut scanline0, mut pitch, mut buf_start, mut buf_len) =
@@ -742,7 +751,7 @@ impl MsmfActorState {
                             &mut buf_len,
                         )
                         .map_err(win_err)?;
-                    let copy_res = copy_2d_rows_bounded(
+                    let copy_res = copy_2d_rows_bounded_with_limit(
                         scanline0.cast_const(),
                         pitch,
                         (buf_start.cast_const(), buf_len as usize),
@@ -750,6 +759,7 @@ impl MsmfActorState {
                         height,
                         stride,
                         pixel_format,
+                        max_bytes,
                     );
                     let _ = buffer2d.Unlock2D();
                     return copy_res;
@@ -760,7 +770,7 @@ impl MsmfActorState {
             buffer
                 .Lock(&mut ptr, None, Some(&mut len))
                 .map_err(win_err)?;
-            let copy_res = copy_flat_buffer_strided(
+            let copy_res = copy_flat_buffer_strided_with_limit(
                 ptr.cast_const(),
                 len as usize,
                 frame_buf,
@@ -768,6 +778,7 @@ impl MsmfActorState {
                 stride,
                 default_stride,
                 pixel_format,
+                max_bytes,
             );
             let _ = buffer.Unlock();
             copy_res
@@ -1091,6 +1102,7 @@ pub struct MsmfBackend {
     shared: Option<Arc<SharedState>>,
     cancel: CancelHandle,
     timeout: Option<Duration>,
+    decode_limits: crate::config::FrameDecodeLimits,
     frame_buf: Vec<u8>,
     frame_len: usize,
     width: u32,
@@ -1119,6 +1131,7 @@ impl MsmfBackend {
             shared: None,
             cancel: CancelHandle::new(),
             timeout: None,
+            decode_limits: crate::config::FrameDecodeLimits::default(),
             frame_buf: Vec::new(),
             frame_len: 0,
             width: 0,
@@ -1159,6 +1172,7 @@ impl CameraBackend for MsmfBackend {
         self.release_current();
         self.cancel.reset();
         self.timeout = config.timeout_duration();
+        self.decode_limits = config.decode_limits_config();
 
         if self.actor.is_none() {
             self.actor = Some(MtaActor::spawn(win32_ops(), MsmfActorState::new)?);
@@ -1174,8 +1188,11 @@ impl CameraBackend for MsmfBackend {
         let outcome =
             actor.exec(move |st| st.open(&device_owned, &config_owned, cancel_clone))??;
 
+        let max_bytes =
+            max_payload_bytes_for_format(self.decode_limits, outcome.resolved.pixel_format);
+        self.frame_buf.clear();
+        try_resize_frame_buf(&mut self.frame_buf, outcome.total_size, max_bytes)?;
         self.shared = Some(outcome.shared);
-        self.frame_buf = vec![0u8; outcome.total_size.max(1)];
         self.frame_len = 0;
         self.width = outcome.resolved.width;
         self.height = outcome.resolved.height;
@@ -1218,19 +1235,24 @@ impl CameraBackend for MsmfBackend {
 
         let env = shared.samples.take_timeout(self.timeout)?;
         if let Some(mt) = env.media_type {
+            let (validated_stride, total_size) = validate_frame_allocation(
+                mt.width,
+                mt.height,
+                mt.pixel_format,
+                self.decode_limits,
+            )?;
+            let max_bytes = max_payload_bytes_for_format(self.decode_limits, mt.pixel_format);
+            try_resize_frame_buf(&mut self.frame_buf, total_size, max_bytes)?;
             self.width = mt.width;
             self.height = mt.height;
-            self.stride = mt.stride;
+            self.stride = validated_stride;
             self.default_stride = mt.default_stride;
             self.pixel_format = mt.pixel_format;
             self.color_space = mt.color_space;
             self.color_range = mt.color_range;
-            let (_, total_size) = calculate_buffer_size(self.width, self.height, self.pixel_format);
-            if self.frame_buf.len() < total_size {
-                self.frame_buf.resize(total_size, 0);
-            }
         }
 
+        let max_bytes = max_payload_bytes_for_format(self.decode_limits, self.pixel_format);
         let req = CopyRequest {
             sample: env.sample,
             buf: std::mem::take(&mut self.frame_buf),
@@ -1238,6 +1260,7 @@ impl CameraBackend for MsmfBackend {
             stride: self.stride,
             default_stride: self.default_stride,
             pixel_format: self.pixel_format,
+            max_bytes,
         };
 
         let (copy_res, returned_buf) =
@@ -1555,7 +1578,8 @@ unsafe fn parse_media_type_snapshot(
             Ok(2) => ColorRange::Limited,
             _ => ColorRange::Unknown,
         };
-        let (stride, _) = calculate_buffer_size(width, height, pixel_format);
+        let (stride, _) =
+            checked_calculate_buffer_size(width, height, pixel_format).unwrap_or((0, 0));
         let default_stride = query_default_stride(mt, width, stride);
         MediaTypeSnapshot {
             width,

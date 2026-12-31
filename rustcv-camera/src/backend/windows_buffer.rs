@@ -6,6 +6,7 @@
 //! (`IMFMediaBuffer::Lock`), and first-video-stream selection logic is thoroughly
 //! unit-tested on every host OS.
 
+use crate::config::FrameDecodeLimits;
 use crate::error::{CameraError, Result};
 use crate::pixel_format::PixelFormat;
 
@@ -38,46 +39,148 @@ pub(crate) fn select_first_video_stream<H>(
     Err(CameraError::FormatNotSupported)
 }
 
-/// Compute tightly packed `(row_stride_bytes, total_frame_bytes)` for a video frame.
+/// Compute tightly packed `(row_stride_bytes, total_frame_bytes)` for a video frame
+/// using overflow-checked arithmetic.
 ///
-/// For compressed or unknown formats (`Mjpeg`, `Other`), `row_stride_bytes` is `0`
-/// and `total_frame_bytes` is a conservative initial scratch capacity (`w * h * 3`).
-pub(crate) fn calculate_buffer_size(
+/// Returns `None` if `row_stride_bytes` exceeds `i32::MAX` (Media Foundation's signed
+/// pitch/stride representation) or if `total_frame_bytes` overflows `usize` or exceeds
+/// `isize::MAX`.
+///
+/// For compressed or unknown formats (`Mjpeg`, `Other`), returns `Some((0, 0))` so
+/// callers do not wastefully pre-allocate `w * h * 3` bytes before seeing the actual
+/// compressed payload size.
+pub(crate) fn checked_calculate_buffer_size(
     width: u32,
     height: u32,
     format: PixelFormat,
-) -> (usize, usize) {
-    let w = width as usize;
-    let h = height as usize;
-    match format {
-        PixelFormat::Nv12 => (
-            w,
-            w.saturating_mul(h)
-                .saturating_add(w.saturating_mul(h.div_ceil(2))),
-        ),
+) -> Option<(usize, usize)> {
+    let w = usize::try_from(width).ok()?;
+    let h = usize::try_from(height).ok()?;
+    let (stride, total) = match format {
+        PixelFormat::Nv12 => {
+            let y_bytes = w.checked_mul(h)?;
+            let uv_bytes = w.checked_mul(h.div_ceil(2))?;
+            (w, y_bytes.checked_add(uv_bytes)?)
+        }
         PixelFormat::Yuyv | PixelFormat::Y16 => {
-            let stride = w.saturating_mul(2);
-            (stride, stride.saturating_mul(h))
+            let stride = w.checked_mul(2)?;
+            (stride, stride.checked_mul(h)?)
         }
         PixelFormat::P010 => {
-            let stride = w.saturating_mul(2);
-            (
-                stride,
-                stride
-                    .saturating_mul(h)
-                    .saturating_add(stride.saturating_mul(h.div_ceil(2))),
-            )
+            let stride = w.checked_mul(2)?;
+            let y_bytes = stride.checked_mul(h)?;
+            let uv_bytes = stride.checked_mul(h.div_ceil(2))?;
+            (stride, y_bytes.checked_add(uv_bytes)?)
         }
         PixelFormat::Bgr24 | PixelFormat::Rgb24 => {
-            let stride = w.saturating_mul(3);
-            (stride, stride.saturating_mul(h))
+            let stride = w.checked_mul(3)?;
+            (stride, stride.checked_mul(h)?)
         }
         PixelFormat::Bgra32 => {
-            let stride = w.saturating_mul(4);
-            (stride, stride.saturating_mul(h))
+            let stride = w.checked_mul(4)?;
+            (stride, stride.checked_mul(h)?)
         }
-        PixelFormat::Mjpeg | PixelFormat::Other(_) => (0, w.saturating_mul(h).saturating_mul(3)),
+        PixelFormat::Mjpeg | PixelFormat::Other(_) => (0, 0),
+    };
+
+    if i32::try_from(stride).is_err() || total > isize::MAX as usize {
+        return None;
     }
+    Some((stride, total))
+}
+
+/// Return the maximum raw/compressed staging buffer size permitted for `format`
+/// under `limits`.
+///
+/// `Bgra32` uses 4 bytes/pixel vs BGR24's 3 bytes/pixel, so its raw staging cap is
+/// scaled proportionally to `(max_output_bytes / 3) * 4` (clamped to `isize::MAX`).
+pub(crate) fn max_payload_bytes_for_format(
+    limits: FrameDecodeLimits,
+    format: PixelFormat,
+) -> usize {
+    let raw_cap = match format {
+        PixelFormat::Bgra32 => (limits.max_output_bytes / 3).saturating_mul(4),
+        _ => limits.max_output_bytes,
+    };
+    raw_cap.min(isize::MAX as usize)
+}
+
+/// Validate frame dimensions and staging buffer byte size against `limits` and
+/// `isize::MAX`, returning `(packed_stride, total_size)` on success.
+pub(crate) fn validate_frame_allocation(
+    width: u32,
+    height: u32,
+    format: PixelFormat,
+    limits: FrameDecodeLimits,
+) -> Result<(usize, usize)> {
+    if width == 0 || height == 0 {
+        return Err(CameraError::DecodeError(format!(
+            "MSMF media type reported zero frame dimensions ({width}x{height})"
+        )));
+    }
+    if width > limits.max_width || height > limits.max_height {
+        return Err(CameraError::DecodeError(format!(
+            "MSMF frame dimensions {width}x{height} exceed decode limits {}x{}",
+            limits.max_width, limits.max_height
+        )));
+    }
+
+    let bgr24_bytes = usize::try_from(width)
+        .ok()
+        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+        .and_then(|px| px.checked_mul(3))
+        .ok_or_else(|| {
+            CameraError::DecodeError(format!(
+                "MSMF frame dimensions {width}x{height} overflow BGR24 byte size"
+            ))
+        })?;
+    if bgr24_bytes > limits.max_output_bytes {
+        return Err(CameraError::DecodeError(format!(
+            "MSMF frame {width}x{height} requires {bgr24_bytes} decoded BGR24 bytes, exceeding limit {}",
+            limits.max_output_bytes
+        )));
+    }
+
+    let (stride, total_size) =
+        checked_calculate_buffer_size(width, height, format).ok_or_else(|| {
+            CameraError::DecodeError(format!(
+                "MSMF frame {width}x{height} ({format:?}) overflows buffer stride or byte size"
+            ))
+        })?;
+
+    let max_raw = max_payload_bytes_for_format(limits, format);
+    if total_size > max_raw {
+        return Err(CameraError::DecodeError(format!(
+            "MSMF frame {width}x{height} ({format:?}) staging buffer {total_size} bytes exceeds limit {max_raw}"
+        )));
+    }
+
+    Ok((stride, total_size))
+}
+
+/// Fallibly ensure `frame_buf` has at least `needed` bytes without exceeding `max_bytes`
+/// or `isize::MAX`.
+pub(crate) fn try_resize_frame_buf(
+    frame_buf: &mut Vec<u8>,
+    needed: usize,
+    max_bytes: usize,
+) -> Result<()> {
+    let cap_limit = max_bytes.min(isize::MAX as usize);
+    if needed > cap_limit {
+        return Err(CameraError::DecodeError(format!(
+            "MSMF frame buffer request ({needed} bytes) exceeds limit ({cap_limit} bytes)"
+        )));
+    }
+    if frame_buf.len() < needed {
+        let additional = needed - frame_buf.len();
+        frame_buf.try_reserve_exact(additional).map_err(|err| {
+            CameraError::DecodeError(format!(
+                "MSMF frame buffer allocation failed for {needed} bytes: {err}"
+            ))
+        })?;
+        frame_buf.resize(needed, 0);
+    }
+    Ok(())
 }
 
 /// Resolve the signed Media Foundation default stride in bytes.
@@ -140,6 +243,37 @@ pub(crate) unsafe fn copy_2d_rows_bounded(
     height: u32,
     packed_stride: usize,
     pixel_format: PixelFormat,
+) -> Result<usize> {
+    // SAFETY: Forwarded with identical pointer/bounds invariants and `isize::MAX` cap.
+    unsafe {
+        copy_2d_rows_bounded_with_limit(
+            scanline0,
+            pitch,
+            buf_bounds,
+            frame_buf,
+            height,
+            packed_stride,
+            pixel_format,
+            isize::MAX as usize,
+        )
+    }
+}
+
+/// Bounded variant of [`copy_2d_rows_bounded`] enforcing `max_bytes` and fallible
+/// `try_reserve_exact` allocation before copying any rows.
+///
+/// # Safety
+/// Same as [`copy_2d_rows_bounded`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn copy_2d_rows_bounded_with_limit(
+    scanline0: *const u8,
+    pitch: i32,
+    buf_bounds: (*const u8, usize),
+    frame_buf: &mut Vec<u8>,
+    height: u32,
+    packed_stride: usize,
+    pixel_format: PixelFormat,
+    max_bytes: usize,
 ) -> Result<usize> {
     if scanline0.is_null() {
         return Err(CameraError::DecodeError(
@@ -216,9 +350,7 @@ pub(crate) unsafe fn copy_2d_rows_bounded(
     checked_src_row(0)?;
     checked_src_row(total_rows - 1)?;
 
-    if frame_buf.len() < needed {
-        frame_buf.resize(needed, 0);
-    }
+    try_resize_frame_buf(frame_buf, needed, max_bytes)?;
 
     for row in 0..total_rows {
         let src_row = checked_src_row(row)?;
@@ -256,6 +388,37 @@ pub(crate) unsafe fn copy_flat_buffer_strided(
     default_stride: i32,
     pixel_format: PixelFormat,
 ) -> Result<usize> {
+    // SAFETY: Forwarded with identical pointer/length invariants and `isize::MAX` cap.
+    unsafe {
+        copy_flat_buffer_strided_with_limit(
+            ptr,
+            len,
+            frame_buf,
+            height,
+            packed_stride,
+            default_stride,
+            pixel_format,
+            isize::MAX as usize,
+        )
+    }
+}
+
+/// Bounded variant of [`copy_flat_buffer_strided`] enforcing `max_bytes` and fallible
+/// `try_reserve_exact` allocation before copying any bytes.
+///
+/// # Safety
+/// Same as [`copy_flat_buffer_strided`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn copy_flat_buffer_strided_with_limit(
+    ptr: *const u8,
+    len: usize,
+    frame_buf: &mut Vec<u8>,
+    height: u32,
+    packed_stride: usize,
+    default_stride: i32,
+    pixel_format: PixelFormat,
+    max_bytes: usize,
+) -> Result<usize> {
     if packed_stride == 0 || matches!(pixel_format, PixelFormat::Mjpeg | PixelFormat::Other(_)) {
         if len == 0 {
             return Ok(0);
@@ -265,9 +428,7 @@ pub(crate) unsafe fn copy_flat_buffer_strided(
                 "MSMF flat buffer returned null pointer".to_string(),
             ));
         }
-        if frame_buf.len() < len {
-            frame_buf.resize(len, 0);
-        }
+        try_resize_frame_buf(frame_buf, len, max_bytes)?;
         // SAFETY: Caller guarantees `[ptr, ptr + len)` is valid for reads, and `frame_buf.len() >= len`.
         unsafe {
             std::ptr::copy_nonoverlapping(ptr, frame_buf.as_mut_ptr(), len);
@@ -324,9 +485,7 @@ pub(crate) unsafe fn copy_flat_buffer_strided(
     let needed = total_rows.checked_mul(packed_stride).ok_or_else(|| {
         CameraError::DecodeError("MSMF flat output buffer size overflow".to_string())
     })?;
-    if frame_buf.len() < needed {
-        frame_buf.resize(needed, 0);
-    }
+    try_resize_frame_buf(frame_buf, needed, max_bytes)?;
 
     if !bottom_up && src_pitch == packed_stride {
         // SAFETY: `len >= min_len == needed`, `ptr` is non-null, and `frame_buf` has `>= needed` bytes.
