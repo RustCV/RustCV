@@ -1064,3 +1064,96 @@ fn defer_teardown_until_idle_preserves_resources_until_all_callbacks_exit_off_ca
     );
     assert_eq!(cleanup_name.as_deref(), Some("rustcv-msmf-teardown"));
 }
+
+// ─── Scenario 9 (Issue #82): stop_with_flush Drain Timeout & Generation Guard ─
+
+#[test]
+fn stop_with_flush_timeout_keeps_stopping_until_stalled_callback_drains() {
+    let sync: Arc<MsmfStreamSync<u32>> = Arc::new(MsmfStreamSync::new(None));
+    let reader = Arc::new(7u32);
+    sync.set_reader(&reader);
+
+    assert!(sync.try_begin_start());
+    let stalled_guard = sync
+        .enter_read_sample()
+        .expect("callback enters running stream");
+    let stale_gen = stalled_guard.generation();
+    assert!(sync.is_generation_active(stale_gen));
+    assert!(sync.can_reissue_read_sample_for(stale_gen).is_some());
+
+    // Simulate a stalled callback outliving the drain timeout during stop_with_flush.
+    sync.stop_with_flush_with_drain_timeout(
+        Duration::from_millis(15),
+        Duration::from_millis(15),
+        || false,
+    );
+
+    // Because `stalled_guard` is still active, `stopping` MUST remain true so a new
+    // `start()` cannot launch a concurrent `ReadSample` loop.
+    assert!(
+        !sync.try_begin_start(),
+        "try_begin_start must fail while a stalled callback from the prior run is still active"
+    );
+    assert!(
+        !sync.is_generation_active(stale_gen),
+        "stale generation must not be active after stop_with_flush"
+    );
+    assert!(
+        sync.can_reissue_read_sample_for(stale_gen).is_none(),
+        "stale callback must not be permitted to re-issue ReadSample"
+    );
+    assert!(
+        !sync.mark_error_if_running_for(stale_gen),
+        "stale callback must not disconnect stream after stop_with_flush"
+    );
+
+    // Once the stalled callback finally exits, `stopping` clears and a new run can start.
+    drop(stalled_guard);
+    assert_eq!(sync.active_callbacks(), 0);
+    assert!(
+        sync.try_begin_start(),
+        "try_begin_start must succeed once the stalled callback has drained"
+    );
+
+    // Even after a new run starts, the old generation remains permanently invalidated.
+    assert!(!sync.is_generation_active(stale_gen));
+    assert!(sync.can_reissue_read_sample_for(stale_gen).is_none());
+    assert!(!sync.mark_error_if_running_for(stale_gen));
+
+    let fresh_guard = sync
+        .enter_read_sample()
+        .expect("new callback enters new run");
+    assert_ne!(fresh_guard.generation(), stale_gen);
+    assert!(sync.is_generation_active(fresh_guard.generation()));
+    assert!(sync
+        .can_reissue_read_sample_for(fresh_guard.generation())
+        .is_some());
+    drop(fresh_guard);
+}
+
+#[test]
+fn prepare_shutdown_prevents_stalled_callback_drop_from_re_enabling_start() {
+    let sync: Arc<MsmfStreamSync<u32>> = Arc::new(MsmfStreamSync::new(None));
+    let reader = Arc::new(9u32);
+    sync.set_reader(&reader);
+
+    assert!(sync.try_begin_start());
+    let stalled_guard = sync.enter_read_sample().expect("callback enters");
+
+    sync.stop_with_flush_with_drain_timeout(
+        Duration::from_millis(10),
+        Duration::from_millis(10),
+        || false,
+    );
+    assert!(!sync.try_begin_start());
+
+    // Now enter permanent shutdown before the stalled callback exits.
+    assert!(!sync.prepare_shutdown_with_timeout(Duration::from_millis(10)));
+    drop(stalled_guard);
+
+    // `prepare_shutdown` cleared `clear_stopping_when_idle`, so `stopping` stays true forever.
+    assert!(
+        !sync.try_begin_start(),
+        "try_begin_start must remain false after prepare_shutdown even once callbacks drain"
+    );
+}
