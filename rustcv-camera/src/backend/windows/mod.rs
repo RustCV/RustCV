@@ -304,7 +304,7 @@ impl Drop for MediaSourceGuard {
 
 /// Transfer wrapper allowing an MTA-created [`MediaSourceGuard`] to be moved onto a dedicated
 /// MTA teardown helper thread when `prepare_shutdown()` times out with callbacks still active.
-struct DeferredMediaSource(MediaSourceGuard);
+struct DeferredMediaSource(#[allow(dead_code)] MediaSourceGuard);
 
 // SAFETY: `MediaSourceGuard` is created exclusively inside the process's MTA COM apartment
 // and is only dropped inside an active MTA `ScopedCom` scope after all active callbacks drain.
@@ -754,7 +754,7 @@ impl MsmfActorState {
                         .map_err(win_err)?;
                     let _unlock_2d = BufferLockGuard::new(|| {
                         // SAFETY: `Lock2DSize` succeeded above and `buffer2d` outlives `_unlock_2d`.
-                        let _ = unsafe { buffer2d.Unlock2D() };
+                        let _ = buffer2d.Unlock2D();
                     });
                     return copy_2d_rows_bounded_with_limit(
                         scanline0.cast_const(),
@@ -775,7 +775,7 @@ impl MsmfActorState {
                 .map_err(win_err)?;
             let _unlock_flat = BufferLockGuard::new(|| {
                 // SAFETY: `Lock` succeeded above and `buffer` outlives `_unlock_flat`.
-                let _ = unsafe { buffer.Unlock() };
+                let _ = buffer.Unlock();
             });
             copy_flat_buffer_strided_with_limit(
                 ptr.cast_const(),
@@ -1442,9 +1442,7 @@ unsafe fn get_attribute_string(attr: &IMFActivate, guid: GUID) -> String {
         decode_cotaskmem_utf16(value.as_ptr(), length, |ptr| {
             // SAFETY: `ptr` is the non-null, `u16`-aligned `CoTaskMem` allocation returned
             // by `GetAllocatedString` above and is freed at most once.
-            unsafe {
-                CoTaskMemFree(Some(ptr.cast()));
-            }
+            CoTaskMemFree(Some(ptr.cast()));
         })
     }
 }

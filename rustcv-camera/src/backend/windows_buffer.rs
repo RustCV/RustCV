@@ -260,6 +260,7 @@ pub(crate) fn resolve_default_stride(
 /// - When `height > 0`, every logical row (`height`, or `height + height.div_ceil(2)` for
 ///   `Nv12`/`P010`) validated within `[buf_start, buf_start + buf_len)` must be initialized
 ///   and readable at `scanline0 + row * pitch`.
+#[cfg(test)]
 pub(crate) unsafe fn copy_2d_rows_bounded(
     scanline0: *const u8,
     pitch: i32,
@@ -404,6 +405,7 @@ pub(crate) unsafe fn copy_2d_rows_bounded_with_limit(
 ///
 /// # Safety
 /// - When `len > 0`, `[ptr, ptr + len)` must be valid for reads for the duration of this call.
+#[cfg(test)]
 pub(crate) unsafe fn copy_flat_buffer_strided(
     ptr: *const u8,
     len: usize,
