@@ -8,7 +8,7 @@
 use std::borrow::Borrow;
 use std::cell::Cell;
 use std::marker::PhantomData;
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
 use crate::error::{CameraError, Result};
@@ -65,7 +65,7 @@ impl<'a, O: ComOps> ScopedCom<'a, O> {
     pub(crate) fn acquire(ops: &'a O) -> Result<Self> {
         match ops.co_init_mta() {
             ComInitStatus::Owned => {
-                ACTIVE_SCOPED_COM.with(|depth| depth.set(depth.get() + 1));
+                let _ = ACTIVE_SCOPED_COM.try_with(|depth| depth.set(depth.get() + 1));
                 Ok(Self {
                     ops,
                     owned: true,
@@ -74,7 +74,7 @@ impl<'a, O: ComOps> ScopedCom<'a, O> {
                 })
             }
             ComInitStatus::AlreadySta => {
-                ACTIVE_SCOPED_COM.with(|depth| depth.set(depth.get() + 1));
+                let _ = ACTIVE_SCOPED_COM.try_with(|depth| depth.set(depth.get() + 1));
                 Ok(Self {
                     ops,
                     owned: false,
@@ -94,16 +94,105 @@ impl<'a, O: ComOps> ScopedCom<'a, O> {
 
 impl<O: ComOps> Drop for ScopedCom<'_, O> {
     fn drop(&mut self) {
-        ACTIVE_SCOPED_COM.with(|depth| depth.set(depth.get().saturating_sub(1)));
+        let _ = ACTIVE_SCOPED_COM.try_with(|depth| depth.set(depth.get().saturating_sub(1)));
         if self.owned {
             self.ops.co_uninit();
         }
     }
 }
 
+struct MfRuntimeState {
+    refcount: usize,
+    /// `true` while a `0 -> 1` (`MFStartup`) or `1 -> 0` (`MFShutdown`) transition is running
+    /// outside the mutex. Concurrent callers wait on `transition_cv` instead of holding the
+    /// mutex across blocking Win32 calls.
+    transitioning: bool,
+}
+
+/// RAII guard that clears [`MfRuntimeState::transitioning`] and wakes all waiters even if
+/// `mf_startup()` or `mf_shutdown()` panics.
+struct TransitionGuard<'a, O: ComOps> {
+    runtime: &'a MfRuntime<O>,
+    new_refcount: Option<usize>,
+}
+
+impl<'a, O: ComOps> TransitionGuard<'a, O> {
+    fn new(runtime: &'a MfRuntime<O>) -> Self {
+        Self {
+            runtime,
+            new_refcount: None,
+        }
+    }
+
+    fn commit_refcount(&mut self, refcount: usize) {
+        self.new_refcount = Some(refcount);
+    }
+}
+
+impl<O: ComOps> Drop for TransitionGuard<'_, O> {
+    fn drop(&mut self) {
+        let mut guard = self
+            .runtime
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(rc) = self.new_refcount {
+            guard.refcount = rc;
+        }
+        guard.transitioning = false;
+        self.runtime.transition_cv.notify_all();
+    }
+}
+
+/// Owned variant of [`TransitionGuard`] that can be moved into a spawned shutdown thread.
+///
+/// If `thread::Builder::spawn` fails, dropping the unexecuted closure immediately drops this
+/// guard, clearing `transitioning` and waking waiters without calling `MFShutdown()` on the
+/// caller (which may be a Media Foundation work queue thread).
+struct OwnedTransitionGuard<R, O: ComOps>
+where
+    R: Borrow<MfRuntime<O>>,
+{
+    runtime: R,
+    _ops: PhantomData<fn() -> O>,
+}
+
+impl<R, O: ComOps> OwnedTransitionGuard<R, O>
+where
+    R: Borrow<MfRuntime<O>>,
+{
+    fn new(runtime: R) -> Self {
+        Self {
+            runtime,
+            _ops: PhantomData,
+        }
+    }
+}
+
+impl<R, O: ComOps> Drop for OwnedTransitionGuard<R, O>
+where
+    R: Borrow<MfRuntime<O>>,
+{
+    fn drop(&mut self) {
+        let rt = self.runtime.borrow();
+        let mut guard = rt
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.transitioning = false;
+        rt.transition_cv.notify_all();
+    }
+}
+
 /// Process-wide serialized reference counter for `MFStartup` / `MFShutdown`.
+///
+/// Serializes `0 -> 1` (`MFStartup`) and `1 -> 0` (`MFShutdown`) transitions via a state
+/// machine (`transitioning` + `Condvar`) so the mutex is **never** held across blocking Win32
+/// calls, and supports off-thread deferred shutdown ([`MfRuntime::release_mf_deferred`]) so
+/// `MFShutdown()` is never invoked on a Media Foundation work queue thread.
 pub(crate) struct MfRuntime<O: ComOps> {
-    refcount: Mutex<usize>,
+    state: Mutex<MfRuntimeState>,
+    transition_cv: Condvar,
     _ops: PhantomData<fn() -> O>,
 }
 
@@ -111,7 +200,11 @@ impl<O: ComOps> MfRuntime<O> {
     /// Create a new Media Foundation runtime refcounter.
     pub(crate) const fn new() -> Self {
         Self {
-            refcount: Mutex::new(0),
+            state: Mutex::new(MfRuntimeState {
+                refcount: 0,
+                transitioning: false,
+            }),
+            transition_cv: Condvar::new(),
             _ops: PhantomData,
         }
     }
@@ -119,44 +212,130 @@ impl<O: ComOps> MfRuntime<O> {
     /// Increment the Media Foundation refcount and call `MFStartup` on `0 -> 1`.
     ///
     /// Requires an active [`ScopedCom`] proof so COM is guaranteed initialized before `MFStartup`
-    /// without calling `CoInitializeEx` a second time.
+    /// without calling `CoInitializeEx` a second time. Never holds the internal mutex across
+    /// `mf_startup()`.
     pub(crate) fn acquire_mf<'a, T: Borrow<O> + ?Sized>(
         &self,
         ops: &'a T,
         _com: &ScopedCom<'a, O>,
     ) -> Result<()> {
-        let mut guard = self
-            .refcount
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *guard == 0 {
-            ops.borrow().mf_startup()?;
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while guard.transitioning {
+                guard = self
+                    .transition_cv
+                    .wait(guard)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            if guard.refcount > 0 {
+                guard.refcount += 1;
+                return Ok(());
+            }
+            guard.transitioning = true;
         }
-        *guard += 1;
+
+        // Run `MFStartup` outside the mutex; `TransitionGuard` resets `transitioning` on
+        // error or unwind so waiters are never permanently wedged.
+        let mut tx = TransitionGuard::new(self);
+        ops.borrow().mf_startup()?;
+        tx.commit_refcount(1);
         Ok(())
     }
 
-    /// Decrement the Media Foundation refcount and call `MFShutdown` on `1 -> 0`.
+    /// Synchronously decrement the Media Foundation refcount and call `MFShutdown` on `1 -> 0`
+    /// on the calling thread (outside the internal mutex).
     ///
-    /// If invoked from an uninitialized thread (e.g., an [`MfSessionToken`](super::windows_sync::MfSessionToken)
-    /// dropped on an arbitrary thread), acquires a temporary [`ScopedCom`] around `MFShutdown`.
+    /// Only call this from threads known **not** to be Media Foundation work queue threads
+    /// (for example, [`ScopedCom`] / `run_in_mta` scopes). For `Drop` paths that may execute on
+    /// an MF callback work queue thread (such as [`MfSessionToken`](super::windows_sync::MfSessionToken)),
+    /// use [`MfRuntime::release_mf_deferred`] instead.
     pub(crate) fn release_mf<T: Borrow<O> + ?Sized>(&self, ops: &T) {
         let ops = ops.borrow();
-        let mut guard = self
-            .refcount
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *guard == 0 {
-            return;
-        }
-        *guard -= 1;
-        if *guard == 0 {
-            let has_active_com = ACTIVE_SCOPED_COM.with(|depth| depth.get() > 0);
-            if has_active_com {
-                ops.mf_shutdown();
-            } else if let Ok(_com) = ScopedCom::acquire(ops) {
-                ops.mf_shutdown();
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while guard.transitioning {
+                guard = self
+                    .transition_cv
+                    .wait(guard)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
+            if guard.refcount == 0 {
+                return;
+            }
+            if guard.refcount > 1 {
+                guard.refcount -= 1;
+                return;
+            }
+            guard.refcount = 0;
+            guard.transitioning = true;
+        }
+
+        let _tx = TransitionGuard::new(self);
+        Self::run_mf_shutdown_with_com(ops);
+    }
+
+    /// Decrement the Media Foundation refcount and, on `1 -> 0`, dispatch `MFShutdown` onto a
+    /// dedicated non-MF MTA helper thread (`"rustcv-msmf-shutdown"`).
+    ///
+    /// Microsoft Media Foundation forbids invoking `MFShutdown()` from a Media Foundation work
+    /// queue thread because `MFShutdown()` waits for work queue threads to exit, causing an
+    /// immediate deadlock. Returning without joining the helper thread lets any MF callback
+    /// thread return cleanly to Media Foundation while `transitioning` serializes any subsequent
+    /// [`MfRuntime::acquire_mf`] behind the in-flight shutdown.
+    pub(crate) fn release_mf_deferred<R>(runtime: R, ops: Arc<O>)
+    where
+        R: Borrow<Self> + Send + 'static,
+    {
+        {
+            let rt = runtime.borrow();
+            let mut guard = rt
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while guard.transitioning {
+                guard = rt
+                    .transition_cv
+                    .wait(guard)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            if guard.refcount == 0 {
+                return;
+            }
+            if guard.refcount > 1 {
+                guard.refcount -= 1;
+                return;
+            }
+            guard.refcount = 0;
+            guard.transitioning = true;
+        }
+
+        // Move `OwnedTransitionGuard` into the closure so BOTH normal/panic completion on the
+        // helper thread AND `spawn()` failure automatically clear `transitioning` and wake waiters.
+        let tx = OwnedTransitionGuard::new(runtime);
+        let _ = thread::Builder::new()
+            .name("rustcv-msmf-shutdown".to_string())
+            .spawn(move || {
+                let _tx = tx;
+                if let Ok(_com) = ScopedCom::acquire(&*ops) {
+                    ops.mf_shutdown();
+                }
+            });
+    }
+
+    fn run_mf_shutdown_with_com(ops: &O) {
+        let has_active_com = ACTIVE_SCOPED_COM
+            .try_with(|depth| depth.get() > 0)
+            .unwrap_or(false);
+        if has_active_com {
+            ops.mf_shutdown();
+        } else if let Ok(_com) = ScopedCom::acquire(ops) {
+            ops.mf_shutdown();
         }
     }
 }

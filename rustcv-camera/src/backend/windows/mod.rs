@@ -460,8 +460,11 @@ impl MsmfActorState {
     fn new() -> Result<Self> {
         let com = ScopedCom::acquire(&WIN32_COM_OPS)?;
         MF_RUNTIME.acquire_mf(&WIN32_COM_OPS, &com)?;
+        // Dispatch the final `1 -> 0` `MFShutdown()` onto a dedicated non-MF MTA helper
+        // thread because the last `Arc<MfSessionToken>` may be dropped by `MsmfCallback`
+        // on a Media Foundation work queue thread (where calling `MFShutdown()` deadlocks).
         let mf_token = Arc::new(MfSessionToken::new(|| {
-            MF_RUNTIME.release_mf(&WIN32_COM_OPS);
+            MfRuntime::release_mf_deferred(&MF_RUNTIME, win32_ops());
         }));
         Ok(Self {
             media_source: None,
