@@ -215,7 +215,7 @@ fn calculate_buffer_size_all_supported_formats() {
     }
 }
 
-// ─── 2. copy_2d_rows_bounded (IMF2DBuffer2 & IMF2DBuffer) ───────────────────
+// ─── 2. copy_2d_rows_bounded (IMF2DBuffer2::Lock2DSize) ─────────────────────
 
 #[test]
 fn copy_2d_rows_bounded_positive_tight_and_padded() {
@@ -231,30 +231,27 @@ fn copy_2d_rows_bounded_positive_tight_and_padded() {
     ] {
         let src = build_strided_buffer(&rows, src_pitch, false, include_last_pad);
         let pitch = src_pitch as i32;
-
-        for bounds in [Some((src.as_ptr(), src.len())), None] {
-            let mut frame_buf = Vec::new();
-            // SAFETY: `src` stays alive and `bounds` (when `Some`) accurately describes `src`.
-            let written = unsafe {
-                copy_2d_rows_bounded(
-                    src.as_ptr(),
-                    pitch,
-                    bounds,
-                    &mut frame_buf,
-                    height,
-                    packed_stride,
-                    PixelFormat::Bgr24,
-                )
-            }
-            .expect("positive 2D copy should succeed");
-
-            assert_eq!(written, expected.len());
-            assert_eq!(&frame_buf[..written], expected.as_slice());
-            assert!(
-                !frame_buf[..written].contains(&0xAA),
-                "padding byte 0xAA leaked into output"
-            );
+        let mut frame_buf = Vec::new();
+        // SAFETY: `src` stays alive and `(src.as_ptr(), src.len())` accurately bounds `src`.
+        let written = unsafe {
+            copy_2d_rows_bounded(
+                src.as_ptr(),
+                pitch,
+                (src.as_ptr(), src.len()),
+                &mut frame_buf,
+                height,
+                packed_stride,
+                PixelFormat::Bgr24,
+            )
         }
+        .expect("positive 2D copy should succeed");
+
+        assert_eq!(written, expected.len());
+        assert_eq!(&frame_buf[..written], expected.as_slice());
+        assert!(
+            !frame_buf[..written].contains(&0xAA),
+            "padding byte 0xAA leaked into output"
+        );
     }
 }
 
@@ -271,35 +268,33 @@ fn copy_2d_rows_bounded_negative_bottom_up_tight_and_padded() {
         (packed_stride + 12, false),
     ] {
         let src = build_strided_buffer(&rows, src_pitch, true, include_last_pad);
-        // In MF Lock2D / Lock2DSize, scanline0 points to logical row 0,
+        // In MF Lock2DSize, scanline0 points to logical row 0,
         // which resides at the last row in memory when pitch < 0.
         // SAFETY: `(height - 1) * src_pitch` is within `src`.
         let scanline0 = unsafe { src.as_ptr().add((height as usize - 1) * src_pitch) };
         let pitch = -(src_pitch as i32);
 
-        for bounds in [Some((src.as_ptr(), src.len())), None] {
-            let mut frame_buf = vec![0xFFu8; expected.len() + 32];
-            // SAFETY: `scanline0` and `src` span all `height` rows downward in address order.
-            let written = unsafe {
-                copy_2d_rows_bounded(
-                    scanline0,
-                    pitch,
-                    bounds,
-                    &mut frame_buf,
-                    height,
-                    packed_stride,
-                    PixelFormat::Bgra32,
-                )
-            }
-            .expect("negative bottom-up 2D copy should succeed");
-
-            assert_eq!(written, expected.len());
-            assert_eq!(&frame_buf[..written], expected.as_slice());
-            assert!(
-                !frame_buf[..written].contains(&0xAA),
-                "padding byte 0xAA leaked into negative-pitch 2D output"
-            );
+        let mut frame_buf = vec![0xFFu8; expected.len() + 32];
+        // SAFETY: `scanline0` and `src` span all `height` rows downward in address order.
+        let written = unsafe {
+            copy_2d_rows_bounded(
+                scanline0,
+                pitch,
+                (src.as_ptr(), src.len()),
+                &mut frame_buf,
+                height,
+                packed_stride,
+                PixelFormat::Bgra32,
+            )
         }
+        .expect("negative bottom-up 2D copy should succeed");
+
+        assert_eq!(written, expected.len());
+        assert_eq!(&frame_buf[..written], expected.as_slice());
+        assert!(
+            !frame_buf[..written].contains(&0xAA),
+            "padding byte 0xAA leaked into negative-pitch 2D output"
+        );
     }
 }
 
@@ -319,26 +314,24 @@ fn copy_2d_rows_bounded_nv12_and_p010_odd_height_padded() {
         let src = build_strided_buffer(&rows, src_pitch, false, true);
         let pitch = src_pitch as i32;
 
-        for bounds in [Some((src.as_ptr(), src.len())), None] {
-            let mut frame_buf = Vec::new();
-            // SAFETY: `src` contains `total_rows` rows at `src_pitch`.
-            let written = unsafe {
-                copy_2d_rows_bounded(
-                    src.as_ptr(),
-                    pitch,
-                    bounds,
-                    &mut frame_buf,
-                    height,
-                    packed_stride,
-                    fmt,
-                )
-            }
-            .expect("planar odd-height 2D copy should succeed");
-
-            assert_eq!(written, expected.len());
-            assert_eq!(&frame_buf[..written], expected.as_slice());
-            assert!(!frame_buf[..written].contains(&0xAA));
+        let mut frame_buf = Vec::new();
+        // SAFETY: `src` contains `total_rows` rows at `src_pitch`.
+        let written = unsafe {
+            copy_2d_rows_bounded(
+                src.as_ptr(),
+                pitch,
+                (src.as_ptr(), src.len()),
+                &mut frame_buf,
+                height,
+                packed_stride,
+                fmt,
+            )
         }
+        .expect("planar odd-height 2D copy should succeed");
+
+        assert_eq!(written, expected.len());
+        assert_eq!(&frame_buf[..written], expected.as_slice());
+        assert!(!frame_buf[..written].contains(&0xAA));
     }
 }
 
@@ -348,24 +341,24 @@ fn copy_2d_rows_bounded_rejects_invalid_ptrs_pitches_and_bounds() {
     let packed_stride = 12usize;
     let src_pitch = 16usize;
     let buf = vec![0u8; (height as usize) * src_pitch + 32];
-    let mut frame_buf = Vec::new();
+    let sentinel = vec![0x5Au8; 16];
+    let mut frame_buf = sentinel.clone();
 
-    // 1. Null scanline0 (both bounded and unbounded)
-    for bounds in [Some((buf.as_ptr(), buf.len())), None] {
-        // SAFETY: Testing explicit null-pointer rejection.
-        let res = unsafe {
-            copy_2d_rows_bounded(
-                std::ptr::null(),
-                src_pitch as i32,
-                bounds,
-                &mut frame_buf,
-                height,
-                packed_stride,
-                PixelFormat::Bgr24,
-            )
-        };
-        assert_decode_err(res, "null scanline0");
-    }
+    // 1. Null scanline0
+    // SAFETY: Testing explicit null-pointer rejection.
+    let res = unsafe {
+        copy_2d_rows_bounded(
+            std::ptr::null(),
+            src_pitch as i32,
+            (buf.as_ptr(), buf.len()),
+            &mut frame_buf,
+            height,
+            packed_stride,
+            PixelFormat::Bgr24,
+        )
+    };
+    assert_decode_err(res, "null scanline0");
+    assert_eq!(frame_buf, sentinel);
 
     // 2. Null buf_start
     // SAFETY: Testing explicit null `buf_start` rejection.
@@ -373,7 +366,7 @@ fn copy_2d_rows_bounded_rejects_invalid_ptrs_pitches_and_bounds() {
         copy_2d_rows_bounded(
             buf.as_ptr(),
             src_pitch as i32,
-            Some((std::ptr::null(), buf.len())),
+            (std::ptr::null(), buf.len()),
             &mut frame_buf,
             height,
             packed_stride,
@@ -381,6 +374,7 @@ fn copy_2d_rows_bounded_rejects_invalid_ptrs_pitches_and_bounds() {
         )
     };
     assert_decode_err(res, "null buf_start");
+    assert_eq!(frame_buf, sentinel);
 
     // 3. buf_len == 0
     // SAFETY: Testing explicit zero `buf_len` rejection.
@@ -388,7 +382,7 @@ fn copy_2d_rows_bounded_rejects_invalid_ptrs_pitches_and_bounds() {
         copy_2d_rows_bounded(
             buf.as_ptr(),
             src_pitch as i32,
-            Some((buf.as_ptr(), 0)),
+            (buf.as_ptr(), 0),
             &mut frame_buf,
             height,
             packed_stride,
@@ -396,6 +390,7 @@ fn copy_2d_rows_bounded_rejects_invalid_ptrs_pitches_and_bounds() {
         )
     };
     assert_decode_err(res, "buf_len == 0");
+    assert_eq!(frame_buf, sentinel);
 
     // 4. |pitch| < packed_stride (positive, negative, and zero)
     for bad_pitch in [
@@ -403,39 +398,37 @@ fn copy_2d_rows_bounded_rejects_invalid_ptrs_pitches_and_bounds() {
         (packed_stride - 1) as i32,
         -((packed_stride - 1) as i32),
     ] {
-        for bounds in [Some((buf.as_ptr(), buf.len())), None] {
-            // SAFETY: Testing explicit pitch validation before any pointer dereference.
-            let res = unsafe {
-                copy_2d_rows_bounded(
-                    buf.as_ptr(),
-                    bad_pitch,
-                    bounds,
-                    &mut frame_buf,
-                    height,
-                    packed_stride,
-                    PixelFormat::Bgr24,
-                )
-            };
-            assert_decode_err(res, &format!("pitch={bad_pitch} < packed_stride"));
-        }
-    }
-
-    // 5. packed_stride == 0
-    for bounds in [Some((buf.as_ptr(), buf.len())), None] {
-        // SAFETY: Testing explicit zero `packed_stride` rejection.
+        // SAFETY: Testing explicit pitch validation before any pointer dereference.
         let res = unsafe {
             copy_2d_rows_bounded(
                 buf.as_ptr(),
-                src_pitch as i32,
-                bounds,
+                bad_pitch,
+                (buf.as_ptr(), buf.len()),
                 &mut frame_buf,
                 height,
-                0,
+                packed_stride,
                 PixelFormat::Bgr24,
             )
         };
-        assert_decode_err(res, "packed_stride == 0");
+        assert_decode_err(res, &format!("pitch={bad_pitch} < packed_stride"));
+        assert_eq!(frame_buf, sentinel);
     }
+
+    // 5. packed_stride == 0
+    // SAFETY: Testing explicit zero `packed_stride` rejection.
+    let res = unsafe {
+        copy_2d_rows_bounded(
+            buf.as_ptr(),
+            src_pitch as i32,
+            (buf.as_ptr(), buf.len()),
+            &mut frame_buf,
+            height,
+            0,
+            PixelFormat::Bgr24,
+        )
+    };
+    assert_decode_err(res, "packed_stride == 0");
+    assert_eq!(frame_buf, sentinel);
 
     // 6. Out-of-bounds positive row: 1 byte short of last row end
     let min_needed = (height as usize - 1) * src_pitch + packed_stride;
@@ -444,7 +437,7 @@ fn copy_2d_rows_bounded_rejects_invalid_ptrs_pitches_and_bounds() {
         copy_2d_rows_bounded(
             buf.as_ptr(),
             src_pitch as i32,
-            Some((buf.as_ptr(), min_needed - 1)),
+            (buf.as_ptr(), min_needed - 1),
             &mut frame_buf,
             height,
             packed_stride,
@@ -452,6 +445,7 @@ fn copy_2d_rows_bounded_rejects_invalid_ptrs_pitches_and_bounds() {
         )
     };
     assert_decode_err(res, "positive row exceeding end_addr");
+    assert_eq!(frame_buf, sentinel);
 
     // 7. Out-of-bounds positive row: scanline0 before buf_start
     // SAFETY: `buf.as_ptr().add(1)` is within `buf`.
@@ -459,7 +453,7 @@ fn copy_2d_rows_bounded_rejects_invalid_ptrs_pitches_and_bounds() {
         copy_2d_rows_bounded(
             buf.as_ptr(),
             src_pitch as i32,
-            Some((buf.as_ptr().add(1), min_needed)),
+            (buf.as_ptr().add(1), min_needed),
             &mut frame_buf,
             height,
             packed_stride,
@@ -467,6 +461,7 @@ fn copy_2d_rows_bounded_rejects_invalid_ptrs_pitches_and_bounds() {
         )
     };
     assert_decode_err(res, "positive scanline0 before buf_start");
+    assert_eq!(frame_buf, sentinel);
 
     // 8. Out-of-bounds negative row: bottom row goes below buf_start
     // SAFETY: Both pointers stay inside `buf`, with `scanline0` 1 byte too low for `height` rows.
@@ -476,7 +471,7 @@ fn copy_2d_rows_bounded_rejects_invalid_ptrs_pitches_and_bounds() {
         copy_2d_rows_bounded(
             scanline0,
             -(src_pitch as i32),
-            Some((buf_start, min_needed)),
+            (buf_start, min_needed),
             &mut frame_buf,
             height,
             packed_stride,
@@ -484,6 +479,7 @@ fn copy_2d_rows_bounded_rejects_invalid_ptrs_pitches_and_bounds() {
         )
     };
     assert_decode_err(res, "negative row below buf_start");
+    assert_eq!(frame_buf, sentinel);
 
     // 9. Out-of-bounds negative row: row 0 (at scanline0) exceeds end_addr by 1 byte
     // SAFETY: Both pointers stay inside `buf`, while `buf_len` is 1 byte short of `scanline0 + packed_stride`.
@@ -492,7 +488,7 @@ fn copy_2d_rows_bounded_rejects_invalid_ptrs_pitches_and_bounds() {
         copy_2d_rows_bounded(
             scanline0,
             -(src_pitch as i32),
-            Some((buf.as_ptr(), min_needed - 1)),
+            (buf.as_ptr(), min_needed - 1),
             &mut frame_buf,
             height,
             packed_stride,
@@ -500,6 +496,42 @@ fn copy_2d_rows_bounded_rejects_invalid_ptrs_pitches_and_bounds() {
         )
     };
     assert_decode_err(res, "negative row 0 exceeding end_addr");
+    assert_eq!(frame_buf, sentinel);
+
+    // 10. Truncated planar NV12 / P010 buffer (Y plane fits, UV plane exceeds `buf_len`)
+    for (fmt, p_stride) in [(PixelFormat::Nv12, 8usize), (PixelFormat::P010, 16usize)] {
+        let y_only_len = (height as usize) * src_pitch;
+        // SAFETY: `buf` is non-null; `y_only_len` intentionally omits the UV plane rows.
+        let res = unsafe {
+            copy_2d_rows_bounded(
+                buf.as_ptr(),
+                src_pitch as i32,
+                (buf.as_ptr(), y_only_len),
+                &mut frame_buf,
+                height,
+                p_stride,
+                fmt,
+            )
+        };
+        assert_decode_err(res, &format!("{fmt:?} missing UV plane rows"));
+        assert_eq!(frame_buf, sentinel);
+    }
+
+    // 11. `base_addr + buf_len` address-space overflow
+    // SAFETY: Overflow is caught via `checked_add` before any pointer dereference.
+    let res = unsafe {
+        copy_2d_rows_bounded(
+            buf.as_ptr(),
+            src_pitch as i32,
+            (buf.as_ptr(), usize::MAX),
+            &mut frame_buf,
+            height,
+            packed_stride,
+            PixelFormat::Bgr24,
+        )
+    };
+    assert_decode_err(res, "base_addr + buf_len overflow");
+    assert_eq!(frame_buf, sentinel);
 }
 
 // ─── 3. copy_flat_buffer_strided (IMFMediaBuffer::Lock path) ─────────────────
