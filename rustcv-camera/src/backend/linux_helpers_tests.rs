@@ -1069,3 +1069,68 @@ fn dequeue_with_poll_and_eagain_honors_cancel_race_and_disconnect() {
     assert!(matches!(err_poll_disc, Err(CameraError::Disconnected(_))));
     assert!(!streaming);
 }
+
+// ─── Issue #81: Bounded V4L2 Enumeration Loop Guards ────────────────────────
+
+#[test]
+fn bounded_v4l2_enum_caps_non_terminating_drivers_and_honors_break_and_err() {
+    use std::ops::ControlFlow;
+
+    // 1. Non-terminating driver (always returns Ok) stops cleanly at `max_items`.
+    let mut visited = Vec::new();
+    bounded_v4l2_enum(MAX_V4L2_ENUM_FORMATS, Ok, |item| {
+        visited.push(item);
+        ControlFlow::Continue(())
+    });
+    assert_eq!(visited.len(), MAX_V4L2_ENUM_FORMATS as usize);
+    assert_eq!(visited.first().copied(), Some(0));
+    assert_eq!(visited.last().copied(), Some(MAX_V4L2_ENUM_FORMATS - 1));
+
+    // 2. Normal driver returning Err at index 5 stops after 5 items.
+    let mut count = 0usize;
+    bounded_v4l2_enum(
+        MAX_V4L2_ENUM_FRAME_SIZES,
+        |idx| {
+            if idx < 5 {
+                Ok(idx)
+            } else {
+                Err(io::Error::from_raw_os_error(22))
+            }
+        },
+        |_| {
+            count += 1;
+            ControlFlow::Continue(())
+        },
+    );
+    assert_eq!(count, 5);
+
+    // 3. Unknown descriptor type returning ControlFlow::Break terminates immediately.
+    let mut queries = 0usize;
+    bounded_v4l2_enum(
+        MAX_V4L2_ENUM_FRAME_INTERVALS,
+        |idx| {
+            queries += 1;
+            Ok(idx)
+        },
+        |item| {
+            if item == 2 {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        },
+    );
+    assert_eq!(queries, 3);
+
+    // 4. `max_items == 0` performs zero queries.
+    let mut zero_queries = 0usize;
+    bounded_v4l2_enum(
+        0,
+        |idx| {
+            zero_queries += 1;
+            Ok(idx)
+        },
+        |_| ControlFlow::Continue(()),
+    );
+    assert_eq!(zero_queries, 0);
+}
