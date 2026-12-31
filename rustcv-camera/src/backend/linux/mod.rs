@@ -111,7 +111,7 @@ pub(crate) fn list_devices() -> Result<Vec<DeviceInfo>> {
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
             if let Some(suffix) = name_str.strip_prefix("video") {
-                if let Ok(num) = suffix.parse::<u32>() {
+                if let Some(num) = crate::backend::linux_helpers::parse_canonical_u32(suffix) {
                     nodes.push((num, format!("/dev/{name_str}")));
                 }
             }
@@ -166,7 +166,7 @@ pub(crate) fn permission_status() -> PermissionStatus {
             let name_str = name.to_string_lossy();
             if name_str
                 .strip_prefix("video")
-                .is_some_and(|s| s.parse::<u32>().is_ok())
+                .is_some_and(|s| crate::backend::linux_helpers::parse_canonical_u32(s).is_some())
             {
                 saw_any = true;
                 let path = format!("/dev/{name_str}");
@@ -571,11 +571,7 @@ impl CameraBackend for V4l2Backend {
         v4l2_sys::drain_eventfd(self.cancel_efd);
         self.timeout = config.timeout_duration();
 
-        let path = if device.starts_with('/') {
-            device.to_owned()
-        } else {
-            format!("/dev/video{device}")
-        };
+        let path = crate::backend::linux_helpers::resolve_v4l2_device_path(device)?;
 
         let (fd, buf_type) = crate::backend::linux_helpers::open_and_query_caps_with(
             || v4l2_sys::open_device(&path).map_err(|e| map_open_error(&path, e)),

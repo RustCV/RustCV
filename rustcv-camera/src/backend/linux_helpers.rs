@@ -477,6 +477,45 @@ pub(crate) fn validate_applied_pixel_format(
     Ok(())
 }
 
+/// Parse a canonical non-negative V4L2 device index (`"0"`, `"1"`, `"12"`, ...).
+///
+/// Rejects empty strings, leading `+`/`-`, leading zeros (`"00"`, `"01"`), path
+/// separators, and values exceeding `u32::MAX`.
+pub(crate) fn parse_canonical_u32(s: &str) -> Option<u32> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if s.len() > 1 && s.starts_with('0') {
+        return None;
+    }
+    s.parse::<u32>().ok()
+}
+
+/// Resolve a caller-provided Linux V4L2 device identifier into a device path without
+/// allowing relative path traversal (`"0/../tty0"`, `"0/../../etc/passwd"`).
+///
+/// - Absolute paths (`"/dev/video0"`, `"/dev/v4l/by-id/..."`) are passed through
+///   (excluding interior NULs) and validated as character devices via `fstat(S_IFCHR)`
+///   in `open_device()`.
+/// - Non-absolute identifiers must be canonical ASCII `u32` indices (`"0"`, `"2"`, ...),
+///   mapping strictly to `"/dev/video{index}"`.
+pub(crate) fn resolve_v4l2_device_path(device: &str) -> Result<String> {
+    if device.contains('\0') {
+        return Err(CameraError::DeviceNotFound(format!(
+            "invalid V4L2 device identifier containing NUL byte: {device:?}"
+        )));
+    }
+    if device.starts_with('/') {
+        return Ok(device.to_owned());
+    }
+    let Some(idx) = parse_canonical_u32(device) else {
+        return Err(CameraError::DeviceNotFound(format!(
+            "invalid V4L2 device identifier '{device}': expected an absolute path or numeric index"
+        )));
+    };
+    Ok(format!("/dev/video{idx}"))
+}
+
 #[cfg(test)]
 #[path = "linux_helpers_tests.rs"]
 mod tests;
