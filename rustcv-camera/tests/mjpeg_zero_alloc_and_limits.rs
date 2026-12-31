@@ -612,11 +612,13 @@ fn progressive_sof2_working_set_and_decode_limits_enforced() {
     let progressive_ycbcr = build_solid_jpeg(w, h, &[1, 2, 3], &[76, 85, 255], true);
     let progressive_gray = build_solid_jpeg(w, h, &[1], &[180], true);
 
-    // Working-set formula: out_bytes + sum(plane.byte_size * size_of::<i16>()).
-    // For 64x64 4:4:4 3-component: 12_288 + 3 * 64 * 64 * 2 = 36_864.
-    // For 64x64 1-component grayscale: 12_288 + 1 * 64 * 64 * 2 = 20_480.
-    let ycbcr_coeff_bytes = 3 * w as usize * h as usize * std::mem::size_of::<i16>();
-    let gray_coeff_bytes = w as usize * h as usize * std::mem::size_of::<i16>();
+    // Progressive working-set formula: out_bytes + sum(blocks * (64 * size_of::<i16>() + size_of::<u64>())).
+    // For 64x64 4:4:4 3-component (192 blocks): 12_288 + 192 * 136 = 38_400.
+    // For 64x64 1-component grayscale (64 blocks): 12_288 + 64 * 136 = 20_992.
+    let blocks_per_plane = (w as usize).div_ceil(8) * (h as usize).div_ceil(8);
+    let bytes_per_prog_block = 64 * std::mem::size_of::<i16>() + std::mem::size_of::<u64>();
+    let ycbcr_coeff_bytes = 3 * blocks_per_plane * bytes_per_prog_block;
+    let gray_coeff_bytes = blocks_per_plane * bytes_per_prog_block;
 
     // Verify both progressive JPEGs decode cleanly under generous limits.
     let generous_mat = Frame::from_slice(&progressive_ycbcr, 64, 64, 0, PixelFormat::Mjpeg, 0, 0)
