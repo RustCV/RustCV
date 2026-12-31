@@ -2090,6 +2090,61 @@ mod corevideo_tests {
             );
         }
     }
+
+    #[test]
+    fn float_to_int_and_fps_range_helpers_handle_nan_inf_and_overflow_without_ub() {
+        extern "C" {
+            fn avf_pts_seconds_to_us(pts_sec: f64) -> u64;
+            fn avf_is_valid_fps_range(min_fps: f64, max_fps: f64) -> c_int;
+            fn avf_clamp_fps_u32(fps: f64) -> u32;
+            fn avf_clamp_fps_i32(fps: f64) -> i32;
+            fn avf_fps_to_milli(fps: f64) -> i64;
+        }
+
+        // SAFETY: Pure arithmetic helpers with no pointer dereferences.
+        unsafe {
+            // PTS seconds -> microseconds
+            assert_eq!(avf_pts_seconds_to_us(0.0), 0);
+            assert_eq!(avf_pts_seconds_to_us(-1.0), 0);
+            assert_eq!(avf_pts_seconds_to_us(f64::NAN), 0);
+            assert_eq!(avf_pts_seconds_to_us(f64::NEG_INFINITY), 0);
+            assert_eq!(avf_pts_seconds_to_us(f64::INFINITY), 0);
+            assert_eq!(avf_pts_seconds_to_us(1.5), 1_500_000);
+            assert_eq!(avf_pts_seconds_to_us(1e20), u64::MAX);
+            assert_eq!(avf_pts_seconds_to_us(18_446_744_073_709.6_f64), u64::MAX);
+
+            // FPS range validation (rejects NaN, INFINITY, negative, zero max, inverted bounds)
+            assert_eq!(avf_is_valid_fps_range(f64::NAN, 30.0), 0);
+            assert_eq!(avf_is_valid_fps_range(30.0, f64::NAN), 0);
+            assert_eq!(avf_is_valid_fps_range(1.0, f64::INFINITY), 0);
+            assert_eq!(avf_is_valid_fps_range(-1.0, 30.0), 0);
+            assert_eq!(avf_is_valid_fps_range(60.0, 30.0), 0);
+            assert_eq!(avf_is_valid_fps_range(0.0, 0.0), 0);
+            assert_ne!(avf_is_valid_fps_range(15.0, 60.0), 0);
+            assert_ne!(avf_is_valid_fps_range(30.0, 30.0), 0);
+
+            // Clamped u32 / i32 / milli-FPS conversions
+            assert_eq!(avf_clamp_fps_u32(f64::NAN), 1);
+            assert_eq!(avf_clamp_fps_u32(f64::NEG_INFINITY), 1);
+            assert_eq!(avf_clamp_fps_u32(f64::INFINITY), 1);
+            assert_eq!(avf_clamp_fps_u32(-5.0), 1);
+            assert_eq!(avf_clamp_fps_u32(0.4), 1);
+            assert_eq!(avf_clamp_fps_u32(29.97), 30);
+            assert_eq!(avf_clamp_fps_u32(1e12), u32::MAX);
+
+            assert_eq!(avf_clamp_fps_i32(f64::NAN), 1);
+            assert_eq!(avf_clamp_fps_i32(f64::INFINITY), 1);
+            assert_eq!(avf_clamp_fps_i32(-5.0), 1);
+            assert_eq!(avf_clamp_fps_i32(59.94), 60);
+            assert_eq!(avf_clamp_fps_i32(1e12), i32::MAX);
+
+            assert_eq!(avf_fps_to_milli(f64::NAN), 0);
+            assert_eq!(avf_fps_to_milli(f64::INFINITY), 0);
+            assert_eq!(avf_fps_to_milli(-10.0), 0);
+            assert_eq!(avf_fps_to_milli(29.97), 29_970);
+            assert_eq!(avf_fps_to_milli(1e12), i64::from(u32::MAX) * 1000);
+        }
+    }
 }
 
 // ─── Part 4: Session Lifecycle State Machine Tests (Issue #29) ──────────────
