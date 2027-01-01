@@ -60,9 +60,9 @@ pub(crate) const DEFAULT_FPS: u32 = 30;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FrameRate {
     /// Numerator in frames (MSMF `MF_MT_FRAME_RATE` high 32 bits; V4L2 `timeperframe.denominator`).
-    pub num: u32,
+    num: u32,
     /// Denominator in seconds (MSMF `MF_MT_FRAME_RATE` low 32 bits; V4L2 `timeperframe.numerator`).
-    pub den: u32,
+    den: u32,
 }
 
 impl FrameRate {
@@ -249,7 +249,8 @@ fn format_penalty(pf: PixelFormat, effective_milli_fps: u64, turbojpeg_enabled: 
 /// Select the best capture mode from `candidates` using the unified cross-platform
 /// lexicographic negotiation policy.
 ///
-/// Returns [`CameraError::FormatNotSupported`] if no candidate satisfies the format filter.
+/// Ignore modes with a zero width or height. Returns [`CameraError::FormatNotSupported`]
+/// if no remaining candidate satisfies the format filter.
 pub(crate) fn select_best_mode(
     candidates: &[ModeCandidate],
     config: &CameraConfig,
@@ -264,7 +265,10 @@ pub(crate) fn select_best_mode(
     let mut best: Option<(ModeRankKey, &ModeCandidate, ResolvedFps)> = None;
 
     for cand in candidates {
-        // Hard filter 1: respect explicit pixel_format, or skip undecodable / reserved formats in auto mode.
+        if cand.width == 0 || cand.height == 0 {
+            continue;
+        }
+        // Respect explicit pixel_format, or skip undecodable / reserved formats in auto mode.
         if let Some(req_pf) = config.pixel_format {
             if cand.pixel_format != req_pf {
                 continue;
@@ -560,6 +564,30 @@ mod tests {
         let sel_max = select_best_mode(&modes, &cfg_max, false).unwrap();
         assert_eq!(sel_max.pixel_format, PixelFormat::Yuyv);
         assert_eq!(sel_max.target_fps, 30);
+    }
+
+    #[test]
+    fn skips_zero_dimensions_before_ranking_modes() {
+        let modes = [
+            discrete_mode(0, PixelFormat::Yuyv, 0, 0, &[30]),
+            discrete_mode(1, PixelFormat::Yuyv, 0, 120, &[30]),
+            discrete_mode(2, PixelFormat::Yuyv, 160, 0, &[30]),
+            discrete_mode(3, PixelFormat::Mjpeg, 640, 480, &[30]),
+        ];
+        let cfg = CameraConfig::new().resolution(160, 120);
+        let selected = select_best_mode(&modes, &cfg, false).unwrap();
+        assert_eq!(selected.index, 3);
+    }
+
+    #[test]
+    fn rejects_explicit_format_when_only_matching_modes_are_empty() {
+        let modes = [
+            discrete_mode(0, PixelFormat::Yuyv, 0, 480, &[30]),
+            discrete_mode(1, PixelFormat::Mjpeg, 640, 480, &[30]),
+        ];
+        let cfg = CameraConfig::new().pixel_format(PixelFormat::Yuyv);
+        let err = select_best_mode(&modes, &cfg, false).unwrap_err();
+        assert!(matches!(err, CameraError::FormatNotSupported));
     }
 
     #[test]
