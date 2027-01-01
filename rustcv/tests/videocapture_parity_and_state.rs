@@ -162,6 +162,72 @@ fn default_cfg() -> CameraConfig {
 }
 
 #[test]
+fn resolution_changes_preserve_release_and_end_of_stream_on_both_wrappers() {
+    for end_of_stream in [false, true] {
+        for fail_open in [false, true] {
+            let backend = || {
+                let change = if fail_open {
+                    OpenOutcome::Err(CameraError::ResolutionNotSupported(32, 24))
+                } else {
+                    OpenOutcome::Negotiate {
+                        width: 32,
+                        height: 24,
+                    }
+                };
+                ScriptedBackend::new(
+                    vec![
+                        OpenOutcome::Negotiate {
+                            width: 64,
+                            height: 48,
+                        },
+                        change,
+                        OpenOutcome::Negotiate {
+                            width: 64,
+                            height: 48,
+                        },
+                    ],
+                    vec![DequeueStep::Error(CameraError::EndOfStream)],
+                )
+            };
+            let mut cap = VideoCapture::from_backend(backend(), "facade", default_cfg()).unwrap();
+            let mut camera_cap =
+                CameraVideoCapture::from_backend(backend(), "camera", default_cfg()).unwrap();
+            if end_of_stream {
+                assert!(!cap.read(&mut Mat::empty()).unwrap());
+                assert!(!camera_cap.read(&mut CameraMat::new()).unwrap());
+            } else {
+                cap.release();
+                camera_cap.release();
+            }
+            assert!(!cap.is_opened());
+            assert!(!camera_cap.is_opened());
+
+            let facade_result = cap.set_resolution(32, 24);
+            if end_of_stream {
+                assert_eq!(facade_result.is_err(), fail_open);
+            } else {
+                // The facade releases the whole source; the camera wrapper retains it.
+                assert!(matches!(
+                    facade_result,
+                    Err(RustCvError::Camera(CameraError::StreamNotStarted))
+                ));
+            }
+            assert_eq!(camera_cap.set_resolution(32, 24).is_err(), fail_open);
+            assert!(!cap.is_opened());
+            assert!(!camera_cap.is_opened());
+            let expected = if fail_open { (64, 48) } else { (32, 24) };
+            let facade_expected = if end_of_stream { expected } else { (0, 0) };
+            assert_eq!((cap.width(), cap.height()), facade_expected);
+            assert_eq!((camera_cap.width(), camera_cap.height()), expected);
+            assert!(matches!(
+                camera_cap.read(&mut CameraMat::new()),
+                Err(CameraError::StreamNotStarted)
+            ));
+        }
+    }
+}
+
+#[test]
 fn videocapture_is_opened_transitions_to_false_on_eos_disconnect_and_failed_rollback() {
     // 1. EndOfStream: read() returns Ok(false) and is_opened() becomes false on both wrappers.
     {

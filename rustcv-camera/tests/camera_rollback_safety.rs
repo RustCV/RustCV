@@ -40,6 +40,7 @@ struct StatefulMockBackend {
     open_count: usize,
     start_count: usize,
     open_history: Vec<OpenCall>,
+    initial_resolved: Option<ResolvedConfig>,
 }
 
 impl StatefulMockBackend {
@@ -60,6 +61,7 @@ impl StatefulMockBackend {
             open_count: 0,
             start_count: 0,
             open_history: Vec::new(),
+            initial_resolved: None,
         }
     }
 }
@@ -71,20 +73,36 @@ impl CameraBackend for StatefulMockBackend {
             return Err(CameraError::DeviceBusy);
         }
 
-        let w = config.requested_width().unwrap_or(self.width);
-        let h = config.requested_height().unwrap_or(self.height);
+        let initial = if self.open_count == 1 {
+            self.initial_resolved.take()
+        } else {
+            None
+        };
+        let w = initial.as_ref().map_or_else(
+            || config.requested_width().unwrap_or(self.width),
+            |resolved| resolved.width,
+        );
+        let h = initial.as_ref().map_or_else(
+            || config.requested_height().unwrap_or(self.height),
+            |resolved| resolved.height,
+        );
         if self.fail_open_dims == Some((w, h)) {
             return Err(CameraError::ResolutionNotSupported(w, h));
         }
 
-        let fps = if config.is_max_fps() {
+        let fps = if let Some(resolved) = &initial {
+            resolved.fps
+        } else if config.is_max_fps() {
             self.max_fps_value
         } else if let Some(explicit) = config.target_fps() {
             explicit
         } else {
             self.fps
         };
-        let pixel_format = config.requested_pixel_format().unwrap_or(self.pixel_format);
+        let pixel_format = initial.as_ref().map_or_else(
+            || config.requested_pixel_format().unwrap_or(self.pixel_format),
+            |resolved| resolved.pixel_format,
+        );
 
         self.open_history.push(OpenCall {
             requested_width: config.requested_width(),
@@ -155,6 +173,120 @@ impl CameraBackend for StatefulMockBackend {
             color_range: ColorRange::Limited,
             metadata: None,
         })
+    }
+}
+
+#[test]
+fn set_resolution_preserves_stopped_state_on_success_and_rollback() {
+    for fail_open in [false, true] {
+        let mut backend = StatefulMockBackend::new(64, 48, 30, PixelFormat::Yuyv);
+        if fail_open {
+            backend.fail_open_dims = Some((32, 24));
+        }
+        // A stopped camera must never try to start, on either the new mode or rollback.
+        backend.fail_start_on_call = Some(2);
+        let mut cam = Camera::from_backend(backend, "mock", CameraConfig::new()).unwrap();
+        cam.stop().unwrap();
+
+        let result = cam.set_resolution(32, 24);
+        if fail_open {
+            assert!(matches!(
+                result,
+                Err(CameraError::ResolutionNotSupported(32, 24))
+            ));
+            assert_eq!((cam.width(), cam.height()), (64, 48));
+        } else {
+            result.unwrap();
+            assert_eq!((cam.width(), cam.height()), (32, 24));
+            // Repeated reconfiguration must also preserve the stopped state.
+            cam.set_resolution(16, 12).unwrap();
+            assert_eq!((cam.width(), cam.height()), (16, 12));
+        }
+        assert!(!cam.is_streaming());
+        assert!(!cam.backend().started);
+        assert_eq!(cam.backend().start_count, 1);
+        assert!(matches!(
+            cam.next_frame(),
+            Err(CameraError::StreamNotStarted)
+        ));
+    }
+}
+
+#[test]
+fn stopped_resolution_change_reports_rollback_open_failure_without_starting() {
+    let mut backend = StatefulMockBackend::new(64, 48, 30, PixelFormat::Yuyv);
+    backend.fail_open_dims = Some((32, 24));
+    backend.fail_open_on_call = Some(3);
+    let mut cam = Camera::from_backend(backend, "mock", CameraConfig::new()).unwrap();
+    cam.stop().unwrap();
+
+    assert!(matches!(
+        cam.set_resolution(32, 24),
+        Err(CameraError::Disconnected(_))
+    ));
+    assert!(!cam.is_streaming());
+    assert!(!cam.backend().started);
+    assert_eq!(cam.backend().start_count, 1);
+}
+
+#[test]
+fn rollback_restores_negotiated_mode_without_replacing_caller_preferences() {
+    for stopped in [false, true] {
+        let mut backend = StatefulMockBackend::new(64, 48, 30, PixelFormat::Yuyv);
+        backend.initial_resolved = Some(ResolvedConfig {
+            width: 64,
+            height: 48,
+            fps: 30,
+            pixel_format: PixelFormat::Yuyv,
+            buffer_count: 5,
+        });
+        backend.fail_open_dims = Some((32, 24));
+        let requested = CameraConfig::new()
+            .resolution(128, 96)
+            .fps(60)
+            .pixel_format(PixelFormat::Mjpeg);
+        let mut cam = Camera::from_backend(backend, "mock", requested).unwrap();
+        let previous = cam.config().clone();
+        if stopped {
+            cam.stop().unwrap();
+        }
+
+        assert!(matches!(
+            cam.set_resolution(32, 24),
+            Err(CameraError::ResolutionNotSupported(32, 24))
+        ));
+        assert_eq!(cam.config(), &previous);
+        assert_eq!(cam.is_streaming(), !stopped);
+        let rollback = cam.backend().open_history.last().unwrap();
+        assert_eq!(rollback.requested_width, Some(64));
+        assert_eq!(rollback.requested_height, Some(48));
+        assert_eq!(rollback.target_fps, Some(30));
+        assert_eq!(rollback.requested_pixel_format, Some(PixelFormat::Yuyv));
+
+        cam.set_resolution(16, 12).unwrap();
+        let next = cam.backend().open_history.last().unwrap();
+        assert_eq!(next.target_fps, Some(60));
+        assert_eq!(next.requested_pixel_format, Some(PixelFormat::Mjpeg));
+        assert_eq!(cam.is_streaming(), !stopped);
+    }
+}
+
+#[test]
+fn rollback_does_not_request_zero_when_negotiated_fps_is_unknown() {
+    for requested in [CameraConfig::new(), CameraConfig::new().fps(60)] {
+        let mut backend = StatefulMockBackend::new(64, 48, 0, PixelFormat::Yuyv);
+        backend.initial_resolved = Some(ResolvedConfig {
+            width: 64,
+            height: 48,
+            fps: 0,
+            pixel_format: PixelFormat::Yuyv,
+            buffer_count: 5,
+        });
+        backend.fail_open_dims = Some((32, 24));
+        let mut cam = Camera::from_backend(backend, "mock", requested).unwrap();
+        assert!(cam.set_resolution(32, 24).is_err());
+        assert_eq!(cam.backend().open_history.last().unwrap().target_fps, None);
+        assert!(cam.is_streaming());
     }
 }
 
