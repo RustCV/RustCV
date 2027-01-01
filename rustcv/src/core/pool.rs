@@ -638,6 +638,63 @@ mod tests {
     }
 
     #[test]
+    fn aligned_pool_alignment_upgrade_preserves_larger_equal_alignment_buffer() {
+        let pool = AlignedMatPool::new(2, 1).unwrap();
+        let large = pool
+            .acquire_aligned(16, 16, 1, ElementType::U8, TensorLayout::Hwc, 1)
+            .unwrap();
+        let small = pool
+            .acquire_aligned(4, 4, 1, ElementType::U8, TensorLayout::Hwc, 1)
+            .unwrap();
+        let high = pool
+            .acquire_aligned(8, 8, 1, ElementType::F32, TensorLayout::Hwc, 1)
+            .unwrap();
+        let large_ptr = large.as_ptr();
+        let high_ptr = high.as_ptr();
+        drop(large);
+        drop(small);
+        drop(high);
+
+        let guard = pool.buffers.lock().unwrap();
+        assert_eq!(guard.len(), 2);
+        assert!(guard.iter().any(|m| m.as_ptr() == large_ptr));
+        assert!(guard.iter().any(|m| m.as_ptr() == high_ptr));
+    }
+
+    #[test]
+    fn aligned_pool_concurrent_returns_retain_upgrades_within_cap() {
+        use std::sync::Barrier;
+
+        for max_pooled in [0, 1, 2] {
+            let pool = AlignedMatPool::new(max_pooled, 1).unwrap();
+            let barrier = Barrier::new(3);
+            std::thread::scope(|scope| {
+                for elem_type in [ElementType::U8, ElementType::U16, ElementType::F32] {
+                    let pool = &pool;
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        let mat = pool
+                            .acquire_aligned(8, 8, 1, elem_type, TensorLayout::Hwc, 1)
+                            .unwrap();
+                        // Hold all buffers until the three distinct alignments are allocated.
+                        barrier.wait();
+                        drop(mat);
+                    });
+                }
+            });
+
+            let guard = pool.buffers.lock().unwrap();
+            assert_eq!(guard.len(), max_pooled);
+            if max_pooled > 0 {
+                assert!(guard.iter().any(|m| m.alignment() == 4));
+            }
+            if max_pooled == 2 {
+                assert!(guard.iter().any(|m| m.alignment() == 2));
+            }
+        }
+    }
+
+    #[test]
     fn aligned_pool_failed_alignment_upgrade_preserves_cached_buffer() {
         let pool = AlignedMatPool::new(1, 1).unwrap();
         let mat = pool
