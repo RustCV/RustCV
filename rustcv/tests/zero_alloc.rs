@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use rustcv::core::aligned::{AlignedBuf, SIMD_ALIGN};
 use rustcv::core::f16::F16;
 use rustcv::core::mat::{ElementType, Mat, ScratchBuf, TensorLayout};
-use rustcv::core::pool::MatPool;
+use rustcv::core::pool::{AlignedMatPool, MatPool};
 use rustcv::imgproc::{
     apply_color_map_into, blob_from_image_into, box_blur_into, calc_hist_channel_into,
     calc_hist_into, calc_hist_view_channel_into, calc_hist_view_into, canny_into, circle,
@@ -401,6 +401,40 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
     assert_eq!(
         pool_allocs, 0,
         "expected 0 heap allocations in steady-state AlignedBuf + MatPool loop, observed {pool_allocs}"
+    );
+
+    // Issue #130: a full pool must retain an alignment upgrade rather than repeatedly
+    // allocating F32 buffers while its only idle slot still holds a U8 allocation.
+    let aligned_pool = AlignedMatPool::new(1, 1).unwrap();
+    drop(
+        aligned_pool
+            .acquire_aligned(64, 128, 3, ElementType::U8, TensorLayout::Hwc, 1)
+            .unwrap(),
+    );
+    // Allow the initial allocation that upgrades the guaranteed alignment from 1 to 4.
+    drop(
+        aligned_pool
+            .acquire_aligned(64, 128, 3, ElementType::F32, TensorLayout::Hwc, SIMD_ALIGN)
+            .unwrap(),
+    );
+    let aligned_pool_allocs = measure_allocs(|| {
+        for _ in 0..8 {
+            for elem_type in [ElementType::U8, ElementType::U16, ElementType::F32] {
+                for layout in [TensorLayout::Hwc, TensorLayout::Chw] {
+                    let mat = aligned_pool
+                        .acquire_aligned(64, 96, 3, elem_type, layout, SIMD_ALIGN)
+                        .unwrap();
+                    assert!(mat.alignment() >= elem_type.byte_size());
+                    assert_eq!(mat.as_ptr() as usize % elem_type.byte_size(), 0);
+                    assert_eq!(mat.step() % SIMD_ALIGN, 0);
+                    std::hint::black_box(mat.as_slice());
+                }
+            }
+        }
+    });
+    assert_eq!(
+        aligned_pool_allocs, 0,
+        "expected 0 heap allocations after AlignedMatPool alignment upgrade, observed {aligned_pool_allocs}"
     );
 
     // Under `--features parallel`, verify that row-striped multi-core operators inside a warmed

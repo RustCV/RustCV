@@ -7,8 +7,9 @@
 //! an unbounded global allocator cache or a complex slab allocator, [`MatPool`] implements a
 //! **bounded best-fit recycling pool**:
 //!
-//! 1. **Bounded memory ceiling (`max_pooled`)**: caps peak idle RAM so bursts or resolution
-//!    switches cannot leak memory indefinitely.
+//! 1. **Bounded idle buffer count (`max_pooled`)**: limits the number of cached buffers,
+//!    not their total bytes. Buffers retain their capacity after resolution spikes until
+//!    reused, replaced, or released by `clear()` or dropping the pool.
 //! 2. **Best-fit capacity selection (`O(N)` over a small bounded vector)**: on [`MatPool::acquire`],
 //!    picks the *smallest* cached `Mat` whose `Vec<u8>::capacity()` already satisfies the request.
 //!    This avoids wasting a 1080p buffer on a 224×224 thumbnail while keeping larger buffers ready
@@ -32,8 +33,9 @@ use crate::error::{Result, RustCvError};
 ///
 /// Checking out a [`PooledMat`] reuses an existing backing `Vec<u8>` whenever capacity suffices
 /// (selecting the smallest pooled buffer that fits) and automatically returns the buffer to the
-/// pool on [`Drop`], keeping steady-state frame pipelines at zero heap allocations without
-/// risking unbounded memory growth.
+/// pool on [`Drop`], keeping steady-state frame pipelines at zero heap allocations. The pool
+/// limits idle buffer count, not total cached bytes; call [`Self::clear`] to release retained
+/// capacity after transient large frames.
 ///
 /// **Note on stale bytes:** Like [`Mat::ensure_size`] and [`crate::ScratchBuf`], recycled buffers
 /// may retain bytes from previous uses when reused in place without growing. Callers that need
@@ -301,6 +303,12 @@ impl fmt::Debug for PooledMat<'_> {
 ///
 /// Recycled [`crate::AlignedBuf`] capacity is reused across acquisitions on [`Drop`] without
 /// heap reallocation whenever capacity and alignment already suffice.
+/// When the idle cache is full, returning a higher-alignment buffer replaces the entry with
+/// the lowest alignment (then smallest capacity), allowing subsequent requests to reuse the
+/// upgraded alignment. Higher-alignment buffers also support lower-alignment requests.
+///
+/// `max_pooled` limits idle buffer count, not total cached bytes. Buffers may retain capacity
+/// from larger frames; call [`Self::clear`] to release it.
 pub struct AlignedMatPool {
     buffers: Mutex<Vec<AlignedMat>>,
     max_pooled: usize,
@@ -527,6 +535,18 @@ impl Drop for PooledAlignedMat<'_> {
             let mut guard = self.pool.buffers.lock().unwrap_or_else(|e| e.into_inner());
             if guard.len() < self.pool.max_pooled {
                 guard.push(mat);
+            } else if let Some(idx) = guard
+                .iter()
+                .enumerate()
+                .filter(|(_, cached)| cached.alignment() < mat.alignment())
+                .min_by_key(|(_, cached)| (cached.alignment(), cached.as_buf().capacity()))
+                .map(|(idx, _)| idx)
+            {
+                // Keep alignment upgrades even when incompatible idle entries fill the pool.
+                // Release the displaced allocation after unlocking the pool.
+                let evicted = std::mem::replace(&mut guard[idx], mat);
+                drop(guard);
+                drop(evicted);
             }
         }
     }
@@ -553,6 +573,88 @@ mod tests {
     #[cfg(all(not(miri), not(target_pointer_width = "64")))]
     const fn oom_acquire_dims() -> (i32, i32) {
         (32_768, 16_384)
+    }
+
+    #[test]
+    fn aligned_pool_retains_alignment_upgrades_in_a_single_slot() {
+        let pool = AlignedMatPool::new(1, 1).unwrap();
+        for elem_type in [ElementType::U8, ElementType::U16, ElementType::F32] {
+            let mat = pool
+                .acquire_aligned(8, 8, 1, elem_type, TensorLayout::Hwc, 1)
+                .unwrap();
+            let ptr = mat.as_ptr();
+            drop(mat);
+
+            let guard = pool.buffers.lock().unwrap();
+            assert_eq!(guard.len(), 1);
+            assert_eq!(guard[0].as_ptr(), ptr);
+            assert_eq!(guard[0].alignment(), elem_type.byte_size());
+        }
+    }
+
+    #[test]
+    fn aligned_pool_replaces_weakest_alignment_without_downgrading() {
+        let pool = AlignedMatPool::new(2, 1).unwrap();
+        // Keep all three checked out so each has a distinct guaranteed alignment.
+        let low = pool
+            .acquire_aligned(8, 8, 1, ElementType::U8, TensorLayout::Hwc, 1)
+            .unwrap();
+        let mid = pool
+            .acquire_aligned(8, 8, 1, ElementType::U16, TensorLayout::Hwc, 1)
+            .unwrap();
+        let high = pool
+            .acquire_aligned(8, 8, 1, ElementType::F32, TensorLayout::Hwc, 1)
+            .unwrap();
+        let mid_ptr = mid.as_ptr();
+        let high_ptr = high.as_ptr();
+        drop(mid);
+        drop(low);
+        drop(high);
+
+        {
+            let guard = pool.buffers.lock().unwrap();
+            assert_eq!(guard.len(), 2);
+            assert!(guard.iter().any(|m| m.as_ptr() == mid_ptr));
+            assert!(guard.iter().any(|m| m.as_ptr() == high_ptr));
+        }
+
+        // A less-aligned return must not evict either entry from the full pool.
+        let mid = pool
+            .acquire_aligned(8, 8, 1, ElementType::U16, TensorLayout::Hwc, 1)
+            .unwrap();
+        let high = pool
+            .acquire_aligned(8, 8, 1, ElementType::F32, TensorLayout::Hwc, 1)
+            .unwrap();
+        let low = pool
+            .acquire_aligned(8, 8, 1, ElementType::U8, TensorLayout::Hwc, 1)
+            .unwrap();
+        drop(high);
+        drop(mid);
+        drop(low);
+        let guard = pool.buffers.lock().unwrap();
+        assert_eq!(guard.len(), 2);
+        assert!(guard.iter().any(|m| m.as_ptr() == mid_ptr));
+        assert!(guard.iter().any(|m| m.as_ptr() == high_ptr));
+    }
+
+    #[test]
+    fn aligned_pool_failed_alignment_upgrade_preserves_cached_buffer() {
+        let pool = AlignedMatPool::new(1, 1).unwrap();
+        let mat = pool
+            .acquire_aligned(8, 8, 1, ElementType::U8, TensorLayout::Hwc, 1)
+            .unwrap();
+        let ptr = mat.as_ptr();
+        drop(mat);
+
+        let (rows, cols) = oom_acquire_dims();
+        assert!(matches!(
+            pool.acquire_aligned(rows, cols, 1, ElementType::F32, TensorLayout::Hwc, 1),
+            Err(RustCvError::MemoryLimitExceeded(_))
+        ));
+        let guard = pool.buffers.lock().unwrap();
+        assert_eq!(guard.len(), 1);
+        assert_eq!(guard[0].as_ptr(), ptr);
+        assert_eq!(guard[0].alignment(), 1);
     }
 
     #[test]
