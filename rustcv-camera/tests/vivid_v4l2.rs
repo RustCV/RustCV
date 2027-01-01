@@ -82,4 +82,9 @@ fn vivid_real_v4l2_capture_controls_cancel_and_rollback() {
         matches!(err, CameraError::Cancelled),
         "expected Cancelled, got {err:?}"
     );
+
+    // The early cancellation check can leave a wakeup pending in the eventfd.
+    cancel.reset();
+    assert!(cam.read_decoded(&mut mat).expect("resume after reset"));
+    assert!(!mat.is_empty());
 }
