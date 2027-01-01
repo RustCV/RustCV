@@ -145,6 +145,49 @@ fn rotation_matrix_2d_conventions_and_fixed_point() {
 }
 
 #[test]
+fn warp_affine_inversion_is_scale_invariant_and_rejects_invalid_results() {
+    let src = Mat::try_new(1, 1, 1).unwrap();
+
+    for scale in [1e-6, 1e-200, 1e200] {
+        let matrix = [scale, 0.0, 0.0, 0.0, scale, 0.0];
+        assert!(
+            warp_affine(
+                &src,
+                &matrix,
+                1,
+                1,
+                Interpolation::Nearest,
+                BorderMode::Replicate,
+            )
+            .is_ok(),
+            "well-conditioned scale {scale} should be invertible"
+        );
+    }
+
+    for matrix in [
+        [0.0; 6],
+        [1.0, 2.0, 0.0, 2.0, 4.0, 0.0],
+        [1.0, 0.0, 0.0, 0.0, 1e-14, 0.0],
+        [f64::from_bits(1), 0.0, 0.0, 0.0, f64::from_bits(1), 0.0],
+        [f64::NAN, 0.0, 0.0, 0.0, 1.0, 0.0],
+        [f64::INFINITY, 0.0, 0.0, 0.0, 1.0, 0.0],
+    ] {
+        assert!(
+            warp_affine(
+                &src,
+                &matrix,
+                1,
+                1,
+                Interpolation::Nearest,
+                BorderMode::Replicate,
+            )
+            .is_err(),
+            "invalid affine matrix {matrix:?} should be rejected"
+        );
+    }
+}
+
+#[test]
 fn warp_affine_all_channels_strided_identity_translation_and_rotation() {
     let identity = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
     let trans = [1.0, 0.0, 3.0, 0.0, 1.0, 2.0];
@@ -486,7 +529,7 @@ fn validation_errors_preserve_dst_strong_exception_safety() {
     for bad_m in [
         [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         [1.0, 2.0, 0.0, 2.0, 4.0, 0.0],
-        [1e-7, 0.0, 0.0, 0.0, 1e-7, 0.0], // det = 1e-14 <= 1e-12
+        [1.0, 0.0, 0.0, 0.0, 1e-14, 0.0], // normalized det = 1e-14 < 1e-12
         [f64::NAN, 0.0, 0.0, 0.0, 1.0, 0.0],
         [1.0, 0.0, f64::INFINITY, 0.0, 1.0, 0.0],
     ] {

@@ -379,17 +379,31 @@ fn invert_affine(m: &[f64; 6]) -> Result<[f64; 6]> {
     }
 
     let [m00, m01, m02, m10, m11, m12] = *m;
-    let det = m00 * m11 - m01 * m10;
-    if !det.is_finite() || det.abs() <= SINGULAR_EPS {
+    let linear_max_abs = m00.abs().max(m01.abs()).max(m10.abs()).max(m11.abs());
+    if linear_max_abs == 0.0 {
+        return Err(RustCvError::InvalidDimensions(
+            "affine matrix is singular or ill-conditioned (zero linear part)".to_string(),
+        ));
+    }
+
+    let (a00, a01, a10, a11) = (
+        m00 / linear_max_abs,
+        m01 / linear_max_abs,
+        m10 / linear_max_abs,
+        m11 / linear_max_abs,
+    );
+    let det = a00 * a11 - a01 * a10;
+    let adj_max_abs = a00.abs().max(a01.abs()).max(a10.abs()).max(a11.abs());
+    if !det.is_finite() || det.abs() < SINGULAR_EPS * adj_max_abs {
         return Err(RustCvError::InvalidDimensions(format!(
             "affine matrix is singular or ill-conditioned (det = {det})"
         )));
     }
 
-    let inv00 = m11 / det;
-    let inv01 = -m01 / det;
-    let inv10 = -m10 / det;
-    let inv11 = m00 / det;
+    let inv00 = (a11 / det) / linear_max_abs;
+    let inv01 = (-a01 / det) / linear_max_abs;
+    let inv10 = (-a10 / det) / linear_max_abs;
+    let inv11 = (a00 / det) / linear_max_abs;
     let inv_tx = -(inv00 * m02 + inv01 * m12);
     let inv_ty = -(inv10 * m02 + inv11 * m12);
 
