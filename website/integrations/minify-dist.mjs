@@ -1,5 +1,5 @@
 import { readdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
-import { extname, join } from 'node:path';
+import { extname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 // Provided transitively by Astro/Vite (pinned in website/package-lock.json).
 import { transform } from 'esbuild';
@@ -31,10 +31,20 @@ async function collectFiles(dir) {
   return results;
 }
 
-function getScriptType(attrs) {
-  const match = attrs.match(/\btype\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i);
-  if (!match) return '';
-  return (match[1] ?? match[2] ?? match[3] ?? '').trim().toLowerCase();
+// Comments, scripts, styles and verbatim blocks, whichever starts first. What is
+// inside one of them is its content, even if it looks like another one.
+const RAW_BLOCKS =
+  /<!--([\s\S]*?)-->|<(script|style)(\b[^>]*)>([\s\S]*?)<\/\2>|<(pre|code|textarea)\b[^>]*>[\s\S]*?<\/\5>/gi;
+
+function parseAttributes(attrs) {
+  const parsed = new Map();
+  for (const [, name, double, single, bare] of attrs.matchAll(
+    /([^\s"'>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g
+  )) {
+    const key = name.toLowerCase();
+    if (!parsed.has(key)) parsed.set(key, double ?? single ?? bare ?? '');
+  }
+  return parsed;
 }
 
 async function replaceAsync(input, regex, asyncFn) {
@@ -50,6 +60,35 @@ async function replaceAsync(input, regex, asyncFn) {
   return input.replace(regex, () => replacements[idx++]);
 }
 
+async function minifyScript(attrs, body) {
+  const attributes = parseAttributes(attrs);
+  const type = (attributes.get('type') ?? '').trim().toLowerCase();
+  // Skip external scripts and non-JS data blocks.
+  if (attributes.has('src') || !JS_SCRIPT_TYPES.has(type) || !body.trim()) return body;
+
+  const result = await transform(body, {
+    loader: 'js',
+    format: type === 'module' ? 'esm' : undefined,
+    minify: true,
+    legalComments: 'none',
+    target: 'esnext',
+  });
+  const minified = result.code.trim();
+  return !minified || minified.length >= body.length || /<\/script/i.test(minified) ? body : minified;
+}
+
+async function minifyStyle(body) {
+  if (!body.trim()) return body;
+
+  const result = await transform(body, {
+    loader: 'css',
+    minify: true,
+    legalComments: 'none',
+  });
+  const minified = result.code.trim();
+  return !minified || minified.length >= body.length || /<\/style/i.test(minified) ? body : minified;
+}
+
 async function minifyHtml(html) {
   // Choose a placeholder prefix guaranteed absent from this HTML document.
   let marker = '__RUSTCV_PRESERVE_';
@@ -57,66 +96,28 @@ async function minifyHtml(html) {
     marker += 'X_';
   }
 
-  // Protect preformatted/code/textarea blocks verbatim before any transformation.
+  // Take every raw block out before touching whitespace. Only the content of
+  // comments, scripts and styles is taken out, so the newlines around their tags
+  // still collapse.
   const preserved = [];
-  let out = html.replace(
-    /<(pre|code|textarea)\b[^>]*>[\s\S]*?<\/\1>/gi,
-    (match) => {
-      const id = preserved.push(match) - 1;
-      return `${marker}${id}__`;
-    }
-  );
+  const preserve = (content) => {
+    const id = preserved.push(content) - 1;
+    return `${marker}${id}__`;
+  };
+  let out = await replaceAsync(html, RAW_BLOCKS, async (full, comment, tag, attrs, body) => {
+    if (comment !== undefined) return `<!--${preserve(comment)}-->`;
+    if (tag === undefined) return preserve(full);
 
-  // Minify inline JavaScript <script> tags (skip external scripts and non-JS data blocks).
-  out = await replaceAsync(
-    out,
-    /<script(\b[^>]*)>([\s\S]*?)<\/script>/gi,
-    async (full, attrs, body) => {
-      if (/\bsrc\s*=/i.test(attrs)) return full;
-      const scriptType = getScriptType(attrs);
-      if (!JS_SCRIPT_TYPES.has(scriptType)) return full;
-      if (!body.trim()) return full;
-
-      const result = await transform(body, {
-        loader: 'js',
-        format: scriptType === 'module' ? 'esm' : undefined,
-        minify: true,
-        legalComments: 'none',
-        target: 'esnext',
-      });
-      const minified = result.code.trim();
-      if (!minified || minified.length >= body.length || /<\/script/i.test(minified)) {
-        return full;
-      }
-      return `<script${attrs}>${minified}</script>`;
-    }
-  );
-
-  // Minify inline <style> tags.
-  out = await replaceAsync(
-    out,
-    /<style(\b[^>]*)>([\s\S]*?)<\/style>/gi,
-    async (full, attrs, body) => {
-      if (!body.trim()) return full;
-
-      const result = await transform(body, {
-        loader: 'css',
-        minify: true,
-        legalComments: 'none',
-      });
-      const minified = result.code.trim();
-      if (!minified || minified.length >= body.length || /<\/style/i.test(minified)) {
-        return full;
-      }
-      return `<style${attrs}>${minified}</style>`;
-    }
-  );
+    const minified =
+      tag.toLowerCase() === 'script' ? await minifyScript(attrs, body) : await minifyStyle(body);
+    return `<${tag}${attrs}>${preserve(minified)}</${tag}>`;
+  });
 
   // Collapse residual newlines strictly adjacent to block/structural tags so
   // inline spacing (e.g. between adjacent <a> or <span> elements) stays intact.
   out = out.replace(COLLAPSE_BEFORE_BLOCK, '>').replace(COLLAPSE_AFTER_BLOCK, '$1');
 
-  // Restore protected blocks verbatim.
+  // Restore the raw blocks.
   if (preserved.length > 0) {
     const restoreRegex = new RegExp(`${marker}(\\d+)__`, 'g');
     out = out.replace(restoreRegex, (_, idx) => preserved[Number(idx)]);
@@ -147,7 +148,7 @@ export default function minifyDist() {
         let removedDtsCount = 0;
 
         for (const file of files) {
-          const rel = file.slice(distDir.length).replace(/\\/g, '/');
+          const rel = relative(distDir, file).replace(/\\/g, '/');
 
           // Remove TypeScript declarations copied from public/wasm/ (unused in production).
           if (rel.startsWith('wasm/') && rel.endsWith('.d.ts')) {

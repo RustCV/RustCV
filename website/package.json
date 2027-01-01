@@ -8,7 +8,8 @@
     "build": "astro build",
     "build:wasm": "REPO_ROOT=$(git rev-parse --show-toplevel) && RUSTFLAGS=\"-C target-feature=+simd128 --remap-path-prefix=${REPO_ROOT}=. --remap-path-prefix=${HOME}=~\" wasm-pack build wasm --target web --out-dir ../public/wasm --out-name rustcv_wasm_demo --release --no-pack --no-gitignore",
     "preview": "astro preview",
-    "astro": "astro"
+    "astro": "astro",
+    "test": "node --test \"integrations/*.test.mjs\""
   },
   "dependencies": {
     "@astrojs/sitemap": "^3.3.0",
