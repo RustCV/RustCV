@@ -168,11 +168,15 @@ impl<B: CameraBackend> Camera<B> {
 
     /// Dynamically change the capture resolution (hot-reloading) with **atomic rollback**.
     ///
+    /// Preserves the stream state: a stopped or exhausted camera remains stopped on both
+    /// success and rollback. Only a previously active stream is restarted.
+    ///
     /// If opening or starting the stream at `(width, height)` fails, `Camera` automatically
     /// attempts to restore the previous working configuration so the camera handle remains usable.
     /// If the rollback itself fails, [`Self::is_streaming`] becomes `false` and a
     /// [`crate::error::CameraError::Disconnected`] error describing both failures is returned.
     pub fn set_resolution(&mut self, width: u32, height: u32) -> Result<()> {
+        let was_streaming = self.streaming;
         let prev_config = self.requested_config.clone();
         let new_config = prev_config.clone().resolution(width, height);
 
@@ -188,20 +192,24 @@ impl<B: CameraBackend> Camera<B> {
         self.streaming = false;
 
         match self.backend.open(&self.device_id, &new_config) {
-            Ok(resolved) => match self.backend.start() {
+            Ok(resolved) => match if was_streaming {
+                self.backend.start()
+            } else {
+                Ok(())
+            } {
                 Ok(()) => {
                     self.requested_config = new_config;
                     self.config = resolved;
                     self.stats.last_sequence = None;
-                    self.streaming = true;
+                    self.streaming = was_streaming;
                     Ok(())
                 }
                 Err(start_err) => {
                     let _ = self.backend.stop();
-                    self.handle_rollback(&prev_config, start_err)
+                    self.handle_rollback(&prev_config, was_streaming, start_err)
                 }
             },
-            Err(open_err) => self.handle_rollback(&prev_config, open_err),
+            Err(open_err) => self.handle_rollback(&prev_config, was_streaming, open_err),
         }
     }
 
@@ -209,30 +217,32 @@ impl<B: CameraBackend> Camera<B> {
     fn handle_rollback(
         &mut self,
         prev_config: &CameraConfig,
+        was_streaming: bool,
         orig_err: crate::error::CameraError,
     ) -> Result<()> {
-        let mut rollback_config = prev_config.clone();
-        if rollback_config.requested_width().is_none()
-            || rollback_config.requested_height().is_none()
-        {
-            rollback_config = rollback_config.resolution(
-                prev_config.requested_width().unwrap_or(self.config.width),
-                prev_config.requested_height().unwrap_or(self.config.height),
-            );
-        }
-        if rollback_config.fps.is_none() {
-            rollback_config = rollback_config.fps(self.config.fps);
-        }
-        if rollback_config.requested_pixel_format().is_none() {
-            rollback_config = rollback_config.pixel_format(self.config.pixel_format);
+        // Restore the working mode, which may differ from the caller's original request.
+        // Keep requested_config unchanged so future changes still use caller preferences.
+        let mut rollback_config = prev_config
+            .clone()
+            .resolution(self.config.width, self.config.height)
+            .pixel_format(self.config.pixel_format);
+        if !rollback_config.is_max_fps() {
+            rollback_config.fps = None;
+            if self.config.fps > 0 {
+                rollback_config = rollback_config.fps(self.config.fps);
+            }
         }
 
         match self.backend.open(&self.device_id, &rollback_config) {
-            Ok(restored) => match self.backend.start() {
+            Ok(restored) => match if was_streaming {
+                self.backend.start()
+            } else {
+                Ok(())
+            } {
                 Ok(()) => {
                     self.config = restored;
                     self.stats.last_sequence = None;
-                    self.streaming = true;
+                    self.streaming = was_streaming;
                     Err(orig_err)
                 }
                 Err(rb_start_err) => {
