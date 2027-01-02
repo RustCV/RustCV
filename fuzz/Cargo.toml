@@ -11,7 +11,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-rustcv = { path = "../rustcv", default-features = false, features = ["imgcodecs", "ndarray"] }
+rustcv = { path = "../rustcv", default-features = false, features = ["imgcodecs", "ndarray", "video-io"] }
 rustcv-camera = { path = "../rustcv-camera" }
 
 [[bin]]
@@ -38,6 +38,13 @@ bench = false
 [[bin]]
 name = "fuzz_imgproc_ops"
 path = "fuzz_targets/fuzz_imgproc_ops.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_video_container_demux"
+path = "fuzz_targets/fuzz_video_container_demux.rs"
 test = false
 doc = false
 bench = false
