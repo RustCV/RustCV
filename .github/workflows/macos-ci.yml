@@ -11,7 +11,7 @@ on:
       - "rustcv-camera/src/simd/neon.rs"
       - "rustcv/src/imgproc/**"
       - "rustcv/src/core/**"
-      - "rustcv-camera/src/decode.rs"
+      - "rustcv-camera/src/decode/**"
       - ".github/workflows/macos-ci.yml"
   pull_request:
     branches: ["main"]
@@ -23,7 +23,7 @@ on:
       - "rustcv-camera/src/simd/neon.rs"
       - "rustcv/src/imgproc/**"
       - "rustcv/src/core/**"
-      - "rustcv-camera/src/decode.rs"
+      - "rustcv-camera/src/decode/**"
       - ".github/workflows/macos-ci.yml"
   schedule:
     # Weekly clean-environment macOS health check (Sundays 03:00 UTC)

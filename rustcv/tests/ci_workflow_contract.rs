@@ -998,7 +998,7 @@ fn validate_macos_ci(wf: &Workflow) -> Result<(), String> {
         "rustcv-camera/src/simd/neon.rs",
         "rustcv/src/imgproc/**",
         "rustcv/src/core/**",
-        "rustcv-camera/src/decode.rs",
+        "rustcv-camera/src/decode/**",
     ];
     for p in required_paths {
         if !push_set.contains(p) {
@@ -1148,7 +1148,7 @@ on:
       - \"rustcv-camera/src/simd/neon.rs\"
       - \"rustcv/src/imgproc/**\"
       - \"rustcv/src/core/**\"
-      - \"rustcv-camera/src/decode.rs\"
+      - \"rustcv-camera/src/decode/**\"
   pull_request:
     paths:
       - \"rustcv/src/simd/neon.rs\"
