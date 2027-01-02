@@ -11,11 +11,13 @@ use rustcv::error::RustCvError;
 use rustcv::imgproc::{
     apply_color_map, apply_color_map_into, box_blur, box_blur_into, calc_hist,
     calc_hist_channel_into, calc_hist_into, calc_hist_view, canny, canny_into, clahe, clahe_into,
-    dilate, dilate_into, equalize_hist, equalize_hist_into, erode, erode_into, gaussian_blur,
-    gaussian_blur_into, get_rotation_matrix_2d, get_structuring_element, letterbox, morphology_ex,
-    morphology_ex_into, pyr_down, pyr_down_into, pyr_up, pyr_up_into, remap, resize, sharpen,
-    sobel, threshold, warp_affine, warp_perspective, BlurKernel, BorderMode, ColorMap,
-    Interpolation, MorphOp, MorphShape, ThresholdType,
+    connected_components, connected_components_with_stats, connected_components_with_stats_into,
+    dilate, dilate_into, distance_transform, distance_transform_into, equalize_hist,
+    equalize_hist_into, erode, erode_into, gaussian_blur, gaussian_blur_into,
+    get_rotation_matrix_2d, get_structuring_element, letterbox, morphology_ex, morphology_ex_into,
+    pyr_down, pyr_down_into, pyr_up, pyr_up_into, remap, resize, sharpen, sobel, threshold,
+    warp_affine, warp_perspective, BlurKernel, BorderMode, ColorMap, ComponentStats, Connectivity,
+    DistanceType, Interpolation, MorphOp, MorphShape, ThresholdType,
 };
 
 const PAD_SENTINEL: u8 = 0xA5;
@@ -1046,4 +1048,391 @@ fn golden_morphology_erode_dilate_and_morphology_ex_match_bruteforce_reference()
     )
     .is_err());
     assert_eq!(guarded.data, snap);
+}
+
+#[test]
+fn golden_connected_components_and_distance_transform_match_bruteforce_reference() {
+    use std::collections::VecDeque;
+
+    fn make_strided_binary(rows: i32, cols: i32, extra_pad: usize, mask: &[u8]) -> Mat {
+        assert_eq!(mask.len(), (rows * cols) as usize);
+        let step = cols as usize + extra_pad;
+        let mut data = vec![PAD_SENTINEL; rows as usize * step];
+        for r in 0..rows as usize {
+            data[r * step..r * step + cols as usize]
+                .copy_from_slice(&mask[r * cols as usize..(r + 1) * cols as usize]);
+        }
+        Mat::from_raw_parts(data, rows, cols, step, 1, ElementType::U8).unwrap()
+    }
+
+    // Independent BFS brute-force Golden Reference for canonical row-major connected components.
+    fn ref_ccl(src: &Mat, conn: Connectivity) -> (Vec<u32>, u32, Vec<ComponentStats>) {
+        let rows = src.rows as usize;
+        let cols = src.cols as usize;
+        let mut labels = vec![0u32; rows * cols];
+        let mut next_label = 1u32;
+        let mut queue = VecDeque::new();
+        let dirs4: &[(isize, isize)] = &[(-1, 0), (1, 0), (0, -1), (0, 1)];
+        let dirs8: &[(isize, isize)] = &[
+            (-1, -1),
+            (-1, 0),
+            (-1, 1),
+            (0, -1),
+            (0, 1),
+            (1, -1),
+            (1, 0),
+            (1, 1),
+        ];
+        let dirs = match conn {
+            Connectivity::Four => dirs4,
+            Connectivity::Eight => dirs8,
+        };
+
+        for r in 0..rows {
+            for c in 0..cols {
+                if src.row_bytes(r as i32)[c] != 0 && labels[r * cols + c] == 0 {
+                    let lbl = next_label;
+                    next_label += 1;
+                    labels[r * cols + c] = lbl;
+                    queue.push_back((r, c));
+                    while let Some((cr, cc)) = queue.pop_front() {
+                        for &(dr, dc) in dirs {
+                            let nr = cr as isize + dr;
+                            let nc = cc as isize + dc;
+                            if nr >= 0 && nc >= 0 && (nr as usize) < rows && (nc as usize) < cols {
+                                let (nr, nc) = (nr as usize, nc as usize);
+                                if src.row_bytes(nr as i32)[nc] != 0 && labels[nr * cols + nc] == 0
+                                {
+                                    labels[nr * cols + nc] = lbl;
+                                    queue.push_back((nr, nc));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let num_labels = next_label;
+        let mut stats = vec![
+            ComponentStats {
+                left: i32::MAX,
+                top: i32::MAX,
+                width: 0,
+                height: 0,
+                area: 0,
+                centroid_x: 0.0,
+                centroid_y: 0.0,
+            };
+            num_labels as usize
+        ];
+        let mut max_x = vec![i32::MIN; num_labels as usize];
+        let mut max_y = vec![i32::MIN; num_labels as usize];
+        let mut sum_x = vec![0u64; num_labels as usize];
+        let mut sum_y = vec![0u64; num_labels as usize];
+
+        for r in 0..rows {
+            for c in 0..cols {
+                let l = labels[r * cols + c] as usize;
+                let st = &mut stats[l];
+                st.left = st.left.min(c as i32);
+                st.top = st.top.min(r as i32);
+                max_x[l] = max_x[l].max(c as i32);
+                max_y[l] = max_y[l].max(r as i32);
+                st.area += 1;
+                sum_x[l] += c as u64;
+                sum_y[l] += r as u64;
+            }
+        }
+        for l in 0..num_labels as usize {
+            let st = &mut stats[l];
+            if st.area == 0 {
+                st.left = 0;
+                st.top = 0;
+                st.width = 0;
+                st.height = 0;
+                st.centroid_x = 0.0;
+                st.centroid_y = 0.0;
+            } else {
+                st.width = max_x[l] - st.left + 1;
+                st.height = max_y[l] - st.top + 1;
+                st.centroid_x = sum_x[l] as f64 / st.area as f64;
+                st.centroid_y = sum_y[l] as f64 / st.area as f64;
+            }
+        }
+        (labels, num_labels, stats)
+    }
+
+    // Independent O((W*H)^2) brute-force Golden Reference for exact L1/L2/C distance transforms.
+    fn ref_dt(src: &Mat, dt: DistanceType) -> Vec<f32> {
+        let rows = src.rows as usize;
+        let cols = src.cols as usize;
+        let mut zeros = Vec::new();
+        for r in 0..rows {
+            let row = src.row_bytes(r as i32);
+            for (c, &v) in row.iter().enumerate() {
+                if v == 0 {
+                    zeros.push((r as i64, c as i64));
+                }
+            }
+        }
+        if zeros.is_empty() {
+            return vec![f32::INFINITY; rows * cols];
+        }
+        let mut out = vec![0.0f32; rows * cols];
+        for r in 0..rows {
+            let row = src.row_bytes(r as i32);
+            for (c, &v) in row.iter().enumerate() {
+                if v == 0 {
+                    continue;
+                }
+                let best = match dt {
+                    DistanceType::L1 => {
+                        let mut m = i64::MAX;
+                        for &(zr, zc) in &zeros {
+                            m = m.min((r as i64 - zr).abs() + (c as i64 - zc).abs());
+                        }
+                        m as f32
+                    }
+                    DistanceType::C => {
+                        let mut m = i64::MAX;
+                        for &(zr, zc) in &zeros {
+                            m = m.min((r as i64 - zr).abs().max((c as i64 - zc).abs()));
+                        }
+                        m as f32
+                    }
+                    DistanceType::L2 => {
+                        let mut m = i64::MAX;
+                        for &(zr, zc) in &zeros {
+                            let dr = r as i64 - zr;
+                            let dc = c as i64 - zc;
+                            m = m.min(dr * dr + dc * dc);
+                        }
+                        (m as f64).sqrt() as f32
+                    }
+                };
+                out[r * cols + c] = best;
+            }
+        }
+        out
+    }
+
+    // Build diverse synthetic binary test shapes:
+    // 1. Checkerboard (maximizes provisional label count; distinguishes 4-conn vs 8-conn)
+    let checkerboard: Vec<u8> = (0..11 * 13)
+        .map(|i| {
+            if ((i / 13) + (i % 13)) % 2 == 0 {
+                255
+            } else {
+                0
+            }
+        })
+        .collect();
+    // 2. U-shape + nested island (tests DSU merge ordering & canonical row-major renumbering)
+    let mut u_shape = vec![0u8; 10 * 12];
+    for r in 1..9 {
+        u_shape[r * 12 + 1] = 1;
+        u_shape[r * 12 + 9] = 1;
+    }
+    for c in 1..=9 {
+        u_shape[8 * 12 + c] = 1;
+    }
+    // Separate higher-row island inside the U-shape (must get label 2 while U-shape is label 1!)
+    u_shape[2 * 12 + 5] = 42;
+    u_shape[3 * 12 + 5] = 42;
+    // 3. Spiral (multi-turn merge chain)
+    let mut spiral = vec![0u8; 15 * 15];
+    let (mut top, mut bottom, mut left, mut right) = (1usize, 13usize, 1usize, 13usize);
+    while top <= bottom && left <= right {
+        for c in left..=right {
+            spiral[top * 15 + c] = 200;
+        }
+        for r in top..=bottom {
+            spiral[r * 15 + right] = 200;
+        }
+        if bottom > top + 1 {
+            for c in (left..=right).rev() {
+                spiral[bottom * 15 + c] = 200;
+            }
+        }
+        if right > left + 1 {
+            for r in (top + 2..=bottom).rev() {
+                spiral[r * 15 + left] = 200;
+            }
+        }
+        top += 2;
+        left += 2;
+        if bottom < 2 || right < 2 {
+            break;
+        }
+        bottom -= 2;
+        right -= 2;
+    }
+    // 4. Hollow ring + single-pixel corners
+    let mut ring = vec![0u8; 13 * 17];
+    for r in 2..11 {
+        for c in 3..14 {
+            let dr = (r as i32 - 6).abs();
+            let dc = (c as i32 - 8).abs();
+            if dr.max(dc) == 4 || dr.max(dc) == 3 {
+                ring[r * 17 + c] = 7;
+            }
+        }
+    }
+    ring[0] = 1;
+    ring[16] = 1;
+    ring[12 * 17] = 1;
+    ring[12 * 17 + 16] = 1;
+
+    let cases = vec![
+        (
+            "checkerboard",
+            make_strided_binary(11, 13, 7, &checkerboard),
+        ),
+        ("u_shape", make_strided_binary(10, 12, 5, &u_shape)),
+        ("spiral", make_strided_binary(15, 15, 9, &spiral)),
+        ("ring", make_strided_binary(13, 17, 3, &ring)),
+        ("all_zero", make_strided_binary(7, 9, 4, &[0u8; 63])),
+        ("all_fg", make_strided_binary(7, 9, 4, &[255u8; 63])),
+        ("1x1_zero", make_strided_binary(1, 1, 2, &[0])),
+        ("1x1_fg", make_strided_binary(1, 1, 2, &[1])),
+        (
+            "1x17_alt",
+            make_strided_binary(
+                1,
+                17,
+                5,
+                &[1, 0, 1, 1, 0, 0, 1, 0, 1, 0, 1, 1, 1, 0, 0, 1, 1],
+            ),
+        ),
+        (
+            "17x1_alt",
+            make_strided_binary(
+                17,
+                1,
+                5,
+                &[1, 0, 1, 1, 0, 0, 1, 0, 1, 0, 1, 1, 1, 0, 0, 1, 1],
+            ),
+        ),
+    ];
+
+    let mut reuse_labels = Vec::new();
+    let mut reuse_stats = Vec::new();
+    let mut reuse_dt = Mat::empty();
+    let mut scratch = ScratchBuf::new();
+
+    for (name, mat) in &cases {
+        for &conn in &[Connectivity::Four, Connectivity::Eight] {
+            let (ref_labels, ref_num, ref_stats) = ref_ccl(mat, conn);
+
+            let cc_only = connected_components(mat, conn).unwrap();
+            assert_eq!(cc_only.num_labels, ref_num, "{name} {conn:?} num_labels");
+            assert_eq!(cc_only.labels, ref_labels, "{name} {conn:?} labels");
+            assert!(cc_only.stats.is_empty());
+            assert_eq!(cc_only.label_at(0, 0), Some(ref_labels[0]));
+            assert_eq!(cc_only.label_at(-1, 0), None);
+            assert_eq!(cc_only.label_at(mat.rows, 0), None);
+            assert_eq!(cc_only.label_at(0, mat.cols), None);
+
+            let cc_stats = connected_components_with_stats(mat, conn).unwrap();
+            assert_eq!(cc_stats.num_labels, ref_num);
+            assert_eq!(cc_stats.labels, ref_labels);
+            assert_eq!(cc_stats.stats.len(), ref_stats.len());
+            for (idx, (a, b)) in cc_stats.stats.iter().zip(&ref_stats).enumerate() {
+                assert_eq!(a.left, b.left, "{name} {conn:?} label {idx} left");
+                assert_eq!(a.top, b.top, "{name} {conn:?} label {idx} top");
+                assert_eq!(a.width, b.width, "{name} {conn:?} label {idx} width");
+                assert_eq!(a.height, b.height, "{name} {conn:?} label {idx} height");
+                assert_eq!(a.area, b.area, "{name} {conn:?} label {idx} area");
+                assert!(
+                    (a.centroid_x - b.centroid_x).abs() < 1e-12,
+                    "{name} {conn:?} label {idx} centroid_x: {} vs {}",
+                    a.centroid_x,
+                    b.centroid_x
+                );
+                assert!(
+                    (a.centroid_y - b.centroid_y).abs() < 1e-12,
+                    "{name} {conn:?} label {idx} centroid_y: {} vs {}",
+                    a.centroid_y,
+                    b.centroid_y
+                );
+            }
+
+            let into_num = connected_components_with_stats_into(
+                mat,
+                conn,
+                &mut reuse_labels,
+                &mut reuse_stats,
+                &mut scratch,
+            )
+            .unwrap();
+            assert_eq!(into_num, ref_num);
+            assert_eq!(reuse_labels, ref_labels);
+            assert_eq!(reuse_stats, cc_stats.stats);
+        }
+
+        for &dt in &[DistanceType::L1, DistanceType::L2, DistanceType::C] {
+            let expected = ref_dt(mat, dt);
+            let actual = distance_transform(mat, dt).unwrap();
+            distance_transform_into(mat, &mut reuse_dt, dt, &mut scratch).unwrap();
+            assert_eq!(actual.elem_type, ElementType::F32);
+            assert_eq!(actual.channels, 1);
+            assert_eq!(actual.rows, mat.rows);
+            assert_eq!(actual.cols, mat.cols);
+            assert_eq!(actual.data, reuse_dt.data);
+
+            for r in 0..mat.rows as usize {
+                for c in 0..mat.cols as usize {
+                    let got = actual.at_f32(r as i32, c as i32).unwrap();
+                    let exp = expected[r * mat.cols as usize + c];
+                    if exp.is_infinite() {
+                        assert!(
+                            got.is_infinite() && got.is_sign_positive(),
+                            "{name} {dt:?} ({r},{c}) expected +inf, got {got}"
+                        );
+                    } else {
+                        assert!(
+                            (got - exp).abs() <= 1e-5,
+                            "{name} {dt:?} ({r},{c}) expected {exp}, got {got}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Strong exception safety: invalid inputs must leave outputs untouched.
+    let mut guarded_labels = vec![77u32; 5];
+    let mut guarded_stats = vec![ComponentStats {
+        left: 1,
+        top: 2,
+        width: 3,
+        height: 4,
+        area: 5,
+        centroid_x: 6.0,
+        centroid_y: 7.0,
+    }];
+    let mut guarded_dt = Mat::try_new_with_type(3, 3, 1, ElementType::F32).unwrap();
+    guarded_dt.data.fill(0x3F);
+    let snap_dt = guarded_dt.data.clone();
+    let ch3 = make_strided_u8(4, 4, 3, 2);
+    let f32_mat = Mat::try_new_with_type(4, 4, 1, ElementType::F32).unwrap();
+
+    for bad in [&Mat::empty(), &ch3, &f32_mat] {
+        assert!(connected_components_with_stats_into(
+            bad,
+            Connectivity::Eight,
+            &mut guarded_labels,
+            &mut guarded_stats,
+            &mut scratch
+        )
+        .is_err());
+        assert!(
+            distance_transform_into(bad, &mut guarded_dt, DistanceType::L2, &mut scratch).is_err()
+        );
+    }
+    assert_eq!(guarded_labels, vec![77u32; 5]);
+    assert_eq!(guarded_stats.len(), 1);
+    assert_eq!(guarded_stats[0].area, 5);
+    assert_eq!(guarded_dt.data, snap_dt);
 }

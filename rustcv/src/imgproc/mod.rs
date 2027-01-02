@@ -14,6 +14,7 @@
 //!   destination reuse variants (`*_into`, plus `&mut ScratchBuf` where intermediate planes
 //!   are required) backed by [`crate::core::mat::Mat::ensure_size`].
 
+pub mod binary;
 pub mod blob;
 pub mod color;
 pub mod drawing;
@@ -25,6 +26,11 @@ pub mod resize;
 pub mod transform;
 pub mod warp;
 
+pub use binary::{
+    connected_components, connected_components_with_stats, connected_components_with_stats_into,
+    distance_transform, distance_transform_into, ComponentStats, ConnectedComponents, Connectivity,
+    DistanceType,
+};
 pub use blob::{blob_from_image, blob_from_image_into, BlobConfig, BlobResizeMode};
 pub use color::{cvt_color, cvt_color_into, ColorConversionCode};
 pub use drawing::{circle, line, polylines, put_text, rectangle, Point, Rect, Scalar};

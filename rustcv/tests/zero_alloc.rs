@@ -11,11 +11,12 @@ use rustcv::core::pool::{AlignedMatPool, MatPool};
 use rustcv::imgproc::{
     apply_color_map_into, blob_from_image_into, box_blur_into, calc_hist_channel_into,
     calc_hist_into, calc_hist_view_channel_into, calc_hist_view_into, canny_into, circle,
-    clahe_into, cvt_color_into, dilate_into, equalize_hist_into, erode_into, flip_into,
-    gaussian_blur_into, get_rotation_matrix_2d, get_structuring_element, letterbox_into, line,
-    morphology_ex_into, polylines, put_text, pyr_down_into, pyr_up_into, rectangle, remap_into,
-    resize_into, rotate_into, sharpen_into, sobel_into, threshold_into, warp_affine_into,
-    warp_perspective_into, BlobConfig, BlurKernel, BorderMode, ColorConversionCode, ColorMap,
+    clahe_into, connected_components_with_stats_into, cvt_color_into, dilate_into,
+    distance_transform_into, equalize_hist_into, erode_into, flip_into, gaussian_blur_into,
+    get_rotation_matrix_2d, get_structuring_element, letterbox_into, line, morphology_ex_into,
+    polylines, put_text, pyr_down_into, pyr_up_into, rectangle, remap_into, resize_into,
+    rotate_into, sharpen_into, sobel_into, threshold_into, warp_affine_into, warp_perspective_into,
+    BlobConfig, BlurKernel, BorderMode, ColorConversionCode, ColorMap, Connectivity, DistanceType,
     FlipCode, Interpolation, MorphOp, MorphShape, Point, Rect, RotateCode, Scalar, ThresholdType,
 };
 
@@ -220,6 +221,37 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
         &mut scratch,
     )
     .unwrap();
+    // Warm up binary mask (64x96 packed & strided) + connected_components_with_stats_into + distance_transform_into
+    let mut binary_mask = Mat::empty();
+    threshold_into(&strided_gray, &mut binary_mask, ThresholdType::Otsu).unwrap();
+    let mut strided_binary_data = vec![0xA5u8; 64 * (96 + 13)];
+    for r in 0..64 {
+        strided_binary_data[r * (96 + 13)..r * (96 + 13) + 96]
+            .copy_from_slice(binary_mask.row_bytes(r as i32));
+    }
+    let strided_binary =
+        Mat::from_raw_parts(strided_binary_data, 64, 96, 96 + 13, 1, ElementType::U8).unwrap();
+    let mut cc_labels = Vec::new();
+    let mut cc_stats = Vec::new();
+    connected_components_with_stats_into(
+        &strided_binary,
+        Connectivity::Four,
+        &mut cc_labels,
+        &mut cc_stats,
+        &mut scratch,
+    )
+    .unwrap();
+    connected_components_with_stats_into(
+        &strided_binary,
+        Connectivity::Eight,
+        &mut cc_labels,
+        &mut cc_stats,
+        &mut scratch,
+    )
+    .unwrap();
+    distance_transform_into(&strided_binary, &mut dst, DistanceType::L2, &mut scratch).unwrap();
+    distance_transform_into(&strided_binary, &mut dst, DistanceType::L1, &mut scratch).unwrap();
+    distance_transform_into(&strided_binary, &mut dst, DistanceType::C, &mut scratch).unwrap();
     // Warm up fused AI blob dst buffer (160x160x3xF32 = 307_200 B)
     let mut blob_dst = Mat::empty();
     let yolov8_cfg = BlobConfig::yolov8(160, 160);
@@ -344,6 +376,27 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
             &mut scratch,
         )
         .unwrap();
+
+        // v0.6.0 Wave 2: Connected Components with Stats & Exact Distance Transform (L1, L2, C)
+        connected_components_with_stats_into(
+            &strided_binary,
+            Connectivity::Four,
+            &mut cc_labels,
+            &mut cc_stats,
+            &mut scratch,
+        )
+        .unwrap();
+        connected_components_with_stats_into(
+            &strided_binary,
+            Connectivity::Eight,
+            &mut cc_labels,
+            &mut cc_stats,
+            &mut scratch,
+        )
+        .unwrap();
+        distance_transform_into(&strided_binary, &mut dst, DistanceType::L1, &mut scratch).unwrap();
+        distance_transform_into(&strided_binary, &mut dst, DistanceType::L2, &mut scratch).unwrap();
+        distance_transform_into(&strided_binary, &mut dst, DistanceType::C, &mut scratch).unwrap();
 
         // v0.5.0 Stage 5: Fused AI / VLA blob preprocessing (CHW F32 + F16, Letterbox + Resize)
         blob_from_image_into(&strided_bgr, &mut blob_dst, &yolov8_cfg).unwrap();
