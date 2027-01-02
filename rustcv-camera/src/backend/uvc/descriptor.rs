@@ -154,6 +154,8 @@ pub struct UvcFrameDescriptor {
 /// Single UVC format descriptor (`VS_FORMAT_UNCOMPRESSED` or `VS_FORMAT_MJPEG`) and its frames.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UvcFormatDescriptor {
+    /// VideoStreaming interface number (`bInterfaceNumber`) advertising this format.
+    pub vs_interface: Option<u8>,
     /// 1-based UVC format index (`bFormatIndex`).
     pub format_index: u8,
     /// Mapped [`PixelFormat`].
@@ -164,14 +166,50 @@ pub struct UvcFormatDescriptor {
     pub frames: Vec<UvcFrameDescriptor>,
 }
 
-/// Reference tying a [`ModeCandidate`] index back to its UVC format and frame indices.
+/// Reference tying a [`ModeCandidate`] index back to its UVC interface, format, and frame indices.
 #[cfg(any(all(feature = "uvc", not(target_arch = "wasm32")), test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct UvcModeRef {
+    pub vs_interface: Option<u8>,
     pub format_index: u8,
     pub frame_index: u8,
     pub default_interval_100ns: u32,
     pub max_frame_buffer_size: u32,
+}
+
+/// Parsed UVC VideoControl interface group (`VC_HEADER` and its control units).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UvcVideoControlGroup {
+    /// VideoControl interface number (`bInterfaceNumber`).
+    pub vc_interface: u8,
+    /// UVC specification version in BCD (`0x0100`, `0x0110`, `0x0150`).
+    pub bcd_uvc: u16,
+    /// VideoControl clock frequency in Hz (`dwClockFrequency`, may be `0` in UVC 1.5).
+    pub clock_frequency_hz: u32,
+    /// VideoStreaming interface numbers bound to this group via `VC_HEADER.baInterfaceNr`.
+    pub vs_interfaces: Vec<u8>,
+    /// Camera Terminal (`ITT_CAMERA`) descriptor belonging to this group, if present.
+    pub camera_terminal: Option<UvcCameraTerminal>,
+    /// Processing Unit (`VC_PROCESSING_UNIT`) descriptor belonging to this group, if present.
+    pub processing_unit: Option<UvcProcessingUnit>,
+}
+
+impl UvcVideoControlGroup {
+    /// Return the expected UVC Probe/Commit wire length (`26`, `34`, or `48`) for [`Self::bcd_uvc`].
+    pub const fn probe_commit_wire_len(&self) -> usize {
+        UvcDeviceDescriptors::probe_commit_wire_len_for_bcd(self.bcd_uvc)
+    }
+}
+
+/// Parsed UVC VideoStreaming interface metadata and its owning VideoControl interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UvcStreamingInterface {
+    /// VideoStreaming interface number (`bInterfaceNumber`).
+    pub vs_interface: u8,
+    /// Owning VideoControl interface number (from `baInterfaceNr` or preceding-VC fallback).
+    pub vc_interface: Option<u8>,
+    /// Streaming endpoint address advertised in this interface's `VS_INPUT_HEADER`, if found.
+    pub endpoint_address: Option<u8>,
 }
 
 /// Complete parsed UVC VideoControl and VideoStreaming descriptor topology.
@@ -187,6 +225,10 @@ pub struct UvcDeviceDescriptors {
     pub vs_interface: Option<u8>,
     /// Streaming endpoint address advertised in `VS_INPUT_HEADER`, if found.
     pub vs_endpoint_address: Option<u8>,
+    /// All VideoControl interface groups discovered in this configuration.
+    pub vc_groups: Vec<UvcVideoControlGroup>,
+    /// All VideoStreaming interfaces discovered in this configuration.
+    pub vs_interfaces: Vec<UvcStreamingInterface>,
     /// All VideoStreaming endpoints discovered across interface alternate settings.
     pub streaming_endpoints: Vec<UvcStreamingEndpoint>,
     /// Camera Terminal (`ITT_CAMERA`) descriptor, if present.
@@ -253,15 +295,50 @@ pub fn pixel_format_from_uvc_guid(guid: &[u8; 16]) -> PixelFormat {
 }
 
 impl UvcDeviceDescriptors {
-    /// Return the expected UVC Probe/Commit wire length (`26`, `34`, or `48`) for [`Self::bcd_uvc`].
-    pub const fn probe_commit_wire_len(&self) -> usize {
-        if self.bcd_uvc >= 0x0150 {
+    /// Return the expected UVC Probe/Commit wire length (`26`, `34`, or `48`) for a BCD UVC version.
+    pub const fn probe_commit_wire_len_for_bcd(bcd_uvc: u16) -> usize {
+        if bcd_uvc >= 0x0150 {
             PROBE_COMMIT_LEN_1_5
-        } else if self.bcd_uvc >= 0x0110 {
+        } else if bcd_uvc >= 0x0110 {
             PROBE_COMMIT_LEN_1_1
         } else {
             PROBE_COMMIT_LEN_1_0
         }
+    }
+
+    /// Return the expected UVC Probe/Commit wire length (`26`, `34`, or `48`) for [`Self::bcd_uvc`].
+    pub const fn probe_commit_wire_len(&self) -> usize {
+        Self::probe_commit_wire_len_for_bcd(self.bcd_uvc)
+    }
+
+    /// Look up parsed metadata for a specific VideoStreaming interface number.
+    pub fn streaming_interface(&self, vs_iface: u8) -> Option<&UvcStreamingInterface> {
+        self.vs_interfaces
+            .iter()
+            .find(|s| s.vs_interface == vs_iface)
+    }
+
+    /// Resolve the owning [`UvcVideoControlGroup`] for a VideoStreaming interface number.
+    ///
+    /// Prefers an explicit `VC_HEADER.baInterfaceNr` match, then the interface's recorded
+    /// fallback `vc_interface`, and finally the first discovered VideoControl group.
+    pub fn vc_group_for_vs(&self, vs_iface: u8) -> Option<&UvcVideoControlGroup> {
+        if let Some(group) = self
+            .vc_groups
+            .iter()
+            .find(|g| g.vs_interfaces.contains(&vs_iface))
+        {
+            return Some(group);
+        }
+        if let Some(vc_iface) = self
+            .streaming_interface(vs_iface)
+            .and_then(|s| s.vc_interface)
+        {
+            if let Some(group) = self.vc_groups.iter().find(|g| g.vc_interface == vc_iface) {
+                return Some(group);
+            }
+        }
+        self.vc_groups.first()
     }
 
     /// Convert all parsed format/frame descriptors into HAL [`CameraMode`] entries.
@@ -369,6 +446,7 @@ impl UvcDeviceDescriptors {
                     fps_caps,
                 });
                 refs.push(UvcModeRef {
+                    vs_interface: fmt.vs_interface,
                     format_index: fmt.format_index,
                     frame_index: frame.frame_index,
                     default_interval_100ns: frame.default_interval_100ns,
@@ -475,6 +553,40 @@ enum ActiveInterface {
     VideoStreaming { iface_num: u8, alt_setting: u8 },
 }
 
+fn ensure_vc_group(
+    groups: &mut Vec<UvcVideoControlGroup>,
+    iface_num: u8,
+) -> &mut UvcVideoControlGroup {
+    if let Some(idx) = groups.iter().position(|g| g.vc_interface == iface_num) {
+        return &mut groups[idx];
+    }
+    groups.push(UvcVideoControlGroup {
+        vc_interface: iface_num,
+        bcd_uvc: 0,
+        clock_frequency_hz: 0,
+        vs_interfaces: Vec::new(),
+        camera_terminal: None,
+        processing_unit: None,
+    });
+    groups.last_mut().expect("just pushed")
+}
+
+fn ensure_vs_interface(
+    interfaces: &mut Vec<UvcStreamingInterface>,
+    iface_num: u8,
+    fallback_vc: Option<u8>,
+) -> &mut UvcStreamingInterface {
+    if let Some(idx) = interfaces.iter().position(|s| s.vs_interface == iface_num) {
+        return &mut interfaces[idx];
+    }
+    interfaces.push(UvcStreamingInterface {
+        vs_interface: iface_num,
+        vc_interface: fallback_vc,
+        endpoint_address: None,
+    });
+    interfaces.last_mut().expect("just pushed")
+}
+
 /// Parse concatenated USB configuration/interface descriptors into [`UvcDeviceDescriptors`].
 ///
 /// Rejects malformed descriptor chains (zero-length, `< 2` bytes, or `bLength` exceeding
@@ -485,6 +597,7 @@ pub fn parse_uvc_descriptors(raw_descriptors: &[u8]) -> Result<UvcDeviceDescript
     let mut offset = 0usize;
     let mut active_iface = ActiveInterface::Other;
     let mut active_format: Option<(usize, bool)> = None; // (index into out.formats, is_mjpeg)
+    let mut last_vc_iface: Option<u8> = None;
 
     while offset < raw_descriptors.len() {
         let remaining = &raw_descriptors[offset..];
@@ -518,14 +631,11 @@ pub fn parse_uvc_descriptors(raw_descriptors: &[u8]) -> Result<UvcDeviceDescript
                 active_format = None;
 
                 if class == USB_CLASS_VIDEO && subclass == USB_SUBCLASS_VIDEOCONTROL {
-                    if out.vc_interface.is_none() {
-                        out.vc_interface = Some(iface_num);
-                    }
+                    ensure_vc_group(&mut out.vc_groups, iface_num);
+                    last_vc_iface = Some(iface_num);
                     active_iface = ActiveInterface::VideoControl { iface_num };
                 } else if class == USB_CLASS_VIDEO && subclass == USB_SUBCLASS_VIDEOSTREAMING {
-                    if out.vs_interface.is_none() {
-                        out.vs_interface = Some(iface_num);
-                    }
+                    ensure_vs_interface(&mut out.vs_interfaces, iface_num, last_vc_iface);
                     active_iface = ActiveInterface::VideoStreaming {
                         iface_num,
                         alt_setting,
@@ -566,9 +676,7 @@ pub fn parse_uvc_descriptors(raw_descriptors: &[u8]) -> Result<UvcDeviceDescript
                 let subtype = entry[2];
                 match active_iface {
                     ActiveInterface::VideoControl { iface_num } => {
-                        if out.vc_interface.is_none() {
-                            out.vc_interface = Some(iface_num);
-                        }
+                        let vc_group = ensure_vc_group(&mut out.vc_groups, iface_num);
                         match subtype {
                             VC_HEADER => {
                                 if entry.len() < 12 {
@@ -585,10 +693,13 @@ pub fn parse_uvc_descriptors(raw_descriptors: &[u8]) -> Result<UvcDeviceDescript
                                         12 + in_collection
                                     )));
                                 }
-                                out.bcd_uvc = read_u16_le(entry, 3).unwrap_or(0);
-                                out.clock_frequency_hz = read_u32_le(entry, 7).unwrap_or(0);
-                                if out.vs_interface.is_none() && in_collection > 0 {
-                                    out.vs_interface = Some(entry[12]);
+                                vc_group.bcd_uvc = read_u16_le(entry, 3).unwrap_or(0);
+                                vc_group.clock_frequency_hz = read_u32_le(entry, 7).unwrap_or(0);
+                                vc_group.vs_interfaces.clear();
+                                for &vs_num in &entry[12..12 + in_collection] {
+                                    if !vc_group.vs_interfaces.contains(&vs_num) {
+                                        vc_group.vs_interfaces.push(vs_num);
+                                    }
                                 }
                             }
                             VC_INPUT_TERMINAL => {
@@ -614,7 +725,7 @@ pub fn parse_uvc_descriptors(raw_descriptors: &[u8]) -> Result<UvcDeviceDescript
                                     } else {
                                         0
                                     };
-                                    out.camera_terminal = Some(UvcCameraTerminal {
+                                    vc_group.camera_terminal = Some(UvcCameraTerminal {
                                         terminal_id,
                                         controls_bitmap,
                                     });
@@ -638,7 +749,7 @@ pub fn parse_uvc_descriptors(raw_descriptors: &[u8]) -> Result<UvcDeviceDescript
                                 }
                                 let controls_bitmap =
                                     read_controls_bitmap(&entry[8..8 + ctrl_size]);
-                                out.processing_unit = Some(UvcProcessingUnit {
+                                vc_group.processing_unit = Some(UvcProcessingUnit {
                                     unit_id,
                                     controls_bitmap,
                                 });
@@ -646,7 +757,7 @@ pub fn parse_uvc_descriptors(raw_descriptors: &[u8]) -> Result<UvcDeviceDescript
                             _ => {}
                         }
                     }
-                    ActiveInterface::VideoStreaming { .. } => match subtype {
+                    ActiveInterface::VideoStreaming { iface_num, .. } => match subtype {
                         VS_INPUT_HEADER => {
                             if entry.len() < 13 {
                                 return Err(CameraError::DecodeError(format!(
@@ -654,7 +765,12 @@ pub fn parse_uvc_descriptors(raw_descriptors: &[u8]) -> Result<UvcDeviceDescript
                                     entry.len()
                                 )));
                             }
-                            out.vs_endpoint_address = Some(entry[6]);
+                            let vs = ensure_vs_interface(
+                                &mut out.vs_interfaces,
+                                iface_num,
+                                last_vc_iface,
+                            );
+                            vs.endpoint_address = Some(entry[6]);
                         }
                         VS_FORMAT_UNCOMPRESSED => {
                             if entry.len() < 27 {
@@ -670,6 +786,7 @@ pub fn parse_uvc_descriptors(raw_descriptors: &[u8]) -> Result<UvcDeviceDescript
                             let default_frame_index = entry[22];
                             let idx = out.formats.len();
                             out.formats.push(UvcFormatDescriptor {
+                                vs_interface: Some(iface_num),
                                 format_index,
                                 pixel_format,
                                 default_frame_index,
@@ -688,6 +805,7 @@ pub fn parse_uvc_descriptors(raw_descriptors: &[u8]) -> Result<UvcDeviceDescript
                             let default_frame_index = entry[6];
                             let idx = out.formats.len();
                             out.formats.push(UvcFormatDescriptor {
+                                vs_interface: Some(iface_num),
                                 format_index,
                                 pixel_format: PixelFormat::Mjpeg,
                                 default_frame_index,
@@ -716,6 +834,68 @@ pub fn parse_uvc_descriptors(raw_descriptors: &[u8]) -> Result<UvcDeviceDescript
         }
 
         offset += b_length;
+    }
+
+    // Bind every VS interface to its owning VC group (explicit baInterfaceNr wins over fallback).
+    let first_vc = out.vc_groups.first().map(|g| g.vc_interface);
+    for vs in &mut out.vs_interfaces {
+        if let Some(group) = out
+            .vc_groups
+            .iter()
+            .find(|g| g.vs_interfaces.contains(&vs.vs_interface))
+        {
+            vs.vc_interface = Some(group.vc_interface);
+        } else if vs.vc_interface.is_none() {
+            vs.vc_interface = first_vc;
+        }
+    }
+
+    // Populate legacy top-level fields from the primary usable VS interface (or first VC group).
+    let primary_vs = out
+        .formats
+        .first()
+        .and_then(|f| f.vs_interface)
+        .or_else(|| out.vs_interfaces.first().map(|s| s.vs_interface));
+    if let Some(vs_iface) = primary_vs {
+        out.vs_interface = Some(vs_iface);
+        out.vs_endpoint_address = out
+            .streaming_interface(vs_iface)
+            .and_then(|s| s.endpoint_address);
+        if let Some((vc_iface, bcd_uvc, clock_hz, ct, pu)) =
+            out.vc_group_for_vs(vs_iface).map(|g| {
+                (
+                    g.vc_interface,
+                    g.bcd_uvc,
+                    g.clock_frequency_hz,
+                    g.camera_terminal,
+                    g.processing_unit,
+                )
+            })
+        {
+            out.vc_interface = Some(vc_iface);
+            out.bcd_uvc = bcd_uvc;
+            out.clock_frequency_hz = clock_hz;
+            out.camera_terminal = ct;
+            out.processing_unit = pu;
+        }
+    } else if let Some((vc_iface, bcd_uvc, clock_hz, ct, pu, first_vs)) =
+        out.vc_groups.first().map(|g| {
+            (
+                g.vc_interface,
+                g.bcd_uvc,
+                g.clock_frequency_hz,
+                g.camera_terminal,
+                g.processing_unit,
+                g.vs_interfaces.first().copied(),
+            )
+        })
+    {
+        out.vc_interface = Some(vc_iface);
+        out.bcd_uvc = bcd_uvc;
+        out.clock_frequency_hz = clock_hz;
+        out.camera_terminal = ct;
+        out.processing_unit = pu;
+        out.vs_interface = first_vs;
     }
 
     Ok(out)
@@ -1282,5 +1462,163 @@ mod tests {
         assert_eq!(fps_to_interval_100ns(60), 166_666);
         assert_eq!(fps_to_interval_100ns(0), 333_333);
         assert_eq!(fps_to_interval_100ns(u32::MAX), 1);
+    }
+
+    #[test]
+    fn orbbec_gemini_335_composite_topology_binds_rgb_vs5_to_vc4() {
+        let mut raw = Vec::new();
+        // Depth / IR group: VC 0 owning VS 1, 2, 3 (all using extension FORMAT_FRAME_BASED 16/17).
+        raw.extend(build_interface_desc(
+            0,
+            0,
+            0,
+            USB_CLASS_VIDEO,
+            USB_SUBCLASS_VIDEOCONTROL,
+        ));
+        raw.extend(build_vc_header(0x0150, 30_000_000, &[1, 2, 3]));
+        let depth_ct_mask: u32 = 1 << 1;
+        let depth_pu_mask: u32 = 1 << 9;
+        raw.extend(build_camera_terminal(1, &depth_ct_mask.to_le_bytes()[..3]));
+        raw.extend(build_processing_unit(2, &depth_pu_mask.to_le_bytes()[..2]));
+
+        for (vs_iface, ep_addr) in [(1u8, 0x81u8), (2u8, 0x82u8), (3u8, 0x84u8)] {
+            raw.extend(build_interface_desc(
+                vs_iface,
+                0,
+                1,
+                USB_CLASS_VIDEO,
+                USB_SUBCLASS_VIDEOSTREAMING,
+            ));
+            raw.extend(build_vs_input_header(1, ep_addr));
+            // Unknown extension descriptors (FORMAT_FRAME_BASED subtype 16, FRAME_FRAME_BASED subtype 17).
+            raw.extend([27, USB_DT_CS_INTERFACE, 16, 1, 1]);
+            raw.extend(std::iter::repeat_n(0u8, 22));
+            raw.extend([26, USB_DT_CS_INTERFACE, 17, 1, 0]);
+            raw.extend(std::iter::repeat_n(0u8, 21));
+            raw.extend(build_endpoint_desc(ep_addr, 0x02, 1024));
+        }
+
+        // RGB group: VC 4 owning VS 5 (EP 0x83, FORMAT_FRAME_BASED index 1 + FORMAT_MJPEG index 3).
+        raw.extend(build_interface_desc(
+            4,
+            0,
+            0,
+            USB_CLASS_VIDEO,
+            USB_SUBCLASS_VIDEOCONTROL,
+        ));
+        raw.extend(build_vc_header(0x0150, 48_000_000, &[5]));
+        let rgb_ct_mask: u32 = (1 << 1) | (1 << 3);
+        let rgb_pu_mask: u32 = (1 << 6) | (1 << 9);
+        raw.extend(build_camera_terminal(10, &rgb_ct_mask.to_le_bytes()[..3]));
+        raw.extend(build_processing_unit(20, &rgb_pu_mask.to_le_bytes()[..2]));
+
+        raw.extend(build_interface_desc(
+            5,
+            0,
+            1,
+            USB_CLASS_VIDEO,
+            USB_SUBCLASS_VIDEOSTREAMING,
+        ));
+        raw.extend(build_vs_input_header(2, 0x83));
+        // Extension FORMAT_FRAME_BASED (index 1) preceding standard MJPEG (index 3).
+        raw.extend([27, USB_DT_CS_INTERFACE, 16, 1, 1]);
+        raw.extend(std::iter::repeat_n(0u8, 22));
+        raw.extend(build_vs_format_mjpeg(3, 2));
+        raw.extend(build_vs_frame_discrete(
+            VS_FRAME_MJPEG,
+            1,
+            640,
+            480,
+            640 * 480 * 2,
+            &[333_333],
+        ));
+        raw.extend(build_vs_frame_discrete(
+            VS_FRAME_MJPEG,
+            2,
+            1280,
+            720,
+            1280 * 720 * 2,
+            &[333_333],
+        ));
+        raw.extend(build_endpoint_desc(0x83, 0x02, 1024));
+
+        let parsed = parse_uvc_descriptors(&raw).expect("composite Orbbec descriptors parse");
+        assert_eq!(parsed.vc_groups.len(), 2);
+
+        // VC 0 retains its own terminal/unit metadata and does not get overwritten by VC 4.
+        let depth_vc = &parsed.vc_groups[0];
+        assert_eq!(depth_vc.vc_interface, 0);
+        assert_eq!(depth_vc.vs_interfaces, vec![1, 2, 3]);
+        assert_eq!(depth_vc.camera_terminal.unwrap().terminal_id, 1);
+        assert_eq!(depth_vc.processing_unit.unwrap().unit_id, 2);
+
+        // VS 5 binds strictly to VC 4 with EP 0x83 and UVC 1.5 (48-byte Probe/Commit).
+        let rgb_vc = parsed.vc_group_for_vs(5).expect("VC group for VS 5");
+        assert_eq!(rgb_vc.vc_interface, 4);
+        assert_eq!(rgb_vc.clock_frequency_hz, 48_000_000);
+        assert_eq!(rgb_vc.camera_terminal.unwrap().terminal_id, 10);
+        assert_eq!(rgb_vc.processing_unit.unwrap().unit_id, 20);
+        assert_eq!(rgb_vc.probe_commit_wire_len(), PROBE_COMMIT_LEN_1_5);
+
+        let vs5 = parsed.streaming_interface(5).expect("VS 5 metadata");
+        assert_eq!(vs5.vc_interface, Some(4));
+        assert_eq!(vs5.endpoint_address, Some(0x83));
+
+        // Legacy top-level fields point at the primary usable interface (VS 5 / VC 4).
+        assert_eq!(parsed.vc_interface, Some(4));
+        assert_eq!(parsed.vs_interface, Some(5));
+        assert_eq!(parsed.vs_endpoint_address, Some(0x83));
+        assert_eq!(parsed.camera_terminal.unwrap().terminal_id, 10);
+        assert_eq!(parsed.processing_unit.unwrap().unit_id, 20);
+
+        let (candidates, refs) = parsed.mode_candidates();
+        assert_eq!(candidates.len(), 2);
+        assert!(candidates
+            .iter()
+            .all(|c| c.pixel_format == PixelFormat::Mjpeg));
+        assert!(refs
+            .iter()
+            .all(|r| r.vs_interface == Some(5) && r.format_index == 3));
+    }
+
+    #[test]
+    fn vs_without_vc_header_collection_falls_back_to_preceding_vc() {
+        let mut raw = Vec::new();
+        raw.extend(build_interface_desc(
+            0,
+            0,
+            0,
+            USB_CLASS_VIDEO,
+            USB_SUBCLASS_VIDEOCONTROL,
+        ));
+        // Empty baInterfaceNr collection (non-standard/legacy firmware).
+        raw.extend(build_vc_header(0x0110, 48_000_000, &[]));
+        raw.extend(build_camera_terminal(3, &[0x02, 0x00, 0x00]));
+        raw.extend(build_interface_desc(
+            1,
+            0,
+            1,
+            USB_CLASS_VIDEO,
+            USB_SUBCLASS_VIDEOSTREAMING,
+        ));
+        raw.extend(build_vs_input_header(1, 0x81));
+        raw.extend(build_vs_format_mjpeg(1, 1));
+        raw.extend(build_vs_frame_discrete(
+            VS_FRAME_MJPEG,
+            1,
+            640,
+            480,
+            640 * 480,
+            &[333_333],
+        ));
+        raw.extend(build_endpoint_desc(0x81, 0x02, 512));
+
+        let parsed = parse_uvc_descriptors(&raw).expect("legacy fallback parses");
+        let vs1 = parsed.streaming_interface(1).expect("VS 1 metadata");
+        assert_eq!(vs1.vc_interface, Some(0));
+        assert_eq!(vs1.endpoint_address, Some(0x81));
+        let vc = parsed.vc_group_for_vs(1).expect("fallback VC group");
+        assert_eq!(vc.vc_interface, 0);
+        assert_eq!(vc.camera_terminal.unwrap().terminal_id, 3);
     }
 }

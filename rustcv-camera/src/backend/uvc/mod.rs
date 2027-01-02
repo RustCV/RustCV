@@ -92,6 +92,9 @@ mod imp {
         _vc_interface: Interface,
         vs_interface: Interface,
         descriptors: UvcDeviceDescriptors,
+        vs_iface_num: u8,
+        preferred_endpoint: Option<u8>,
+        clock_frequency_hz: u32,
         resolved: ResolvedConfig,
         max_payload_transfer_size: usize,
         decode_limits: FrameDecodeLimits,
@@ -326,10 +329,11 @@ mod imp {
         }
     }
 
-    /// Select the best Bulk-IN streaming endpoint from parsed descriptors.
+    /// Select the best Bulk-IN streaming endpoint from parsed descriptors for `vs_iface_num`.
     fn select_bulk_endpoint(
         descriptors: &UvcDeviceDescriptors,
         vs_iface_num: u8,
+        preferred_endpoint: Option<u8>,
     ) -> Result<UvcStreamingEndpoint> {
         let mut bulk_candidates = descriptors
             .streaming_endpoints
@@ -341,7 +345,7 @@ mod imp {
                     && ep.transfer_type == UvcEndpointTransferType::Bulk
             });
 
-        if let Some(preferred_addr) = descriptors.vs_endpoint_address {
+        if let Some(preferred_addr) = preferred_endpoint {
             if let Some(ep) = descriptors.streaming_endpoints.iter().copied().find(|ep| {
                 ep.interface_number == vs_iface_num
                     && ep.endpoint_address == preferred_addr
@@ -530,20 +534,42 @@ mod imp {
             })?;
             let descriptors = parse_uvc_descriptors(active_cfg.descriptors().as_bytes())?;
 
-            let vc_iface_num = descriptors.vc_interface.ok_or_else(|| {
-                CameraError::DeviceNotFound(format!(
-                    "device '{device}' has no UVC VideoControl interface"
-                ))
-            })?;
-            let vs_iface_num = descriptors.vs_interface.ok_or_else(|| {
-                CameraError::DeviceNotFound(format!(
-                    "device '{device}' has no UVC VideoStreaming interface"
-                ))
-            })?;
-
             let (candidates, mode_refs) = descriptors.mode_candidates();
             let selected = select_best_mode(&candidates, config, cfg!(feature = "turbojpeg"))?;
             let mode_ref = mode_refs[selected.index];
+
+            let vs_iface_num = mode_ref
+                .vs_interface
+                .or(descriptors.vs_interface)
+                .ok_or_else(|| {
+                    CameraError::DeviceNotFound(format!(
+                        "device '{device}' has no UVC VideoStreaming interface"
+                    ))
+                })?;
+            let vc_group = descriptors.vc_group_for_vs(vs_iface_num);
+            let vc_iface_num = vc_group
+                .map(|g| g.vc_interface)
+                .or(descriptors.vc_interface)
+                .ok_or_else(|| {
+                    CameraError::DeviceNotFound(format!(
+                        "device '{device}' has no UVC VideoControl interface"
+                    ))
+                })?;
+            let wire_len = vc_group
+                .map(|g| g.probe_commit_wire_len())
+                .unwrap_or_else(|| descriptors.probe_commit_wire_len());
+            let clock_frequency_hz = vc_group
+                .map(|g| g.clock_frequency_hz)
+                .unwrap_or(descriptors.clock_frequency_hz);
+            let camera_terminal = vc_group
+                .map(|g| g.camera_terminal)
+                .unwrap_or(descriptors.camera_terminal);
+            let processing_unit = vc_group
+                .map(|g| g.processing_unit)
+                .unwrap_or(descriptors.processing_unit);
+            let preferred_endpoint = descriptors
+                .streaming_interface(vs_iface_num)
+                .and_then(|s| s.endpoint_address);
 
             let vc_interface = claim_uvc_interface(&usb_dev, vc_iface_num)?;
             let vs_interface = claim_uvc_interface(&usb_dev, vs_iface_num)?;
@@ -562,12 +588,8 @@ mod imp {
                 ..ProbeCommitControl::default()
             };
 
-            let negotiated = negotiate_probe_commit(
-                &vs_interface,
-                vs_iface_num,
-                descriptors.probe_commit_wire_len(),
-                &initial_probe,
-            )?;
+            let negotiated =
+                negotiate_probe_commit(&vs_interface, vs_iface_num, wire_len, &initial_probe)?;
 
             let resolved_fps = if negotiated.dw_frame_interval > 0 {
                 ((u64::from(super::descriptor::UVC_INTERVAL_TICKS_PER_SEC)
@@ -595,8 +617,8 @@ mod imp {
             self.controls = Some(UvcControls::new(
                 vc_interface.clone(),
                 vc_iface_num,
-                descriptors.camera_terminal,
-                descriptors.processing_unit,
+                camera_terminal,
+                processing_unit,
             ));
 
             self.opened = Some(OpenedDevice {
@@ -604,8 +626,12 @@ mod imp {
                 _vc_interface: vc_interface,
                 vs_interface,
                 descriptors,
+                vs_iface_num,
+                preferred_endpoint,
+                clock_frequency_hz,
                 resolved: resolved.clone(),
                 max_payload_transfer_size,
+                raw_max_payload_transfer_size,
                 decode_limits: config.decode_limits_config(),
                 timeout: config.timeout_duration(),
             });
@@ -618,11 +644,11 @@ mod imp {
                 return Ok(());
             }
             let opened = self.opened.as_ref().ok_or(CameraError::StreamNotStarted)?;
-            let vs_iface_num = opened
-                .descriptors
-                .vs_interface
-                .ok_or(CameraError::StreamNotStarted)?;
-            let ep = select_bulk_endpoint(&opened.descriptors, vs_iface_num)?;
+            let ep = select_bulk_endpoint(
+                &opened.descriptors,
+                opened.vs_iface_num,
+                opened.preferred_endpoint,
+            )?;
 
             let mut reset_alt_setting = false;
             if ep.alt_setting != 0 {
@@ -646,7 +672,7 @@ mod imp {
             let worker_stop = Arc::clone(&stop_flag);
             let worker_slot = self.slot.clone();
             let worker_iface = opened.vs_interface.clone();
-            let clock_hz = opened.descriptors.clock_frequency_hz;
+            let clock_hz = opened.clock_frequency_hz;
             let limits = opened.decode_limits;
 
             let worker = thread::Builder::new()
