@@ -76,6 +76,35 @@ mod imp {
         Disconnect,
     }
 
+    /// Returns `true` if `VS_COMMIT SET_CUR` must be re-sent after `clear_halt()` to restart a
+    /// bulk UVC stream (`alt_setting == 0`, where `CLEAR_FEATURE(ENDPOINT_HALT)` stops streaming).
+    #[inline]
+    const fn should_recommit_after_clear_halt(alt_setting: u8) -> bool {
+        alt_setting == 0
+    }
+
+    /// Clear a halted bulk endpoint and, for bulk UVC endpoints (`alt_setting == 0`), immediately
+    /// re-send `VS_COMMIT SET_CUR` so the camera resumes transmitting frames.
+    fn restart_bulk_endpoint(
+        queue: &mut nusb::transfer::Queue<RequestBuffer>,
+        vs_interface: &Interface,
+        vs_iface_num: u8,
+        commit_bytes: &[u8],
+        recommit: bool,
+        stop_flag: &AtomicBool,
+    ) -> bool {
+        if queue.clear_halt().is_err() {
+            return false;
+        }
+        if stop_flag.load(Ordering::Acquire) {
+            return true;
+        }
+        if recommit && send_vs_commit(vs_interface, vs_iface_num, commit_bytes).is_err() {
+            return false;
+        }
+        true
+    }
+
     /// Pure-Rust state tracker for bounded recovery from transient USB bulk transfer faults.
     #[derive(Debug, Default)]
     struct BulkFaultTracker {
@@ -180,6 +209,7 @@ mod imp {
         resolved: ResolvedConfig,
         max_payload_transfer_size: usize,
         raw_max_payload_transfer_size: Option<usize>,
+        commit_bytes: Vec<u8>,
         decode_limits: FrameDecodeLimits,
         timeout: Option<Duration>,
     }
@@ -355,13 +385,33 @@ mod imp {
         }
     }
 
-    /// Execute the UVC VideoStreaming Probe (`SET_CUR` -> `GET_CUR`) and Commit (`SET_CUR`) handshake.
+    /// Send the UVC VideoStreaming Commit control transfer (`VS_COMMIT SET_CUR`).
+    fn send_vs_commit(
+        vs_interface: &Interface,
+        vs_iface_num: u8,
+        commit_bytes: &[u8],
+    ) -> Result<()> {
+        let set_commit = Control {
+            control_type: ControlType::Class,
+            recipient: Recipient::Interface,
+            request: UVC_SET_CUR,
+            value: u16::from(VS_COMMIT_CONTROL) << 8,
+            index: u16::from(vs_iface_num),
+        };
+        vs_interface
+            .control_out_blocking(set_commit, commit_bytes, PROBE_COMMIT_TIMEOUT)
+            .map(|_| ())
+            .map_err(|e| map_probe_err(e, "VS_COMMIT SET_CUR"))
+    }
+
+    /// Execute the UVC VideoStreaming Probe (`SET_CUR` -> `GET_CUR`) and Commit (`SET_CUR`) handshake,
+    /// returning both the parsed negotiation result and the exact committed wire bytes.
     fn negotiate_probe_commit(
         vs_interface: &Interface,
         vs_iface_num: u8,
         wire_len: usize,
         initial: &ProbeCommitControl,
-    ) -> Result<ProbeCommitControl> {
+    ) -> Result<(ProbeCommitControl, Vec<u8>)> {
         let probe_out = initial.to_bytes(wire_len)?;
         let set_probe = Control {
             control_type: ControlType::Class,
@@ -388,18 +438,9 @@ mod imp {
         let negotiated = ProbeCommitControl::from_bytes(&negotiated_buf[..n])?;
 
         let commit_bytes = negotiated.to_bytes(n)?;
-        let set_commit = Control {
-            control_type: ControlType::Class,
-            recipient: Recipient::Interface,
-            request: UVC_SET_CUR,
-            value: u16::from(VS_COMMIT_CONTROL) << 8,
-            index: u16::from(vs_iface_num),
-        };
-        vs_interface
-            .control_out_blocking(set_commit, &commit_bytes, PROBE_COMMIT_TIMEOUT)
-            .map_err(|e| map_probe_err(e, "VS_COMMIT SET_CUR"))?;
+        send_vs_commit(vs_interface, vs_iface_num, &commit_bytes)?;
 
-        Ok(negotiated)
+        Ok((negotiated, commit_bytes))
     }
 
     fn map_probe_err(err: TransferError, step: &str) -> CameraError {
@@ -506,9 +547,12 @@ mod imp {
     /// Static configuration passed to the background USB bulk-IN reader thread.
     struct BulkLoopConfig {
         vs_interface: Interface,
+        vs_iface_num: u8,
         endpoint: u8,
         chunk_size: usize,
         max_payload_transfer_size: Option<usize>,
+        commit_bytes: Vec<u8>,
+        recommit_after_clear_halt: bool,
         clock_frequency_hz: u32,
         decode_limits: FrameDecodeLimits,
     }
@@ -521,9 +565,12 @@ mod imp {
     ) {
         let BulkLoopConfig {
             vs_interface,
+            vs_iface_num,
             endpoint,
             chunk_size,
             max_payload_transfer_size,
+            commit_bytes,
+            recommit_after_clear_halt,
             clock_frequency_hz,
             decode_limits,
         } = cfg;
@@ -622,12 +669,19 @@ mod imp {
                             drained_on_exit = true;
                             break;
                         }
-                        if queue.clear_halt().is_err() {
+                        if !restart_bulk_endpoint(
+                            &mut queue,
+                            &vs_interface,
+                            vs_iface_num,
+                            &commit_bytes,
+                            recommit_after_clear_halt,
+                            &stop_flag,
+                        ) {
                             disconnected = true;
                             drained_on_exit = true;
                             if !stop_flag.load(Ordering::Acquire) {
                                 slot.set_disconnected(
-                                    "UVC bulk endpoint stalled and clear_halt failed",
+                                    "UVC bulk endpoint stalled and restart failed",
                                 );
                             }
                             break;
@@ -683,12 +737,19 @@ mod imp {
                                     drained_on_exit = true;
                                     break;
                                 }
-                                if queue.clear_halt().is_err() {
+                                if !restart_bulk_endpoint(
+                                    &mut queue,
+                                    &vs_interface,
+                                    vs_iface_num,
+                                    &commit_bytes,
+                                    recommit_after_clear_halt,
+                                    &stop_flag,
+                                ) {
                                     disconnected = true;
                                     drained_on_exit = true;
                                     if !stop_flag.load(Ordering::Acquire) {
                                         slot.set_disconnected(
-                                            "UVC bulk transfer fault and clear_halt failed",
+                                            "UVC bulk transfer fault and restart failed",
                                         );
                                     }
                                     break;
@@ -800,7 +861,7 @@ mod imp {
                 ..ProbeCommitControl::default()
             };
 
-            let negotiated =
+            let (negotiated, commit_bytes) =
                 negotiate_probe_commit(&vs_interface, vs_iface_num, wire_len, &initial_probe)?;
 
             let resolved_fps = if negotiated.dw_frame_interval > 0 {
@@ -849,6 +910,7 @@ mod imp {
                 resolved: resolved.clone(),
                 max_payload_transfer_size,
                 raw_max_payload_transfer_size,
+                commit_bytes,
                 decode_limits: config.decode_limits_config(),
                 timeout: config.timeout_duration(),
             });
@@ -890,9 +952,12 @@ mod imp {
             let worker_slot = self.slot.clone();
             let loop_cfg = BulkLoopConfig {
                 vs_interface: opened.vs_interface.clone(),
+                vs_iface_num: opened.vs_iface_num,
                 endpoint: ep.endpoint_address,
                 chunk_size,
                 max_payload_transfer_size: opened.raw_max_payload_transfer_size,
+                commit_bytes: opened.commit_bytes.clone(),
+                recommit_after_clear_halt: should_recommit_after_clear_halt(ep.alt_setting),
                 clock_frequency_hz: opened.clock_frequency_hz,
                 decode_limits: opened.decode_limits,
             };
@@ -1028,6 +1093,13 @@ mod imp {
             assert_eq!(tracker.on_fault(), BulkFaultAction::ClearHaltAndResubmit);
             assert_eq!(tracker.on_fault(), BulkFaultAction::Disconnect);
             assert_eq!(tracker.on_fault(), BulkFaultAction::Disconnect);
+        }
+
+        #[test]
+        fn recommit_after_clear_halt_applies_only_to_bulk_alt_zero() {
+            assert!(should_recommit_after_clear_halt(0));
+            assert!(!should_recommit_after_clear_halt(1));
+            assert!(!should_recommit_after_clear_halt(3));
         }
     }
 }
