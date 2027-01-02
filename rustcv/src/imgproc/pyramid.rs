@@ -13,7 +13,7 @@
 
 use crate::core::mat::{ElementType, Mat, ScratchBuf};
 use crate::core::parallel::{
-    for_each_uniform_row_stripe_mut, for_each_uniform_row_stripe_with_work_mut,
+    for_each_uniform_row_stripe_mut, for_each_worker_dynamic_row_tiles_mut,
 };
 use crate::error::{Result, RustCvError};
 
@@ -21,6 +21,14 @@ use crate::error::{Result, RustCvError};
 /// `u16` ring buffer (covers up to 1080p BGR `pyr_down` at 2880 elems and 720p BGR `pyr_up` at
 /// 3840 elems). Wider rows fall back to `&mut ScratchBuf`.
 const PYR_RING_MAX_ELEMS: usize = 4096;
+
+/// Output row-tile height claimed dynamically by persistent workers in `pyr_down`
+/// (`16` output rows = `32` source rows per tile).
+const PYR_DOWN_TILE_ROWS: usize = 16;
+
+/// Source row-tile height claimed dynamically by persistent workers in `pyr_up`
+/// (`24` source rows = `48` output rows per tile).
+const PYR_UP_TILE_ROWS: usize = 24;
 
 #[inline]
 fn pyr_down_horiz_dispatch(src_row: &[u8], dst_u16: &mut [u16], ch: usize) {
@@ -42,9 +50,9 @@ fn pyr_up_horiz_dispatch(src_row: &[u8], dst_u16: &mut [u16], ch: usize) {
     }
 }
 
-/// Fused `pyr_down` stripe loop using a stack-resident 5-row `u16` sliding-window ring buffer
-/// of tightly sized capacity `RING_CAP` (avoiding oversized `40 KiB` stack zero-fill and macOS
-/// 16 KiB page probes on typical 480p/720p frames).
+/// Fused `pyr_down` worker loop using a worker-persistent 5-row `u16` sliding-window ring buffer
+/// of tightly sized capacity `RING_CAP` and dynamic atomic row-tile claiming (reusing warm ring
+/// slots across contiguous claims with zero redundant halo horizontal filtering).
 #[allow(clippy::too_many_arguments)]
 fn pyr_down_fused_with_cap<const RING_CAP: usize>(
     src: &Mat,
@@ -58,116 +66,134 @@ fn pyr_down_fused_with_cap<const RING_CAP: usize>(
 ) {
     let last_r = src_rows_u - 1;
     let work_pixels = src_rows_u.saturating_mul(src_cols_u);
-    for_each_uniform_row_stripe_with_work_mut(
+    for_each_worker_dynamic_row_tiles_mut(
         dst,
         dst_rows_u,
         dst_cols_u,
         work_pixels,
         row_elems,
-        |dr_start, chunk| {
+        PYR_DOWN_TILE_ROWS,
+        |mut claimer| {
             let mut ring = [[0u16; RING_CAP]; 5];
-            let mut rows_iter = chunk.chunks_exact_mut(row_elems);
-            let Some(first_dst) = rows_iter.next() else {
-                return;
-            };
-
-            // Prime the 5-row sliding window for the first output row of this stripe.
-            let sr0 = dr_start * 2;
-            let init_sr = [
-                sr0.saturating_sub(2),
-                sr0.saturating_sub(1),
-                sr0,
-                (sr0 + 1).min(last_r),
-                (sr0 + 2).min(last_r),
-            ];
-            let mut last_loaded = usize::MAX;
-            for (slot, &r) in init_sr.iter().enumerate() {
-                if r == last_loaded && slot > 0 {
-                    let prev_slot = slot - 1;
-                    let (left, right) = ring.split_at_mut(slot);
-                    right[0][..row_elems].copy_from_slice(&left[prev_slot][..row_elems]);
-                } else {
-                    pyr_down_horiz_dispatch(
-                        src.row_bytes(r as i32),
-                        &mut ring[slot][..row_elems],
-                        ch,
-                    );
-                    last_loaded = r;
-                }
-            }
-
             let mut idx = [0usize, 1, 2, 3, 4];
-            crate::simd::pyr_down_vert_u16_row(
-                &ring[idx[0]][..row_elems],
-                &ring[idx[1]][..row_elems],
-                &ring[idx[2]][..row_elems],
-                &ring[idx[3]][..row_elems],
-                &ring[idx[4]][..row_elems],
-                first_dst,
-            );
+            let mut last_loaded = usize::MAX;
+            let mut prev_end_dr: Option<usize> = None;
 
-            // Each subsequent output row advances `sr` by 2: reuse slots `2, 3, 4` and compute
-            // strictly 2 new horizontal rows into the rotated slots `0, 1`.
-            for (step, dst_row) in rows_iter.enumerate() {
-                let sr = (dr_start + step + 1) * 2;
-                let r3 = (sr + 1).min(last_r);
-                let r4 = (sr + 2).min(last_r);
-                let s_new3 = idx[0];
-                let s_new4 = idx[1];
-                let s_prev4 = idx[4];
+            while let Some((dr_start, chunk)) = claimer.next_tile() {
+                let tile_rows_done = chunk.len() / row_elems;
+                if tile_rows_done == 0 {
+                    continue;
+                }
+                let contiguous = prev_end_dr == Some(dr_start);
+                let mut rows_iter = chunk.chunks_exact_mut(row_elems);
 
-                if r3 == last_loaded {
-                    let (lo, hi) = if s_new3 < s_prev4 {
-                        let (a, b) = ring.split_at_mut(s_prev4);
-                        (&mut a[s_new3][..row_elems], &b[0][..row_elems])
-                    } else {
-                        let (a, b) = ring.split_at_mut(s_new3);
-                        (&mut b[0][..row_elems], &a[s_prev4][..row_elems])
-                    };
-                    lo.copy_from_slice(hi);
+                let step_offset = if contiguous {
+                    // For `sr' = 2 * dr_start`, slots `idx[2..5]` already hold
+                    // `[sr' - 2, sr' - 1, sr']` clamped to `[0, last_r]`.
+                    0usize
                 } else {
-                    pyr_down_horiz_dispatch(
-                        src.row_bytes(r3 as i32),
-                        &mut ring[s_new3][..row_elems],
-                        ch,
+                    let first_dst = rows_iter.next().expect("tile_rows_done > 0");
+                    let sr0 = dr_start * 2;
+                    let init_sr = [
+                        sr0.saturating_sub(2),
+                        sr0.saturating_sub(1),
+                        sr0,
+                        (sr0 + 1).min(last_r),
+                        (sr0 + 2).min(last_r),
+                    ];
+                    last_loaded = usize::MAX;
+                    for (slot, &r) in init_sr.iter().enumerate() {
+                        if r == last_loaded && slot > 0 {
+                            let prev_slot = slot - 1;
+                            let (left, right) = ring.split_at_mut(slot);
+                            right[0][..row_elems].copy_from_slice(&left[prev_slot][..row_elems]);
+                        } else {
+                            pyr_down_horiz_dispatch(
+                                src.row_bytes(r as i32),
+                                &mut ring[slot][..row_elems],
+                                ch,
+                            );
+                            last_loaded = r;
+                        }
+                    }
+
+                    idx = [0usize, 1, 2, 3, 4];
+                    crate::simd::pyr_down_vert_u16_row(
+                        &ring[idx[0]][..row_elems],
+                        &ring[idx[1]][..row_elems],
+                        &ring[idx[2]][..row_elems],
+                        &ring[idx[3]][..row_elems],
+                        &ring[idx[4]][..row_elems],
+                        first_dst,
                     );
-                    last_loaded = r3;
+                    1usize
+                };
+
+                // Each output row advances `sr` by 2: reuse slots `2, 3, 4` and compute
+                // strictly 2 new horizontal rows into the rotated slots `0, 1`.
+                for (step, dst_row) in rows_iter.enumerate() {
+                    let sr = (dr_start + step + step_offset) * 2;
+                    let r3 = (sr + 1).min(last_r);
+                    let r4 = (sr + 2).min(last_r);
+                    let s_new3 = idx[0];
+                    let s_new4 = idx[1];
+                    let s_prev4 = idx[4];
+
+                    if r3 == last_loaded {
+                        let (lo, hi) = if s_new3 < s_prev4 {
+                            let (a, b) = ring.split_at_mut(s_prev4);
+                            (&mut a[s_new3][..row_elems], &b[0][..row_elems])
+                        } else {
+                            let (a, b) = ring.split_at_mut(s_new3);
+                            (&mut b[0][..row_elems], &a[s_prev4][..row_elems])
+                        };
+                        lo.copy_from_slice(hi);
+                    } else {
+                        pyr_down_horiz_dispatch(
+                            src.row_bytes(r3 as i32),
+                            &mut ring[s_new3][..row_elems],
+                            ch,
+                        );
+                        last_loaded = r3;
+                    }
+
+                    if r4 == last_loaded {
+                        let (lo, hi) = if s_new4 < s_new3 {
+                            let (a, b) = ring.split_at_mut(s_new3);
+                            (&mut a[s_new4][..row_elems], &b[0][..row_elems])
+                        } else {
+                            let (a, b) = ring.split_at_mut(s_new4);
+                            (&mut b[0][..row_elems], &a[s_new3][..row_elems])
+                        };
+                        lo.copy_from_slice(hi);
+                    } else {
+                        pyr_down_horiz_dispatch(
+                            src.row_bytes(r4 as i32),
+                            &mut ring[s_new4][..row_elems],
+                            ch,
+                        );
+                        last_loaded = r4;
+                    }
+
+                    idx = [idx[2], idx[3], idx[4], s_new3, s_new4];
+                    crate::simd::pyr_down_vert_u16_row(
+                        &ring[idx[0]][..row_elems],
+                        &ring[idx[1]][..row_elems],
+                        &ring[idx[2]][..row_elems],
+                        &ring[idx[3]][..row_elems],
+                        &ring[idx[4]][..row_elems],
+                        dst_row,
+                    );
                 }
 
-                if r4 == last_loaded {
-                    let (lo, hi) = if s_new4 < s_new3 {
-                        let (a, b) = ring.split_at_mut(s_new3);
-                        (&mut a[s_new4][..row_elems], &b[0][..row_elems])
-                    } else {
-                        let (a, b) = ring.split_at_mut(s_new4);
-                        (&mut b[0][..row_elems], &a[s_new3][..row_elems])
-                    };
-                    lo.copy_from_slice(hi);
-                } else {
-                    pyr_down_horiz_dispatch(
-                        src.row_bytes(r4 as i32),
-                        &mut ring[s_new4][..row_elems],
-                        ch,
-                    );
-                    last_loaded = r4;
-                }
-
-                idx = [idx[2], idx[3], idx[4], s_new3, s_new4];
-                crate::simd::pyr_down_vert_u16_row(
-                    &ring[idx[0]][..row_elems],
-                    &ring[idx[1]][..row_elems],
-                    &ring[idx[2]][..row_elems],
-                    &ring[idx[3]][..row_elems],
-                    &ring[idx[4]][..row_elems],
-                    dst_row,
-                );
+                prev_end_dr = Some(dr_start + tile_rows_done);
             }
         },
     );
 }
 
-/// Fused `pyr_up` stripe loop using a stack-resident 3-row `u16` sliding-window ring buffer
-/// of tightly sized capacity `RING_CAP`.
+/// Fused `pyr_up` worker loop using a worker-persistent 3-row `u16` sliding-window ring buffer
+/// of tightly sized capacity `RING_CAP` and dynamic atomic row-tile claiming.
 #[allow(clippy::too_many_arguments)]
 fn pyr_up_fused_with_cap<const RING_CAP: usize>(
     src: &Mat,
@@ -179,90 +205,110 @@ fn pyr_up_fused_with_cap<const RING_CAP: usize>(
     ch: usize,
 ) {
     let last_r = src_rows_u - 1;
-    for_each_uniform_row_stripe_mut(
+    let work_pixels = src_rows_u.saturating_mul(dst_cols_u);
+    for_each_worker_dynamic_row_tiles_mut(
         dst,
         src_rows_u,
         dst_cols_u,
+        work_pixels,
         pair_row_bytes,
-        |sr_start, chunk| {
+        PYR_UP_TILE_ROWS,
+        |mut claimer| {
             let mut ring = [[0u16; RING_CAP]; 3];
-            let mut pairs_iter = chunk.chunks_exact_mut(pair_row_bytes);
-            let Some(first_pair) = pairs_iter.next() else {
-                return;
-            };
-
-            let init_sr = [
-                sr_start.saturating_sub(1),
-                sr_start,
-                (sr_start + 1).min(last_r),
-            ];
-            let mut last_loaded = usize::MAX;
-            for (slot, &r) in init_sr.iter().enumerate() {
-                if r == last_loaded && slot > 0 {
-                    let prev_slot = slot - 1;
-                    let (left, right) = ring.split_at_mut(slot);
-                    right[0][..row_elems].copy_from_slice(&left[prev_slot][..row_elems]);
-                } else {
-                    pyr_up_horiz_dispatch(
-                        src.row_bytes(r as i32),
-                        &mut ring[slot][..row_elems],
-                        ch,
-                    );
-                    last_loaded = r;
-                }
-            }
-
             let mut idx = [0usize, 1, 2];
-            let (dst_even, dst_odd) = first_pair.split_at_mut(row_elems);
-            crate::simd::pyr_up_vert_even_u16_row(
-                &ring[idx[0]][..row_elems],
-                &ring[idx[1]][..row_elems],
-                &ring[idx[2]][..row_elems],
-                dst_even,
-            );
-            crate::simd::pyr_up_vert_odd_u16_row(
-                &ring[idx[1]][..row_elems],
-                &ring[idx[2]][..row_elems],
-                dst_odd,
-            );
+            let mut last_loaded = usize::MAX;
+            let mut prev_end_sr: Option<usize> = None;
 
-            for (step, dst_pair) in pairs_iter.enumerate() {
-                let sr = sr_start + step + 1;
-                let r_next = (sr + 1).min(last_r);
-                let s_new = idx[0];
-                let s_prev = idx[2];
+            while let Some((sr_start, chunk)) = claimer.next_tile() {
+                let tile_pairs_done = chunk.len() / pair_row_bytes;
+                if tile_pairs_done == 0 {
+                    continue;
+                }
+                let contiguous = prev_end_sr == Some(sr_start);
+                let mut pairs_iter = chunk.chunks_exact_mut(pair_row_bytes);
 
-                if r_next == last_loaded {
-                    let (lo, hi) = if s_new < s_prev {
-                        let (a, b) = ring.split_at_mut(s_prev);
-                        (&mut a[s_new][..row_elems], &b[0][..row_elems])
-                    } else {
-                        let (a, b) = ring.split_at_mut(s_new);
-                        (&mut b[0][..row_elems], &a[s_prev][..row_elems])
-                    };
-                    lo.copy_from_slice(hi);
+                let step_offset = if contiguous {
+                    // `ring[idx[1..3]]` already holds horizontally upsampled `[sr_start - 1, sr_start]`.
+                    0usize
                 } else {
-                    pyr_up_horiz_dispatch(
-                        src.row_bytes(r_next as i32),
-                        &mut ring[s_new][..row_elems],
-                        ch,
+                    let first_pair = pairs_iter.next().expect("tile_pairs_done > 0");
+                    let init_sr = [
+                        sr_start.saturating_sub(1),
+                        sr_start,
+                        (sr_start + 1).min(last_r),
+                    ];
+                    last_loaded = usize::MAX;
+                    for (slot, &r) in init_sr.iter().enumerate() {
+                        if r == last_loaded && slot > 0 {
+                            let prev_slot = slot - 1;
+                            let (left, right) = ring.split_at_mut(slot);
+                            right[0][..row_elems].copy_from_slice(&left[prev_slot][..row_elems]);
+                        } else {
+                            pyr_up_horiz_dispatch(
+                                src.row_bytes(r as i32),
+                                &mut ring[slot][..row_elems],
+                                ch,
+                            );
+                            last_loaded = r;
+                        }
+                    }
+
+                    idx = [0usize, 1, 2];
+                    let (dst_even, dst_odd) = first_pair.split_at_mut(row_elems);
+                    crate::simd::pyr_up_vert_even_u16_row(
+                        &ring[idx[0]][..row_elems],
+                        &ring[idx[1]][..row_elems],
+                        &ring[idx[2]][..row_elems],
+                        dst_even,
                     );
-                    last_loaded = r_next;
+                    crate::simd::pyr_up_vert_odd_u16_row(
+                        &ring[idx[1]][..row_elems],
+                        &ring[idx[2]][..row_elems],
+                        dst_odd,
+                    );
+                    1usize
+                };
+
+                for (step, dst_pair) in pairs_iter.enumerate() {
+                    let sr = sr_start + step + step_offset;
+                    let r_next = (sr + 1).min(last_r);
+                    let s_new = idx[0];
+                    let s_prev = idx[2];
+
+                    if r_next == last_loaded {
+                        let (lo, hi) = if s_new < s_prev {
+                            let (a, b) = ring.split_at_mut(s_prev);
+                            (&mut a[s_new][..row_elems], &b[0][..row_elems])
+                        } else {
+                            let (a, b) = ring.split_at_mut(s_new);
+                            (&mut b[0][..row_elems], &a[s_prev][..row_elems])
+                        };
+                        lo.copy_from_slice(hi);
+                    } else {
+                        pyr_up_horiz_dispatch(
+                            src.row_bytes(r_next as i32),
+                            &mut ring[s_new][..row_elems],
+                            ch,
+                        );
+                        last_loaded = r_next;
+                    }
+
+                    idx = [idx[1], idx[2], s_new];
+                    let (dst_even, dst_odd) = dst_pair.split_at_mut(row_elems);
+                    crate::simd::pyr_up_vert_even_u16_row(
+                        &ring[idx[0]][..row_elems],
+                        &ring[idx[1]][..row_elems],
+                        &ring[idx[2]][..row_elems],
+                        dst_even,
+                    );
+                    crate::simd::pyr_up_vert_odd_u16_row(
+                        &ring[idx[1]][..row_elems],
+                        &ring[idx[2]][..row_elems],
+                        dst_odd,
+                    );
                 }
 
-                idx = [idx[1], idx[2], s_new];
-                let (dst_even, dst_odd) = dst_pair.split_at_mut(row_elems);
-                crate::simd::pyr_up_vert_even_u16_row(
-                    &ring[idx[0]][..row_elems],
-                    &ring[idx[1]][..row_elems],
-                    &ring[idx[2]][..row_elems],
-                    dst_even,
-                );
-                crate::simd::pyr_up_vert_odd_u16_row(
-                    &ring[idx[1]][..row_elems],
-                    &ring[idx[2]][..row_elems],
-                    dst_odd,
-                );
+                prev_end_sr = Some(sr_start + tile_pairs_done);
             }
         },
     );
@@ -388,6 +434,17 @@ pub fn pyr_down_into(src: &Mat, dst: &mut Mat, scratch: &mut ScratchBuf) -> Resu
             );
         } else if row_elems <= 1024 {
             pyr_down_fused_with_cap::<1024>(
+                src,
+                &mut dst.data,
+                src_rows_u,
+                src_cols_u,
+                dst_rows_u,
+                dst_cols_u,
+                row_elems,
+                ch,
+            );
+        } else if row_elems <= 1920 {
+            pyr_down_fused_with_cap::<1920>(
                 src,
                 &mut dst.data,
                 src_rows_u,
@@ -592,6 +649,16 @@ pub fn pyr_up_into(src: &Mat, dst: &mut Mat, scratch: &mut ScratchBuf) -> Result
             );
         } else if row_elems <= 2048 {
             pyr_up_fused_with_cap::<2048>(
+                src,
+                &mut dst.data,
+                src_rows_u,
+                dst_cols_u,
+                row_elems,
+                pair_row_bytes,
+                ch,
+            );
+        } else if row_elems <= 3840 {
+            pyr_up_fused_with_cap::<3840>(
                 src,
                 &mut dst.data,
                 src_rows_u,

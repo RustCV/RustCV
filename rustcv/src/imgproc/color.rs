@@ -111,44 +111,54 @@ pub fn cvt_color_into(src: &Mat, dst: &mut Mat, code: ColorConversionCode) -> Re
     dst.color_space = src.color_space;
     dst.color_range = src.color_range;
 
-    // Process active scanlines in coarse uniform row stripes (automatically parallelized when
-    // `--features parallel` is active and the frame exceeds `ParallelConfig::min_pixels`),
-    // avoiding 2× over-splitting on short memory-bound color-conversion passes while skipping
-    // trailing `src.step` padding bytes and writing tightly packed `dst` rows.
+    // Route compute/LUT-heavy `BgrToHsv` across fine-grained dynamic stripes (~4× threads)
+    // for heterogeneous P+E load balancing, while keeping short memory-bound conversions on
+    // coarse uniform stripes (both dispatch via native macOS GCD in auto/full-machine mode).
     let rows = src.rows as usize;
     let cols = src.cols as usize;
     let dst_step = dst.step;
-    crate::core::parallel::for_each_uniform_row_stripe_mut(
-        &mut dst.data,
-        rows,
-        cols,
-        dst_step,
-        |r_start, chunk| {
-            for (local_r, dst_row) in chunk.chunks_exact_mut(dst_step).enumerate() {
-                let src_row = src.row_bytes((r_start + local_r) as i32);
-                match code {
-                    ColorConversionCode::BgrToRgb | ColorConversionCode::RgbToBgr => {
-                        swap_rb_row(src_row, dst_row);
-                    }
-                    ColorConversionCode::BgrToGray => {
-                        bgr_to_gray_row(src_row, dst_row);
-                    }
-                    ColorConversionCode::GrayToBgr => {
-                        gray_to_bgr_row(src_row, dst_row);
-                    }
-                    ColorConversionCode::BgrToHsv => {
-                        bgr_to_hsv_row(src_row, dst_row);
-                    }
-                    ColorConversionCode::BgraToBgr => {
-                        bgra_to_bgr_row(src_row, dst_row);
-                    }
-                    ColorConversionCode::BgrToBgra => {
-                        bgr_to_bgra_row(src_row, dst_row);
-                    }
+    let process_stripe = |r_start: usize, chunk: &mut [u8]| {
+        for (local_r, dst_row) in chunk.chunks_exact_mut(dst_step).enumerate() {
+            let src_row = src.row_bytes((r_start + local_r) as i32);
+            match code {
+                ColorConversionCode::BgrToRgb | ColorConversionCode::RgbToBgr => {
+                    swap_rb_row(src_row, dst_row);
+                }
+                ColorConversionCode::BgrToGray => {
+                    bgr_to_gray_row(src_row, dst_row);
+                }
+                ColorConversionCode::GrayToBgr => {
+                    gray_to_bgr_row(src_row, dst_row);
+                }
+                ColorConversionCode::BgrToHsv => {
+                    bgr_to_hsv_row(src_row, dst_row);
+                }
+                ColorConversionCode::BgraToBgr => {
+                    bgra_to_bgr_row(src_row, dst_row);
+                }
+                ColorConversionCode::BgrToBgra => {
+                    bgr_to_bgra_row(src_row, dst_row);
                 }
             }
-        },
-    );
+        }
+    };
+    if matches!(code, ColorConversionCode::BgrToHsv) {
+        crate::core::parallel::for_each_dynamic_row_stripe_mut(
+            &mut dst.data,
+            rows,
+            cols,
+            dst_step,
+            process_stripe,
+        );
+    } else {
+        crate::core::parallel::for_each_uniform_row_stripe_mut(
+            &mut dst.data,
+            rows,
+            cols,
+            dst_step,
+            process_stripe,
+        );
+    }
 
     Ok(())
 }

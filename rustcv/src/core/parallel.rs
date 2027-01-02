@@ -393,7 +393,9 @@ mod gcd {
             panicked: AtomicBool::new(false),
             panic_payload: Mutex::new(None),
         };
-        let ctx_ptr = (&ctx as *const GcdContext<'_, F>).cast_mut().cast::<c_void>();
+        let ctx_ptr = (&ctx as *const GcdContext<'_, F>)
+            .cast_mut()
+            .cast::<c_void>();
 
         // SAFETY:
         // - `queue` is `ptr::null_mut()` (`DISPATCH_APPLY_AUTO`), which is valid per Apple's
@@ -1162,7 +1164,6 @@ pub(crate) fn for_each_row_chunk_mut<F>(
 /// Preferred for compute-bound or spatially non-uniform kernels (such as affine warping and
 /// HSV conversion) on heterogeneous P+E CPUs so fast P-cores pull more stripes than E-cores.
 #[inline]
-#[allow(dead_code)] // Consumed by Unit 2 (`warp_affine`, `cvt_bgr_to_hsv`).
 pub(crate) fn for_each_dynamic_row_stripe_mut<F>(
     dst: &mut [u8],
     rows: usize,
@@ -1244,7 +1245,6 @@ pub(crate) fn for_each_uniform_row_stripe_with_work_mut<F>(
 /// Gaussian blur or image pyramids) **once** outside the `while let Some((r_start, chunk)) =
 /// claimer.next_tile()` loop, enabling fine-grained P+E dynamic load balancing without
 /// multiplying stack initialization or halo setup overhead per tile.
-#[allow(dead_code)] // Consumed by Unit 2 (`blur.rs`, `pyramid.rs`).
 pub(crate) struct RowTileClaimer<'a> {
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
     base: SendMutPtr,
@@ -1258,7 +1258,6 @@ pub(crate) struct RowTileClaimer<'a> {
     _marker: PhantomData<&'a mut [u8]>,
 }
 
-#[allow(dead_code)] // Consumed by Unit 2 (`blur.rs`, `pyramid.rs`).
 impl<'a> RowTileClaimer<'a> {
     #[inline]
     fn new(
@@ -1318,7 +1317,6 @@ impl<'a> RowTileClaimer<'a> {
 /// In sequential mode, invokes `worker_fn` once with a single full-frame tile (`tile_rows =
 /// active_rows`), avoiding extra ring-buffer priming or halo recomputation.
 #[inline]
-#[allow(dead_code)] // Consumed by Unit 2 (`blur.rs`, `pyramid.rs`).
 pub(crate) fn for_each_worker_dynamic_row_tiles_mut<F>(
     dst: &mut [u8],
     rows: usize,
@@ -1752,9 +1750,18 @@ pub(crate) fn for_each_planar3_row_chunk_mut<F>(
                     // strictly disjoint row ranges across all three independent planes.
                     let (c0, c1, c2) = unsafe {
                         (
-                            std::slice::from_raw_parts_mut(ptr_0.as_ptr().add(byte_start), byte_len),
-                            std::slice::from_raw_parts_mut(ptr_1.as_ptr().add(byte_start), byte_len),
-                            std::slice::from_raw_parts_mut(ptr_2.as_ptr().add(byte_start), byte_len),
+                            std::slice::from_raw_parts_mut(
+                                ptr_0.as_ptr().add(byte_start),
+                                byte_len,
+                            ),
+                            std::slice::from_raw_parts_mut(
+                                ptr_1.as_ptr().add(byte_start),
+                                byte_len,
+                            ),
+                            std::slice::from_raw_parts_mut(
+                                ptr_2.as_ptr().add(byte_start),
+                                byte_len,
+                            ),
                         )
                     };
                     row_fn(r_start, c0, c1, c2);
@@ -2682,7 +2689,10 @@ mod tests {
 
         // 12. `chunk_rows_dynamic` targets `4 * effective_threads` and handles edge cases.
         assert_eq!(auto_cfg.chunk_rows_dynamic(0, 10), 1);
-        assert_eq!(auto_cfg.with_num_threads(1).chunk_rows_dynamic(720, 10), 720);
+        assert_eq!(
+            auto_cfg.with_num_threads(1).chunk_rows_dynamic(720, 10),
+            720
+        );
         let dyn_cfg = ParallelConfig::new()
             .with_num_threads(0)
             .with_min_rows_per_chunk(16);

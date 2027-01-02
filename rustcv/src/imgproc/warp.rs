@@ -933,7 +933,7 @@ fn warp_affine_kernel<const CH: usize, const BILINEAR: bool, const REPLICATE: bo
         }
     };
 
-    crate::core::parallel::for_each_uniform_row_stripe_mut(
+    crate::core::parallel::for_each_dynamic_row_stripe_mut(
         &mut dst.data,
         dst_rows,
         dst_cols,
@@ -1103,7 +1103,7 @@ fn warp_perspective_kernel<const CH: usize, const BILINEAR: bool, const REPLICAT
     let dst_row_bytes = dst_cols * CH;
     let [inv00, inv01, inv02, inv10, inv11, inv12, inv20, inv21, inv22] = *inv;
 
-    crate::core::parallel::for_each_uniform_row_stripe_mut(
+    crate::core::parallel::for_each_dynamic_row_stripe_mut(
         &mut dst.data,
         dst_rows,
         dst_cols,

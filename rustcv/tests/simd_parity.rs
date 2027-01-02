@@ -1169,3 +1169,212 @@ fn simd_parity_equalize_hist_and_calc_hist_across_lane_boundaries_and_strides() 
         }
     }
 }
+
+#[cfg(feature = "parallel")]
+#[test]
+fn dynamic_stripes_and_worker_ring_buffers_match_single_threaded_bit_exact() {
+    use rustcv::core::parallel::{
+        parallel_config, set_parallel_config, ParallelConfig, ParallelPool,
+    };
+
+    struct GlobalConfigRestore(ParallelConfig);
+    impl Drop for GlobalConfigRestore {
+        fn drop(&mut self) {
+            let _ = set_parallel_config(self.0);
+        }
+    }
+
+    let _restore = GlobalConfigRestore(parallel_config());
+    let pool3 = ParallelPool::new(
+        ParallelConfig::new()
+            .with_num_threads(3)
+            .with_min_pixels(1)
+            .with_min_rows_per_chunk(4),
+    )
+    .unwrap();
+    let auto_cfg = ParallelConfig::new()
+        .with_num_threads(0)
+        .with_min_pixels(1)
+        .with_min_rows_per_chunk(4);
+    let seq_cfg = ParallelConfig::new().with_num_threads(1);
+
+    let mut scratch = ScratchBuf::new();
+
+    for &(rows, cols) in &[(73i32, 59i32), (241, 317), (480, 640), (720, 1280)] {
+        let bgr = make_strided_pattern(rows, cols, 3, 11);
+        let rot = get_rotation_matrix_2d(f64::from(cols) * 0.5, f64::from(rows) * 0.5, 25.0, 1.0);
+
+        // 1. Sequential reference
+        set_parallel_config(seq_cfg).unwrap();
+        let mut hsv_seq = Mat::empty();
+        let mut warp_seq = Mat::empty();
+        let mut g3_seq = Mat::empty();
+        let mut g5_seq = Mat::empty();
+        let mut pdown_seq = Mat::empty();
+        let mut pup_seq = Mat::empty();
+        cvt_color_into(&bgr, &mut hsv_seq, ColorConversionCode::BgrToHsv).unwrap();
+        warp_affine_into(
+            &bgr,
+            &mut warp_seq,
+            &rot,
+            cols,
+            rows,
+            Interpolation::Bilinear,
+            BorderMode::Constant(Scalar::all(0)),
+        )
+        .unwrap();
+        gaussian_blur_into(&bgr, &mut g3_seq, BlurKernel::Size3, &mut scratch).unwrap();
+        gaussian_blur_into(&bgr, &mut g5_seq, BlurKernel::Size5, &mut scratch).unwrap();
+        pyr_down_into(&bgr, &mut pdown_seq, &mut scratch).unwrap();
+        pyr_up_into(&bgr, &mut pup_seq, &mut scratch).unwrap();
+
+        // 2. Auto mode (macOS native GCD)
+        set_parallel_config(auto_cfg).unwrap();
+        let mut hsv_mt = Mat::empty();
+        let mut warp_mt = Mat::empty();
+        let mut g3_mt = Mat::empty();
+        let mut g5_mt = Mat::empty();
+        let mut pdown_mt = Mat::empty();
+        let mut pup_mt = Mat::empty();
+        cvt_color_into(&bgr, &mut hsv_mt, ColorConversionCode::BgrToHsv).unwrap();
+        warp_affine_into(
+            &bgr,
+            &mut warp_mt,
+            &rot,
+            cols,
+            rows,
+            Interpolation::Bilinear,
+            BorderMode::Constant(Scalar::all(0)),
+        )
+        .unwrap();
+        gaussian_blur_into(&bgr, &mut g3_mt, BlurKernel::Size3, &mut scratch).unwrap();
+        gaussian_blur_into(&bgr, &mut g5_mt, BlurKernel::Size5, &mut scratch).unwrap();
+        pyr_down_into(&bgr, &mut pdown_mt, &mut scratch).unwrap();
+        pyr_up_into(&bgr, &mut pup_mt, &mut scratch).unwrap();
+
+        assert_eq!(hsv_mt.data, hsv_seq.data, "auto hsv mismatch {rows}x{cols}");
+        assert_eq!(
+            warp_mt.data, warp_seq.data,
+            "auto warp_affine mismatch {rows}x{cols}"
+        );
+        assert_eq!(
+            g3_mt.data, g3_seq.data,
+            "auto gaussian3 mismatch {rows}x{cols}"
+        );
+        assert_eq!(
+            g5_mt.data, g5_seq.data,
+            "auto gaussian5 mismatch {rows}x{cols}"
+        );
+        assert_eq!(
+            pdown_mt.data, pdown_seq.data,
+            "auto pyr_down mismatch {rows}x{cols}"
+        );
+        assert_eq!(
+            pup_mt.data, pup_seq.data,
+            "auto pyr_up mismatch {rows}x{cols}"
+        );
+
+        // 3. Bounded `ParallelPool(3)` (exercises worker-persistent contiguous + non-contiguous claims).
+        // Fill destination buffers with a sentinel byte first so any skipped row write is caught.
+        for buf in [
+            &mut hsv_mt.data,
+            &mut warp_mt.data,
+            &mut g3_mt.data,
+            &mut g5_mt.data,
+            &mut pdown_mt.data,
+            &mut pup_mt.data,
+        ] {
+            buf.fill(0xA5);
+        }
+        pool3.install(|| {
+            cvt_color_into(&bgr, &mut hsv_mt, ColorConversionCode::BgrToHsv).unwrap();
+            warp_affine_into(
+                &bgr,
+                &mut warp_mt,
+                &rot,
+                cols,
+                rows,
+                Interpolation::Bilinear,
+                BorderMode::Constant(Scalar::all(0)),
+            )
+            .unwrap();
+            gaussian_blur_into(&bgr, &mut g3_mt, BlurKernel::Size3, &mut scratch).unwrap();
+            gaussian_blur_into(&bgr, &mut g5_mt, BlurKernel::Size5, &mut scratch).unwrap();
+            pyr_down_into(&bgr, &mut pdown_mt, &mut scratch).unwrap();
+            pyr_up_into(&bgr, &mut pup_mt, &mut scratch).unwrap();
+        });
+
+        assert_eq!(
+            hsv_mt.data, hsv_seq.data,
+            "pool3 hsv mismatch {rows}x{cols}"
+        );
+        assert_eq!(
+            warp_mt.data, warp_seq.data,
+            "pool3 warp_affine mismatch {rows}x{cols}"
+        );
+        assert_eq!(
+            g3_mt.data, g3_seq.data,
+            "pool3 gaussian3 mismatch {rows}x{cols}"
+        );
+        assert_eq!(
+            g5_mt.data, g5_seq.data,
+            "pool3 gaussian5 mismatch {rows}x{cols}"
+        );
+        assert_eq!(
+            pdown_mt.data, pdown_seq.data,
+            "pool3 pyr_down mismatch {rows}x{cols}"
+        );
+        assert_eq!(
+            pup_mt.data, pup_seq.data,
+            "pool3 pyr_up mismatch {rows}x{cols}"
+        );
+
+        // 4. `warp_perspective_into` (also switched to dynamic stripes)
+        let persp = [1.0, 0.08, -12.0, -0.05, 1.0, 8.0, 0.0002, -0.0001, 1.0];
+        set_parallel_config(seq_cfg).unwrap();
+        let mut persp_seq = Mat::empty();
+        rustcv::imgproc::warp_perspective_into(
+            &bgr,
+            &mut persp_seq,
+            &persp,
+            cols,
+            rows,
+            Interpolation::Bilinear,
+            BorderMode::Constant(Scalar::all(0)),
+        )
+        .unwrap();
+        set_parallel_config(auto_cfg).unwrap();
+        let mut persp_mt = Mat::empty();
+        rustcv::imgproc::warp_perspective_into(
+            &bgr,
+            &mut persp_mt,
+            &persp,
+            cols,
+            rows,
+            Interpolation::Bilinear,
+            BorderMode::Constant(Scalar::all(0)),
+        )
+        .unwrap();
+        assert_eq!(
+            persp_mt.data, persp_seq.data,
+            "auto warp_perspective mismatch {rows}x{cols}"
+        );
+        persp_mt.data.fill(0xA5);
+        pool3.install(|| {
+            rustcv::imgproc::warp_perspective_into(
+                &bgr,
+                &mut persp_mt,
+                &persp,
+                cols,
+                rows,
+                Interpolation::Bilinear,
+                BorderMode::Constant(Scalar::all(0)),
+            )
+            .unwrap();
+        });
+        assert_eq!(
+            persp_mt.data, persp_seq.data,
+            "pool3 warp_perspective mismatch {rows}x{cols}"
+        );
+    }
+}

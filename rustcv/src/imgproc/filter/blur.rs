@@ -1,7 +1,9 @@
 //! Separable Gaussian blur, O(1) sliding-window box blur, and Laplacian sharpening operators.
 
 use crate::core::mat::{ElementType, Mat, ScratchBuf};
-use crate::core::parallel::for_each_uniform_row_stripe_mut;
+use crate::core::parallel::{
+    for_each_uniform_row_stripe_mut, for_each_worker_dynamic_row_tiles_mut,
+};
 use crate::error::{Result, RustCvError};
 
 use super::{checked_scratch_bytes, validate_u8_multi_channel, BlurKernel};
@@ -11,6 +13,10 @@ use super::{checked_scratch_bytes, validate_u8_multi_channel, BlurKernel};
 /// covering up to 1080p RGBA and 2560p BGR without DRAM round-trips). Wider rows fall back to
 /// `&mut ScratchBuf`.
 const GAUSS_RING_MAX_ROW_BYTES: usize = 8192;
+
+/// Row-tile height claimed dynamically by persistent workers in fused Gaussian blur so P-cores
+/// pull more tiles than E-cores while keeping each worker's L1 ring buffer allocated once.
+const GAUSS_TILE_ROWS: usize = 24;
 
 // ============================================================================
 // Gaussian Blur (Separable 3x3 & 5x5 Binomial — Fused L1 Ring-Buffer Stripes)
@@ -238,7 +244,9 @@ fn gaussian_horiz_5_row<const CH: usize>(src_row: &[u8], tmp_row: &mut [u8], col
     );
 }
 
-/// Fused single-pass 3×3 Gaussian blur using a tiered 3-row L1 stack sliding-window ring buffer.
+/// Fused single-pass 3×3 Gaussian blur using a worker-persistent 3-row L1 stack sliding-window
+/// ring buffer and dynamic atomic row-tile claiming (reusing warm ring rows across contiguous
+/// claims with zero redundant halo filtering).
 fn gaussian_fused_3_with_cap<const CH: usize, const RING_CAP: usize>(
     src: &Mat,
     dst: &mut [u8],
@@ -247,74 +255,99 @@ fn gaussian_fused_3_with_cap<const CH: usize, const RING_CAP: usize>(
     row_bytes: usize,
 ) {
     let last_r = rows - 1;
-    for_each_uniform_row_stripe_mut(dst, rows, cols, row_bytes, |r_start, chunk| {
-        let mut ring = [[0u8; RING_CAP]; 3];
-        let mut rows_iter = chunk.chunks_exact_mut(row_bytes);
-        let Some(first_dst) = rows_iter.next() else {
-            return;
-        };
+    let work_pixels = rows.saturating_mul(cols);
+    for_each_worker_dynamic_row_tiles_mut(
+        dst,
+        rows,
+        cols,
+        work_pixels,
+        row_bytes,
+        GAUSS_TILE_ROWS,
+        |mut claimer| {
+            let mut ring = [[0u8; RING_CAP]; 3];
+            let mut idx = [0usize, 1, 2];
+            let mut last_loaded = usize::MAX;
+            let mut prev_end_row: Option<usize> = None;
 
-        let init_sr = [
-            r_start.saturating_sub(1),
-            r_start,
-            (r_start + 1).min(last_r),
-        ];
-        let mut last_loaded = usize::MAX;
-        for (slot, &sr) in init_sr.iter().enumerate() {
-            if sr == last_loaded && slot > 0 {
-                let prev_slot = slot - 1;
-                let (left, right) = ring.split_at_mut(slot);
-                right[0][..row_bytes].copy_from_slice(&left[prev_slot][..row_bytes]);
-            } else {
-                gaussian_horiz_3_row::<CH>(
-                    src.row_bytes(sr as i32),
-                    &mut ring[slot][..row_bytes],
-                    cols,
-                );
-                last_loaded = sr;
-            }
-        }
+            while let Some((r_start, chunk)) = claimer.next_tile() {
+                let tile_rows_done = chunk.len() / row_bytes;
+                if tile_rows_done == 0 {
+                    continue;
+                }
+                let contiguous = prev_end_row == Some(r_start);
+                let mut rows_iter = chunk.chunks_exact_mut(row_bytes);
 
-        let mut idx = [0usize, 1, 2];
-        crate::simd::gaussian_3tap_row(
-            &ring[idx[0]][..row_bytes],
-            &ring[idx[1]][..row_bytes],
-            &ring[idx[2]][..row_bytes],
-            first_dst,
-        );
-
-        for (step, dst_row) in rows_iter.enumerate() {
-            let sr_next = (r_start + step + 2).min(last_r);
-            let s_new = idx[0];
-            let s_prev = idx[2];
-
-            if sr_next == last_loaded {
-                let (lo, hi) = if s_new < s_prev {
-                    let (a, b) = ring.split_at_mut(s_prev);
-                    (&mut a[s_new][..row_bytes], &b[0][..row_bytes])
+                let step_offset = if contiguous {
+                    // `ring[idx[1..3]]` already holds horizontally filtered `[r_start - 1, r_start]`.
+                    0usize
                 } else {
-                    let (a, b) = ring.split_at_mut(s_new);
-                    (&mut b[0][..row_bytes], &a[s_prev][..row_bytes])
+                    let first_dst = rows_iter.next().expect("tile_rows_done > 0");
+                    let init_sr = [
+                        r_start.saturating_sub(1),
+                        r_start,
+                        (r_start + 1).min(last_r),
+                    ];
+                    last_loaded = usize::MAX;
+                    for (slot, &sr) in init_sr.iter().enumerate() {
+                        if sr == last_loaded && slot > 0 {
+                            let prev_slot = slot - 1;
+                            let (left, right) = ring.split_at_mut(slot);
+                            right[0][..row_bytes].copy_from_slice(&left[prev_slot][..row_bytes]);
+                        } else {
+                            gaussian_horiz_3_row::<CH>(
+                                src.row_bytes(sr as i32),
+                                &mut ring[slot][..row_bytes],
+                                cols,
+                            );
+                            last_loaded = sr;
+                        }
+                    }
+                    idx = [0, 1, 2];
+                    crate::simd::gaussian_3tap_row(
+                        &ring[idx[0]][..row_bytes],
+                        &ring[idx[1]][..row_bytes],
+                        &ring[idx[2]][..row_bytes],
+                        first_dst,
+                    );
+                    1usize
                 };
-                lo.copy_from_slice(hi);
-            } else {
-                gaussian_horiz_3_row::<CH>(
-                    src.row_bytes(sr_next as i32),
-                    &mut ring[s_new][..row_bytes],
-                    cols,
-                );
-                last_loaded = sr_next;
-            }
 
-            idx = [idx[1], idx[2], s_new];
-            crate::simd::gaussian_3tap_row(
-                &ring[idx[0]][..row_bytes],
-                &ring[idx[1]][..row_bytes],
-                &ring[idx[2]][..row_bytes],
-                dst_row,
-            );
-        }
-    });
+                for (step, dst_row) in rows_iter.enumerate() {
+                    let sr_next = (r_start + step + step_offset + 1).min(last_r);
+                    let s_new = idx[0];
+                    let s_prev = idx[2];
+
+                    if sr_next == last_loaded {
+                        let (lo, hi) = if s_new < s_prev {
+                            let (a, b) = ring.split_at_mut(s_prev);
+                            (&mut a[s_new][..row_bytes], &b[0][..row_bytes])
+                        } else {
+                            let (a, b) = ring.split_at_mut(s_new);
+                            (&mut b[0][..row_bytes], &a[s_prev][..row_bytes])
+                        };
+                        lo.copy_from_slice(hi);
+                    } else {
+                        gaussian_horiz_3_row::<CH>(
+                            src.row_bytes(sr_next as i32),
+                            &mut ring[s_new][..row_bytes],
+                            cols,
+                        );
+                        last_loaded = sr_next;
+                    }
+
+                    idx = [idx[1], idx[2], s_new];
+                    crate::simd::gaussian_3tap_row(
+                        &ring[idx[0]][..row_bytes],
+                        &ring[idx[1]][..row_bytes],
+                        &ring[idx[2]][..row_bytes],
+                        dst_row,
+                    );
+                }
+
+                prev_end_row = Some(r_start + tile_rows_done);
+            }
+        },
+    );
 }
 
 /// Fused single-pass 3×3 Gaussian blur dispatching the smallest stack ring tier covering `row_bytes`.
@@ -329,6 +362,8 @@ fn gaussian_fused_3<const CH: usize>(
         gaussian_fused_3_with_cap::<CH, 1024>(src, dst, rows, cols, row_bytes);
     } else if row_bytes <= 2048 {
         gaussian_fused_3_with_cap::<CH, 2048>(src, dst, rows, cols, row_bytes);
+    } else if row_bytes <= 3840 {
+        gaussian_fused_3_with_cap::<CH, 3840>(src, dst, rows, cols, row_bytes);
     } else if row_bytes <= 4096 {
         gaussian_fused_3_with_cap::<CH, 4096>(src, dst, rows, cols, row_bytes);
     } else {
@@ -336,7 +371,9 @@ fn gaussian_fused_3<const CH: usize>(
     }
 }
 
-/// Fused single-pass 5×5 Gaussian blur using a tiered 5-row L1 stack sliding-window ring buffer.
+/// Fused single-pass 5×5 Gaussian blur using a worker-persistent 5-row L1 stack sliding-window
+/// ring buffer and dynamic atomic row-tile claiming (reusing warm ring rows across contiguous
+/// claims with zero redundant halo filtering).
 fn gaussian_fused_5_with_cap<const CH: usize, const RING_CAP: usize>(
     src: &Mat,
     dst: &mut [u8],
@@ -345,80 +382,106 @@ fn gaussian_fused_5_with_cap<const CH: usize, const RING_CAP: usize>(
     row_bytes: usize,
 ) {
     let last_r = rows - 1;
-    for_each_uniform_row_stripe_mut(dst, rows, cols, row_bytes, |r_start, chunk| {
-        let mut ring = [[0u8; RING_CAP]; 5];
-        let mut rows_iter = chunk.chunks_exact_mut(row_bytes);
-        let Some(first_dst) = rows_iter.next() else {
-            return;
-        };
+    let work_pixels = rows.saturating_mul(cols);
+    for_each_worker_dynamic_row_tiles_mut(
+        dst,
+        rows,
+        cols,
+        work_pixels,
+        row_bytes,
+        GAUSS_TILE_ROWS,
+        |mut claimer| {
+            let mut ring = [[0u8; RING_CAP]; 5];
+            let mut idx = [0usize, 1, 2, 3, 4];
+            let mut last_loaded = usize::MAX;
+            let mut prev_end_row: Option<usize> = None;
 
-        let init_sr = [
-            r_start.saturating_sub(2),
-            r_start.saturating_sub(1),
-            r_start,
-            (r_start + 1).min(last_r),
-            (r_start + 2).min(last_r),
-        ];
-        let mut last_loaded = usize::MAX;
-        for (slot, &sr) in init_sr.iter().enumerate() {
-            if sr == last_loaded && slot > 0 {
-                let prev_slot = slot - 1;
-                let (left, right) = ring.split_at_mut(slot);
-                right[0][..row_bytes].copy_from_slice(&left[prev_slot][..row_bytes]);
-            } else {
-                gaussian_horiz_5_row::<CH>(
-                    src.row_bytes(sr as i32),
-                    &mut ring[slot][..row_bytes],
-                    cols,
-                );
-                last_loaded = sr;
-            }
-        }
+            while let Some((r_start, chunk)) = claimer.next_tile() {
+                let tile_rows_done = chunk.len() / row_bytes;
+                if tile_rows_done == 0 {
+                    continue;
+                }
+                let contiguous = prev_end_row == Some(r_start);
+                let mut rows_iter = chunk.chunks_exact_mut(row_bytes);
 
-        let mut idx = [0usize, 1, 2, 3, 4];
-        crate::simd::gaussian_5tap_row(
-            &ring[idx[0]][..row_bytes],
-            &ring[idx[1]][..row_bytes],
-            &ring[idx[2]][..row_bytes],
-            &ring[idx[3]][..row_bytes],
-            &ring[idx[4]][..row_bytes],
-            first_dst,
-        );
-
-        for (step, dst_row) in rows_iter.enumerate() {
-            let sr_next = (r_start + step + 3).min(last_r);
-            let s_new = idx[0];
-            let s_prev = idx[4];
-
-            if sr_next == last_loaded {
-                let (lo, hi) = if s_new < s_prev {
-                    let (a, b) = ring.split_at_mut(s_prev);
-                    (&mut a[s_new][..row_bytes], &b[0][..row_bytes])
+                let step_offset = if contiguous {
+                    // `ring[idx[1..5]]` already holds horizontally filtered
+                    // `[r_start - 2 ..= r_start + 1]` clamped to `[0, last_r]`.
+                    0usize
                 } else {
-                    let (a, b) = ring.split_at_mut(s_new);
-                    (&mut b[0][..row_bytes], &a[s_prev][..row_bytes])
+                    let first_dst = rows_iter.next().expect("tile_rows_done > 0");
+                    let init_sr = [
+                        r_start.saturating_sub(2),
+                        r_start.saturating_sub(1),
+                        r_start,
+                        (r_start + 1).min(last_r),
+                        (r_start + 2).min(last_r),
+                    ];
+                    last_loaded = usize::MAX;
+                    for (slot, &sr) in init_sr.iter().enumerate() {
+                        if sr == last_loaded && slot > 0 {
+                            let prev_slot = slot - 1;
+                            let (left, right) = ring.split_at_mut(slot);
+                            right[0][..row_bytes].copy_from_slice(&left[prev_slot][..row_bytes]);
+                        } else {
+                            gaussian_horiz_5_row::<CH>(
+                                src.row_bytes(sr as i32),
+                                &mut ring[slot][..row_bytes],
+                                cols,
+                            );
+                            last_loaded = sr;
+                        }
+                    }
+                    idx = [0, 1, 2, 3, 4];
+                    crate::simd::gaussian_5tap_row(
+                        &ring[idx[0]][..row_bytes],
+                        &ring[idx[1]][..row_bytes],
+                        &ring[idx[2]][..row_bytes],
+                        &ring[idx[3]][..row_bytes],
+                        &ring[idx[4]][..row_bytes],
+                        first_dst,
+                    );
+                    1usize
                 };
-                lo.copy_from_slice(hi);
-            } else {
-                gaussian_horiz_5_row::<CH>(
-                    src.row_bytes(sr_next as i32),
-                    &mut ring[s_new][..row_bytes],
-                    cols,
-                );
-                last_loaded = sr_next;
-            }
 
-            idx = [idx[1], idx[2], idx[3], idx[4], s_new];
-            crate::simd::gaussian_5tap_row(
-                &ring[idx[0]][..row_bytes],
-                &ring[idx[1]][..row_bytes],
-                &ring[idx[2]][..row_bytes],
-                &ring[idx[3]][..row_bytes],
-                &ring[idx[4]][..row_bytes],
-                dst_row,
-            );
-        }
-    });
+                for (step, dst_row) in rows_iter.enumerate() {
+                    let sr_next = (r_start + step + step_offset + 2).min(last_r);
+                    let s_new = idx[0];
+                    let s_prev = idx[4];
+
+                    if sr_next == last_loaded {
+                        let (lo, hi) = if s_new < s_prev {
+                            let (a, b) = ring.split_at_mut(s_prev);
+                            (&mut a[s_new][..row_bytes], &b[0][..row_bytes])
+                        } else {
+                            let (a, b) = ring.split_at_mut(s_new);
+                            (&mut b[0][..row_bytes], &a[s_prev][..row_bytes])
+                        };
+                        lo.copy_from_slice(hi);
+                    } else {
+                        gaussian_horiz_5_row::<CH>(
+                            src.row_bytes(sr_next as i32),
+                            &mut ring[s_new][..row_bytes],
+                            cols,
+                        );
+                        last_loaded = sr_next;
+                    }
+
+                    idx = [idx[1], idx[2], idx[3], idx[4], s_new];
+                    crate::simd::gaussian_5tap_row(
+                        &ring[idx[0]][..row_bytes],
+                        &ring[idx[1]][..row_bytes],
+                        &ring[idx[2]][..row_bytes],
+                        &ring[idx[3]][..row_bytes],
+                        &ring[idx[4]][..row_bytes],
+                        dst_row,
+                    );
+                }
+
+                prev_end_row = Some(r_start + tile_rows_done);
+            }
+        },
+    );
 }
 
 /// Fused single-pass 5×5 Gaussian blur dispatching the smallest stack ring tier covering `row_bytes`.
@@ -433,6 +496,8 @@ fn gaussian_fused_5<const CH: usize>(
         gaussian_fused_5_with_cap::<CH, 1024>(src, dst, rows, cols, row_bytes);
     } else if row_bytes <= 2048 {
         gaussian_fused_5_with_cap::<CH, 2048>(src, dst, rows, cols, row_bytes);
+    } else if row_bytes <= 3840 {
+        gaussian_fused_5_with_cap::<CH, 3840>(src, dst, rows, cols, row_bytes);
     } else if row_bytes <= 4096 {
         gaussian_fused_5_with_cap::<CH, 4096>(src, dst, rows, cols, row_bytes);
     } else {
