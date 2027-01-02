@@ -35,8 +35,9 @@ use super::{
     resize_bilinear_horiz_2x_ch4_scalar, resize_bilinear_horiz_row_ch1_scalar,
     resize_bilinear_horiz_row_ch3_scalar, resize_bilinear_horiz_row_ch4_scalar,
     resize_bilinear_vert_u16_row_scalar, resize_bilinear_vert_u8_row_scalar,
-    sobel_3x3_interior_row_scalar, swap_rb_row_scalar, HSV_HALF_I32, HSV_HALF_U32, HSV_HDIV_LUT,
-    HSV_SDIV_LUT,
+    sobel_3x3_interior_row_scalar, swap_rb_row_scalar, warp_affine_bilinear_interior_ch1_scalar,
+    warp_affine_bilinear_interior_ch3_scalar, warp_affine_bilinear_interior_ch4_scalar,
+    warp_affine_interior_bounds_valid, HSV_HALF_I32, HSV_HALF_U32, HSV_HDIV_LUT, HSV_SDIV_LUT,
 };
 
 /// NEON `BGR <-> RGB` row swap using 16-pixel `vld3q_u8` / `vst3q_u8` (48 B / iter).
@@ -1523,5 +1524,405 @@ pub(crate) fn pyr_up_vert_odd_u16_row_neon(s_cur: &[u16], s_next: &[u16], dst: &
 
     if i < n {
         pyr_up_vert_odd_u16_row_scalar(&s_cur[i..n], &s_next[i..n], &mut dst[i..n]);
+    }
+}
+
+/// NEON Q16 fixed-point affine interior bilinear kernel (1-channel, 8 pixels / iter).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn warp_affine_bilinear_interior_ch1_neon(
+    src_data: &[u8],
+    src_rows: usize,
+    src_cols: usize,
+    src_step: usize,
+    dst: &mut [u8],
+    fx_start: i32,
+    fy_start: i32,
+    step_x: i32,
+    step_y: i32,
+) {
+    let Some(count) = warp_affine_interior_bounds_valid::<1>(
+        src_data,
+        src_rows,
+        src_cols,
+        src_step,
+        dst.len(),
+        fx_start,
+        fy_start,
+        step_x,
+        step_y,
+    ) else {
+        return;
+    };
+
+    let mut k = 0usize;
+    let mut fx = fx_start;
+    let mut fy = fy_start;
+
+    if count >= 8 {
+        let sp = src_data.as_ptr();
+        let dp = dst.as_mut_ptr();
+        let mut p00_buf = [0u8; 8];
+        let mut p01_buf = [0u8; 8];
+        let mut p10_buf = [0u8; 8];
+        let mut p11_buf = [0u8; 8];
+        let mut wx_buf = [0i16; 8];
+        let mut wy_buf = [0i16; 8];
+
+        // SAFETY: `warp_affine_interior_bounds_valid::<1>` guarantees that for every
+        // `idx ∈ 0..count`, `0 <= (fx >> 16) <= src_cols - 2`, `0 <= (fy >> 16) <= src_rows - 2`,
+        // both `r0` and `r1 = r0 + src_step` have at least 2 readable bytes inside `src_data`,
+        // and `k + 8 <= count` guarantees 8 writable bytes at `dp.add(k)`.
+        unsafe {
+            while k + 8 <= count {
+                for j in 0..8 {
+                    let x0 = (fx >> 16) as usize;
+                    let y0 = (fy >> 16) as usize;
+                    wx_buf[j] = ((fx & 0xFFFF) >> 1) as i16;
+                    wy_buf[j] = ((fy & 0xFFFF) >> 1) as i16;
+                    let r0 = y0 * src_step + x0;
+                    let r1 = r0 + src_step;
+                    p00_buf[j] = *sp.add(r0);
+                    p01_buf[j] = *sp.add(r0 + 1);
+                    p10_buf[j] = *sp.add(r1);
+                    p11_buf[j] = *sp.add(r1 + 1);
+                    fx = fx.wrapping_add(step_x);
+                    fy = fy.wrapping_add(step_y);
+                }
+
+                let p00 = vreinterpretq_s16_u16(vshll_n_u8::<7>(vld1_u8(p00_buf.as_ptr())));
+                let p01 = vreinterpretq_s16_u16(vshll_n_u8::<7>(vld1_u8(p01_buf.as_ptr())));
+                let p10 = vreinterpretq_s16_u16(vshll_n_u8::<7>(vld1_u8(p10_buf.as_ptr())));
+                let p11 = vreinterpretq_s16_u16(vshll_n_u8::<7>(vld1_u8(p11_buf.as_ptr())));
+                let wx = vld1q_s16(wx_buf.as_ptr());
+                let wy = vld1q_s16(wy_buf.as_ptr());
+
+                let top = vaddq_s16(p00, vqrdmulhq_s16(vsubq_s16(p01, p00), wx));
+                let bot = vaddq_s16(p10, vqrdmulhq_s16(vsubq_s16(p11, p10), wx));
+                let val =
+                    vreinterpretq_u16_s16(vaddq_s16(top, vqrdmulhq_s16(vsubq_s16(bot, top), wy)));
+                vst1_u8(dp.add(k), vrshrn_n_u16::<7>(val));
+                k += 8;
+            }
+        }
+    }
+
+    if k < count {
+        warp_affine_bilinear_interior_ch1_scalar(
+            src_data,
+            src_rows,
+            src_cols,
+            src_step,
+            &mut dst[k..count],
+            fx,
+            fy,
+            step_x,
+            step_y,
+        );
+    }
+}
+
+/// NEON Q16 fixed-point affine interior bilinear kernel (3-channel BGR, 4 pixels / iter).
+///
+/// Each pixel's 2-tap horizontal pair (`6` bytes `[B0, G0, R0, B1, G1, R1]`) is loaded with
+/// zero over-read via an unaligned `u32` + `u16` pair, unpacked into two 4-byte lanes
+/// (`[B0, G0, R0, _]` and `[B1, G1, R1, 0]`), blended in Q15 -> Q7 `int16x8_t` (2 pixels per
+/// vector), and compacted to 12 contiguous bytes via a single `vqtbl1q_u8` table lookup.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn warp_affine_bilinear_interior_ch3_neon(
+    src_data: &[u8],
+    src_rows: usize,
+    src_cols: usize,
+    src_step: usize,
+    dst: &mut [u8],
+    fx_start: i32,
+    fy_start: i32,
+    step_x: i32,
+    step_y: i32,
+) {
+    #[cfg(not(target_endian = "little"))]
+    {
+        warp_affine_bilinear_interior_ch3_scalar(
+            src_data, src_rows, src_cols, src_step, dst, fx_start, fy_start, step_x, step_y,
+        );
+        return;
+    }
+
+    #[cfg(target_endian = "little")]
+    {
+        let Some(count) = warp_affine_interior_bounds_valid::<3>(
+            src_data,
+            src_rows,
+            src_cols,
+            src_step,
+            dst.len(),
+            fx_start,
+            fy_start,
+            step_x,
+            step_y,
+        ) else {
+            return;
+        };
+
+        let mut k = 0usize;
+        let mut fx = fx_start;
+        let mut fy = fy_start;
+
+        if count >= 4 {
+            const PACK_RGB_4PX: [u8; 16] = [0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 0, 0, 0, 0];
+            let sp = src_data.as_ptr();
+            let dp = dst.as_mut_ptr();
+
+            // SAFETY: `warp_affine_interior_bounds_valid::<3>` guarantees that for every
+            // `idx ∈ 0..count`, both `r0` and `r1 = r0 + src_step` have at least 6 readable bytes
+            // inside `src_data` (`u32` at `+0` and `u16` at `+4` perform strictly 6-byte reads
+            // with zero over-read), and `k + 4 <= count` guarantees 12 writable bytes at `k * 3`.
+            unsafe {
+                let pack_tbl = vld1q_u8(PACK_RGB_4PX.as_ptr());
+
+                while k + 4 <= count {
+                    let mut p00_u32 = [0u32; 4];
+                    let mut p01_u32 = [0u32; 4];
+                    let mut p10_u32 = [0u32; 4];
+                    let mut p11_u32 = [0u32; 4];
+                    let mut wx_arr = [0i16; 4];
+                    let mut wy_arr = [0i16; 4];
+
+                    for j in 0..4 {
+                        let x0 = (fx >> 16) as usize;
+                        let y0 = (fy >> 16) as usize;
+                        wx_arr[j] = ((fx & 0xFFFF) >> 1) as i16;
+                        wy_arr[j] = ((fy & 0xFFFF) >> 1) as i16;
+
+                        let r0 = y0 * src_step + x0 * 3;
+                        let r1 = r0 + src_step;
+
+                        let w0_t = sp.add(r0).cast::<u32>().read_unaligned();
+                        let w1_t = sp.add(r0 + 4).cast::<u16>().read_unaligned();
+                        p00_u32[j] = w0_t;
+                        p01_u32[j] = (w0_t >> 24) | (u32::from(w1_t) << 8);
+
+                        let w0_b = sp.add(r1).cast::<u32>().read_unaligned();
+                        let w1_b = sp.add(r1 + 4).cast::<u16>().read_unaligned();
+                        p10_u32[j] = w0_b;
+                        p11_u32[j] = (w0_b >> 24) | (u32::from(w1_b) << 8);
+
+                        fx = fx.wrapping_add(step_x);
+                        fy = fy.wrapping_add(step_y);
+                    }
+
+                    // Pixels 0 & 1 (2 pixels × 4 lanes = 8 × i16)
+                    let p00_01 = vreinterpretq_s16_u16(vshll_n_u8::<7>(vreinterpret_u8_u64(
+                        vcreate_u64(u64::from(p00_u32[0]) | (u64::from(p00_u32[1]) << 32)),
+                    )));
+                    let p01_01 = vreinterpretq_s16_u16(vshll_n_u8::<7>(vreinterpret_u8_u64(
+                        vcreate_u64(u64::from(p01_u32[0]) | (u64::from(p01_u32[1]) << 32)),
+                    )));
+                    let p10_01 = vreinterpretq_s16_u16(vshll_n_u8::<7>(vreinterpret_u8_u64(
+                        vcreate_u64(u64::from(p10_u32[0]) | (u64::from(p10_u32[1]) << 32)),
+                    )));
+                    let p11_01 = vreinterpretq_s16_u16(vshll_n_u8::<7>(vreinterpret_u8_u64(
+                        vcreate_u64(u64::from(p11_u32[0]) | (u64::from(p11_u32[1]) << 32)),
+                    )));
+                    let wx_01 = vcombine_s16(vdup_n_s16(wx_arr[0]), vdup_n_s16(wx_arr[1]));
+                    let wy_01 = vcombine_s16(vdup_n_s16(wy_arr[0]), vdup_n_s16(wy_arr[1]));
+                    let top_01 = vaddq_s16(p00_01, vqrdmulhq_s16(vsubq_s16(p01_01, p00_01), wx_01));
+                    let bot_01 = vaddq_s16(p10_01, vqrdmulhq_s16(vsubq_s16(p11_01, p10_01), wx_01));
+                    let val_01 = vreinterpretq_u16_s16(vaddq_s16(
+                        top_01,
+                        vqrdmulhq_s16(vsubq_s16(bot_01, top_01), wy_01),
+                    ));
+
+                    // Pixels 2 & 3 (2 pixels × 4 lanes = 8 × i16)
+                    let p00_23 = vreinterpretq_s16_u16(vshll_n_u8::<7>(vreinterpret_u8_u64(
+                        vcreate_u64(u64::from(p00_u32[2]) | (u64::from(p00_u32[3]) << 32)),
+                    )));
+                    let p01_23 = vreinterpretq_s16_u16(vshll_n_u8::<7>(vreinterpret_u8_u64(
+                        vcreate_u64(u64::from(p01_u32[2]) | (u64::from(p01_u32[3]) << 32)),
+                    )));
+                    let p10_23 = vreinterpretq_s16_u16(vshll_n_u8::<7>(vreinterpret_u8_u64(
+                        vcreate_u64(u64::from(p10_u32[2]) | (u64::from(p10_u32[3]) << 32)),
+                    )));
+                    let p11_23 = vreinterpretq_s16_u16(vshll_n_u8::<7>(vreinterpret_u8_u64(
+                        vcreate_u64(u64::from(p11_u32[2]) | (u64::from(p11_u32[3]) << 32)),
+                    )));
+                    let wx_23 = vcombine_s16(vdup_n_s16(wx_arr[2]), vdup_n_s16(wx_arr[3]));
+                    let wy_23 = vcombine_s16(vdup_n_s16(wy_arr[2]), vdup_n_s16(wy_arr[3]));
+                    let top_23 = vaddq_s16(p00_23, vqrdmulhq_s16(vsubq_s16(p01_23, p00_23), wx_23));
+                    let bot_23 = vaddq_s16(p10_23, vqrdmulhq_s16(vsubq_s16(p11_23, p10_23), wx_23));
+                    let val_23 = vreinterpretq_u16_s16(vaddq_s16(
+                        top_23,
+                        vqrdmulhq_s16(vsubq_s16(bot_23, top_23), wy_23),
+                    ));
+
+                    let rgba_4px =
+                        vcombine_u8(vrshrn_n_u16::<7>(val_01), vrshrn_n_u16::<7>(val_23));
+                    let packed = vqtbl1q_u8(rgba_4px, pack_tbl);
+                    let out_ptr = dp.add(k * 3);
+                    vst1_u8(out_ptr, vget_low_u8(packed));
+                    out_ptr
+                        .add(8)
+                        .cast::<u32>()
+                        .write_unaligned(vgetq_lane_u32::<2>(vreinterpretq_u32_u8(packed)));
+                    k += 4;
+                }
+            }
+        }
+
+        if k < count {
+            warp_affine_bilinear_interior_ch3_scalar(
+                src_data,
+                src_rows,
+                src_cols,
+                src_step,
+                &mut dst[k * 3..count * 3],
+                fx,
+                fy,
+                step_x,
+                step_y,
+            );
+        }
+    }
+}
+
+/// NEON Q16 fixed-point affine interior bilinear kernel (4-channel BGRA, 4 pixels / iter).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn warp_affine_bilinear_interior_ch4_neon(
+    src_data: &[u8],
+    src_rows: usize,
+    src_cols: usize,
+    src_step: usize,
+    dst: &mut [u8],
+    fx_start: i32,
+    fy_start: i32,
+    step_x: i32,
+    step_y: i32,
+) {
+    #[cfg(not(target_endian = "little"))]
+    {
+        warp_affine_bilinear_interior_ch4_scalar(
+            src_data, src_rows, src_cols, src_step, dst, fx_start, fy_start, step_x, step_y,
+        );
+        return;
+    }
+
+    #[cfg(target_endian = "little")]
+    {
+        let Some(count) = warp_affine_interior_bounds_valid::<4>(
+            src_data,
+            src_rows,
+            src_cols,
+            src_step,
+            dst.len(),
+            fx_start,
+            fy_start,
+            step_x,
+            step_y,
+        ) else {
+            return;
+        };
+
+        let mut k = 0usize;
+        let mut fx = fx_start;
+        let mut fy = fy_start;
+
+        if count >= 4 {
+            let sp = src_data.as_ptr();
+            let dp = dst.as_mut_ptr();
+
+            // SAFETY: `warp_affine_interior_bounds_valid::<4>` guarantees that for every
+            // `idx ∈ 0..count`, both `r0` and `r1 = r0 + src_step` have at least 8 readable bytes
+            // (`u64` pair load), and `k + 4 <= count` guarantees 16 writable bytes at `k * 4`.
+            unsafe {
+                while k + 4 <= count {
+                    let mut p00_u32 = [0u32; 4];
+                    let mut p01_u32 = [0u32; 4];
+                    let mut p10_u32 = [0u32; 4];
+                    let mut p11_u32 = [0u32; 4];
+                    let mut wx_arr = [0i16; 4];
+                    let mut wy_arr = [0i16; 4];
+
+                    for j in 0..4 {
+                        let x0 = (fx >> 16) as usize;
+                        let y0 = (fy >> 16) as usize;
+                        wx_arr[j] = ((fx & 0xFFFF) >> 1) as i16;
+                        wy_arr[j] = ((fy & 0xFFFF) >> 1) as i16;
+
+                        let r0 = y0 * src_step + x0 * 4;
+                        let r1 = r0 + src_step;
+
+                        let t_pair = sp.add(r0).cast::<u64>().read_unaligned();
+                        p00_u32[j] = t_pair as u32;
+                        p01_u32[j] = (t_pair >> 32) as u32;
+
+                        let b_pair = sp.add(r1).cast::<u64>().read_unaligned();
+                        p10_u32[j] = b_pair as u32;
+                        p11_u32[j] = (b_pair >> 32) as u32;
+
+                        fx = fx.wrapping_add(step_x);
+                        fy = fy.wrapping_add(step_y);
+                    }
+
+                    let p00_01 = vreinterpretq_s16_u16(vshll_n_u8::<7>(vreinterpret_u8_u64(
+                        vcreate_u64(u64::from(p00_u32[0]) | (u64::from(p00_u32[1]) << 32)),
+                    )));
+                    let p01_01 = vreinterpretq_s16_u16(vshll_n_u8::<7>(vreinterpret_u8_u64(
+                        vcreate_u64(u64::from(p01_u32[0]) | (u64::from(p01_u32[1]) << 32)),
+                    )));
+                    let p10_01 = vreinterpretq_s16_u16(vshll_n_u8::<7>(vreinterpret_u8_u64(
+                        vcreate_u64(u64::from(p10_u32[0]) | (u64::from(p10_u32[1]) << 32)),
+                    )));
+                    let p11_01 = vreinterpretq_s16_u16(vshll_n_u8::<7>(vreinterpret_u8_u64(
+                        vcreate_u64(u64::from(p11_u32[0]) | (u64::from(p11_u32[1]) << 32)),
+                    )));
+                    let wx_01 = vcombine_s16(vdup_n_s16(wx_arr[0]), vdup_n_s16(wx_arr[1]));
+                    let wy_01 = vcombine_s16(vdup_n_s16(wy_arr[0]), vdup_n_s16(wy_arr[1]));
+                    let top_01 = vaddq_s16(p00_01, vqrdmulhq_s16(vsubq_s16(p01_01, p00_01), wx_01));
+                    let bot_01 = vaddq_s16(p10_01, vqrdmulhq_s16(vsubq_s16(p11_01, p10_01), wx_01));
+                    let val_01 = vreinterpretq_u16_s16(vaddq_s16(
+                        top_01,
+                        vqrdmulhq_s16(vsubq_s16(bot_01, top_01), wy_01),
+                    ));
+
+                    let p00_23 = vreinterpretq_s16_u16(vshll_n_u8::<7>(vreinterpret_u8_u64(
+                        vcreate_u64(u64::from(p00_u32[2]) | (u64::from(p00_u32[3]) << 32)),
+                    )));
+                    let p01_23 = vreinterpretq_s16_u16(vshll_n_u8::<7>(vreinterpret_u8_u64(
+                        vcreate_u64(u64::from(p01_u32[2]) | (u64::from(p01_u32[3]) << 32)),
+                    )));
+                    let p10_23 = vreinterpretq_s16_u16(vshll_n_u8::<7>(vreinterpret_u8_u64(
+                        vcreate_u64(u64::from(p10_u32[2]) | (u64::from(p10_u32[3]) << 32)),
+                    )));
+                    let p11_23 = vreinterpretq_s16_u16(vshll_n_u8::<7>(vreinterpret_u8_u64(
+                        vcreate_u64(u64::from(p11_u32[2]) | (u64::from(p11_u32[3]) << 32)),
+                    )));
+                    let wx_23 = vcombine_s16(vdup_n_s16(wx_arr[2]), vdup_n_s16(wx_arr[3]));
+                    let wy_23 = vcombine_s16(vdup_n_s16(wy_arr[2]), vdup_n_s16(wy_arr[3]));
+                    let top_23 = vaddq_s16(p00_23, vqrdmulhq_s16(vsubq_s16(p01_23, p00_23), wx_23));
+                    let bot_23 = vaddq_s16(p10_23, vqrdmulhq_s16(vsubq_s16(p11_23, p10_23), wx_23));
+                    let val_23 = vreinterpretq_u16_s16(vaddq_s16(
+                        top_23,
+                        vqrdmulhq_s16(vsubq_s16(bot_23, top_23), wy_23),
+                    ));
+
+                    let out = vcombine_u8(vrshrn_n_u16::<7>(val_01), vrshrn_n_u16::<7>(val_23));
+                    vst1q_u8(dp.add(k * 4), out);
+                    k += 4;
+                }
+            }
+        }
+
+        if k < count {
+            warp_affine_bilinear_interior_ch4_scalar(
+                src_data,
+                src_rows,
+                src_cols,
+                src_step,
+                &mut dst[k * 4..count * 4],
+                fx,
+                fy,
+                step_x,
+                step_y,
+            );
+        }
     }
 }

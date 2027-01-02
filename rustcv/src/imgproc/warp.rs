@@ -499,6 +499,144 @@ const fn border_pixel(border: BorderMode) -> [u8; 4] {
     }
 }
 
+/// Pure-integer Q16 (`1.0 == 65_536`) interior bilinear sampler for `CH`-channel pixels where
+/// `(sx, sy)` is guaranteed to satisfy `0.0 <= sx < src_cols - 1` and `0.0 <= sy < src_rows - 1`.
+///
+/// Computes the four bilinear weights in `u64` (`w00 + w01 + w10 + w11 == 2^32`, peak weighted
+/// sum `255 * 2^32 << u64::MAX`), eliminating per-channel `u8 -> f64 -> round -> clamp -> u8`
+/// conversions while staying within `< 0.002 LSB` of exact `f64` bilinear arithmetic.
+#[inline(always)]
+fn sample_interior_bilinear_u64<const CH: usize>(
+    src_data: &[u8],
+    src_step: usize,
+    sx: f64,
+    sy: f64,
+    dst_px: &mut [u8; CH],
+) {
+    let x0 = sx as usize;
+    let y0 = sy as usize;
+    let wx = ((sx - (x0 as f64)) * 65_536.0 + 0.5) as u64;
+    let wy = ((sy - (y0 as f64)) * 65_536.0 + 0.5) as u64;
+    let iwx = 65_536u64 - wx;
+    let iwy = 65_536u64 - wy;
+    let w00 = iwx * iwy;
+    let w01 = wx * iwy;
+    let w10 = iwx * wy;
+    let w11 = wx * wy;
+
+    let r0 = y0 * src_step + x0 * CH;
+    let r1 = r0 + src_step;
+    for (c, out) in dst_px.iter_mut().enumerate() {
+        let acc = u64::from(src_data[r0 + c]) * w00
+            + u64::from(src_data[r0 + CH + c]) * w01
+            + u64::from(src_data[r1 + c]) * w10
+            + u64::from(src_data[r1 + CH + c]) * w11;
+        *out = ((acc + (1u64 << 31)) >> 32) as u8;
+    }
+}
+
+/// Fills a contiguous destination pixel slice with `border_px[..CH]` without per-pixel coordinate
+/// arithmetic (used for analytically clipped pure-outside spans in `BorderMode::Constant`).
+#[inline]
+fn fill_pixel_span<const CH: usize>(dst_pixels: &mut [[u8; CH]], border_px: &[u8; 4]) {
+    if dst_pixels.is_empty() {
+        return;
+    }
+    let mut fill = [0u8; CH];
+    fill.copy_from_slice(&border_px[..CH]);
+    dst_pixels.fill(fill);
+}
+
+/// Solves the 1D linear inequality `lo <= slope * x + intercept < hi` (or `<= hi` when
+/// `INCLUSIVE_HI == true`) over integer indices `x ∈ 0..len` in `O(1)` time.
+///
+/// Exact boundary nudging eliminates IEEE-754 division rounding errors at the interval endpoints,
+/// guaranteeing that the returned half-open range `(start, end)` matches brute-force evaluation
+/// of `slope * (x as f64) + intercept` for every `x ∈ 0..len`.
+#[inline]
+fn clip_linear_span<const INCLUSIVE_HI: bool>(
+    slope: f64,
+    intercept: f64,
+    lo: f64,
+    hi: f64,
+    len: usize,
+) -> (usize, usize) {
+    if len == 0
+        || !slope.is_finite()
+        || !intercept.is_finite()
+        || !lo.is_finite()
+        || !hi.is_finite()
+        || lo > hi
+        || (!INCLUSIVE_HI && lo >= hi)
+    {
+        return (0, 0);
+    }
+
+    let in_range = |x: usize| -> bool {
+        let v = slope * (x as f64) + intercept;
+        v >= lo && if INCLUSIVE_HI { v <= hi } else { v < hi }
+    };
+
+    if slope == 0.0 {
+        return if in_range(0) { (0, len) } else { (0, 0) };
+    }
+
+    let t_a = (lo - intercept) / slope;
+    let t_b = (hi - intercept) / slope;
+    let (t_min, t_max) = if slope > 0.0 { (t_a, t_b) } else { (t_b, t_a) };
+    // Preserve `±Inf` endpoints from tiny non-zero slopes (`|slope| << 1`): `(-Inf, +Inf)` or
+    // `(finite, +Inf)` clamp cleanly to `[0, len]`, while `(+Inf, +Inf)` and `(-Inf, -Inf)` are
+    // rejected by `t_min >= len` and `t_max < 0.0`.
+    if t_min.is_nan() || t_max.is_nan() || t_max < 0.0 || t_min >= (len as f64) {
+        return (0, 0);
+    }
+
+    let mut start = if t_min <= 0.0 {
+        0usize
+    } else {
+        (t_min.floor() as usize).min(len)
+    };
+    let mut end = if t_max >= (len - 1) as f64 {
+        len
+    } else {
+        (t_max.ceil() as usize).saturating_add(1).min(len)
+    };
+    if start > end {
+        start = end;
+    }
+
+    while start > 0 && in_range(start - 1) {
+        start -= 1;
+    }
+    while start < end && !in_range(start) {
+        start += 1;
+    }
+    while end < len && in_range(end) {
+        end += 1;
+    }
+    while end > start && !in_range(end - 1) {
+        end -= 1;
+    }
+
+    if start < end {
+        (start, end)
+    } else {
+        (0, 0)
+    }
+}
+
+/// Intersects two half-open integer spans `[a.0, a.1)` and `[b.0, b.1)`.
+#[inline]
+const fn intersect_spans(a: (usize, usize), b: (usize, usize)) -> (usize, usize) {
+    let s = if a.0 > b.0 { a.0 } else { b.0 };
+    let e = if a.1 < b.1 { a.1 } else { b.1 };
+    if s < e {
+        (s, e)
+    } else {
+        (0, 0)
+    }
+}
+
 /// Samples a `CH`-channel pixel from `src_data` at continuous coordinates `(sx, sy)` and writes
 /// the result to `dst_px`.
 ///
@@ -561,6 +699,10 @@ fn sample_pixel<const CH: usize, const BILINEAR: bool, const REPLICATE: bool>(
     }
 
     if REPLICATE {
+        if sx >= 0.0 && sx < max_x && sy >= 0.0 && sy < max_y {
+            sample_interior_bilinear_u64::<CH>(src_data, src_step, sx, sy, dst_px);
+            return;
+        }
         let cx = sx.clamp(0.0, max_x);
         let cy = sy.clamp(0.0, max_y);
         let x0 = cx.floor() as i32;
@@ -591,31 +733,7 @@ fn sample_pixel<const CH: usize, const BILINEAR: bool, const REPLICATE: bool>(
     } else {
         // Interior fast path: all 4 bilinear taps lie strictly inside [0, cols-1] x [0, rows-1].
         if sx >= 0.0 && sx < max_x && sy >= 0.0 && sy < max_y {
-            let x0 = sx.floor() as i32;
-            let y0 = sy.floor() as i32;
-            let x1 = x0 + 1;
-            let y1 = y0 + 1;
-            let wx = sx - f64::from(x0);
-            let wy = sy - f64::from(y0);
-
-            let r0 = (y0 as usize) * src_step;
-            let r1 = (y1 as usize) * src_step;
-            let c0 = (x0 as usize) * CH;
-            let c1 = (x1 as usize) * CH;
-            let o00 = r0 + c0;
-            let o01 = r0 + c1;
-            let o10 = r1 + c0;
-            let o11 = r1 + c1;
-
-            for (c, out) in dst_px.iter_mut().enumerate() {
-                let v00 = f64::from(src_data[o00 + c]);
-                let v01 = f64::from(src_data[o01 + c]);
-                let v10 = f64::from(src_data[o10 + c]);
-                let v11 = f64::from(src_data[o11 + c]);
-                let top = v00 + (v01 - v00) * wx;
-                let bot = v10 + (v11 - v10) * wx;
-                *out = (top + (bot - top) * wy).round().clamp(0.0, 255.0) as u8;
-            }
+            sample_interior_bilinear_u64::<CH>(src_data, src_step, sx, sy, dst_px);
             return;
         }
 
@@ -707,24 +825,115 @@ fn warp_affine_dispatch<const CH: usize>(
     }
 }
 
+/// Dispatches Q16 fixed-point SIMD bilinear interior evaluation for channel count `CH`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn dispatch_warp_affine_bilinear_interior<const CH: usize>(
+    src_data: &[u8],
+    src_rows: usize,
+    src_cols: usize,
+    src_step: usize,
+    dst: &mut [u8],
+    fx_start: i32,
+    fy_start: i32,
+    step_x: i32,
+    step_y: i32,
+) {
+    match CH {
+        1 => crate::simd::warp_affine_bilinear_interior_ch1(
+            src_data, src_rows, src_cols, src_step, dst, fx_start, fy_start, step_x, step_y,
+        ),
+        3 => crate::simd::warp_affine_bilinear_interior_ch3(
+            src_data, src_rows, src_cols, src_step, dst, fx_start, fy_start, step_x, step_y,
+        ),
+        4 => crate::simd::warp_affine_bilinear_interior_ch4(
+            src_data, src_rows, src_cols, src_step, dst, fx_start, fy_start, step_x, step_y,
+        ),
+        _ => unreachable!("warp_affine only dispatches CH in {{1, 3, 4}}"),
+    }
+}
+
 /// Evaluates `sx = inv00 * dx + inv01 * dy + inv_tx`, `sy = inv10 * dx + inv11 * dy + inv_ty`
-/// for every destination pixel, hoisting the `dy` terms outside the inner scanline loop.
+/// for every destination pixel using analytical scanline interior clipping and 256-pixel
+/// re-anchored Q16 fixed-point SIMD bilinear stepping across uniform parallel row stripes.
+///
+/// ## Scanline Partitioning & Q16 Re-Anchoring
+///
+/// For each scanline `dy`:
+/// 1. Under `BorderMode::Constant`, `clip_linear_span` analytically solves the active support
+///    apron `[act_s, act_e)` so pure-outside prefixes/suffixes fill directly via
+///    [`fill_pixel_span`] with zero per-pixel coordinate math.
+/// 2. Under `Interpolation::Bilinear` (when `src_cols >= 2 && src_rows >= 2`), `clip_linear_span`
+///    computes the strict interior span `[in_s, in_e)` where `0 <= sx < src_cols - 1` and
+///    `0 <= sy < src_rows - 1`.
+/// 3. The interior span is stepped in Q16 fixed-point (`1.0 == 65_536`) in chunks of at most
+///    `256` pixels, re-anchoring `(fx, fy)` from exact `f64` every chunk so accumulated step
+///    error stays `<= 256 * 0.5 / 65_536 ≈ 0.002` pixels even on 8K scanlines. Both endpoints of
+///    each chunk are verified in `i64` to lie strictly inside `[0, (dim - 1) << 16)` before
+///    entering the SIMD kernel; any extreme-boundary pixel falls back cleanly to [`sample_pixel`].
 fn warp_affine_kernel<const CH: usize, const BILINEAR: bool, const REPLICATE: bool>(
     src: &Mat,
     dst: &mut Mat,
     inv: &[f64; 6],
     border_px: &[u8; 4],
 ) {
+    /// Re-anchor Q16 coordinates from exact `f64` every 256 pixels so accumulated quantization
+    /// drift never exceeds `0.002` pixels (`< 0.5 LSB` even on `0 -> 255` step edges).
+    const Q16_REANCHOR_CHUNK: usize = 256;
+
     let src_data = src.data.as_slice();
     let src_rows = src.rows;
     let src_cols = src.cols;
+    let src_rows_u = src_rows as usize;
+    let src_cols_u = src_cols as usize;
     let src_step = src.step;
     let dst_rows = dst.rows as usize;
     let dst_cols = dst.cols as usize;
     let dst_row_bytes = dst_cols * CH;
     let [inv00, inv01, inv_tx, inv10, inv11, inv_ty] = *inv;
 
-    crate::core::parallel::for_each_row_chunk_mut(
+    let max_x_f = f64::from(src_cols - 1);
+    let max_y_f = f64::from(src_rows - 1);
+    let step_x_f = inv00 * 65_536.0;
+    let step_y_f = inv10 * 65_536.0;
+    let q16_step_ok = BILINEAR
+        && src_cols >= 2
+        && src_rows >= 2
+        && src_cols <= 32_767
+        && src_rows <= 32_767
+        && step_x_f.is_finite()
+        && step_y_f.is_finite()
+        && step_x_f.abs() < f64::from(i32::MAX)
+        && step_y_f.abs() < f64::from(i32::MAX);
+    let step_x_q16 = if q16_step_ok {
+        step_x_f.round() as i32
+    } else {
+        0
+    };
+    let step_y_q16 = if q16_step_ok {
+        step_y_f.round() as i32
+    } else {
+        0
+    };
+    let max_fx_i64 = i64::from(src_cols - 1) << 16;
+    let max_fy_i64 = i64::from(src_rows - 1) << 16;
+
+    let sample_range = |dst_pixels: &mut [[u8; CH]],
+                        range_start: usize,
+                        range_end: usize,
+                        row_sx: f64,
+                        row_sy: f64| {
+        for (offset, dst_px) in dst_pixels[range_start..range_end].iter_mut().enumerate() {
+            let dx_f = (range_start + offset) as f64;
+            let sx = inv00 * dx_f + row_sx;
+            let sy = inv10 * dx_f + row_sy;
+            sample_pixel::<CH, BILINEAR, REPLICATE>(
+                src_data, src_rows, src_cols, src_step, sx, sy, border_px, dst_px,
+            );
+        }
+    };
+
+    crate::core::parallel::for_each_uniform_row_stripe_mut(
         &mut dst.data,
         dst_rows,
         dst_cols,
@@ -734,14 +943,118 @@ fn warp_affine_kernel<const CH: usize, const BILINEAR: bool, const REPLICATE: bo
                 let dy_f = (dy_start + local_dy) as f64;
                 let row_sx = inv01 * dy_f + inv_tx;
                 let row_sy = inv11 * dy_f + inv_ty;
-                let (dst_pixels, _) = dst_row.as_chunks_mut::<CH>();
-                for (dx, dst_px) in dst_pixels.iter_mut().enumerate() {
-                    let dx_f = dx as f64;
-                    let sx = inv00 * dx_f + row_sx;
-                    let sy = inv10 * dx_f + row_sy;
-                    sample_pixel::<CH, BILINEAR, REPLICATE>(
-                        src_data, src_rows, src_cols, src_step, sx, sy, border_px, dst_px,
-                    );
+
+                // 1. Under `BorderMode::Constant`, analytically clip active support `[act_s, act_e)`
+                //    and bulk-fill pure-outside spans with `border_px`.
+                let (act_s, act_e) = if !REPLICATE {
+                    let (lo_x, hi_x, lo_y, hi_y) = if BILINEAR {
+                        (-1.0, f64::from(src_cols), -1.0, f64::from(src_rows))
+                    } else {
+                        (-0.5, max_x_f + 0.5, -0.5, max_y_f + 0.5)
+                    };
+                    let sx_span = clip_linear_span::<true>(inv00, row_sx, lo_x, hi_x, dst_cols);
+                    let sy_span = clip_linear_span::<true>(inv10, row_sy, lo_y, hi_y, dst_cols);
+                    intersect_spans(sx_span, sy_span)
+                } else {
+                    (0, dst_cols)
+                };
+
+                if !REPLICATE && act_s >= act_e {
+                    let (dst_pixels, _) = dst_row.as_chunks_mut::<CH>();
+                    fill_pixel_span::<CH>(dst_pixels, border_px);
+                    continue;
+                }
+
+                if !REPLICATE {
+                    let (dst_pixels, _) = dst_row.as_chunks_mut::<CH>();
+                    fill_pixel_span::<CH>(&mut dst_pixels[..act_s], border_px);
+                    fill_pixel_span::<CH>(&mut dst_pixels[act_e..], border_px);
+                }
+
+                if !q16_step_ok {
+                    let (dst_pixels, _) = dst_row.as_chunks_mut::<CH>();
+                    sample_range(dst_pixels, act_s, act_e, row_sx, row_sy);
+                    continue;
+                }
+
+                // 2. Compute strict interior span `[in_s, in_e)` where `0 <= sx < src_cols - 1`
+                //    and `0 <= sy < src_rows - 1`.
+                let in_x = clip_linear_span::<false>(inv00, row_sx, 0.0, max_x_f, dst_cols);
+                let in_y = clip_linear_span::<false>(inv10, row_sy, 0.0, max_y_f, dst_cols);
+                let (in_s, in_e) = intersect_spans((act_s, act_e), intersect_spans(in_x, in_y));
+
+                if in_s >= in_e {
+                    let (dst_pixels, _) = dst_row.as_chunks_mut::<CH>();
+                    sample_range(dst_pixels, act_s, act_e, row_sx, row_sy);
+                    continue;
+                }
+
+                // Tiny left and right boundary aprons (typically 0..2 px).
+                if act_s < in_s || in_e < act_e {
+                    let (dst_pixels, _) = dst_row.as_chunks_mut::<CH>();
+                    if act_s < in_s {
+                        sample_range(dst_pixels, act_s, in_s, row_sx, row_sy);
+                    }
+                    if in_e < act_e {
+                        sample_range(dst_pixels, in_e, act_e, row_sx, row_sy);
+                    }
+                }
+
+                // 3. Step the strict interior span in re-anchored 256-pixel Q16 chunks through
+                //    the SIMD bilinear kernel.
+                let mut cur = in_s;
+                while cur < in_e {
+                    let chunk_end = (cur + Q16_REANCHOR_CHUNK).min(in_e);
+                    let mut s = cur;
+                    let mut e = chunk_end;
+
+                    // Trim at most 1 boundary pixel on either end if rounding to Q16 pushed the
+                    // quantized coordinate to `max_fx_i64` or `-1`.
+                    while s < e {
+                        let fx0 = ((inv00 * (s as f64) + row_sx) * 65_536.0).round() as i64;
+                        let fy0 = ((inv10 * (s as f64) + row_sy) * 65_536.0).round() as i64;
+                        if (0..max_fx_i64).contains(&fx0) && (0..max_fy_i64).contains(&fy0) {
+                            break;
+                        }
+                        let (dst_pixels, _) = dst_row.as_chunks_mut::<CH>();
+                        sample_range(dst_pixels, s, s + 1, row_sx, row_sy);
+                        s += 1;
+                    }
+
+                    if s < e {
+                        let fx0 = ((inv00 * (s as f64) + row_sx) * 65_536.0).round() as i64;
+                        let fy0 = ((inv10 * (s as f64) + row_sy) * 65_536.0).round() as i64;
+
+                        while e > s {
+                            let last_k = (e - s - 1) as i64;
+                            let fx_last = fx0 + last_k * i64::from(step_x_q16);
+                            let fy_last = fy0 + last_k * i64::from(step_y_q16);
+                            if (0..max_fx_i64).contains(&fx_last)
+                                && (0..max_fy_i64).contains(&fy_last)
+                            {
+                                break;
+                            }
+                            e -= 1;
+                            let (dst_pixels, _) = dst_row.as_chunks_mut::<CH>();
+                            sample_range(dst_pixels, e, e + 1, row_sx, row_sy);
+                        }
+
+                        if s < e {
+                            dispatch_warp_affine_bilinear_interior::<CH>(
+                                src_data,
+                                src_rows_u,
+                                src_cols_u,
+                                src_step,
+                                &mut dst_row[s * CH..e * CH],
+                                fx0 as i32,
+                                fy0 as i32,
+                                step_x_q16,
+                                step_y_q16,
+                            );
+                        }
+                    }
+
+                    cur = chunk_end;
                 }
             }
         },
@@ -790,7 +1103,7 @@ fn warp_perspective_kernel<const CH: usize, const BILINEAR: bool, const REPLICAT
     let dst_row_bytes = dst_cols * CH;
     let [inv00, inv01, inv02, inv10, inv11, inv12, inv20, inv21, inv22] = *inv;
 
-    crate::core::parallel::for_each_row_chunk_mut(
+    crate::core::parallel::for_each_uniform_row_stripe_mut(
         &mut dst.data,
         dst_rows,
         dst_cols,
@@ -859,31 +1172,42 @@ fn remap_kernel<const CH: usize, const BILINEAR: bool, const REPLICATE: bool>(
     let src_rows = src.rows;
     let src_cols = src.cols;
     let src_step = src.step;
-    let dst_row_bytes = (dst.cols as usize) * CH;
-    let map_row_bytes = (dst.cols as usize) * 4;
+    let dst_rows = dst.rows as usize;
+    let dst_cols = dst.cols as usize;
+    let dst_row_bytes = dst_cols * CH;
+    let map_row_bytes = dst_cols * 4;
     let mx_data = map_x.data.as_slice();
     let my_data = map_y.data.as_slice();
     let mx_step = map_x.step;
     let my_step = map_y.step;
 
-    for (dy, dst_row) in dst.data.chunks_exact_mut(dst_row_bytes).enumerate() {
-        let mx_off = dy * mx_step;
-        let my_off = dy * my_step;
-        let (mx_chunks, _) = mx_data[mx_off..mx_off + map_row_bytes].as_chunks::<4>();
-        let (my_chunks, _) = my_data[my_off..my_off + map_row_bytes].as_chunks::<4>();
-        let (dst_pixels, _) = dst_row.as_chunks_mut::<CH>();
-        for ((&xb, &yb), dst_px) in mx_chunks
-            .iter()
-            .zip(my_chunks.iter())
-            .zip(dst_pixels.iter_mut())
-        {
-            let sx = f64::from(f32::from_ne_bytes(xb));
-            let sy = f64::from(f32::from_ne_bytes(yb));
-            sample_pixel::<CH, BILINEAR, REPLICATE>(
-                src_data, src_rows, src_cols, src_step, sx, sy, border_px, dst_px,
-            );
-        }
-    }
+    crate::core::parallel::for_each_uniform_row_stripe_mut(
+        &mut dst.data,
+        dst_rows,
+        dst_cols,
+        dst_row_bytes,
+        |dy_start, chunk| {
+            for (local_dy, dst_row) in chunk.chunks_exact_mut(dst_row_bytes).enumerate() {
+                let dy = dy_start + local_dy;
+                let mx_off = dy * mx_step;
+                let my_off = dy * my_step;
+                let (mx_chunks, _) = mx_data[mx_off..mx_off + map_row_bytes].as_chunks::<4>();
+                let (my_chunks, _) = my_data[my_off..my_off + map_row_bytes].as_chunks::<4>();
+                let (dst_pixels, _) = dst_row.as_chunks_mut::<CH>();
+                for ((&xb, &yb), dst_px) in mx_chunks
+                    .iter()
+                    .zip(my_chunks.iter())
+                    .zip(dst_pixels.iter_mut())
+                {
+                    let sx = f64::from(f32::from_ne_bytes(xb));
+                    let sy = f64::from(f32::from_ne_bytes(yb));
+                    sample_pixel::<CH, BILINEAR, REPLICATE>(
+                        src_data, src_rows, src_cols, src_step, sx, sy, border_px, dst_px,
+                    );
+                }
+            }
+        },
+    );
 }
 
 // Public-API warp/remap tests live in `rustcv/tests/warp_unit.rs`; white-box `invert_homography` tests remain here.
@@ -1162,6 +1486,90 @@ mod tests {
             )
             .expect("well-conditioned high-res homography must succeed");
             assert_eq!((out.rows, out.cols, out.channels), (8, 8, 3));
+        }
+    }
+
+    #[test]
+    fn clip_linear_span_exact_across_slopes_and_boundaries() {
+        let len = 41usize;
+        let slopes = [
+            0.0_f64,
+            1e-310,
+            -1e-310,
+            f64::MIN_POSITIVE,
+            -f64::MIN_POSITIVE,
+            1.0,
+            -1.0,
+            0.37,
+            -0.37,
+            2.75,
+            -2.75,
+            1e-9,
+            -1e-9,
+            100.0,
+            -100.0,
+        ];
+        let intercepts = [-25.0_f64, -1.0, -0.5, 0.0, 0.5, 5.25, 15.0, 39.9999, 50.0];
+        let intervals = [(0.0_f64, 15.0_f64), (-1.0, 16.0), (0.0, 0.0), (5.0, 5.0)];
+
+        for &slope in &slopes {
+            for &intercept in &intercepts {
+                for &(lo, hi) in &intervals {
+                    // Half-open `[lo, hi)`
+                    let got_open = clip_linear_span::<false>(slope, intercept, lo, hi, len);
+                    let mut exp_s = None;
+                    let mut exp_e = 0usize;
+                    for x in 0..len {
+                        let v = slope * (x as f64) + intercept;
+                        if v >= lo && v < hi {
+                            if exp_s.is_none() {
+                                exp_s = Some(x);
+                            }
+                            exp_e = x + 1;
+                        }
+                    }
+                    let exp_open = exp_s.map_or((0, 0), |s| (s, exp_e));
+                    assert_eq!(
+                        got_open, exp_open,
+                        "open span mismatch slope={slope} intercept={intercept} [{lo}, {hi})"
+                    );
+
+                    // Closed `[lo, hi]`
+                    let got_closed = clip_linear_span::<true>(slope, intercept, lo, hi, len);
+                    let mut exp_s = None;
+                    let mut exp_e = 0usize;
+                    for x in 0..len {
+                        let v = slope * (x as f64) + intercept;
+                        if v >= lo && v <= hi {
+                            if exp_s.is_none() {
+                                exp_s = Some(x);
+                            }
+                            exp_e = x + 1;
+                        }
+                    }
+                    let exp_closed = exp_s.map_or((0, 0), |s| (s, exp_e));
+                    assert_eq!(
+                        got_closed, exp_closed,
+                        "closed span mismatch slope={slope} intercept={intercept} [{lo}, {hi}]"
+                    );
+                }
+            }
+        }
+
+        // End-to-end regression: tiny subnormal off-diagonal term (`inv10 = -1e-310`) under
+        // `BorderMode::Constant` must NOT wipe valid scanlines to border color.
+        let src = make_strided_u8(16, 20, 3, 5);
+        let tiny_shear = [1.0, 0.0, 0.0, 1e-310, 1.0, 0.0];
+        let border = BorderMode::Constant(Scalar::new(200, 100, 50));
+        for interp in [Interpolation::Nearest, Interpolation::Bilinear] {
+            let out = warp_affine(&src, &tiny_shear, 20, 16, interp, border).unwrap();
+            for r in 0..16 {
+                assert_eq!(
+                    out.row_bytes(r),
+                    src.row_bytes(r),
+                    "tiny off-diagonal warp_affine wiped scanline r={r} ({interp:?})"
+                );
+            }
         }
     }
 }

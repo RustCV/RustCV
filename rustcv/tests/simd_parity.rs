@@ -8,9 +8,11 @@
 
 use rustcv::core::mat::{ElementType, Mat, ScratchBuf};
 use rustcv::core::simd_backend;
+use rustcv::core::types::Scalar;
 use rustcv::imgproc::{
-    box_blur_into, cvt_color_into, gaussian_blur_into, pyr_down_into, pyr_up_into, resize_into,
-    sobel_into, BlurKernel, ColorConversionCode, Interpolation,
+    box_blur_into, cvt_color_into, gaussian_blur_into, get_rotation_matrix_2d, pyr_down_into,
+    pyr_up_into, resize_into, sobel_into, warp_affine_into, BlurKernel, BorderMode,
+    ColorConversionCode, Interpolation,
 };
 
 const PAD_SENTINEL: u8 = 0xA5;
@@ -917,4 +919,181 @@ fn avx2_helpers_wrapped_in_unsafe_blocks_for_edition_2024() {
         "Edition 2024 `unsafe_op_in_unsafe_fn` violations found:\n{}",
         all_violations.join("\n")
     );
+}
+
+#[test]
+fn simd_parity_warp_affine_interior_clipping_and_q16_matches_f64_reference() {
+    fn ref_warp_affine_f64(
+        src: &Mat,
+        m: &[f64; 6],
+        dst_w: i32,
+        dst_h: i32,
+        border: BorderMode,
+    ) -> Mat {
+        let ch = usize::from(src.channels);
+        let det = m[0] * m[4] - m[1] * m[3];
+        let inv00 = m[4] / det;
+        let inv01 = -m[1] / det;
+        let inv10 = -m[3] / det;
+        let inv11 = m[0] / det;
+        let inv_tx = -(inv00 * m[2] + inv01 * m[5]);
+        let inv_ty = -(inv10 * m[2] + inv11 * m[5]);
+        let bpx = match border {
+            BorderMode::Constant(s) => [s.v0, s.v1, s.v2, 255],
+            BorderMode::Replicate => [0, 0, 0, 0],
+        };
+        let mut out = Mat::try_new(dst_h, dst_w, src.channels).unwrap();
+        for dy in 0..dst_h {
+            let drow = out.row_bytes_mut(dy);
+            for dx in 0..dst_w {
+                let sx = inv00 * f64::from(dx) + inv01 * f64::from(dy) + inv_tx;
+                let sy = inv10 * f64::from(dx) + inv11 * f64::from(dy) + inv_ty;
+                let dst_px = &mut drow[(dx as usize) * ch..(dx as usize + 1) * ch];
+                match border {
+                    BorderMode::Replicate => {
+                        let cx = sx.clamp(0.0, f64::from(src.cols - 1));
+                        let cy = sy.clamp(0.0, f64::from(src.rows - 1));
+                        let x0 = cx.floor() as i32;
+                        let y0 = cy.floor() as i32;
+                        let x1 = (x0 + 1).min(src.cols - 1);
+                        let y1 = (y0 + 1).min(src.rows - 1);
+                        let wx = cx - f64::from(x0);
+                        let wy = cy - f64::from(y0);
+                        let r0 = src.row_bytes(y0);
+                        let r1 = src.row_bytes(y1);
+                        for (c, o) in dst_px.iter_mut().enumerate() {
+                            let v00 = f64::from(r0[(x0 as usize) * ch + c]);
+                            let v01 = f64::from(r0[(x1 as usize) * ch + c]);
+                            let v10 = f64::from(r1[(x0 as usize) * ch + c]);
+                            let v11 = f64::from(r1[(x1 as usize) * ch + c]);
+                            let top = v00 + (v01 - v00) * wx;
+                            let bot = v10 + (v11 - v10) * wx;
+                            *o = (top + (bot - top) * wy).round().clamp(0.0, 255.0) as u8;
+                        }
+                    }
+                    BorderMode::Constant(_) => {
+                        if sx <= -1.0
+                            || sx >= f64::from(src.cols)
+                            || sy <= -1.0
+                            || sy >= f64::from(src.rows)
+                        {
+                            dst_px.copy_from_slice(&bpx[..ch]);
+                            continue;
+                        }
+                        let x0 = sx.floor() as i32;
+                        let y0 = sy.floor() as i32;
+                        let x1 = x0 + 1;
+                        let y1 = y0 + 1;
+                        let wx = sx - f64::from(x0);
+                        let wy = sy - f64::from(y0);
+                        let tap = |y: i32, x: i32, c: usize| -> f64 {
+                            if (0..src.rows).contains(&y) && (0..src.cols).contains(&x) {
+                                f64::from(src.row_bytes(y)[(x as usize) * ch + c])
+                            } else {
+                                f64::from(bpx[c])
+                            }
+                        };
+                        for (c, o) in dst_px.iter_mut().enumerate() {
+                            let v00 = tap(y0, x0, c);
+                            let v01 = tap(y0, x1, c);
+                            let v10 = tap(y1, x0, c);
+                            let v11 = tap(y1, x1, c);
+                            let top = v00 + (v01 - v00) * wx;
+                            let bot = v10 + (v11 - v10) * wx;
+                            *o = (top + (bot - top) * wy).round().clamp(0.0, 255.0) as u8;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    let mut dst = Mat::empty();
+    let borders = [
+        BorderMode::Constant(Scalar::new(19, 77, 211)),
+        BorderMode::Replicate,
+    ];
+
+    for ch in [1u8, 3, 4] {
+        let src = make_strided_pattern(67, 83, ch, 11);
+        let transforms: &[(&str, [f64; 6], i32, i32)] = &[
+            ("identity", [1.0, 0.0, 0.0, 0.0, 1.0, 0.0], 83, 67),
+            (
+                "rot25_scale115",
+                get_rotation_matrix_2d(41.5, 33.5, 25.0, 1.15),
+                97,
+                79,
+            ),
+            (
+                "rot90",
+                get_rotation_matrix_2d(41.5, 33.5, 90.0, 1.0),
+                83,
+                67,
+            ),
+            (
+                "rot180",
+                get_rotation_matrix_2d(41.5, 33.5, 180.0, 1.0),
+                83,
+                67,
+            ),
+            (
+                "rot270",
+                get_rotation_matrix_2d(41.5, 33.5, 270.0, 1.0),
+                83,
+                67,
+            ),
+            ("scale_down_02x", [0.2, 0.05, 5.0, -0.04, 0.2, 4.0], 45, 37),
+            (
+                "wide_reanchor_600px",
+                [3.5, 0.12, -20.0, -0.08, 1.4, -5.0],
+                600,
+                19,
+            ),
+        ];
+
+        for &(name, m, dw, dh) in transforms {
+            for border in borders {
+                warp_affine_into(&src, &mut dst, &m, dw, dh, Interpolation::Bilinear, border)
+                    .unwrap();
+                let expected = ref_warp_affine_f64(&src, &m, dw, dh, border);
+                let diff = max_abs_diff(&dst, &expected);
+                if name == "identity" {
+                    assert_eq!(
+                        diff, 0,
+                        "identity warp_affine ch={ch} {border:?} must be 0 LSB"
+                    );
+                } else {
+                    assert!(
+                        diff <= 1,
+                        "warp_affine {name} ch={ch} {border:?}: max_abs_diff={diff} > 1"
+                    );
+                }
+            }
+        }
+
+        // Degenerate 1xN, Nx1, 1x1, 2x2 sources
+        for &(sr, sc) in &[(1, 17), (17, 1), (1, 1), (2, 2)] {
+            let small = make_strided_pattern(sr, sc, ch, 7);
+            let m = get_rotation_matrix_2d(f64::from(sc) * 0.5, f64::from(sr) * 0.5, 19.0, 1.0);
+            for border in borders {
+                warp_affine_into(
+                    &small,
+                    &mut dst,
+                    &m,
+                    19,
+                    13,
+                    Interpolation::Bilinear,
+                    border,
+                )
+                .unwrap();
+                let expected = ref_warp_affine_f64(&small, &m, 19, 13, border);
+                let diff = max_abs_diff(&dst, &expected);
+                assert!(
+                    diff <= 1,
+                    "warp_affine small {sr}x{sc} ch={ch} {border:?}: max_abs_diff={diff} > 1"
+                );
+            }
+        }
+    }
 }

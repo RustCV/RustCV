@@ -507,6 +507,15 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
                 BorderMode::Constant(Scalar::all(0)),
             )
             .unwrap();
+            remap_into(
+                &strided_bgr,
+                &mut dst,
+                &map_x,
+                &map_y,
+                Interpolation::Bilinear,
+                BorderMode::Replicate,
+            )
+            .unwrap();
             gaussian_blur_into(&strided_bgr, &mut dst, BlurKernel::Size5, &mut scratch).unwrap();
             sobel_into(&strided_gray, &mut dst).unwrap();
             pyr_down_into(&strided_bgr, &mut dst, &mut scratch).unwrap();
@@ -552,10 +561,20 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
                     &strided_bgr,
                     &mut dst,
                     &affine,
-                    96,
+                    280,
                     64,
                     Interpolation::Bilinear,
                     BorderMode::Replicate,
+                )
+                .unwrap();
+                warp_affine_into(
+                    &strided_bgr,
+                    &mut dst,
+                    &affine,
+                    280,
+                    64,
+                    Interpolation::Bilinear,
+                    BorderMode::Constant(Scalar::new(11, 22, 33)),
                 )
                 .unwrap();
                 warp_perspective_into(
@@ -566,6 +585,15 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
                     64,
                     Interpolation::Bilinear,
                     BorderMode::Constant(Scalar::all(0)),
+                )
+                .unwrap();
+                remap_into(
+                    &strided_bgr,
+                    &mut dst,
+                    &map_x,
+                    &map_y,
+                    Interpolation::Bilinear,
+                    BorderMode::Replicate,
                 )
                 .unwrap();
                 gaussian_blur_into(&strided_bgr, &mut dst, BlurKernel::Size3, &mut scratch)

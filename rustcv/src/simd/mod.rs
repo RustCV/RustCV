@@ -1591,6 +1591,338 @@ pub(crate) fn pyr_up_vert_odd_u16_row(s_cur: &[u16], s_next: &[u16], dst: &mut [
     }
 }
 
+/// Validates memory-safety and monotonicity preconditions for Q16 fixed-point affine interior
+/// bilinear sampling across `count = dst_len / CH` output pixels.
+///
+/// ## Monotonicity & Strict Bounds Proof
+///
+/// Let `fx(k) = fx_start + k * step_x` and `fy(k) = fy_start + k * step_y` in `i64` for
+/// `k ∈ 0..count`. Because `fx(k)` and `fy(k)` are linear (hence monotone) functions of `k`:
+///
+/// - Checking `0 <= fx(0) < (src_cols - 1) << 16` and `0 <= fx(count - 1) < (src_cols - 1) << 16`
+///   is both **necessary and sufficient** for every `k ∈ 0..count` to satisfy
+///   `0 <= (fx(k) >> 16) <= src_cols - 2`, so the 2-tap horizontal footprint `[x0, x0 + 1]`
+///   lies strictly inside `0..src_cols`.
+/// - Checking `0 <= fy(0) < (src_rows - 1) << 16` and `0 <= fy(count - 1) < (src_rows - 1) << 16`
+///   guarantees every `k ∈ 0..count` satisfies `0 <= (fy(k) >> 16) <= src_rows - 2`, so the
+///   2-tap vertical footprint `[y0, y0 + 1]` lies strictly inside `0..src_rows`.
+/// - Restricting `src_cols <= 32_767` and `src_rows <= 32_767` guarantees
+///   `max_fx, max_fy <= 32_766 << 16 = 2_147_352_576 < i32::MAX`, so all intermediate `fx(k)`
+///   and `fy(k)` fit in signed `i32` without overflow (using `wrapping_add` after the final
+///   pixel `k = count - 1` avoids spurious post-loop overflow).
+/// - Checking `src_step >= src_cols * CH` and
+///   `src_data.len() >= (src_rows - 1) * src_step + src_cols * CH` proves that for every
+///   `k ∈ 0..count`, both `r0 = y0 * src_step + x0 * CH` and `r1 = r0 + src_step` have at
+///   least `2 * CH` readable bytes strictly within `src_data`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn warp_affine_interior_bounds_valid<const CH: usize>(
+    src_data: &[u8],
+    src_rows: usize,
+    src_cols: usize,
+    src_step: usize,
+    dst_len: usize,
+    fx_start: i32,
+    fy_start: i32,
+    step_x: i32,
+    step_y: i32,
+) -> Option<usize> {
+    let count = dst_len / CH;
+    if count == 0 || src_rows < 2 || src_cols < 2 || src_rows > 32_767 || src_cols > 32_767 {
+        return None;
+    }
+    let row_bytes = src_cols.checked_mul(CH)?;
+    if src_step < row_bytes {
+        return None;
+    }
+    let min_src_len = (src_rows - 1)
+        .checked_mul(src_step)?
+        .checked_add(row_bytes)?;
+    if src_data.len() < min_src_len {
+        return None;
+    }
+
+    let max_fx = ((src_cols - 1) as i64) << 16;
+    let max_fy = ((src_rows - 1) as i64) << 16;
+    let fx0 = i64::from(fx_start);
+    let fy0 = i64::from(fy_start);
+    let last_k = (count - 1) as i64;
+    let fx_last = fx0.checked_add(last_k.checked_mul(i64::from(step_x))?)?;
+    let fy_last = fy0.checked_add(last_k.checked_mul(i64::from(step_y))?)?;
+
+    if fx0 < 0
+        || fx0 >= max_fx
+        || fx_last < 0
+        || fx_last >= max_fx
+        || fy0 < 0
+        || fy0 >= max_fy
+        || fy_last < 0
+        || fy_last >= max_fy
+    {
+        return None;
+    }
+    Some(count)
+}
+
+/// Scalar fallback: Q16 fixed-point affine interior bilinear sampling using 16-bit Q15 -> Q7
+/// [`q15mulr`] arithmetic (`0 LSB` bit-exact with NEON, AVX2, and WASM SIMD128 kernels).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn warp_affine_bilinear_interior_scalar<const CH: usize>(
+    src_data: &[u8],
+    src_rows: usize,
+    src_cols: usize,
+    src_step: usize,
+    dst: &mut [u8],
+    fx_start: i32,
+    fy_start: i32,
+    step_x: i32,
+    step_y: i32,
+) {
+    let Some(count) = warp_affine_interior_bounds_valid::<CH>(
+        src_data,
+        src_rows,
+        src_cols,
+        src_step,
+        dst.len(),
+        fx_start,
+        fy_start,
+        step_x,
+        step_y,
+    ) else {
+        return;
+    };
+
+    let (dst_px, _) = dst[..count * CH].as_chunks_mut::<CH>();
+    let mut fx = fx_start;
+    let mut fy = fy_start;
+
+    for out in dst_px {
+        let x0 = (fx >> 16) as usize;
+        let y0 = (fy >> 16) as usize;
+        let wx_q15 = ((fx & 0xFFFF) >> 1) as i16;
+        let wy_q15 = ((fy & 0xFFFF) >> 1) as i16;
+
+        let r0 = y0 * src_step + x0 * CH;
+        let r1 = r0 + src_step;
+        for (c, dst_c) in out.iter_mut().enumerate() {
+            let p00 = i16::from(src_data[r0 + c]) << 7;
+            let p01 = i16::from(src_data[r0 + CH + c]) << 7;
+            let p10 = i16::from(src_data[r1 + c]) << 7;
+            let p11 = i16::from(src_data[r1 + CH + c]) << 7;
+            let top = p00 + q15mulr(p01 - p00, wx_q15);
+            let bot = p10 + q15mulr(p11 - p10, wx_q15);
+            let val = top + q15mulr(bot - top, wy_q15);
+            *dst_c = ((val + 64) >> 7) as u8;
+        }
+        fx = fx.wrapping_add(step_x);
+        fy = fy.wrapping_add(step_y);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn warp_affine_bilinear_interior_ch1_scalar(
+    src_data: &[u8],
+    src_rows: usize,
+    src_cols: usize,
+    src_step: usize,
+    dst: &mut [u8],
+    fx_start: i32,
+    fy_start: i32,
+    step_x: i32,
+    step_y: i32,
+) {
+    warp_affine_bilinear_interior_scalar::<1>(
+        src_data, src_rows, src_cols, src_step, dst, fx_start, fy_start, step_x, step_y,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn warp_affine_bilinear_interior_ch3_scalar(
+    src_data: &[u8],
+    src_rows: usize,
+    src_cols: usize,
+    src_step: usize,
+    dst: &mut [u8],
+    fx_start: i32,
+    fy_start: i32,
+    step_x: i32,
+    step_y: i32,
+) {
+    warp_affine_bilinear_interior_scalar::<3>(
+        src_data, src_rows, src_cols, src_step, dst, fx_start, fy_start, step_x, step_y,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn warp_affine_bilinear_interior_ch4_scalar(
+    src_data: &[u8],
+    src_rows: usize,
+    src_cols: usize,
+    src_step: usize,
+    dst: &mut [u8],
+    fx_start: i32,
+    fy_start: i32,
+    step_x: i32,
+    step_y: i32,
+) {
+    warp_affine_bilinear_interior_scalar::<4>(
+        src_data, src_rows, src_cols, src_step, dst, fx_start, fy_start, step_x, step_y,
+    );
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn warp_affine_bilinear_interior_ch1(
+    src_data: &[u8],
+    src_rows: usize,
+    src_cols: usize,
+    src_step: usize,
+    dst: &mut [u8],
+    fx_start: i32,
+    fy_start: i32,
+    step_x: i32,
+    step_y: i32,
+) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: Runtime check confirmed AVX2 support on this CPU.
+            unsafe {
+                avx2::warp_affine_bilinear_interior_ch1_avx2(
+                    src_data, src_rows, src_cols, src_step, dst, fx_start, fy_start, step_x, step_y,
+                );
+            }
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+    {
+        neon::warp_affine_bilinear_interior_ch1_neon(
+            src_data, src_rows, src_cols, src_step, dst, fx_start, fy_start, step_x, step_y,
+        );
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+    {
+        wasm::warp_affine_bilinear_interior_ch1_wasm(
+            src_data, src_rows, src_cols, src_step, dst, fx_start, fy_start, step_x, step_y,
+        );
+    }
+    #[cfg(any(
+        miri,
+        not(any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "wasm32", target_feature = "simd128"),
+        ))
+    ))]
+    {
+        warp_affine_bilinear_interior_ch1_scalar(
+            src_data, src_rows, src_cols, src_step, dst, fx_start, fy_start, step_x, step_y,
+        );
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn warp_affine_bilinear_interior_ch3(
+    src_data: &[u8],
+    src_rows: usize,
+    src_cols: usize,
+    src_step: usize,
+    dst: &mut [u8],
+    fx_start: i32,
+    fy_start: i32,
+    step_x: i32,
+    step_y: i32,
+) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: Runtime check confirmed AVX2 support on this CPU.
+            unsafe {
+                avx2::warp_affine_bilinear_interior_ch3_avx2(
+                    src_data, src_rows, src_cols, src_step, dst, fx_start, fy_start, step_x, step_y,
+                );
+            }
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+    {
+        neon::warp_affine_bilinear_interior_ch3_neon(
+            src_data, src_rows, src_cols, src_step, dst, fx_start, fy_start, step_x, step_y,
+        );
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+    {
+        wasm::warp_affine_bilinear_interior_ch3_wasm(
+            src_data, src_rows, src_cols, src_step, dst, fx_start, fy_start, step_x, step_y,
+        );
+    }
+    #[cfg(any(
+        miri,
+        not(any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "wasm32", target_feature = "simd128"),
+        ))
+    ))]
+    {
+        warp_affine_bilinear_interior_ch3_scalar(
+            src_data, src_rows, src_cols, src_step, dst, fx_start, fy_start, step_x, step_y,
+        );
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn warp_affine_bilinear_interior_ch4(
+    src_data: &[u8],
+    src_rows: usize,
+    src_cols: usize,
+    src_step: usize,
+    dst: &mut [u8],
+    fx_start: i32,
+    fy_start: i32,
+    step_x: i32,
+    step_y: i32,
+) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: Runtime check confirmed AVX2 support on this CPU.
+            unsafe {
+                avx2::warp_affine_bilinear_interior_ch4_avx2(
+                    src_data, src_rows, src_cols, src_step, dst, fx_start, fy_start, step_x, step_y,
+                );
+            }
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+    {
+        neon::warp_affine_bilinear_interior_ch4_neon(
+            src_data, src_rows, src_cols, src_step, dst, fx_start, fy_start, step_x, step_y,
+        );
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+    {
+        wasm::warp_affine_bilinear_interior_ch4_wasm(
+            src_data, src_rows, src_cols, src_step, dst, fx_start, fy_start, step_x, step_y,
+        );
+    }
+    #[cfg(any(
+        miri,
+        not(any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "wasm32", target_feature = "simd128"),
+        ))
+    ))]
+    {
+        warp_affine_bilinear_interior_ch4_scalar(
+            src_data, src_rows, src_cols, src_step, dst, fx_start, fy_start, step_x, step_y,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2228,6 +2560,137 @@ mod tests {
             for (i, &exp_v) in expected.iter().enumerate() {
                 let got_v = u32::from_ne_bytes(simd_sums[i * 4..(i + 1) * 4].try_into().unwrap());
                 assert_eq!(got_v, exp_v, "unexpected wrapped sum at len={len}, i={i}");
+            }
+        }
+    }
+
+    #[test]
+    fn warp_affine_bilinear_interior_simd_matches_scalar_bit_exact() {
+        let src_rows = 41usize;
+        let src_cols = 53usize;
+        let extra_pad = 13usize;
+
+        for ch in [1usize, 3, 4] {
+            let src_step = src_cols * ch + extra_pad;
+            let mut src = vec![0xA5u8; src_rows * src_step];
+            for r in 0..src_rows {
+                for c in 0..src_cols {
+                    for k in 0..ch {
+                        src[r * src_step + c * ch + k] =
+                            ((r * 29 + c * 17 + k * 61 + (r ^ c) * 7) & 0xFF) as u8;
+                    }
+                }
+            }
+
+            // Cover forward, backward, vertical-only, horizontal-only, and rotated steps across
+            // every SIMD lane boundary (including 0, 1..4, 7..9, 15..17, 31..33, 63..65, 131).
+            let configs: &[(i32, i32, i32, i32)] = &[
+                // Forward diagonal rotation-like step
+                ((2 << 16) + 12345, (3 << 16) + 54321, 18432, 11264),
+                // Negative X and positive Y step
+                ((50 << 16) + 60000, (1 << 16) + 100, -21504, 14336),
+                // Pure vertical stepping (`step_x == 0`)
+                ((19 << 16) + 32768, (38 << 16) + 65535, 0, -16384),
+                // Pure horizontal stepping (`step_y == 0`) with exact integer coordinates
+                (0, 0, 16384, 0),
+                // Tiny subpixel step hitting fractional extremes (`0x0000`, `0x8000`, `0xFFFF`)
+                ((10 << 16) + 65535, (20 << 16) + 32768, -257, 513),
+            ];
+
+            for &(fx_start, fy_start, step_x, step_y) in configs {
+                for &len in TEST_LENGTHS {
+                    let mut exp = vec![0xAAu8; len * ch];
+                    let mut got = vec![0x55u8; len * ch];
+                    match ch {
+                        1 => {
+                            warp_affine_bilinear_interior_ch1_scalar(
+                                &src, src_rows, src_cols, src_step, &mut exp, fx_start, fy_start,
+                                step_x, step_y,
+                            );
+                            warp_affine_bilinear_interior_ch1(
+                                &src, src_rows, src_cols, src_step, &mut got, fx_start, fy_start,
+                                step_x, step_y,
+                            );
+                        }
+                        3 => {
+                            warp_affine_bilinear_interior_ch3_scalar(
+                                &src, src_rows, src_cols, src_step, &mut exp, fx_start, fy_start,
+                                step_x, step_y,
+                            );
+                            warp_affine_bilinear_interior_ch3(
+                                &src, src_rows, src_cols, src_step, &mut got, fx_start, fy_start,
+                                step_x, step_y,
+                            );
+                        }
+                        4 => {
+                            warp_affine_bilinear_interior_ch4_scalar(
+                                &src, src_rows, src_cols, src_step, &mut exp, fx_start, fy_start,
+                                step_x, step_y,
+                            );
+                            warp_affine_bilinear_interior_ch4(
+                                &src, src_rows, src_cols, src_step, &mut got, fx_start, fy_start,
+                                step_x, step_y,
+                            );
+                        }
+                        _ => unreachable!(),
+                    }
+                    assert_eq!(
+                        got, exp,
+                        "warp_affine_bilinear_interior ch={ch} mismatch at len={len}, cfg=({fx_start},{fy_start},{step_x},{step_y})"
+                    );
+                }
+            }
+
+            // Invalid / out-of-bounds preconditions must safely no-op without mutating `dst`.
+            let mut sentinel = vec![0xA5u8; 8 * ch];
+            let max_fx = ((src_cols - 1) as i32) << 16;
+            for &(fx, fy, sx, sy) in &[
+                (-1, 0, 0, 0),
+                (0, -1, 0, 0),
+                (max_fx, 0, 0, 0),
+                (max_fx - 10, 0, 100, 0),
+                (10, 0, -100, 0),
+            ] {
+                match ch {
+                    1 => warp_affine_bilinear_interior_ch1(
+                        &src,
+                        src_rows,
+                        src_cols,
+                        src_step,
+                        &mut sentinel,
+                        fx,
+                        fy,
+                        sx,
+                        sy,
+                    ),
+                    3 => warp_affine_bilinear_interior_ch3(
+                        &src,
+                        src_rows,
+                        src_cols,
+                        src_step,
+                        &mut sentinel,
+                        fx,
+                        fy,
+                        sx,
+                        sy,
+                    ),
+                    4 => warp_affine_bilinear_interior_ch4(
+                        &src,
+                        src_rows,
+                        src_cols,
+                        src_step,
+                        &mut sentinel,
+                        fx,
+                        fy,
+                        sx,
+                        sy,
+                    ),
+                    _ => unreachable!(),
+                }
+                assert!(
+                    sentinel.iter().all(|&b| b == 0xA5),
+                    "invalid Q16 bounds mutated dst for ch={ch} cfg=({fx},{fy},{sx},{sy})"
+                );
             }
         }
     }

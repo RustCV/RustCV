@@ -6,9 +6,9 @@ use rustcv::core::parallel::{ParallelConfig, ParallelPool};
 use rustcv::core::types::Scalar;
 use rustcv::imgproc::{
     blob_from_image_into, canny_into, cvt_color_into, gaussian_blur_into, get_rotation_matrix_2d,
-    letterbox_into, pyr_down_into, pyr_up_into, resize_into, sobel_into, warp_affine_into,
-    warp_perspective_into, BlobConfig, BlobResizeMode, BlurKernel, BorderMode, ColorConversionCode,
-    Interpolation,
+    letterbox_into, pyr_down_into, pyr_up_into, remap_into, resize_into, sobel_into,
+    warp_affine_into, warp_perspective_into, BlobConfig, BlobResizeMode, BlurKernel, BorderMode,
+    ColorConversionCode, Interpolation,
 };
 
 fn make_strided(rows: i32, cols: i32, channels: u8, pad: usize) -> Mat {
@@ -108,26 +108,54 @@ fn multi_thread_matches_single_thread_bit_exact_across_all_parallel_operators() 
         }
     }
 
-    // 3. warp_affine_into & warp_perspective_into (1/3/4ch + non-uniform constant border)
-    let affine = get_rotation_matrix_2d(81.5, 65.5, 23.0, 1.15);
+    // 3. warp_affine_into, warp_perspective_into & remap_into (1/3/4ch + non-uniform constant border)
+    let affine_list = [
+        get_rotation_matrix_2d(81.5, 65.5, 23.0, 1.15),
+        get_rotation_matrix_2d(81.5, 65.5, 90.0, 1.0),
+        get_rotation_matrix_2d(81.5, 65.5, 180.0, 1.0),
+        [-1.3, 0.25, 140.0, -0.15, 0.9, 10.0],
+    ];
     let homography = [1.02, 0.03, -4.0, -0.02, 0.98, 3.0, 0.0002, -0.0001, 1.0];
+    let map_x_step = 173 * 4 + 12;
+    let map_y_step = 173 * 4 + 8;
+    let mut map_x_raw = vec![0xFFu8; 139 * map_x_step];
+    let mut map_y_raw = vec![0xFFu8; 139 * map_y_step];
+    for r in 0..139usize {
+        for c in 0..173usize {
+            let fx = if r == 0 && c == 0 {
+                f32::NAN
+            } else {
+                -1.5_f32 + (c as f32) * 0.97 + (r as f32) * 0.04
+            };
+            let fy = -1.2_f32 + (r as f32) * 0.95 - (c as f32) * 0.03;
+            map_x_raw[r * map_x_step + c * 4..r * map_x_step + c * 4 + 4]
+                .copy_from_slice(&fx.to_ne_bytes());
+            map_y_raw[r * map_y_step + c * 4..r * map_y_step + c * 4 + 4]
+                .copy_from_slice(&fy.to_ne_bytes());
+        }
+    }
+    let map_x = Mat::from_raw_parts(map_x_raw, 139, 173, map_x_step, 1, ElementType::F32).unwrap();
+    let map_y = Mat::from_raw_parts(map_y_raw, 139, 173, map_y_step, 1, ElementType::F32).unwrap();
+
     for interp in [Interpolation::Nearest, Interpolation::Bilinear] {
         for border in [
             BorderMode::Replicate,
             BorderMode::Constant(Scalar::new(19, 77, 211)),
         ] {
             for src in [&gray, &bgr, &bgra] {
-                seq_pool.install(|| {
-                    warp_affine_into(src, &mut d_seq, &affine, 173, 139, interp, border).unwrap()
-                });
-                par_pool.install(|| {
-                    warp_affine_into(src, &mut d_par, &affine, 173, 139, interp, border).unwrap()
-                });
-                assert_eq!(
-                    d_par.data, d_seq.data,
-                    "warp_affine {}ch {interp:?} {border:?} mismatch",
-                    src.channels
-                );
+                for (ai, affine) in affine_list.iter().enumerate() {
+                    seq_pool.install(|| {
+                        warp_affine_into(src, &mut d_seq, affine, 173, 139, interp, border).unwrap()
+                    });
+                    par_pool.install(|| {
+                        warp_affine_into(src, &mut d_par, affine, 173, 139, interp, border).unwrap()
+                    });
+                    assert_eq!(
+                        d_par.data, d_seq.data,
+                        "warp_affine[{ai}] {}ch {interp:?} {border:?} mismatch",
+                        src.channels
+                    );
+                }
 
                 seq_pool.install(|| {
                     warp_perspective_into(src, &mut d_seq, &homography, 173, 139, interp, border)
@@ -140,6 +168,18 @@ fn multi_thread_matches_single_thread_bit_exact_across_all_parallel_operators() 
                 assert_eq!(
                     d_par.data, d_seq.data,
                     "warp_perspective {}ch {interp:?} {border:?} mismatch",
+                    src.channels
+                );
+
+                seq_pool.install(|| {
+                    remap_into(src, &mut d_seq, &map_x, &map_y, interp, border).unwrap()
+                });
+                par_pool.install(|| {
+                    remap_into(src, &mut d_par, &map_x, &map_y, interp, border).unwrap()
+                });
+                assert_eq!(
+                    d_par.data, d_seq.data,
+                    "remap {}ch {interp:?} {border:?} mismatch",
                     src.channels
                 );
             }

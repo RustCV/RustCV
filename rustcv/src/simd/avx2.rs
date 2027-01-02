@@ -33,7 +33,9 @@ use super::{
     resize_bilinear_horiz_2x_ch4_scalar, resize_bilinear_horiz_row_ch1_scalar,
     resize_bilinear_horiz_row_ch3_scalar, resize_bilinear_horiz_row_ch4_scalar,
     resize_bilinear_vert_u16_row_scalar, resize_bilinear_vert_u8_row_scalar,
-    sobel_3x3_interior_row_scalar, swap_rb_row_scalar, HSV_HALF_I32, HSV_HDIV_LUT, HSV_SDIV_LUT,
+    sobel_3x3_interior_row_scalar, swap_rb_row_scalar, warp_affine_bilinear_interior_ch1_scalar,
+    warp_affine_bilinear_interior_ch3_scalar, warp_affine_bilinear_interior_ch4_scalar,
+    warp_affine_interior_bounds_valid, HSV_HALF_I32, HSV_HDIV_LUT, HSV_SDIV_LUT,
 };
 
 /// Pack 16 non-negative `i16`/`u16` values (each `<= 32767`) across both 128-bit lanes of a
@@ -1730,5 +1732,377 @@ pub(crate) unsafe fn pyr_up_vert_odd_u16_row_avx2(s_cur: &[u16], s_next: &[u16],
 
     if i < n {
         pyr_up_vert_odd_u16_row_scalar(&s_cur[i..n], &s_next[i..n], &mut dst[i..n]);
+    }
+}
+
+/// AVX2 Q16 fixed-point affine interior bilinear kernel (1-channel, 16 pixels / iter).
+///
+/// SAFETY: Caller must verify `std::arch::is_x86_feature_detected!("avx2")`.
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn warp_affine_bilinear_interior_ch1_avx2(
+    src_data: &[u8],
+    src_rows: usize,
+    src_cols: usize,
+    src_step: usize,
+    dst: &mut [u8],
+    fx_start: i32,
+    fy_start: i32,
+    step_x: i32,
+    step_y: i32,
+) {
+    let Some(count) = warp_affine_interior_bounds_valid::<1>(
+        src_data,
+        src_rows,
+        src_cols,
+        src_step,
+        dst.len(),
+        fx_start,
+        fy_start,
+        step_x,
+        step_y,
+    ) else {
+        return;
+    };
+
+    let mut k = 0usize;
+    let mut fx = fx_start;
+    let mut fy = fy_start;
+
+    if count >= 16 {
+        let sp = src_data.as_ptr();
+        let dp = dst.as_mut_ptr();
+        let mut p00_buf = [0u8; 16];
+        let mut p01_buf = [0u8; 16];
+        let mut p10_buf = [0u8; 16];
+        let mut p11_buf = [0u8; 16];
+        let mut wx_buf = [0i16; 16];
+        let mut wy_buf = [0i16; 16];
+        let round64 = _mm256_set1_epi16(64);
+
+        while k + 16 <= count {
+            // SAFETY: `warp_affine_interior_bounds_valid::<1>` guarantees every gathered pixel
+            // tap `[r0..r0+2]` and `[r1..r1+2]` is strictly in-bounds of `src_data`, and
+            // `k + 16 <= count` guarantees 16 writable bytes at `dp.add(k)`.
+            unsafe {
+                for j in 0..16 {
+                    let x0 = (fx >> 16) as usize;
+                    let y0 = (fy >> 16) as usize;
+                    wx_buf[j] = ((fx & 0xFFFF) >> 1) as i16;
+                    wy_buf[j] = ((fy & 0xFFFF) >> 1) as i16;
+                    let r0 = y0 * src_step + x0;
+                    let r1 = r0 + src_step;
+                    p00_buf[j] = *sp.add(r0);
+                    p01_buf[j] = *sp.add(r0 + 1);
+                    p10_buf[j] = *sp.add(r1);
+                    p11_buf[j] = *sp.add(r1 + 1);
+                    fx = fx.wrapping_add(step_x);
+                    fy = fy.wrapping_add(step_y);
+                }
+
+                let p00 = _mm256_slli_epi16::<7>(_mm256_cvtepu8_epi16(_mm_loadu_si128(
+                    p00_buf.as_ptr().cast::<__m128i>(),
+                )));
+                let p01 = _mm256_slli_epi16::<7>(_mm256_cvtepu8_epi16(_mm_loadu_si128(
+                    p01_buf.as_ptr().cast::<__m128i>(),
+                )));
+                let p10 = _mm256_slli_epi16::<7>(_mm256_cvtepu8_epi16(_mm_loadu_si128(
+                    p10_buf.as_ptr().cast::<__m128i>(),
+                )));
+                let p11 = _mm256_slli_epi16::<7>(_mm256_cvtepu8_epi16(_mm_loadu_si128(
+                    p11_buf.as_ptr().cast::<__m128i>(),
+                )));
+                let wx = _mm256_loadu_si256(wx_buf.as_ptr().cast::<__m256i>());
+                let wy = _mm256_loadu_si256(wy_buf.as_ptr().cast::<__m256i>());
+
+                let top =
+                    _mm256_add_epi16(p00, _mm256_mulhrs_epi16(_mm256_sub_epi16(p01, p00), wx));
+                let bot =
+                    _mm256_add_epi16(p10, _mm256_mulhrs_epi16(_mm256_sub_epi16(p11, p10), wx));
+                let val =
+                    _mm256_add_epi16(top, _mm256_mulhrs_epi16(_mm256_sub_epi16(bot, top), wy));
+                let out =
+                    pack_u16x16_to_u8x16(_mm256_srli_epi16::<7>(_mm256_add_epi16(val, round64)));
+                _mm_storeu_si128(dp.add(k).cast::<__m128i>(), out);
+            }
+            k += 16;
+        }
+    }
+
+    if k < count {
+        warp_affine_bilinear_interior_ch1_scalar(
+            src_data,
+            src_rows,
+            src_cols,
+            src_step,
+            &mut dst[k..count],
+            fx,
+            fy,
+            step_x,
+            step_y,
+        );
+    }
+}
+
+/// AVX2 Q16 fixed-point affine interior bilinear kernel (3-channel BGR, 4 pixels / iter).
+///
+/// Packs 4 BGR pixels into 16 `i16` lanes (`4 px × 4 padded lanes`) inside a single `__m256i`
+/// register, evaluates Q15 -> Q7 bilinear interpolation via three `_mm256_mulhrs_epi16` ops,
+/// compacts 12 output bytes via `_mm_shuffle_epi8`, and writes strictly 12 bytes (`u64` + `u32`).
+///
+/// SAFETY: Caller must verify `std::arch::is_x86_feature_detected!("avx2")`.
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn warp_affine_bilinear_interior_ch3_avx2(
+    src_data: &[u8],
+    src_rows: usize,
+    src_cols: usize,
+    src_step: usize,
+    dst: &mut [u8],
+    fx_start: i32,
+    fy_start: i32,
+    step_x: i32,
+    step_y: i32,
+) {
+    let Some(count) = warp_affine_interior_bounds_valid::<3>(
+        src_data,
+        src_rows,
+        src_cols,
+        src_step,
+        dst.len(),
+        fx_start,
+        fy_start,
+        step_x,
+        step_y,
+    ) else {
+        return;
+    };
+
+    let mut k = 0usize;
+    let mut fx = fx_start;
+    let mut fy = fy_start;
+
+    if count >= 4 {
+        let sp = src_data.as_ptr();
+        let dp = dst.as_mut_ptr();
+        let round64 = _mm256_set1_epi16(64);
+        let pack_rgb = _mm_setr_epi8(0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1);
+
+        while k + 4 <= count {
+            // SAFETY: `warp_affine_interior_bounds_valid::<3>` guarantees 6 readable bytes at
+            // `r0` and `r1` (`u32` at `+0` + `u16` at `+4` perform zero over-read), and
+            // `k + 4 <= count` guarantees 12 writable bytes (`u64` + `u32`) at `dp.add(k * 3)`.
+            unsafe {
+                let mut p00_u32 = [0u32; 4];
+                let mut p01_u32 = [0u32; 4];
+                let mut p10_u32 = [0u32; 4];
+                let mut p11_u32 = [0u32; 4];
+                let mut wx_arr = [0i16; 4];
+                let mut wy_arr = [0i16; 4];
+
+                for j in 0..4 {
+                    let x0 = (fx >> 16) as usize;
+                    let y0 = (fy >> 16) as usize;
+                    wx_arr[j] = ((fx & 0xFFFF) >> 1) as i16;
+                    wy_arr[j] = ((fy & 0xFFFF) >> 1) as i16;
+                    let r0 = y0 * src_step + x0 * 3;
+                    let r1 = r0 + src_step;
+
+                    let w0_t = sp.add(r0).cast::<u32>().read_unaligned();
+                    let w1_t = sp.add(r0 + 4).cast::<u16>().read_unaligned();
+                    p00_u32[j] = w0_t;
+                    p01_u32[j] = (w0_t >> 24) | (u32::from(w1_t) << 8);
+
+                    let w0_b = sp.add(r1).cast::<u32>().read_unaligned();
+                    let w1_b = sp.add(r1 + 4).cast::<u16>().read_unaligned();
+                    p10_u32[j] = w0_b;
+                    p11_u32[j] = (w0_b >> 24) | (u32::from(w1_b) << 8);
+
+                    fx = fx.wrapping_add(step_x);
+                    fy = fy.wrapping_add(step_y);
+                }
+
+                let p00 = _mm256_slli_epi16::<7>(_mm256_cvtepu8_epi16(_mm_loadu_si128(
+                    p00_u32.as_ptr().cast::<__m128i>(),
+                )));
+                let p01 = _mm256_slli_epi16::<7>(_mm256_cvtepu8_epi16(_mm_loadu_si128(
+                    p01_u32.as_ptr().cast::<__m128i>(),
+                )));
+                let p10 = _mm256_slli_epi16::<7>(_mm256_cvtepu8_epi16(_mm_loadu_si128(
+                    p10_u32.as_ptr().cast::<__m128i>(),
+                )));
+                let p11 = _mm256_slli_epi16::<7>(_mm256_cvtepu8_epi16(_mm_loadu_si128(
+                    p11_u32.as_ptr().cast::<__m128i>(),
+                )));
+
+                let wx = _mm256_setr_epi16(
+                    wx_arr[0], wx_arr[0], wx_arr[0], wx_arr[0], wx_arr[1], wx_arr[1], wx_arr[1],
+                    wx_arr[1], wx_arr[2], wx_arr[2], wx_arr[2], wx_arr[2], wx_arr[3], wx_arr[3],
+                    wx_arr[3], wx_arr[3],
+                );
+                let wy = _mm256_setr_epi16(
+                    wy_arr[0], wy_arr[0], wy_arr[0], wy_arr[0], wy_arr[1], wy_arr[1], wy_arr[1],
+                    wy_arr[1], wy_arr[2], wy_arr[2], wy_arr[2], wy_arr[2], wy_arr[3], wy_arr[3],
+                    wy_arr[3], wy_arr[3],
+                );
+
+                let top =
+                    _mm256_add_epi16(p00, _mm256_mulhrs_epi16(_mm256_sub_epi16(p01, p00), wx));
+                let bot =
+                    _mm256_add_epi16(p10, _mm256_mulhrs_epi16(_mm256_sub_epi16(p11, p10), wx));
+                let val =
+                    _mm256_add_epi16(top, _mm256_mulhrs_epi16(_mm256_sub_epi16(bot, top), wy));
+                let rgba_4px =
+                    pack_u16x16_to_u8x16(_mm256_srli_epi16::<7>(_mm256_add_epi16(val, round64)));
+                let packed = _mm_shuffle_epi8(rgba_4px, pack_rgb);
+
+                let out_ptr = dp.add(k * 3);
+                out_ptr
+                    .cast::<u64>()
+                    .write_unaligned(_mm_cvtsi128_si64(packed) as u64);
+                out_ptr
+                    .add(8)
+                    .cast::<u32>()
+                    .write_unaligned(_mm_extract_epi32::<2>(packed) as u32);
+            }
+            k += 4;
+        }
+    }
+
+    if k < count {
+        warp_affine_bilinear_interior_ch3_scalar(
+            src_data,
+            src_rows,
+            src_cols,
+            src_step,
+            &mut dst[k * 3..count * 3],
+            fx,
+            fy,
+            step_x,
+            step_y,
+        );
+    }
+}
+
+/// AVX2 Q16 fixed-point affine interior bilinear kernel (4-channel BGRA, 4 pixels / iter).
+///
+/// SAFETY: Caller must verify `std::arch::is_x86_feature_detected!("avx2")`.
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn warp_affine_bilinear_interior_ch4_avx2(
+    src_data: &[u8],
+    src_rows: usize,
+    src_cols: usize,
+    src_step: usize,
+    dst: &mut [u8],
+    fx_start: i32,
+    fy_start: i32,
+    step_x: i32,
+    step_y: i32,
+) {
+    let Some(count) = warp_affine_interior_bounds_valid::<4>(
+        src_data,
+        src_rows,
+        src_cols,
+        src_step,
+        dst.len(),
+        fx_start,
+        fy_start,
+        step_x,
+        step_y,
+    ) else {
+        return;
+    };
+
+    let mut k = 0usize;
+    let mut fx = fx_start;
+    let mut fy = fy_start;
+
+    if count >= 4 {
+        let sp = src_data.as_ptr();
+        let dp = dst.as_mut_ptr();
+        let round64 = _mm256_set1_epi16(64);
+
+        while k + 4 <= count {
+            // SAFETY: `warp_affine_interior_bounds_valid::<4>` guarantees 8 readable bytes at
+            // `r0` and `r1`, and `k + 4 <= count` guarantees 16 writable bytes at `dp.add(k * 4)`.
+            unsafe {
+                let mut p00_u32 = [0u32; 4];
+                let mut p01_u32 = [0u32; 4];
+                let mut p10_u32 = [0u32; 4];
+                let mut p11_u32 = [0u32; 4];
+                let mut wx_arr = [0i16; 4];
+                let mut wy_arr = [0i16; 4];
+
+                for j in 0..4 {
+                    let x0 = (fx >> 16) as usize;
+                    let y0 = (fy >> 16) as usize;
+                    wx_arr[j] = ((fx & 0xFFFF) >> 1) as i16;
+                    wy_arr[j] = ((fy & 0xFFFF) >> 1) as i16;
+                    let r0 = y0 * src_step + x0 * 4;
+                    let r1 = r0 + src_step;
+
+                    let t_pair = sp.add(r0).cast::<u64>().read_unaligned();
+                    p00_u32[j] = t_pair as u32;
+                    p01_u32[j] = (t_pair >> 32) as u32;
+
+                    let b_pair = sp.add(r1).cast::<u64>().read_unaligned();
+                    p10_u32[j] = b_pair as u32;
+                    p11_u32[j] = (b_pair >> 32) as u32;
+
+                    fx = fx.wrapping_add(step_x);
+                    fy = fy.wrapping_add(step_y);
+                }
+
+                let p00 = _mm256_slli_epi16::<7>(_mm256_cvtepu8_epi16(_mm_loadu_si128(
+                    p00_u32.as_ptr().cast::<__m128i>(),
+                )));
+                let p01 = _mm256_slli_epi16::<7>(_mm256_cvtepu8_epi16(_mm_loadu_si128(
+                    p01_u32.as_ptr().cast::<__m128i>(),
+                )));
+                let p10 = _mm256_slli_epi16::<7>(_mm256_cvtepu8_epi16(_mm_loadu_si128(
+                    p10_u32.as_ptr().cast::<__m128i>(),
+                )));
+                let p11 = _mm256_slli_epi16::<7>(_mm256_cvtepu8_epi16(_mm_loadu_si128(
+                    p11_u32.as_ptr().cast::<__m128i>(),
+                )));
+
+                let wx = _mm256_setr_epi16(
+                    wx_arr[0], wx_arr[0], wx_arr[0], wx_arr[0], wx_arr[1], wx_arr[1], wx_arr[1],
+                    wx_arr[1], wx_arr[2], wx_arr[2], wx_arr[2], wx_arr[2], wx_arr[3], wx_arr[3],
+                    wx_arr[3], wx_arr[3],
+                );
+                let wy = _mm256_setr_epi16(
+                    wy_arr[0], wy_arr[0], wy_arr[0], wy_arr[0], wy_arr[1], wy_arr[1], wy_arr[1],
+                    wy_arr[1], wy_arr[2], wy_arr[2], wy_arr[2], wy_arr[2], wy_arr[3], wy_arr[3],
+                    wy_arr[3], wy_arr[3],
+                );
+
+                let top =
+                    _mm256_add_epi16(p00, _mm256_mulhrs_epi16(_mm256_sub_epi16(p01, p00), wx));
+                let bot =
+                    _mm256_add_epi16(p10, _mm256_mulhrs_epi16(_mm256_sub_epi16(p11, p10), wx));
+                let val =
+                    _mm256_add_epi16(top, _mm256_mulhrs_epi16(_mm256_sub_epi16(bot, top), wy));
+                let out =
+                    pack_u16x16_to_u8x16(_mm256_srli_epi16::<7>(_mm256_add_epi16(val, round64)));
+                _mm_storeu_si128(dp.add(k * 4).cast::<__m128i>(), out);
+            }
+            k += 4;
+        }
+    }
+
+    if k < count {
+        warp_affine_bilinear_interior_ch4_scalar(
+            src_data,
+            src_rows,
+            src_cols,
+            src_step,
+            &mut dst[k * 4..count * 4],
+            fx,
+            fy,
+            step_x,
+            step_y,
+        );
     }
 }
