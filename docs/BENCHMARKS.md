@@ -37,8 +37,8 @@ All measured operators execute in **steady-state zero-allocation mode** (`*_into
 | `letterbox_into` (YOLO `640×640`) | `1280×720` | 551.7 µs | 578.4 µs | 134.9 µs | **121.2 µs** | **4.55×** | ~8,252 FPS |
 | `warp_affine_into` (25° `Bilinear`) | `640×480` | 1.31 ms | 429.1 µs | 276.7 µs | **136.8 µs** | **9.58×** | ~7,310 FPS |
 | `warp_affine_into` (25° `Bilinear`) | `1280×720` | 3.88 ms | 1.07 ms | 779.7 µs | **304.5 µs** | **12.74×** | ~3,284 FPS |
-| `gaussian_blur_into` (`Size5` BGR) | `640×480` | 105.5 µs | 71.2 µs | 119.7 µs | **54.2 µs** | **1.95×** | ~18,461 FPS |
-| `gaussian_blur_into` (`Size5` BGR) | `1280×720` | 313.4 µs | 140.5 µs | 352.9 µs | **145.3 µs** | **2.16×** | ~6,883 FPS |
+| `gaussian_blur_into` (`Size5` BGR) | `640×480` | 105.5 µs | 71.2 µs | 104.0 µs | **48.6 µs** | **2.17×** | ~20,566 FPS |
+| `gaussian_blur_into` (`Size5` BGR) | `1280×720` | 313.4 µs | 140.5 µs | 311.6 µs | **124.5 µs** | **2.52×** | ~8,030 FPS |
 | `sobel_into` (`3×3` Gray) | `640×480` | 88.1 µs | 33.7 µs | 45.5 µs | **30.3 µs** | **2.90×** | ~32,950 FPS |
 | `sobel_into` (`3×3` Gray) | `1280×720` | 265.0 µs | 63.1 µs | 132.6 µs | **53.4 µs** | **4.96×** | ~18,731 FPS |
 | `canny_into` (`40 / 120` Gray) | `640×480` | 429.9 µs | 403.8 µs | 423.7 µs | **415.4 µs** | 1.03× | ~2,407 FPS |
@@ -56,10 +56,10 @@ All measured operators execute in **steady-state zero-allocation mode** (`*_into
 
 | Operator (`*_into`) | Input → Output | `v0.5.0` Peak | `v0.6.0` NEON (1T) | `v0.6.0` NEON + `parallel` | Speedup vs. `v0.5.0` | Peak FPS |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| `pyr_down_into` (BGR `5×5`) | `640×480 → 320×240` | 224.1 µs | **80.7 µs** | 81.9 µs† | **2.78×** | ~12,387 FPS |
-| `pyr_down_into` (BGR `5×5`) | `1280×720 → 640×360` | 693.9 µs | 250.4 µs | **243.3 µs**† | **2.85×** | ~4,110 FPS |
-| `pyr_up_into` (BGR `5×5`) | `320×240 → 640×480` | 102.5 µs | **52.7 µs** | 53.6 µs | **1.94×** | ~18,959 FPS |
-| `pyr_up_into` (BGR `5×5`) | `640×360 → 1280×720` | 306.3 µs | 145.4 µs | **64.1 µs** | **4.78×** | ~15,600 FPS |
+| `pyr_down_into` (BGR `5×5`) | `640×480 → 320×240` | 224.1 µs | 79.3 µs | **39.8 µs** | **5.64×** | ~25,153 FPS |
+| `pyr_down_into` (BGR `5×5`) | `1280×720 → 640×360` | 693.9 µs | 238.5 µs | **93.7 µs** | **7.41×** | ~10,677 FPS |
+| `pyr_up_into` (BGR `5×5`) | `320×240 → 640×480` | 102.5 µs | 53.6 µs | **52.1 µs** | **1.97×** | ~19,211 FPS |
+| `pyr_up_into` (BGR `5×5`) | `640×360 → 1280×720` | 306.3 µs | 155.3 µs | **64.2 µs** | **4.77×** | ~15,579 FPS |
 | `equalize_hist_into` (Gray) | `640×480` | 252.4 µs | 85.2 µs | **64.0 µs** | **3.95×** | ~15,632 FPS |
 | `equalize_hist_into` (Gray) | `1280×720` | 748.9 µs | 248.6 µs | **129.2 µs** | **5.80×** | ~7,741 FPS |
 | `blob_from_image_into` (**YOLOv8 CHW F32**) | `640×480 → [1,3,640,640]` | 128.9 µs | 221.6 µs | **125.2 µs** | 1.03× | **~7,985 FPS** |
@@ -80,41 +80,42 @@ Reproducible dual-track measurements on the same **Apple M4 (10 logical CPUs, `n
 
 | Benchmark | Res | RustCV (1T) | OpenCV C++ (1T) | 1T Ratio | RustCV (10T) | OpenCV C++ (10T) | MT Ratio |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `cvt_color` (`BGR → Gray`) | `640×480` | 55.1 µs | 29.7 µs | 0.54× | 23.7 µs | 20.5 µs | 0.86× |
-| `cvt_color` (`BGR → Gray`) | `1280×720` | **40.5 µs** | 96.9 µs | **2.39× faster** | **34.5 µs** | 34.4 µs | **1.00× (parity)** |
-| `cvt_color` (`BGR → HSV`) | `640×480` | 269.9 µs | 198.7 µs | 0.74× | **68.0 µs** | 112.2 µs | **1.65× faster** |
-| `cvt_color` (`BGR → HSV`) | `1280×720` | **511.9 µs** | 614.3 µs | **1.20× faster** | 162.1 µs | 133.2 µs | 0.82× |
-| `resize` (`Bilinear → 640×640`) | `640×480` | **81.1 µs** | 101.5 µs | **1.25× faster** | **33.8 µs** | 59.6 µs | **1.77× faster** |
-| `resize` (`Bilinear → 640×640`) | `1280×720` | **91.8 µs** | 131.6 µs | **1.43× faster** | **45.5 µs** | 58.8 µs | **1.29× faster** |
-| `warp_affine` (`25° Bilinear`) | `640×480` | **322.6 µs** | 428.4 µs | **1.33× faster** | 121.6 µs | 87.4 µs | 0.72× |
-| `warp_affine` (`25° Bilinear`) | `1280×720` | **877.8 µs** | 1.26 ms | **1.43× faster** | 379.0 µs | 243.8 µs | 0.64× |
-| `gaussian_blur` (`5×5 BGR`) | `640×480` | 118.4 µs | 94.9 µs | 0.80× | 63.4 µs | 34.1 µs | 0.54× |
-| `gaussian_blur` (`5×5 BGR`) | `1280×720` | 349.3 µs | 280.0 µs | 0.80× | 183.4 µs | 76.4 µs | 0.42× |
-| `sobel` (`3×3 L1 Gx+Gy Gray`) | `640×480` | **45.0 µs** | 167.1 µs | **3.71× faster** | **32.1 µs** | 177.8 µs | **5.54× faster** |
-| `sobel` (`3×3 L1 Gx+Gy Gray`) | `1280×720` | **132.8 µs** | 451.9 µs | **3.40× faster** | **72.9 µs** | 469.9 µs | **6.44× faster** |
-| `pyr_down` (`5×5 BGR`) | `640×480` | 82.0 µs | 63.4 µs | 0.77× | 82.0 µs† | 25.0 µs | 0.31× |
-| `pyr_down` (`5×5 BGR`) | `1280×720` | 232.5 µs | 187.9 µs | 0.81× | 249.7 µs† | 51.5 µs | 0.21× |
-| `equalize_hist` (`Gray`) | `640×480` | **84.2 µs** | 148.0 µs | **1.76× faster** | **70.5 µs** | 379.1 µs | **5.38× faster** |
-| `equalize_hist` (`Gray`) | `1280×720` | **244.4 µs** | 478.6 µs | **1.96× faster** | **130.7 µs** | 543.9 µs | **4.16× faster** |
-| **AI YOLOv8 `F32`** (`Letterbox+RGB+/255+CHW`) | `640×480` | **212.7 µs** | 297.3 µs | **1.40× faster** | **89.3 µs** | 297.2 µs | **3.33× faster** |
-| **AI YOLOv8 `F16`** (`Letterbox+RGB+/255+CHW`) | `640×480` | **198.2 µs** | 317.5 µs | **1.60× faster** | **85.5 µs** | 367.4 µs | **4.30× faster** |
-| **AI YOLOv8 `F32`** (`Letterbox+RGB+/255+CHW`) | `1280×720` | **284.2 µs** | 320.8 µs | **1.13× faster** | **129.0 µs** | 321.0 µs | **2.49× faster** |
-| **AI YOLOv8 `F16`** (`Letterbox+RGB+/255+CHW`) | `1280×720` | **265.6 µs** | 348.4 µs | **1.31× faster** | **123.3 µs** | 389.5 µs | **3.16× faster** |
-| **`dnn::blobFromImage` `F32`** (`Resize 640×640+RGB+CHW`) | `640×480` | **329.0 µs** | 585.6 µs | **1.78× faster** | **119.2 µs** | 568.6 µs | **4.77× faster** |
-| **`dnn::blobFromImage` `F32`** (`Resize 640×640+RGB+CHW`) | `1280×720` | **409.5 µs** | 616.4 µs | **1.51× faster** | **153.6 µs** | 570.4 µs | **3.71× faster** |
+| `cvt_color` (`BGR → Gray`) | `640×480` | 52.2 µs | 29.7 µs | 0.57× | 25.9 µs | 20.9 µs | 0.81× |
+| `cvt_color` (`BGR → Gray`) | `1280×720` | **40.5 µs** | 96.9 µs | **2.39× faster** | **28.0 µs** | 29.6 µs | **1.06× faster** |
+| `cvt_color` (`BGR → HSV`) | `640×480` | **182.1 µs** | 214.2 µs | **1.18× faster** | **57.9 µs** | 111.6 µs | **1.93× faster** |
+| `cvt_color` (`BGR → HSV`) | `1280×720` | **524.2 µs** | 644.2 µs | **1.23× faster** | 168.2 µs | 133.8 µs | 0.80× |
+| `resize` (`Bilinear → 640×640`) | `640×480` | **63.8 µs** | 107.8 µs | **1.69× faster** | **32.5 µs** | 60.8 µs | **1.87× faster** |
+| `resize` (`Bilinear → 640×640`) | `1280×720` | **92.7 µs** | 134.8 µs | **1.45× faster** | **41.4 µs** | 65.5 µs | **1.58× faster** |
+| `warp_affine` (`25° Bilinear`) | `640×480` | **317.3 µs** | 438.8 µs | **1.38× faster** | 134.3 µs | 98.0 µs | 0.73× |
+| `warp_affine` (`25° Bilinear`) | `1280×720` | **876.7 µs** | 1.31 ms | **1.50× faster** | 331.0 µs | 232.6 µs | 0.70× |
+| `gaussian_blur` (`5×5 BGR`) | `640×480` | 109.8 µs | 95.4 µs | 0.87× | 44.4 µs | 33.4 µs | 0.75× |
+| `gaussian_blur` (`5×5 BGR`) | `1280×720` | 312.1 µs | 288.1 µs | 0.92× | 111.3 µs | 93.1 µs | 0.84× |
+| `sobel` (`3×3 L1 Gx+Gy Gray`) | `640×480` | **46.9 µs** | 169.6 µs | **3.62× faster** | **30.0 µs** | 177.0 µs | **5.91× faster** |
+| `sobel` (`3×3 L1 Gx+Gy Gray`) | `1280×720` | **132.4 µs** | 459.7 µs | **3.47× faster** | **49.1 µs** | 469.7 µs | **9.57× faster** |
+| `pyr_down` (`5×5 BGR`) | `640×480` | 84.8 µs | 62.8 µs | 0.74× | 36.2 µs | 25.3 µs | 0.70× |
+| `pyr_down` (`5×5 BGR`) | `1280×720` | 242.4 µs | 188.2 µs | 0.78× | 89.2 µs | 51.6 µs | 0.58× |
+| `equalize_hist` (`Gray`) | `640×480` | **87.3 µs** | 155.5 µs | **1.78× faster** | **61.5 µs** | 407.0 µs | **6.62× faster** |
+| `equalize_hist` (`Gray`) | `1280×720` | **248.7 µs** | 488.8 µs | **1.97× faster** | **132.3 µs** | 571.6 µs | **4.32× faster** |
+| **AI YOLOv8 `F32`** (`Letterbox+RGB+/255+CHW`) | `640×480` | **222.2 µs** | 311.5 µs | **1.40× faster** | **81.9 µs** | 332.6 µs | **4.06× faster** |
+| **AI YOLOv8 `F16`** (`Letterbox+RGB+/255+CHW`) | `640×480` | **201.2 µs** | 378.1 µs | **1.88× faster** | **91.6 µs** | 316.6 µs | **3.46× faster** |
+| **AI YOLOv8 `F32`** (`Letterbox+RGB+/255+CHW`) | `1280×720` | **283.8 µs** | 344.8 µs | **1.22× faster** | **120.2 µs** | 357.9 µs | **2.98× faster** |
+| **AI YOLOv8 `F16`** (`Letterbox+RGB+/255+CHW`) | `1280×720` | **265.2 µs** | 380.3 µs | **1.43× faster** | **107.9 µs** | 420.7 µs | **3.90× faster** |
+| **`dnn::blobFromImage` `F32`** (`Resize 640×640+RGB+CHW`) | `640×480` | **329.7 µs** | 596.8 µs | **1.81× faster** | **123.8 µs** | 581.2 µs | **4.70× faster** |
+| **`dnn::blobFromImage` `F32`** (`Resize 640×640+RGB+CHW`) | `1280×720` | **406.4 µs** | 621.5 µs | **1.53× faster** | **152.7 µs** | 574.8 µs | **3.77× faster** |
 
 ### 3.2 Track 2 — Python `cv2 5.1.0` + `NumPy 2.6.0` vs. Native RustCV
 
-Measured on the same Apple M4 (`10T`, pre-allocated NumPy `dst` buffers, CPython→`cv2` call-boundary overhead `~0.584 µs/call`), RustCV `10T` outperforms Python `cv2 + NumPy` (`10T`) on **19 / 22** benchmarks, including:
-- **`sobel` (`3×3 L1`, `1280×720` / `640×480`)**: **6.56× faster** (`72.9 µs` vs. `478.6 µs`) / **5.35× faster** (`32.1 µs` vs. `171.7 µs`)
-- **YOLOv8 `F16` (`640×480` / `1280×720`)**: **5.38× faster** (`85.5 µs` vs. `460.2 µs`) / **4.15× faster** (`123.3 µs` vs. `512.1 µs`)
-- **`equalize_hist` (`1280×720` / `640×480`)**: **5.00× faster** (`130.7 µs` vs. `653.4 µs`) / **4.14× faster** (`70.5 µs` vs. `291.6 µs`)
-- **YOLOv8 `F32` (`640×480` / `1280×720`)**: **4.47× faster** (`89.3 µs` vs. `398.8 µs`) / **3.43× faster** (`129.0 µs` vs. `442.2 µs`)
-- **`resize` (`Bilinear → 640×640`, `640×480` / `1280×720`)**: **3.04× faster** (`33.8 µs` vs. `102.5 µs`) / **2.18× faster** (`45.5 µs` vs. `99.1 µs`)
-- **`dnn::blobFromImage` `F32` (`640×480` / `1280×720`)**: **2.55× faster** (`119.2 µs` vs. `303.9 µs`) / **2.00× faster** (`153.6 µs` vs. `306.9 µs`)
-- **`cvt_color` (`BGR → Gray`, `1280×720` / `640×480`)**: **1.67× faster** (`34.5 µs` vs. `57.7 µs`) / **1.43× faster** (`23.7 µs` vs. `34.0 µs`)
-- **`cvt_color` (`BGR → HSV`, `640×480` / `1280×720`)**: **1.37× faster** (`68.0 µs` vs. `93.2 µs`) / **1.12× faster** (`162.1 µs` vs. `181.8 µs`)
-- **`gaussian_blur` (`5×5 BGR`, `640×480`)**: **1.58× faster** (`63.4 µs` vs. `100.3 µs`)
+Measured on the same Apple M4 (`10T`, pre-allocated NumPy `dst` buffers, CPython→`cv2` call-boundary overhead `~0.333 µs/call`), RustCV `10T` outperforms Python `cv2 + NumPy` (`10T`) on **20 / 22** benchmarks, including:
+- **`sobel` (`3×3 L1`, `1280×720` / `640×480`)**: **9.21× faster** (`49.1 µs` vs. `452.0 µs`) / **5.54× faster** (`30.0 µs` vs. `166.0 µs`)
+- **YOLOv8 `F16` (`640×480` / `1280×720`)**: **5.18× faster** (`91.6 µs` vs. `474.4 µs`) / **4.71× faster** (`107.9 µs` vs. `508.5 µs`)
+- **`equalize_hist` (`1280×720` / `640×480`)**: **5.06× faster** (`132.3 µs` vs. `669.0 µs`) / **4.44× faster** (`61.5 µs` vs. `272.8 µs`)
+- **YOLOv8 `F32` (`640×480` / `1280×720`)**: **4.98× faster** (`81.9 µs` vs. `408.0 µs`) / **3.70× faster** (`120.2 µs` vs. `445.0 µs`)
+- **`resize` (`Bilinear → 640×640`, `640×480` / `1280×720`)**: **2.47× faster** (`32.5 µs` vs. `80.2 µs`) / **2.36× faster** (`41.4 µs` vs. `97.8 µs`)
+- **`dnn::blobFromImage` `F32` (`640×480` / `1280×720`)**: **2.45× faster** (`123.8 µs` vs. `303.6 µs`) / **2.02× faster** (`152.7 µs` vs. `308.0 µs`)
+- **`gaussian_blur` (`5×5 BGR`, `640×480` / `1280×720`)**: **2.27× faster** (`44.4 µs` vs. `100.5 µs`) / **1.09× faster** (`111.3 µs` vs. `121.3 µs`)
+- **`pyr_down` (`5×5 BGR`, `640×480` / `1280×720`)**: **1.96× faster** (`36.2 µs` vs. `70.9 µs`) / **1.12× faster** (`89.2 µs` vs. `100.0 µs`)
+- **`cvt_color` (`BGR → Gray`, `1280×720` / `640×480`)**: **1.84× faster** (`28.0 µs` vs. `51.6 µs`) / **1.25× faster** (`25.9 µs` vs. `32.3 µs`)
+- **`cvt_color` (`BGR → HSV`, `640×480` / `1280×720`)**: **1.62× faster** (`57.9 µs` vs. `93.7 µs`) / **1.07× faster** (`168.2 µs` vs. `180.6 µs`)
 
 ### 3.3 Track 2 on Linux `x86_64` AVX2 (`v0.5.0` Reference Baseline — Intel Core Ultra 9 275HX, 24 Logical CPUs)
 
@@ -135,14 +136,15 @@ Measured via `python3 tools/bench-opencv/run_compare.py --tracks python` (`100` 
 | `cvt_color` (`BGR → Gray`) | `1280×720` | **85.8 µs** | 144.7 µs | **1.69× faster** | **17.4 µs** | 34.4 µs | **1.98× faster** |
 
 > **Transparent Engineering Analysis (`v0.6.0` Wave 1)**:
-> - **Major overtakes vs. Native C++ OpenCV `5.1.0` (`16/22` 1T wins & `13/22` strict 10T wins + `1` exact parity = `14/22` wins/parity on Apple M4)**:
->   - `resize` (`Bilinear → 640×640`): **4.83×–4.94× faster** than `v0.5.0` Peak (**18.70×–22.39×** vs. `v0.3.0` scalar; **5.19×–6.16×** Track 1 1T gain), now beating OpenCV `5.1.0` C++ on **both** 1T (**1.25×–1.43×**) and 10T (**1.29×–1.77×**).
->   - `warp_affine` (`25° Bilinear`): **3.14×–3.51× faster** than `v0.5.0` Peak (**9.58×–12.74×** vs. `v0.3.0` scalar; **4.65×–4.98×** Track 1 1T gain), now beating OpenCV `5.1.0` C++ at 1T (**1.33×–1.43×**).
->   - `equalize_hist`: **3.95×–5.80× faster** than `v0.5.0` Peak, beating OpenCV `5.1.0` C++ at 1T (**1.76×–1.96×**) and 10T (**4.16×–5.38×**).
->   - `cvt_color` (`BGR → HSV`): **1.95×–2.68× faster** than `v0.5.0` Peak (**4.57×–5.35×** vs. `v0.3.0` scalar), beating OpenCV `5.1.0` C++ at 720p 1T (**1.20×**) and 480p 10T (**1.65×**).
->   - `AI YOLOv8 F32/F16` & `dnn::blobFromImage`: now faster than Native C++ OpenCV `5.1.0` on **every** resolution and thread count (**1.13×–1.78×** 1T; **2.49×–4.77×** 10T).
+> - **Major overtakes vs. Native C++ OpenCV `5.1.0` (`17/22` 1T wins & `14/22` strict 10T wins on Apple M4; `20/22` Track 2 Python `cv2` 10T wins)**:
+>   - `resize` (`Bilinear → 640×640`): **4.83×–4.94× faster** than `v0.5.0` Peak (**18.70×–22.39×** vs. `v0.3.0` scalar; **6.10×–6.60×** Track 1 1T gain), now beating OpenCV `5.1.0` C++ on **both** 1T (**1.45×–1.69×**) and 10T (**1.58×–1.87×**).
+>   - `warp_affine` (`25° Bilinear`): **3.14×–3.51× faster** than `v0.5.0` Peak (**9.58×–12.74×** vs. `v0.3.0` scalar; **4.73×–4.98×** Track 1 1T gain), now beating OpenCV `5.1.0` C++ at 1T (**1.38×–1.50×**).
+>   - `equalize_hist`: **3.95×–5.80× faster** than `v0.5.0` Peak, beating OpenCV `5.1.0` C++ at 1T (**1.78×–1.97×**) and 10T (**4.32×–6.62×**).
+>   - `cvt_color` (`BGR → HSV`): **1.95×–2.68× faster** than `v0.5.0` Peak (**4.57×–5.35×** vs. `v0.3.0` scalar), beating OpenCV `5.1.0` C++ at 1T on both 480p and 720p (**1.18×–1.23×**) and 480p 10T (**1.93×**).
+>   - `pyr_down` (`5×5 BGR`) & `gaussian_blur` (`5×5 BGR`): tiered sliding-window ring buffers, NEON `umlal` 5-tap SIMD, and source-pixel parallel gating cut 10T `pyr_down` to `36.2 µs` / `89.2 µs` (**6.14×–7.67×** faster than `v0.5.0` 10T, beating Python `cv2` at **1.12×–1.96×**) and 10T `gaussian_blur` to `44.4 µs` / `111.3 µs` (beating `v0.5.0` 10T and Python `cv2` at **1.09×–2.27×**).
+>   - `AI YOLOv8 F32/F16` & `dnn::blobFromImage`: faster than Native C++ OpenCV `5.1.0` on **every** resolution and thread count (**1.22×–1.88×** 1T; **2.98×–4.70×** 10T).
 >   - `clahe` (`8×8` tiles) & `canny` (`40/120` 720p): **5.23×–6.21×** (**5.37×–6.42×** vs. `v0.3.0`) and **1.86×** (**1.99×** vs. `v0.3.0`) faster than `v0.5.0` Peak under `--features parallel`.
-> - **Remaining tuning opportunities**: `pyr_down` (`640×480` / `1280×720`) currently gates parallel dispatch on `dst_pixels` (`230,400 < 307,200`) rather than `4×` input pixel work (`921,600`), leaving 720p `pyr_down` single-threaded at 10T; `gaussian_blur` (`5×5 BGR`) and `warp_affine` 10T still trail OpenCV's Apple GCD thread pool on short `< 100 µs` tasks due to Rayon wakeup latency.
+> - **Remaining tuning opportunities**: Short `< 100 µs` 10T tasks (`gaussian_blur`, `pyr_down`, `warp_affine` 10T) still show a small delta (`0.58×–0.84×`) against OpenCV's Apple GCD thread pool on macOS due to Rayon cross-thread wakeup overhead.
 
 ---
 
