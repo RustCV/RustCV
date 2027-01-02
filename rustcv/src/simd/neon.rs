@@ -833,6 +833,86 @@ pub(crate) fn gaussian_5tap_row_neon(
     }
 }
 
+/// NEON 2-row fused vertical 5-tap binomial `[1, 4, 6, 4, 1] / 16` kernel (`0 LSB` exact).
+///
+/// Loads `r0..r5` once per 16-byte stripe and reuses `r1..r4` in NEON registers across both
+/// output rows `dst0` (`[r0..r4]`) and `dst1` (`[r1..r5]`), cutting vertical L1 loads by 40%.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gaussian_5tap_2rows_neon(
+    r0: &[u8],
+    r1: &[u8],
+    r2: &[u8],
+    r3: &[u8],
+    r4: &[u8],
+    r5: &[u8],
+    dst0: &mut [u8],
+    dst1: &mut [u8],
+) {
+    let n = dst0
+        .len()
+        .min(dst1.len())
+        .min(r0.len())
+        .min(r1.len())
+        .min(r2.len())
+        .min(r3.len())
+        .min(r4.len())
+        .min(r5.len());
+    let mut i = 0usize;
+
+    if n >= 16 {
+        let p0 = r0.as_ptr();
+        let p1 = r1.as_ptr();
+        let p2 = r2.as_ptr();
+        let p3 = r3.as_ptr();
+        let p4 = r4.as_ptr();
+        let p5 = r5.as_ptr();
+        let d0p = dst0.as_mut_ptr();
+        let d1p = dst1.as_mut_ptr();
+        // SAFETY: `aarch64` with NEON is enforced by the module `#[cfg]`.
+        // - `i + 16 <= n` guarantees 16 readable bytes in `r0..r5` and 16 writable bytes in
+        //   both `dst0` and `dst1`.
+        // - `five_tap_16_umlal` computes exact `(sum + 8) >> 4` with max sum `4_080 << u16::MAX`.
+        unsafe {
+            let v4_q = vdupq_n_u8(4);
+            let v6_q = vdupq_n_u8(6);
+            while i + 16 <= n {
+                let v0 = vld1q_u8(p0.add(i));
+                let v1 = vld1q_u8(p1.add(i));
+                let v2 = vld1q_u8(p2.add(i));
+                let v3 = vld1q_u8(p3.add(i));
+                let v4 = vld1q_u8(p4.add(i));
+                let v5 = vld1q_u8(p5.add(i));
+
+                let out0 = five_tap_16_umlal(v0, v1, v2, v3, v4, v4_q, v6_q);
+                vst1q_u8(d0p.add(i), out0);
+
+                let out1 = five_tap_16_umlal(v1, v2, v3, v4, v5, v4_q, v6_q);
+                vst1q_u8(d1p.add(i), out1);
+                i += 16;
+            }
+        }
+    }
+
+    if i < n {
+        gaussian_5tap_row_scalar(
+            &r0[i..n],
+            &r1[i..n],
+            &r2[i..n],
+            &r3[i..n],
+            &r4[i..n],
+            &mut dst0[i..n],
+        );
+        gaussian_5tap_row_scalar(
+            &r1[i..n],
+            &r2[i..n],
+            &r3[i..n],
+            &r4[i..n],
+            &r5[i..n],
+            &mut dst1[i..n],
+        );
+    }
+}
+
 /// NEON vertical `u32` box-blur reciprocal division (`3 <= k <= 255`), 16 elements / iter.
 pub(crate) fn box_blur_div_u32_row_neon(col_sums_bytes: &[u8], dst: &mut [u8], k: u32) {
     let n = dst.len().min(col_sums_bytes.len() / 4);

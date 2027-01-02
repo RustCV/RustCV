@@ -37,7 +37,7 @@ use crate::error::RustCvError;
 pub(crate) const WORKER_SCRATCH_U64S: usize = (6 * 8192) / 8;
 
 /// Byte size of each persistent per-worker scratch buffer (`49_152` bytes = 48 KiB).
-#[allow(dead_code)] // Consumed by `imgproc/filter/blur.rs` in Unit 2 and parallel tests.
+#[allow(dead_code)] // Referenced in parallel unit tests and docs.
 pub(crate) const WORKER_SCRATCH_BYTES: usize = WORKER_SCRATCH_U64S * 8;
 
 /// Default minimum pixel count (`640 × 480 = 307_200`) required before operators dispatch row
@@ -1687,7 +1687,8 @@ pub(crate) fn for_each_uniform_row_stripe_with_work_mut<F>(
 }
 
 /// Shared atomic cursor handing strictly disjoint `(row_start, chunk_bytes)` tiles to a
-/// persistent worker closure inside [`for_each_worker_dynamic_row_tiles_mut`].
+/// persistent worker closure inside [`for_each_worker_dynamic_row_tiles_with_u8_scratch_mut`]
+/// or [`for_each_worker_dynamic_row_tiles_with_u16_scratch_mut`].
 ///
 /// Workers initialize per-thread scratch state (such as L1 sliding-window ring buffers for
 /// Gaussian blur or image pyramids) **once** outside the `while let Some((r_start, chunk)) =
@@ -1844,6 +1845,7 @@ fn for_each_worker_dynamic_row_tiles_with_scratch_u64_mut<F>(
 ///
 /// In sequential mode, invokes `worker_fn` once with a single full-frame tile (`tile_rows =
 /// active_rows`), avoiding extra ring-buffer priming or halo recomputation.
+#[cfg(test)]
 #[inline]
 pub(crate) fn for_each_worker_dynamic_row_tiles_mut<F>(
     dst: &mut [u8],
@@ -1871,7 +1873,6 @@ pub(crate) fn for_each_worker_dynamic_row_tiles_mut<F>(
 /// [`WORKER_SCRATCH_BYTES`]-byte (`48 KiB`) `&mut [u8]` ring buffer (zero `unsafe` in callers,
 /// zero per-frame stack zero-fill or macOS 16 KiB stack probes).
 #[inline]
-#[allow(dead_code)] // Consumed by `imgproc/filter/blur.rs`.
 pub(crate) fn for_each_worker_dynamic_row_tiles_with_u8_scratch_mut<F>(
     dst: &mut [u8],
     rows: usize,
@@ -1898,7 +1899,6 @@ pub(crate) fn for_each_worker_dynamic_row_tiles_with_u8_scratch_mut<F>(
 /// `48 KiB` (`24_576` elements) `&mut [u16]` ring buffer (zero `unsafe` in callers, zero
 /// per-frame stack zero-fill or macOS 16 KiB stack probes).
 #[inline]
-#[allow(dead_code)] // Consumed by `imgproc/pyramid.rs`.
 pub(crate) fn for_each_worker_dynamic_row_tiles_with_u16_scratch_mut<F>(
     dst: &mut [u8],
     rows: usize,

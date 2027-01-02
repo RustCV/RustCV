@@ -13,22 +13,39 @@
 
 use crate::core::mat::{ElementType, Mat, ScratchBuf};
 use crate::core::parallel::{
-    for_each_uniform_row_stripe_mut, for_each_worker_dynamic_row_tiles_mut,
+    for_each_uniform_row_stripe_mut, for_each_worker_dynamic_row_tiles_with_u16_scratch_mut,
 };
 use crate::error::{Result, RustCvError};
 
-/// Maximum output elements per row (`dst_cols * channels`) eligible for the stack-resident L1
+/// Maximum output elements per row (`dst_cols * channels`) eligible for the persistent worker L1
 /// `u16` ring buffer (covers up to 1080p BGR `pyr_down` at 2880 elems and 720p BGR `pyr_up` at
 /// 3840 elems). Wider rows fall back to `&mut ScratchBuf`.
 const PYR_RING_MAX_ELEMS: usize = 4096;
 
 /// Output row-tile height claimed dynamically by persistent workers in `pyr_down`
-/// (`16` output rows = `32` source rows per tile).
-const PYR_DOWN_TILE_ROWS: usize = 16;
+/// (`12` output rows = `24` source rows per tile).
+const PYR_DOWN_TILE_ROWS: usize = 12;
 
 /// Source row-tile height claimed dynamically by persistent workers in `pyr_up`
 /// (`24` source rows = `48` output rows per tile).
 const PYR_UP_TILE_ROWS: usize = 24;
+
+/// Copies one `row_elems` slot within a flat `u16` ring buffer without `unsafe`.
+#[inline]
+fn copy_ring_slot_u16(ring: &mut [u16], row_elems: usize, dst_slot: usize, src_slot: usize) {
+    if dst_slot == src_slot {
+        return;
+    }
+    let dst_off = dst_slot * row_elems;
+    let src_off = src_slot * row_elems;
+    if dst_off < src_off {
+        let (left, right) = ring.split_at_mut(src_off);
+        left[dst_off..dst_off + row_elems].copy_from_slice(&right[..row_elems]);
+    } else {
+        let (left, right) = ring.split_at_mut(dst_off);
+        right[..row_elems].copy_from_slice(&left[src_off..src_off + row_elems]);
+    }
+}
 
 #[inline]
 fn pyr_down_horiz_dispatch(src_row: &[u8], dst_u16: &mut [u16], ch: usize) {
@@ -50,11 +67,11 @@ fn pyr_up_horiz_dispatch(src_row: &[u8], dst_u16: &mut [u16], ch: usize) {
     }
 }
 
-/// Fused `pyr_down` worker loop using a worker-persistent 5-row `u16` sliding-window ring buffer
-/// of tightly sized capacity `RING_CAP` and dynamic atomic row-tile claiming (reusing warm ring
-/// slots across contiguous claims with zero redundant halo horizontal filtering).
+/// Fused `pyr_down` worker loop using a persistent worker-owned 5-row `u16` sliding-window ring
+/// buffer (zero stack zero-fill, zero macOS 16 KiB stack probes) and dynamic atomic row-tile
+/// claiming (reusing warm ring slots across contiguous claims with zero redundant halo filtering).
 #[allow(clippy::too_many_arguments)]
-fn pyr_down_fused_with_cap<const RING_CAP: usize>(
+fn pyr_down_fused(
     src: &Mat,
     dst: &mut [u8],
     src_rows_u: usize,
@@ -66,15 +83,15 @@ fn pyr_down_fused_with_cap<const RING_CAP: usize>(
 ) {
     let last_r = src_rows_u - 1;
     let work_pixels = src_rows_u.saturating_mul(src_cols_u);
-    for_each_worker_dynamic_row_tiles_mut(
+    for_each_worker_dynamic_row_tiles_with_u16_scratch_mut(
         dst,
         dst_rows_u,
         dst_cols_u,
         work_pixels,
         row_elems,
         PYR_DOWN_TILE_ROWS,
-        |mut claimer| {
-            let mut ring = [[0u16; RING_CAP]; 5];
+        |mut claimer, scratch| {
+            let ring = &mut scratch[..row_elems * 5];
             let mut idx = [0usize, 1, 2, 3, 4];
             let mut last_loaded = usize::MAX;
             let mut prev_end_dr: Option<usize> = None;
@@ -104,13 +121,12 @@ fn pyr_down_fused_with_cap<const RING_CAP: usize>(
                     last_loaded = usize::MAX;
                     for (slot, &r) in init_sr.iter().enumerate() {
                         if r == last_loaded && slot > 0 {
-                            let prev_slot = slot - 1;
-                            let (left, right) = ring.split_at_mut(slot);
-                            right[0][..row_elems].copy_from_slice(&left[prev_slot][..row_elems]);
+                            copy_ring_slot_u16(ring, row_elems, slot, slot - 1);
                         } else {
+                            let off = slot * row_elems;
                             pyr_down_horiz_dispatch(
                                 src.row_bytes(r as i32),
-                                &mut ring[slot][..row_elems],
+                                &mut ring[off..off + row_elems],
                                 ch,
                             );
                             last_loaded = r;
@@ -119,11 +135,11 @@ fn pyr_down_fused_with_cap<const RING_CAP: usize>(
 
                     idx = [0usize, 1, 2, 3, 4];
                     crate::simd::pyr_down_vert_u16_row(
-                        &ring[idx[0]][..row_elems],
-                        &ring[idx[1]][..row_elems],
-                        &ring[idx[2]][..row_elems],
-                        &ring[idx[3]][..row_elems],
-                        &ring[idx[4]][..row_elems],
+                        &ring[idx[0] * row_elems..(idx[0] + 1) * row_elems],
+                        &ring[idx[1] * row_elems..(idx[1] + 1) * row_elems],
+                        &ring[idx[2] * row_elems..(idx[2] + 1) * row_elems],
+                        &ring[idx[3] * row_elems..(idx[3] + 1) * row_elems],
+                        &ring[idx[4] * row_elems..(idx[4] + 1) * row_elems],
                         first_dst,
                     );
                     1usize
@@ -140,36 +156,24 @@ fn pyr_down_fused_with_cap<const RING_CAP: usize>(
                     let s_prev4 = idx[4];
 
                     if r3 == last_loaded {
-                        let (lo, hi) = if s_new3 < s_prev4 {
-                            let (a, b) = ring.split_at_mut(s_prev4);
-                            (&mut a[s_new3][..row_elems], &b[0][..row_elems])
-                        } else {
-                            let (a, b) = ring.split_at_mut(s_new3);
-                            (&mut b[0][..row_elems], &a[s_prev4][..row_elems])
-                        };
-                        lo.copy_from_slice(hi);
+                        copy_ring_slot_u16(ring, row_elems, s_new3, s_prev4);
                     } else {
+                        let off = s_new3 * row_elems;
                         pyr_down_horiz_dispatch(
                             src.row_bytes(r3 as i32),
-                            &mut ring[s_new3][..row_elems],
+                            &mut ring[off..off + row_elems],
                             ch,
                         );
                         last_loaded = r3;
                     }
 
                     if r4 == last_loaded {
-                        let (lo, hi) = if s_new4 < s_new3 {
-                            let (a, b) = ring.split_at_mut(s_new3);
-                            (&mut a[s_new4][..row_elems], &b[0][..row_elems])
-                        } else {
-                            let (a, b) = ring.split_at_mut(s_new4);
-                            (&mut b[0][..row_elems], &a[s_new3][..row_elems])
-                        };
-                        lo.copy_from_slice(hi);
+                        copy_ring_slot_u16(ring, row_elems, s_new4, s_new3);
                     } else {
+                        let off = s_new4 * row_elems;
                         pyr_down_horiz_dispatch(
                             src.row_bytes(r4 as i32),
-                            &mut ring[s_new4][..row_elems],
+                            &mut ring[off..off + row_elems],
                             ch,
                         );
                         last_loaded = r4;
@@ -177,11 +181,11 @@ fn pyr_down_fused_with_cap<const RING_CAP: usize>(
 
                     idx = [idx[2], idx[3], idx[4], s_new3, s_new4];
                     crate::simd::pyr_down_vert_u16_row(
-                        &ring[idx[0]][..row_elems],
-                        &ring[idx[1]][..row_elems],
-                        &ring[idx[2]][..row_elems],
-                        &ring[idx[3]][..row_elems],
-                        &ring[idx[4]][..row_elems],
+                        &ring[idx[0] * row_elems..(idx[0] + 1) * row_elems],
+                        &ring[idx[1] * row_elems..(idx[1] + 1) * row_elems],
+                        &ring[idx[2] * row_elems..(idx[2] + 1) * row_elems],
+                        &ring[idx[3] * row_elems..(idx[3] + 1) * row_elems],
+                        &ring[idx[4] * row_elems..(idx[4] + 1) * row_elems],
                         dst_row,
                     );
                 }
@@ -192,10 +196,11 @@ fn pyr_down_fused_with_cap<const RING_CAP: usize>(
     );
 }
 
-/// Fused `pyr_up` worker loop using a worker-persistent 3-row `u16` sliding-window ring buffer
-/// of tightly sized capacity `RING_CAP` and dynamic atomic row-tile claiming.
+/// Fused `pyr_up` worker loop using a persistent worker-owned 3-row `u16` sliding-window ring
+/// buffer (zero stack zero-fill, zero macOS 16 KiB stack probes) and dynamic atomic row-tile
+/// claiming.
 #[allow(clippy::too_many_arguments)]
-fn pyr_up_fused_with_cap<const RING_CAP: usize>(
+fn pyr_up_fused(
     src: &Mat,
     dst: &mut [u8],
     src_rows_u: usize,
@@ -206,15 +211,15 @@ fn pyr_up_fused_with_cap<const RING_CAP: usize>(
 ) {
     let last_r = src_rows_u - 1;
     let work_pixels = src_rows_u.saturating_mul(dst_cols_u);
-    for_each_worker_dynamic_row_tiles_mut(
+    for_each_worker_dynamic_row_tiles_with_u16_scratch_mut(
         dst,
         src_rows_u,
         dst_cols_u,
         work_pixels,
         pair_row_bytes,
         PYR_UP_TILE_ROWS,
-        |mut claimer| {
-            let mut ring = [[0u16; RING_CAP]; 3];
+        |mut claimer, scratch| {
+            let ring = &mut scratch[..row_elems * 3];
             let mut idx = [0usize, 1, 2];
             let mut last_loaded = usize::MAX;
             let mut prev_end_sr: Option<usize> = None;
@@ -240,13 +245,12 @@ fn pyr_up_fused_with_cap<const RING_CAP: usize>(
                     last_loaded = usize::MAX;
                     for (slot, &r) in init_sr.iter().enumerate() {
                         if r == last_loaded && slot > 0 {
-                            let prev_slot = slot - 1;
-                            let (left, right) = ring.split_at_mut(slot);
-                            right[0][..row_elems].copy_from_slice(&left[prev_slot][..row_elems]);
+                            copy_ring_slot_u16(ring, row_elems, slot, slot - 1);
                         } else {
+                            let off = slot * row_elems;
                             pyr_up_horiz_dispatch(
                                 src.row_bytes(r as i32),
-                                &mut ring[slot][..row_elems],
+                                &mut ring[off..off + row_elems],
                                 ch,
                             );
                             last_loaded = r;
@@ -256,14 +260,14 @@ fn pyr_up_fused_with_cap<const RING_CAP: usize>(
                     idx = [0usize, 1, 2];
                     let (dst_even, dst_odd) = first_pair.split_at_mut(row_elems);
                     crate::simd::pyr_up_vert_even_u16_row(
-                        &ring[idx[0]][..row_elems],
-                        &ring[idx[1]][..row_elems],
-                        &ring[idx[2]][..row_elems],
+                        &ring[idx[0] * row_elems..(idx[0] + 1) * row_elems],
+                        &ring[idx[1] * row_elems..(idx[1] + 1) * row_elems],
+                        &ring[idx[2] * row_elems..(idx[2] + 1) * row_elems],
                         dst_even,
                     );
                     crate::simd::pyr_up_vert_odd_u16_row(
-                        &ring[idx[1]][..row_elems],
-                        &ring[idx[2]][..row_elems],
+                        &ring[idx[1] * row_elems..(idx[1] + 1) * row_elems],
+                        &ring[idx[2] * row_elems..(idx[2] + 1) * row_elems],
                         dst_odd,
                     );
                     1usize
@@ -276,18 +280,12 @@ fn pyr_up_fused_with_cap<const RING_CAP: usize>(
                     let s_prev = idx[2];
 
                     if r_next == last_loaded {
-                        let (lo, hi) = if s_new < s_prev {
-                            let (a, b) = ring.split_at_mut(s_prev);
-                            (&mut a[s_new][..row_elems], &b[0][..row_elems])
-                        } else {
-                            let (a, b) = ring.split_at_mut(s_new);
-                            (&mut b[0][..row_elems], &a[s_prev][..row_elems])
-                        };
-                        lo.copy_from_slice(hi);
+                        copy_ring_slot_u16(ring, row_elems, s_new, s_prev);
                     } else {
+                        let off = s_new * row_elems;
                         pyr_up_horiz_dispatch(
                             src.row_bytes(r_next as i32),
-                            &mut ring[s_new][..row_elems],
+                            &mut ring[off..off + row_elems],
                             ch,
                         );
                         last_loaded = r_next;
@@ -296,14 +294,14 @@ fn pyr_up_fused_with_cap<const RING_CAP: usize>(
                     idx = [idx[1], idx[2], s_new];
                     let (dst_even, dst_odd) = dst_pair.split_at_mut(row_elems);
                     crate::simd::pyr_up_vert_even_u16_row(
-                        &ring[idx[0]][..row_elems],
-                        &ring[idx[1]][..row_elems],
-                        &ring[idx[2]][..row_elems],
+                        &ring[idx[0] * row_elems..(idx[0] + 1) * row_elems],
+                        &ring[idx[1] * row_elems..(idx[1] + 1) * row_elems],
+                        &ring[idx[2] * row_elems..(idx[2] + 1) * row_elems],
                         dst_even,
                     );
                     crate::simd::pyr_up_vert_odd_u16_row(
-                        &ring[idx[1]][..row_elems],
-                        &ring[idx[2]][..row_elems],
+                        &ring[idx[1] * row_elems..(idx[1] + 1) * row_elems],
+                        &ring[idx[2] * row_elems..(idx[2] + 1) * row_elems],
                         dst_odd,
                     );
                 }
@@ -414,69 +412,23 @@ pub fn pyr_down_into(src: &Mat, dst: &mut Mat, scratch: &mut ScratchBuf) -> Resu
         RustCvError::InvalidDimensions("pyr_down: row width overflow".to_string())
     })?;
 
-    // Fast path: fused single-pass L1 ring-buffer stripe execution with tiered stack sizes
-    // (avoiding 40 KiB stack zero-fill on 480p/720p frames) and source-pixel parallel gating.
+    // Fast path: fused single-pass L1 persistent worker ring-buffer stripe execution
+    // (zero per-frame stack zero-fill or macOS 16 KiB stack probes) and source-pixel parallel gating.
     if row_elems <= PYR_RING_MAX_ELEMS {
         dst.ensure_size(dst_rows, dst_cols, src.channels, ElementType::U8)?;
         dst.color_space = src.color_space;
         dst.color_range = src.color_range;
 
-        if row_elems <= 512 {
-            pyr_down_fused_with_cap::<512>(
-                src,
-                &mut dst.data,
-                src_rows_u,
-                src_cols_u,
-                dst_rows_u,
-                dst_cols_u,
-                row_elems,
-                ch,
-            );
-        } else if row_elems <= 1024 {
-            pyr_down_fused_with_cap::<1024>(
-                src,
-                &mut dst.data,
-                src_rows_u,
-                src_cols_u,
-                dst_rows_u,
-                dst_cols_u,
-                row_elems,
-                ch,
-            );
-        } else if row_elems <= 1920 {
-            pyr_down_fused_with_cap::<1920>(
-                src,
-                &mut dst.data,
-                src_rows_u,
-                src_cols_u,
-                dst_rows_u,
-                dst_cols_u,
-                row_elems,
-                ch,
-            );
-        } else if row_elems <= 2048 {
-            pyr_down_fused_with_cap::<2048>(
-                src,
-                &mut dst.data,
-                src_rows_u,
-                src_cols_u,
-                dst_rows_u,
-                dst_cols_u,
-                row_elems,
-                ch,
-            );
-        } else {
-            pyr_down_fused_with_cap::<PYR_RING_MAX_ELEMS>(
-                src,
-                &mut dst.data,
-                src_rows_u,
-                src_cols_u,
-                dst_rows_u,
-                dst_cols_u,
-                row_elems,
-                ch,
-            );
-        }
+        pyr_down_fused(
+            src,
+            &mut dst.data,
+            src_rows_u,
+            src_cols_u,
+            dst_rows_u,
+            dst_cols_u,
+            row_elems,
+            ch,
+        );
         return Ok(());
     }
 
@@ -621,63 +573,21 @@ pub fn pyr_up_into(src: &Mat, dst: &mut Mat, scratch: &mut ScratchBuf) -> Result
         RustCvError::InvalidDimensions("pyr_up: paired row stride overflow".to_string())
     })?;
 
-    // Fast path: fused single-pass L1 3-row ring-buffer stripe execution with tiered stack sizes.
+    // Fast path: fused single-pass L1 persistent worker 3-row ring-buffer stripe execution.
     if row_elems <= PYR_RING_MAX_ELEMS {
         dst.ensure_size(dst_rows, dst_cols, src.channels, ElementType::U8)?;
         dst.color_space = src.color_space;
         dst.color_range = src.color_range;
 
-        if row_elems <= 512 {
-            pyr_up_fused_with_cap::<512>(
-                src,
-                &mut dst.data,
-                src_rows_u,
-                dst_cols_u,
-                row_elems,
-                pair_row_bytes,
-                ch,
-            );
-        } else if row_elems <= 1024 {
-            pyr_up_fused_with_cap::<1024>(
-                src,
-                &mut dst.data,
-                src_rows_u,
-                dst_cols_u,
-                row_elems,
-                pair_row_bytes,
-                ch,
-            );
-        } else if row_elems <= 2048 {
-            pyr_up_fused_with_cap::<2048>(
-                src,
-                &mut dst.data,
-                src_rows_u,
-                dst_cols_u,
-                row_elems,
-                pair_row_bytes,
-                ch,
-            );
-        } else if row_elems <= 3840 {
-            pyr_up_fused_with_cap::<3840>(
-                src,
-                &mut dst.data,
-                src_rows_u,
-                dst_cols_u,
-                row_elems,
-                pair_row_bytes,
-                ch,
-            );
-        } else {
-            pyr_up_fused_with_cap::<PYR_RING_MAX_ELEMS>(
-                src,
-                &mut dst.data,
-                src_rows_u,
-                dst_cols_u,
-                row_elems,
-                pair_row_bytes,
-                ch,
-            );
-        }
+        pyr_up_fused(
+            src,
+            &mut dst.data,
+            src_rows_u,
+            dst_cols_u,
+            row_elems,
+            pair_row_bytes,
+            ch,
+        );
         return Ok(());
     }
 
@@ -1140,6 +1050,61 @@ mod tests {
                         "pyr_up tier boundary mismatch src_cols={src_cols} at ({dr},{dc})"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn pyr_down_and_pyr_up_persistent_scratch_match_1t_across_odd_even_heights_and_pools() {
+        use crate::core::parallel::{ParallelConfig, ParallelPool};
+
+        let seq = ParallelPool::new(ParallelConfig::new().with_num_threads(1)).unwrap();
+        let pool3 = ParallelPool::new(
+            ParallelConfig::new()
+                .with_num_threads(3)
+                .with_min_pixels(1)
+                .with_min_rows_per_chunk(2),
+        )
+        .unwrap();
+
+        let mut dst_1t = Mat::empty();
+        let mut dst_3t = Mat::empty();
+        let mut scratch = ScratchBuf::new();
+
+        for &h in &[1i32, 2, 3, 4, 5, 6, 7, 15, 16, 17, 23, 24, 25, 63, 64, 65] {
+            for &ch in &[1u8, 3, 4] {
+                let src = make_pattern(h, 37, ch, 13);
+                seq.install(|| {
+                    pyr_down_into(&src, &mut dst_1t, &mut scratch).unwrap();
+                });
+                pool3.install(|| {
+                    pyr_down_into(&src, &mut dst_3t, &mut scratch).unwrap();
+                });
+                assert_eq!(
+                    dst_3t.data, dst_1t.data,
+                    "pyr_down 3T vs 1T mismatch h={h}, ch={ch}"
+                );
+                assert_eq!(
+                    dst_3t.data,
+                    ref_pyr_down(&src).data,
+                    "pyr_down vs ref mismatch h={h}, ch={ch}"
+                );
+
+                seq.install(|| {
+                    pyr_up_into(&src, &mut dst_1t, &mut scratch).unwrap();
+                });
+                pool3.install(|| {
+                    pyr_up_into(&src, &mut dst_3t, &mut scratch).unwrap();
+                });
+                assert_eq!(
+                    dst_3t.data, dst_1t.data,
+                    "pyr_up 3T vs 1T mismatch h={h}, ch={ch}"
+                );
+                assert_eq!(
+                    dst_3t.data,
+                    ref_pyr_up(&src).data,
+                    "pyr_up vs ref mismatch h={h}, ch={ch}"
+                );
             }
         }
     }

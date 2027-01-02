@@ -1192,6 +1192,48 @@ pub(crate) fn gaussian_5tap_row(
     }
 }
 
+/// Scalar fallback: 2-row fused vertical 5-tap binomial `[1, 4, 6, 4, 1] / 16` kernel.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gaussian_5tap_2rows_scalar(
+    r0: &[u8],
+    r1: &[u8],
+    r2: &[u8],
+    r3: &[u8],
+    r4: &[u8],
+    r5: &[u8],
+    dst0: &mut [u8],
+    dst1: &mut [u8],
+) {
+    gaussian_5tap_row_scalar(r0, r1, r2, r3, r4, dst0);
+    gaussian_5tap_row_scalar(r1, r2, r3, r4, r5, dst1);
+}
+
+/// Dispatches 2-row fused vertical 5-tap `[1, 4, 6, 4, 1] / 16` Gaussian convolution (`0 LSB`
+/// exact), reusing `r1..r4` in NEON registers on `aarch64` to cut L1 loads by 40%.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gaussian_5tap_2rows(
+    r0: &[u8],
+    r1: &[u8],
+    r2: &[u8],
+    r3: &[u8],
+    r4: &[u8],
+    r5: &[u8],
+    dst0: &mut [u8],
+    dst1: &mut [u8],
+) {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+    {
+        neon::gaussian_5tap_2rows_neon(r0, r1, r2, r3, r4, r5, dst0, dst1);
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon", not(miri))))]
+    {
+        gaussian_5tap_row(r0, r1, r2, r3, r4, dst0);
+        gaussian_5tap_row(r1, r2, r3, r4, r5, dst1);
+    }
+}
+
 /// Dispatches horizontal interior 5-tap `[1, 4, 6, 4, 1] / 16` Gaussian convolution across a
 /// single source row (`dst_interior.len() == (cols - 4) * CH`).
 ///
@@ -2602,6 +2644,22 @@ mod tests {
             gaussian_5tap_row_scalar(&s0, &s1, &s2, &s3, &s4, &mut exp_g5);
             gaussian_5tap_row(&s0, &s1, &s2, &s3, &s4, &mut got_g5);
             assert_eq!(got_g5, exp_g5, "gaussian_5tap mismatch at len={len}");
+
+            let s5 = pattern_bytes(len, 60);
+            let mut exp_2r0 = vec![0xAAu8; len];
+            let mut exp_2r1 = vec![0xAAu8; len];
+            let mut got_2r0 = vec![0x55u8; len];
+            let mut got_2r1 = vec![0x55u8; len];
+            gaussian_5tap_2rows_scalar(&s0, &s1, &s2, &s3, &s4, &s5, &mut exp_2r0, &mut exp_2r1);
+            gaussian_5tap_2rows(&s0, &s1, &s2, &s3, &s4, &s5, &mut got_2r0, &mut got_2r1);
+            assert_eq!(
+                got_2r0, exp_2r0,
+                "gaussian_5tap_2rows dst0 mismatch at len={len}"
+            );
+            assert_eq!(
+                got_2r1, exp_2r1,
+                "gaussian_5tap_2rows dst1 mismatch at len={len}"
+            );
 
             // 3. Box blur u32 div & slide
             for k in [3u32, 5, 11, 63, 255] {
