@@ -185,7 +185,7 @@ This document details the engineering execution for **`v0.3.0`** (completed), **
 - [x] **`v0.5.1` Patch Release (2026-12-31)**: Zero-allocation direct `YCbCr -> BGR` MJPEG decoding, cross-platform soundness hardening (Windows MSMF, macOS AVFoundation, Linux V4L2), atomic `imwrite`, JPEG/PNG decompression-bomb caps, DLPack broadcast caps, CLAHE tile cap, and release workflow security hardening (see [`CHANGELOG.md`](../CHANGELOG.md)).
 - [x] **Post-`v0.5.1` Fixes (`#155`–`#158`)**: V4L2 stream-error queue/cancellation recovery, scale-invariant affine inversion, standalone BGR converter stride checks, and preserving stopped state across resolution changes.
 - [x] **Modularization & ADR-0001**: Split `rustcv-camera/src/decode/`, `rustcv/src/imgproc/filter/`, `rustcv/src/core/mat/`, `rustcv/src/imgcodecs/`, and macOS AVFoundation `bridge*.m` translation units (100% SemVer-compatible); locked dual `Mat` boundary in [`docs/adr/0001-camera-mat-vs-core-mat-boundary.md`](./adr/0001-camera-mat-vs-core-mat-boundary.md).
-- [x] **Dynamic Safety Verification (Miri & `cargo-fuzz`)**: Added `not(miri)` scalar SIMD fallback routing, isolated 4-target `fuzz/` libFuzzer harness, and `.github/workflows/security-verify.yml` (verified by `ci_workflow_contract.rs`).
+- [x] **Dynamic Safety Verification (Miri & `cargo-fuzz`)**: Added `not(miri)` scalar SIMD fallback routing, isolated 6-target `tools/fuzz/` libFuzzer harness, and `.github/workflows/security-verify.yml` (verified by `ci_workflow_contract.rs`).
 
 ---
 

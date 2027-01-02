@@ -1070,7 +1070,7 @@ fn validate_security_verify_ci(wf: &Workflow) -> Result<(), String> {
         "rustcv/src/imgproc/**",
         "rustcv/src/imgcodecs/**",
         "rustcv-camera/src/decode/**",
-        "fuzz/**",
+        "tools/fuzz/**",
     ] {
         if !push_set.contains(required) {
             return Err(format!(

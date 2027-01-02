@@ -1,6 +1,6 @@
 # RustCV Fuzzing Harness (`cargo-fuzz` / libFuzzer)
 
-This isolated crate is excluded from the root Cargo workspace (`Cargo.toml` `exclude = [..., "fuzz"]`) so `libfuzzer-sys` never affects the workspace `Cargo.lock`, `cargo-deny`, or published crates.
+This isolated crate lives under `tools/fuzz/` and is excluded from the root Cargo workspace (`Cargo.toml` `exclude = [..., "tools/fuzz"]`) so `libfuzzer-sys` never affects the workspace `Cargo.lock`, `cargo-deny`, or published crates.
 
 ## Targets
 
@@ -16,10 +16,10 @@ This isolated crate is excluded from the root Cargo workspace (`Cargo.toml` `exc
 Requires a nightly Rust toolchain with `cargo-fuzz` installed (`cargo install cargo-fuzz`):
 
 ```bash
-cargo +nightly fuzz run fuzz_mjpeg_dht_and_decode -- -max_total_time=60 -rss_limit_mb=2048
-cargo +nightly fuzz run fuzz_imgcodecs_imdecode -- -max_total_time=60 -rss_limit_mb=2048
-cargo +nightly fuzz run fuzz_dlpack_import -- -max_total_time=60 -rss_limit_mb=2048
-cargo +nightly fuzz run fuzz_imgproc_ops -- -max_total_time=60 -rss_limit_mb=2048
-cargo +nightly fuzz run fuzz_video_container_demux -- -max_total_time=60 -rss_limit_mb=2048
-cargo +nightly fuzz run fuzz_uvc_descriptor_and_payload -- -max_total_time=60 -rss_limit_mb=2048
+cargo +nightly fuzz run --fuzz-dir tools/fuzz fuzz_mjpeg_dht_and_decode -- -max_total_time=60 -rss_limit_mb=2048
+cargo +nightly fuzz run --fuzz-dir tools/fuzz fuzz_imgcodecs_imdecode -- -max_total_time=60 -rss_limit_mb=2048
+cargo +nightly fuzz run --fuzz-dir tools/fuzz fuzz_dlpack_import -- -max_total_time=60 -rss_limit_mb=2048
+cargo +nightly fuzz run --fuzz-dir tools/fuzz fuzz_imgproc_ops -- -max_total_time=60 -rss_limit_mb=2048
+cargo +nightly fuzz run --fuzz-dir tools/fuzz fuzz_video_container_demux -- -max_total_time=60 -rss_limit_mb=2048
+cargo +nightly fuzz run --fuzz-dir tools/fuzz fuzz_uvc_descriptor_and_payload -- -max_total_time=60 -rss_limit_mb=2048
 ```

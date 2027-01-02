@@ -11,8 +11,8 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-rustcv = { path = "../rustcv", default-features = false, features = ["imgcodecs", "ndarray", "video-io"] }
-rustcv-camera = { path = "../rustcv-camera", features = ["uvc"] }
+rustcv = { path = "../../rustcv", default-features = false, features = ["imgcodecs", "ndarray", "video-io"] }
+rustcv-camera = { path = "../../rustcv-camera", features = ["uvc"] }
 
 [[bin]]
 name = "fuzz_mjpeg_dht_and_decode"

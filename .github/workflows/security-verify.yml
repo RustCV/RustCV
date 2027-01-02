@@ -21,7 +21,7 @@ on:
       - "rustcv-camera/src/mat.rs"
       - "rustcv-camera/src/negotiate.rs"
       - "rustcv-camera/src/simd/**"
-      - "fuzz/**"
+      - "tools/fuzz/**"
       - ".github/workflows/security-verify.yml"
   pull_request:
     branches: ["main"]
@@ -43,7 +43,7 @@ on:
       - "rustcv-camera/src/mat.rs"
       - "rustcv-camera/src/negotiate.rs"
       - "rustcv-camera/src/simd/**"
-      - "fuzz/**"
+      - "tools/fuzz/**"
       - ".github/workflows/security-verify.yml"
   schedule:
     # Weekly Miri & Fuzz smoke check (Mondays 04:00 UTC)
@@ -114,10 +114,10 @@ jobs:
       - name: Build and Smoke-Fuzz All Targets
         shell: bash
         run: |
-          cargo +nightly fuzz build
-          cargo +nightly fuzz run fuzz_mjpeg_dht_and_decode -- -max_total_time=15 -rss_limit_mb=2048
-          cargo +nightly fuzz run fuzz_imgcodecs_imdecode -- -max_total_time=15 -rss_limit_mb=2048
-          cargo +nightly fuzz run fuzz_dlpack_import -- -max_total_time=15 -rss_limit_mb=2048
-          cargo +nightly fuzz run fuzz_imgproc_ops -- -max_total_time=15 -rss_limit_mb=2048
-          cargo +nightly fuzz run fuzz_video_container_demux -- -max_total_time=15 -rss_limit_mb=2048
-          cargo +nightly fuzz run fuzz_uvc_descriptor_and_payload -- -max_total_time=15 -rss_limit_mb=2048
+          cargo +nightly fuzz build --fuzz-dir tools/fuzz
+          cargo +nightly fuzz run --fuzz-dir tools/fuzz fuzz_mjpeg_dht_and_decode -- -max_total_time=15 -rss_limit_mb=2048
+          cargo +nightly fuzz run --fuzz-dir tools/fuzz fuzz_imgcodecs_imdecode -- -max_total_time=15 -rss_limit_mb=2048
+          cargo +nightly fuzz run --fuzz-dir tools/fuzz fuzz_dlpack_import -- -max_total_time=15 -rss_limit_mb=2048
+          cargo +nightly fuzz run --fuzz-dir tools/fuzz fuzz_imgproc_ops -- -max_total_time=15 -rss_limit_mb=2048
+          cargo +nightly fuzz run --fuzz-dir tools/fuzz fuzz_video_container_demux -- -max_total_time=15 -rss_limit_mb=2048
+          cargo +nightly fuzz run --fuzz-dir tools/fuzz fuzz_uvc_descriptor_and_payload -- -max_total_time=15 -rss_limit_mb=2048
