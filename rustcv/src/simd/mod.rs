@@ -16,42 +16,45 @@
 //! `max_abs_diff <= 1 LSB` (`u8`) — and bit-exact (`0 LSB`) for all Q8/Q12/Q24 integer kernels —
 //! across every architecture, channel count, odd/prime dimension, and padded row stride.
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(miri)))]
 mod avx2;
-#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
 mod neon;
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
 mod wasm;
 
 /// Returns the active SIMD backend identifier for the current CPU/target:
 /// - `"avx2"` on `x86_64` when AVX2 is detected at runtime
 /// - `"neon"` on `aarch64` when NEON is enabled (baseline on ARM64)
 /// - `"wasm-simd128"` on `wasm32` built with `+simd128`
-/// - `"scalar"` on all other targets (including `riscv64gc` and non-SIMD `wasm32`)
+/// - `"scalar"` on all other targets (including `riscv64gc`, non-SIMD `wasm32`, and Miri)
 ///
 /// The identifier `"rvv"` is reserved for future stabilized RISC-V Vector 1.0 kernels.
 #[inline]
 pub fn simd_backend() -> &'static str {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
     {
         if std::arch::is_x86_feature_detected!("avx2") {
             return "avx2";
         }
         "scalar"
     }
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
     {
         "neon"
     }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
     {
         "wasm-simd128"
     }
-    #[cfg(not(any(
-        target_arch = "x86_64",
-        all(target_arch = "aarch64", target_feature = "neon"),
-        all(target_arch = "wasm32", target_feature = "simd128"),
-    )))]
+    #[cfg(any(
+        miri,
+        not(any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "wasm32", target_feature = "simd128"),
+        ))
+    ))]
     {
         "scalar"
     }
@@ -241,7 +244,7 @@ pub(crate) fn sobel_3x3_interior_row_scalar(top: &[u8], mid: &[u8], bot: &[u8], 
 
 #[inline]
 pub(crate) fn swap_rb_row(src_row: &[u8], dst_row: &mut [u8]) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
     {
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: Runtime check confirmed AVX2 support on this CPU.
@@ -251,18 +254,21 @@ pub(crate) fn swap_rb_row(src_row: &[u8], dst_row: &mut [u8]) {
             return;
         }
     }
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
     {
         neon::swap_rb_row_neon(src_row, dst_row);
     }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
     {
         wasm::swap_rb_row_wasm(src_row, dst_row);
     }
-    #[cfg(not(any(
-        all(target_arch = "aarch64", target_feature = "neon"),
-        all(target_arch = "wasm32", target_feature = "simd128"),
-    )))]
+    #[cfg(any(
+        miri,
+        not(any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "wasm32", target_feature = "simd128"),
+        ))
+    ))]
     {
         swap_rb_row_scalar(src_row, dst_row);
     }
@@ -270,7 +276,7 @@ pub(crate) fn swap_rb_row(src_row: &[u8], dst_row: &mut [u8]) {
 
 #[inline]
 pub(crate) fn bgr_to_gray_row(src_row: &[u8], dst_row: &mut [u8]) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
     {
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: Runtime check confirmed AVX2 support on this CPU.
@@ -280,18 +286,21 @@ pub(crate) fn bgr_to_gray_row(src_row: &[u8], dst_row: &mut [u8]) {
             return;
         }
     }
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
     {
         neon::bgr_to_gray_row_neon(src_row, dst_row);
     }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
     {
         wasm::bgr_to_gray_row_wasm(src_row, dst_row);
     }
-    #[cfg(not(any(
-        all(target_arch = "aarch64", target_feature = "neon"),
-        all(target_arch = "wasm32", target_feature = "simd128"),
-    )))]
+    #[cfg(any(
+        miri,
+        not(any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "wasm32", target_feature = "simd128"),
+        ))
+    ))]
     {
         bgr_to_gray_row_scalar(src_row, dst_row);
     }
@@ -299,7 +308,7 @@ pub(crate) fn bgr_to_gray_row(src_row: &[u8], dst_row: &mut [u8]) {
 
 #[inline]
 pub(crate) fn bgra_to_bgr_row(src_row: &[u8], dst_row: &mut [u8]) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
     {
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: Runtime check confirmed AVX2 support on this CPU.
@@ -309,18 +318,21 @@ pub(crate) fn bgra_to_bgr_row(src_row: &[u8], dst_row: &mut [u8]) {
             return;
         }
     }
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
     {
         neon::bgra_to_bgr_row_neon(src_row, dst_row);
     }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
     {
         wasm::bgra_to_bgr_row_wasm(src_row, dst_row);
     }
-    #[cfg(not(any(
-        all(target_arch = "aarch64", target_feature = "neon"),
-        all(target_arch = "wasm32", target_feature = "simd128"),
-    )))]
+    #[cfg(any(
+        miri,
+        not(any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "wasm32", target_feature = "simd128"),
+        ))
+    ))]
     {
         bgra_to_bgr_row_scalar(src_row, dst_row);
     }
@@ -328,7 +340,7 @@ pub(crate) fn bgra_to_bgr_row(src_row: &[u8], dst_row: &mut [u8]) {
 
 #[inline]
 pub(crate) fn bgr_to_bgra_row(src_row: &[u8], dst_row: &mut [u8]) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
     {
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: Runtime check confirmed AVX2 support on this CPU.
@@ -338,18 +350,21 @@ pub(crate) fn bgr_to_bgra_row(src_row: &[u8], dst_row: &mut [u8]) {
             return;
         }
     }
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
     {
         neon::bgr_to_bgra_row_neon(src_row, dst_row);
     }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
     {
         wasm::bgr_to_bgra_row_wasm(src_row, dst_row);
     }
-    #[cfg(not(any(
-        all(target_arch = "aarch64", target_feature = "neon"),
-        all(target_arch = "wasm32", target_feature = "simd128"),
-    )))]
+    #[cfg(any(
+        miri,
+        not(any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "wasm32", target_feature = "simd128"),
+        ))
+    ))]
     {
         bgr_to_bgra_row_scalar(src_row, dst_row);
     }
@@ -363,7 +378,7 @@ pub(crate) fn resize_bilinear_vert_row(
     inv_wy: u32,
     wy: u32,
 ) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
     {
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: Runtime check confirmed AVX2 support on this CPU.
@@ -373,18 +388,21 @@ pub(crate) fn resize_bilinear_vert_row(
             return;
         }
     }
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
     {
         neon::resize_bilinear_vert_row_neon(top, bot, dst, inv_wy, wy);
     }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
     {
         wasm::resize_bilinear_vert_row_wasm(top, bot, dst, inv_wy, wy);
     }
-    #[cfg(not(any(
-        all(target_arch = "aarch64", target_feature = "neon"),
-        all(target_arch = "wasm32", target_feature = "simd128"),
-    )))]
+    #[cfg(any(
+        miri,
+        not(any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "wasm32", target_feature = "simd128"),
+        ))
+    ))]
     {
         resize_bilinear_vert_row_scalar(top, bot, dst, inv_wy, wy);
     }
@@ -392,7 +410,7 @@ pub(crate) fn resize_bilinear_vert_row(
 
 #[inline]
 pub(crate) fn gaussian_3tap_row(s0: &[u8], s1: &[u8], s2: &[u8], dst: &mut [u8]) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
     {
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: Runtime check confirmed AVX2 support on this CPU.
@@ -402,18 +420,21 @@ pub(crate) fn gaussian_3tap_row(s0: &[u8], s1: &[u8], s2: &[u8], dst: &mut [u8])
             return;
         }
     }
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
     {
         neon::gaussian_3tap_row_neon(s0, s1, s2, dst);
     }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
     {
         wasm::gaussian_3tap_row_wasm(s0, s1, s2, dst);
     }
-    #[cfg(not(any(
-        all(target_arch = "aarch64", target_feature = "neon"),
-        all(target_arch = "wasm32", target_feature = "simd128"),
-    )))]
+    #[cfg(any(
+        miri,
+        not(any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "wasm32", target_feature = "simd128"),
+        ))
+    ))]
     {
         gaussian_3tap_row_scalar(s0, s1, s2, dst);
     }
@@ -428,7 +449,7 @@ pub(crate) fn gaussian_5tap_row(
     s4: &[u8],
     dst: &mut [u8],
 ) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
     {
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: Runtime check confirmed AVX2 support on this CPU.
@@ -438,18 +459,21 @@ pub(crate) fn gaussian_5tap_row(
             return;
         }
     }
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
     {
         neon::gaussian_5tap_row_neon(s0, s1, s2, s3, s4, dst);
     }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
     {
         wasm::gaussian_5tap_row_wasm(s0, s1, s2, s3, s4, dst);
     }
-    #[cfg(not(any(
-        all(target_arch = "aarch64", target_feature = "neon"),
-        all(target_arch = "wasm32", target_feature = "simd128"),
-    )))]
+    #[cfg(any(
+        miri,
+        not(any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "wasm32", target_feature = "simd128"),
+        ))
+    ))]
     {
         gaussian_5tap_row_scalar(s0, s1, s2, s3, s4, dst);
     }
@@ -460,7 +484,7 @@ pub(crate) fn box_blur_div_u32_row(col_sums_bytes: &[u8], dst: &mut [u8], k: u32
     if k == 0 {
         return;
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
     {
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: Runtime check confirmed AVX2 support on this CPU.
@@ -470,18 +494,21 @@ pub(crate) fn box_blur_div_u32_row(col_sums_bytes: &[u8], dst: &mut [u8], k: u32
             return;
         }
     }
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
     {
         neon::box_blur_div_u32_row_neon(col_sums_bytes, dst, k);
     }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
     {
         wasm::box_blur_div_u32_row_wasm(col_sums_bytes, dst, k);
     }
-    #[cfg(not(any(
-        all(target_arch = "aarch64", target_feature = "neon"),
-        all(target_arch = "wasm32", target_feature = "simd128"),
-    )))]
+    #[cfg(any(
+        miri,
+        not(any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "wasm32", target_feature = "simd128"),
+        ))
+    ))]
     {
         box_blur_div_u32_row_scalar(col_sums_bytes, dst, k);
     }
@@ -489,7 +516,7 @@ pub(crate) fn box_blur_div_u32_row(col_sums_bytes: &[u8], dst: &mut [u8], k: u32
 
 #[inline]
 pub(crate) fn box_blur_slide_u32_row(col_sums_bytes: &mut [u8], out_row: &[u8], in_row: &[u8]) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
     {
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: Runtime check confirmed AVX2 support on this CPU.
@@ -499,18 +526,21 @@ pub(crate) fn box_blur_slide_u32_row(col_sums_bytes: &mut [u8], out_row: &[u8], 
             return;
         }
     }
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
     {
         neon::box_blur_slide_u32_row_neon(col_sums_bytes, out_row, in_row);
     }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
     {
         wasm::box_blur_slide_u32_row_wasm(col_sums_bytes, out_row, in_row);
     }
-    #[cfg(not(any(
-        all(target_arch = "aarch64", target_feature = "neon"),
-        all(target_arch = "wasm32", target_feature = "simd128"),
-    )))]
+    #[cfg(any(
+        miri,
+        not(any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "wasm32", target_feature = "simd128"),
+        ))
+    ))]
     {
         box_blur_slide_u32_row_scalar(col_sums_bytes, out_row, in_row);
     }
@@ -518,7 +548,7 @@ pub(crate) fn box_blur_slide_u32_row(col_sums_bytes: &mut [u8], out_row: &[u8], 
 
 #[inline]
 pub(crate) fn sobel_3x3_interior_row(top: &[u8], mid: &[u8], bot: &[u8], dst: &mut [u8]) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
     {
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: Runtime check confirmed AVX2 support on this CPU.
@@ -528,18 +558,21 @@ pub(crate) fn sobel_3x3_interior_row(top: &[u8], mid: &[u8], bot: &[u8], dst: &m
             return;
         }
     }
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
     {
         neon::sobel_3x3_interior_row_neon(top, mid, bot, dst);
     }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
     {
         wasm::sobel_3x3_interior_row_wasm(top, mid, bot, dst);
     }
-    #[cfg(not(any(
-        all(target_arch = "aarch64", target_feature = "neon"),
-        all(target_arch = "wasm32", target_feature = "simd128"),
-    )))]
+    #[cfg(any(
+        miri,
+        not(any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "wasm32", target_feature = "simd128"),
+        ))
+    ))]
     {
         sobel_3x3_interior_row_scalar(top, mid, bot, dst);
     }
@@ -572,13 +605,13 @@ mod tests {
             "unexpected simd_backend identifier: {backend:?}"
         );
 
-        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
         assert_eq!(backend, "neon");
 
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
         assert_eq!(backend, "wasm-simd128");
 
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", not(miri)))]
         {
             if std::arch::is_x86_feature_detected!("avx2") {
                 assert_eq!(backend, "avx2");
@@ -586,6 +619,9 @@ mod tests {
                 assert_eq!(backend, "scalar");
             }
         }
+
+        #[cfg(miri)]
+        assert_eq!(backend, "scalar");
     }
 
     #[test]

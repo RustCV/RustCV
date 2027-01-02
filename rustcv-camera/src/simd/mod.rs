@@ -14,9 +14,9 @@
 
 use crate::hal::{ColorRange, ColorSpace};
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(miri)))]
 mod avx2;
-#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
 mod neon;
 
 /// Fixed-point Q8 YUV→BGR matrix coefficients shared across scalar, NEON, and AVX2 kernels.
@@ -144,12 +144,16 @@ pub(crate) const fn resolve_simd_backend(
 /// those land, RISC-V targets report `"scalar"` and execute the auto-vectorizable scalar fallback.
 #[inline]
 pub fn simd_backend() -> &'static str {
-    let is_x86_64 = cfg!(target_arch = "x86_64");
-    #[cfg(target_arch = "x86_64")]
+    let is_x86_64 = cfg!(all(target_arch = "x86_64", not(miri)));
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
     let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(all(target_arch = "x86_64", not(miri))))]
     let has_avx2 = false;
-    let is_aarch64_neon = cfg!(all(target_arch = "aarch64", target_feature = "neon"));
+    let is_aarch64_neon = cfg!(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        not(miri)
+    ));
 
     resolve_simd_backend(is_x86_64, has_avx2, is_aarch64_neon)
 }
@@ -247,7 +251,7 @@ pub(crate) fn nv12_row_to_bgr_scalar(
 /// Dispatch one YUYV scanline to the active SIMD kernel (`neon` / `avx2` / `scalar`).
 #[inline]
 pub(crate) fn yuyv_row_to_bgr(src_row: &[u8], dst_row: &mut [u8], pairs: usize, c: YuvCoeffs) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
     {
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: Runtime feature check confirmed AVX2 support on this CPU.
@@ -257,11 +261,11 @@ pub(crate) fn yuyv_row_to_bgr(src_row: &[u8], dst_row: &mut [u8], pairs: usize, 
             return;
         }
     }
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
     {
         neon::yuyv_row_to_bgr_neon(src_row, dst_row, pairs, c);
     }
-    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    #[cfg(any(miri, not(all(target_arch = "aarch64", target_feature = "neon"))))]
     {
         yuyv_row_to_bgr_scalar(src_row, dst_row, pairs, c);
     }
@@ -276,7 +280,7 @@ pub(crate) fn nv12_row_to_bgr(
     width: usize,
     c: YuvCoeffs,
 ) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
     {
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: Runtime feature check confirmed AVX2 support on this CPU.
@@ -286,11 +290,11 @@ pub(crate) fn nv12_row_to_bgr(
             return;
         }
     }
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
     {
         neon::nv12_row_to_bgr_neon(y_row, uv_row, dst_row, width, c);
     }
-    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    #[cfg(any(miri, not(all(target_arch = "aarch64", target_feature = "neon"))))]
     {
         nv12_row_to_bgr_scalar(y_row, uv_row, dst_row, width, c);
     }
@@ -317,13 +321,13 @@ mod tests {
             "unexpected simd_backend identifier: {backend:?}"
         );
 
-        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
         assert_eq!(backend, "neon");
 
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(all(target_arch = "wasm32", not(miri)))]
         assert_eq!(backend, "scalar");
 
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", not(miri)))]
         {
             if std::arch::is_x86_feature_detected!("avx2") {
                 assert_eq!(backend, "avx2");
@@ -331,6 +335,9 @@ mod tests {
                 assert_eq!(backend, "scalar");
             }
         }
+
+        #[cfg(miri)]
+        assert_eq!(backend, "scalar");
     }
 
     #[test]
