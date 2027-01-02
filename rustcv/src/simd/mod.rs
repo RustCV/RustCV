@@ -330,6 +330,231 @@ pub(crate) fn sobel_3x3_interior_row_scalar(top: &[u8], mid: &[u8], bot: &[u8], 
     }
 }
 
+/// Scalar fallback: horizontal decimated 5-tap `[1, 4, 6, 4, 1]` sum (`u8 -> u16`, range `0..=4080`)
+/// evaluated at even source columns `sc = 2 * dc` with edge-replicate clamping.
+#[inline]
+pub(crate) fn pyr_down_horiz_row_scalar<const CH: usize>(src_row: &[u8], dst_u16: &mut [u16]) {
+    let (src_px, _) = src_row.as_chunks::<CH>();
+    let (dst_px, _) = dst_u16.as_chunks_mut::<CH>();
+    let src_cols = src_px.len();
+    let dst_cols = dst_px.len().min(src_cols.div_ceil(2));
+    if src_cols == 0 || dst_cols == 0 {
+        return;
+    }
+    let last_c = src_cols - 1;
+    if src_cols < 5 {
+        for (dc, dst_p) in dst_px[..dst_cols].iter_mut().enumerate() {
+            let sc = dc * 2;
+            let p0 = src_px[sc.saturating_sub(2)];
+            let p1 = src_px[sc.saturating_sub(1)];
+            let p2 = src_px[sc];
+            let p3 = src_px[(sc + 1).min(last_c)];
+            let p4 = src_px[(sc + 2).min(last_c)];
+            for k in 0..CH {
+                dst_p[k] = u16::from(p0[k])
+                    + 4 * u16::from(p1[k])
+                    + 6 * u16::from(p2[k])
+                    + 4 * u16::from(p3[k])
+                    + u16::from(p4[k]);
+            }
+        }
+        return;
+    }
+
+    // Left border (`dc = 0`, `sc = 0`): clamped taps `[0, 0, 0, 1, 2]`.
+    {
+        let p0 = src_px[0];
+        let p3 = src_px[1];
+        let p4 = src_px[2];
+        for k in 0..CH {
+            dst_px[0][k] = 11 * u16::from(p0[k]) + 4 * u16::from(p3[k]) + u16::from(p4[k]);
+        }
+    }
+
+    let interior_end = ((src_cols - 1) / 2).min(dst_cols);
+    for (idx, dst_p) in dst_px[1..interior_end].iter_mut().enumerate() {
+        let sc = (idx + 1) * 2;
+        let p0 = src_px[sc - 2];
+        let p1 = src_px[sc - 1];
+        let p2 = src_px[sc];
+        let p3 = src_px[sc + 1];
+        let p4 = src_px[sc + 2];
+        for k in 0..CH {
+            dst_p[k] = u16::from(p0[k])
+                + 4 * u16::from(p1[k])
+                + 6 * u16::from(p2[k])
+                + 4 * u16::from(p3[k])
+                + u16::from(p4[k]);
+        }
+    }
+
+    for (offset, dst_p) in dst_px[interior_end..dst_cols].iter_mut().enumerate() {
+        let sc = (interior_end + offset) * 2;
+        let p0 = src_px[sc - 2];
+        let p1 = src_px[sc - 1];
+        let p2 = src_px[sc];
+        let p3 = src_px[(sc + 1).min(last_c)];
+        let p4 = src_px[(sc + 2).min(last_c)];
+        for k in 0..CH {
+            dst_p[k] = u16::from(p0[k])
+                + 4 * u16::from(p1[k])
+                + 6 * u16::from(p2[k])
+                + 4 * u16::from(p3[k])
+                + u16::from(p4[k]);
+        }
+    }
+}
+
+pub(crate) fn pyr_down_horiz_row_ch1_scalar(src_row: &[u8], dst_u16: &mut [u16]) {
+    pyr_down_horiz_row_scalar::<1>(src_row, dst_u16);
+}
+
+pub(crate) fn pyr_down_horiz_row_ch3_scalar(src_row: &[u8], dst_u16: &mut [u16]) {
+    pyr_down_horiz_row_scalar::<3>(src_row, dst_u16);
+}
+
+pub(crate) fn pyr_down_horiz_row_ch4_scalar(src_row: &[u8], dst_u16: &mut [u16]) {
+    pyr_down_horiz_row_scalar::<4>(src_row, dst_u16);
+}
+
+/// Scalar fallback: vertical 5-tap `[1, 4, 6, 4, 1]` `u16 -> u8` pyramid reduction
+/// `((s0 + 4*s1 + 6*s2 + 4*s3 + s4 + 128) >> 8) as u8`.
+///
+/// ## Exact 16-Bit Non-Overflow Proof
+///
+/// Each input element from [`pyr_down_horiz_row_scalar`] lies in `0..=4_080` (`16 * 255`).
+/// The weighted vertical sum therefore peaks at `16 * 4_080 = 65_280`, and adding the half-LSB
+/// rounding bias `+ 128` peaks at `65_408 <= u16::MAX (65_535)`, enabling exact 16-bit SIMD
+/// evaluation without widening to `u32`.
+pub(crate) fn pyr_down_vert_u16_row_scalar(
+    s0: &[u16],
+    s1: &[u16],
+    s2: &[u16],
+    s3: &[u16],
+    s4: &[u16],
+    dst: &mut [u8],
+) {
+    let n = dst
+        .len()
+        .min(s0.len())
+        .min(s1.len())
+        .min(s2.len())
+        .min(s3.len())
+        .min(s4.len());
+    for (((((d, &a), &b), &c), &e), &f) in dst[..n]
+        .iter_mut()
+        .zip(&s0[..n])
+        .zip(&s1[..n])
+        .zip(&s2[..n])
+        .zip(&s3[..n])
+        .zip(&s4[..n])
+    {
+        let sum = a
+            .wrapping_add(f)
+            .wrapping_add((b.wrapping_add(e).wrapping_add(c)) << 2)
+            .wrapping_add(c << 1);
+        *d = (sum.wrapping_add(128) >> 8) as u8;
+    }
+}
+
+/// Scalar fallback: horizontal polyphase `[1, 6, 1]` (even) / `[4, 4]` (odd) sum (`u8 -> u16`,
+/// range `0..=2_040`) emitting `2 * src_cols` output pixels with edge-replicate clamping.
+#[inline]
+pub(crate) fn pyr_up_horiz_row_scalar<const CH: usize>(src_row: &[u8], dst_u16: &mut [u16]) {
+    let (src_px, _) = src_row.as_chunks::<CH>();
+    let (dst_px, _) = dst_u16.as_chunks_mut::<CH>();
+    let src_cols = src_px.len().min(dst_px.len() / 2);
+    if src_cols == 0 {
+        return;
+    }
+    if src_cols == 1 {
+        let p = src_px[0];
+        for k in 0..CH {
+            let v = 8 * u16::from(p[k]);
+            dst_px[0][k] = v;
+            dst_px[1][k] = v;
+        }
+        return;
+    }
+
+    let last_c = src_cols - 1;
+    // Left border (`c = 0`): clamped left neighbor `src_px[0]`.
+    {
+        let cur = src_px[0];
+        let next = src_px[1];
+        for k in 0..CH {
+            dst_px[0][k] = 7 * u16::from(cur[k]) + u16::from(next[k]);
+            dst_px[1][k] = 4 * (u16::from(cur[k]) + u16::from(next[k]));
+        }
+    }
+
+    // Interior (`c in 1..last_c`): branchless 3-pixel window emitting even & odd output pair.
+    for (idx, win) in src_px[..src_cols].windows(3).enumerate() {
+        let c = idx + 1;
+        for k in 0..CH {
+            dst_px[c * 2][k] =
+                u16::from(win[0][k]) + 6 * u16::from(win[1][k]) + u16::from(win[2][k]);
+            dst_px[c * 2 + 1][k] = 4 * (u16::from(win[1][k]) + u16::from(win[2][k]));
+        }
+    }
+
+    // Right border (`c = last_c`): clamped right neighbor `src_px[last_c]`.
+    {
+        let prev = src_px[last_c - 1];
+        let cur = src_px[last_c];
+        for k in 0..CH {
+            dst_px[last_c * 2][k] = u16::from(prev[k]) + 7 * u16::from(cur[k]);
+            dst_px[last_c * 2 + 1][k] = 8 * u16::from(cur[k]);
+        }
+    }
+}
+
+pub(crate) fn pyr_up_horiz_row_ch1_scalar(src_row: &[u8], dst_u16: &mut [u16]) {
+    pyr_up_horiz_row_scalar::<1>(src_row, dst_u16);
+}
+
+pub(crate) fn pyr_up_horiz_row_ch3_scalar(src_row: &[u8], dst_u16: &mut [u16]) {
+    pyr_up_horiz_row_scalar::<3>(src_row, dst_u16);
+}
+
+pub(crate) fn pyr_up_horiz_row_ch4_scalar(src_row: &[u8], dst_u16: &mut [u16]) {
+    pyr_up_horiz_row_scalar::<4>(src_row, dst_u16);
+}
+
+/// Scalar fallback: vertical even-row polyphase `[1, 6, 1]` `u16 -> u8` reduction
+/// `((s_prev + 6*s_cur + s_next + 32) >> 6) as u8` (peak `16_352 << u16::MAX`).
+pub(crate) fn pyr_up_vert_even_u16_row_scalar(
+    s_prev: &[u16],
+    s_cur: &[u16],
+    s_next: &[u16],
+    dst: &mut [u8],
+) {
+    let n = dst
+        .len()
+        .min(s_prev.len())
+        .min(s_cur.len())
+        .min(s_next.len());
+    for (((d, &a), &b), &c) in dst[..n]
+        .iter_mut()
+        .zip(&s_prev[..n])
+        .zip(&s_cur[..n])
+        .zip(&s_next[..n])
+    {
+        let sum = a.wrapping_add(c).wrapping_add(b << 2).wrapping_add(b << 1);
+        *d = (sum.wrapping_add(32) >> 6) as u8;
+    }
+}
+
+/// Scalar fallback: vertical odd-row polyphase `[4, 4]` `u16 -> u8` reduction
+/// `((s_cur + s_next + 8) >> 4) as u8` (equivalent to `(4*(s_cur + s_next) + 32) >> 6`;
+/// peak `4_088 << u16::MAX`).
+pub(crate) fn pyr_up_vert_odd_u16_row_scalar(s_cur: &[u16], s_next: &[u16], dst: &mut [u8]) {
+    let n = dst.len().min(s_cur.len()).min(s_next.len());
+    for ((d, &b), &c) in dst[..n].iter_mut().zip(&s_cur[..n]).zip(&s_next[..n]) {
+        *d = (b.wrapping_add(c).wrapping_add(8) >> 4) as u8;
+    }
+}
+
 // ============================================================================
 // Unified Cross-Arch SIMD Dispatchers
 // ============================================================================
@@ -702,6 +927,306 @@ pub(crate) fn sobel_3x3_interior_row(top: &[u8], mid: &[u8], bot: &[u8], dst: &m
     }
 }
 
+#[inline]
+pub(crate) fn pyr_down_horiz_row_ch1(src_row: &[u8], dst_u16: &mut [u16]) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: Runtime check confirmed AVX2 support on this CPU.
+            unsafe {
+                avx2::pyr_down_horiz_row_ch1_avx2(src_row, dst_u16);
+            }
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+    {
+        neon::pyr_down_horiz_row_ch1_neon(src_row, dst_u16);
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+    {
+        wasm::pyr_down_horiz_row_ch1_wasm(src_row, dst_u16);
+    }
+    #[cfg(any(
+        miri,
+        not(any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "wasm32", target_feature = "simd128"),
+        ))
+    ))]
+    {
+        pyr_down_horiz_row_ch1_scalar(src_row, dst_u16);
+    }
+}
+
+#[inline]
+pub(crate) fn pyr_down_horiz_row_ch3(src_row: &[u8], dst_u16: &mut [u16]) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: Runtime check confirmed AVX2 support on this CPU.
+            unsafe {
+                avx2::pyr_down_horiz_row_ch3_avx2(src_row, dst_u16);
+            }
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+    {
+        neon::pyr_down_horiz_row_ch3_neon(src_row, dst_u16);
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+    {
+        wasm::pyr_down_horiz_row_ch3_wasm(src_row, dst_u16);
+    }
+    #[cfg(any(
+        miri,
+        not(any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "wasm32", target_feature = "simd128"),
+        ))
+    ))]
+    {
+        pyr_down_horiz_row_ch3_scalar(src_row, dst_u16);
+    }
+}
+
+#[inline]
+pub(crate) fn pyr_down_horiz_row_ch4(src_row: &[u8], dst_u16: &mut [u16]) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: Runtime check confirmed AVX2 support on this CPU.
+            unsafe {
+                avx2::pyr_down_horiz_row_ch4_avx2(src_row, dst_u16);
+            }
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+    {
+        neon::pyr_down_horiz_row_ch4_neon(src_row, dst_u16);
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+    {
+        wasm::pyr_down_horiz_row_ch4_wasm(src_row, dst_u16);
+    }
+    #[cfg(any(
+        miri,
+        not(any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "wasm32", target_feature = "simd128"),
+        ))
+    ))]
+    {
+        pyr_down_horiz_row_ch4_scalar(src_row, dst_u16);
+    }
+}
+
+#[inline]
+pub(crate) fn pyr_down_vert_u16_row(
+    s0: &[u16],
+    s1: &[u16],
+    s2: &[u16],
+    s3: &[u16],
+    s4: &[u16],
+    dst: &mut [u8],
+) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: Runtime check confirmed AVX2 support on this CPU.
+            unsafe {
+                avx2::pyr_down_vert_u16_row_avx2(s0, s1, s2, s3, s4, dst);
+            }
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+    {
+        neon::pyr_down_vert_u16_row_neon(s0, s1, s2, s3, s4, dst);
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+    {
+        wasm::pyr_down_vert_u16_row_wasm(s0, s1, s2, s3, s4, dst);
+    }
+    #[cfg(any(
+        miri,
+        not(any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "wasm32", target_feature = "simd128"),
+        ))
+    ))]
+    {
+        pyr_down_vert_u16_row_scalar(s0, s1, s2, s3, s4, dst);
+    }
+}
+
+#[inline]
+pub(crate) fn pyr_up_horiz_row_ch1(src_row: &[u8], dst_u16: &mut [u16]) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: Runtime check confirmed AVX2 support on this CPU.
+            unsafe {
+                avx2::pyr_up_horiz_row_ch1_avx2(src_row, dst_u16);
+            }
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+    {
+        neon::pyr_up_horiz_row_ch1_neon(src_row, dst_u16);
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+    {
+        wasm::pyr_up_horiz_row_ch1_wasm(src_row, dst_u16);
+    }
+    #[cfg(any(
+        miri,
+        not(any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "wasm32", target_feature = "simd128"),
+        ))
+    ))]
+    {
+        pyr_up_horiz_row_ch1_scalar(src_row, dst_u16);
+    }
+}
+
+#[inline]
+pub(crate) fn pyr_up_horiz_row_ch3(src_row: &[u8], dst_u16: &mut [u16]) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: Runtime check confirmed AVX2 support on this CPU.
+            unsafe {
+                avx2::pyr_up_horiz_row_ch3_avx2(src_row, dst_u16);
+            }
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+    {
+        neon::pyr_up_horiz_row_ch3_neon(src_row, dst_u16);
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+    {
+        wasm::pyr_up_horiz_row_ch3_wasm(src_row, dst_u16);
+    }
+    #[cfg(any(
+        miri,
+        not(any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "wasm32", target_feature = "simd128"),
+        ))
+    ))]
+    {
+        pyr_up_horiz_row_ch3_scalar(src_row, dst_u16);
+    }
+}
+
+#[inline]
+pub(crate) fn pyr_up_horiz_row_ch4(src_row: &[u8], dst_u16: &mut [u16]) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: Runtime check confirmed AVX2 support on this CPU.
+            unsafe {
+                avx2::pyr_up_horiz_row_ch4_avx2(src_row, dst_u16);
+            }
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+    {
+        neon::pyr_up_horiz_row_ch4_neon(src_row, dst_u16);
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+    {
+        wasm::pyr_up_horiz_row_ch4_wasm(src_row, dst_u16);
+    }
+    #[cfg(any(
+        miri,
+        not(any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "wasm32", target_feature = "simd128"),
+        ))
+    ))]
+    {
+        pyr_up_horiz_row_ch4_scalar(src_row, dst_u16);
+    }
+}
+
+#[inline]
+pub(crate) fn pyr_up_vert_even_u16_row(
+    s_prev: &[u16],
+    s_cur: &[u16],
+    s_next: &[u16],
+    dst: &mut [u8],
+) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: Runtime check confirmed AVX2 support on this CPU.
+            unsafe {
+                avx2::pyr_up_vert_even_u16_row_avx2(s_prev, s_cur, s_next, dst);
+            }
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+    {
+        neon::pyr_up_vert_even_u16_row_neon(s_prev, s_cur, s_next, dst);
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+    {
+        wasm::pyr_up_vert_even_u16_row_wasm(s_prev, s_cur, s_next, dst);
+    }
+    #[cfg(any(
+        miri,
+        not(any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "wasm32", target_feature = "simd128"),
+        ))
+    ))]
+    {
+        pyr_up_vert_even_u16_row_scalar(s_prev, s_cur, s_next, dst);
+    }
+}
+
+#[inline]
+pub(crate) fn pyr_up_vert_odd_u16_row(s_cur: &[u16], s_next: &[u16], dst: &mut [u8]) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: Runtime check confirmed AVX2 support on this CPU.
+            unsafe {
+                avx2::pyr_up_vert_odd_u16_row_avx2(s_cur, s_next, dst);
+            }
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+    {
+        neon::pyr_up_vert_odd_u16_row_neon(s_cur, s_next, dst);
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+    {
+        wasm::pyr_up_vert_odd_u16_row_wasm(s_cur, s_next, dst);
+    }
+    #[cfg(any(
+        miri,
+        not(any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "wasm32", target_feature = "simd128"),
+        ))
+    ))]
+    {
+        pyr_up_vert_odd_u16_row_scalar(s_cur, s_next, dst);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -914,6 +1439,108 @@ mod tests {
                 actual, expected,
                 "0-LSB HSV mismatch for BGR({b},{g},{r}): got={actual:?}, expected={expected:?}"
             );
+        }
+    }
+
+    #[test]
+    fn pyramid_simd_kernels_match_scalar_bit_exact() {
+        for &src_cols in &[
+            1usize, 2, 3, 4, 5, 7, 8, 15, 16, 17, 21, 22, 23, 31, 32, 33, 64, 65, 131,
+        ] {
+            let dst_down_cols = src_cols.div_ceil(2);
+            let dst_up_cols = src_cols * 2;
+
+            for ch in [1usize, 3, 4] {
+                let src = pattern_bytes(src_cols * ch, ch * 17 + src_cols);
+
+                // pyr_down horizontal (u8 -> u16)
+                let mut exp_down = vec![0xAA55u16; dst_down_cols * ch];
+                let mut got_down = vec![0x55AAu16; dst_down_cols * ch];
+                match ch {
+                    1 => {
+                        pyr_down_horiz_row_ch1_scalar(&src, &mut exp_down);
+                        pyr_down_horiz_row_ch1(&src, &mut got_down);
+                    }
+                    3 => {
+                        pyr_down_horiz_row_ch3_scalar(&src, &mut exp_down);
+                        pyr_down_horiz_row_ch3(&src, &mut got_down);
+                    }
+                    4 => {
+                        pyr_down_horiz_row_ch4_scalar(&src, &mut exp_down);
+                        pyr_down_horiz_row_ch4(&src, &mut got_down);
+                    }
+                    _ => unreachable!(),
+                }
+                assert_eq!(
+                    got_down, exp_down,
+                    "pyr_down_horiz ch={ch} mismatch at src_cols={src_cols}"
+                );
+
+                // pyr_up horizontal (u8 -> u16)
+                let mut exp_up = vec![0xAA55u16; dst_up_cols * ch];
+                let mut got_up = vec![0x55AAu16; dst_up_cols * ch];
+                match ch {
+                    1 => {
+                        pyr_up_horiz_row_ch1_scalar(&src, &mut exp_up);
+                        pyr_up_horiz_row_ch1(&src, &mut got_up);
+                    }
+                    3 => {
+                        pyr_up_horiz_row_ch3_scalar(&src, &mut exp_up);
+                        pyr_up_horiz_row_ch3(&src, &mut got_up);
+                    }
+                    4 => {
+                        pyr_up_horiz_row_ch4_scalar(&src, &mut exp_up);
+                        pyr_up_horiz_row_ch4(&src, &mut got_up);
+                    }
+                    _ => unreachable!(),
+                }
+                assert_eq!(
+                    got_up, exp_up,
+                    "pyr_up_horiz ch={ch} mismatch at src_cols={src_cols}"
+                );
+            }
+        }
+
+        // Vertical u16 -> u8 kernels (pyr_down 5-tap & pyr_up even/odd polyphase)
+        for &len in TEST_LENGTHS {
+            let make_u16 = |max_val: u16, seed: usize| -> Vec<u16> {
+                (0..len)
+                    .map(|i| match i {
+                        0 => 0,
+                        1 => max_val,
+                        _ => {
+                            (((i * 197 + seed * 37) ^ (i * 13)) % (usize::from(max_val) + 1)) as u16
+                        }
+                    })
+                    .collect()
+            };
+            // pyr_down vertical: inputs in 0..=4080 (16 * 255)
+            let r0 = make_u16(4080, 1);
+            let r1 = make_u16(4080, 2);
+            let r2 = make_u16(4080, 3);
+            let r3 = make_u16(4080, 4);
+            let r4 = make_u16(4080, 5);
+            let mut exp_vd = vec![0xAAu8; len];
+            let mut got_vd = vec![0x55u8; len];
+            pyr_down_vert_u16_row_scalar(&r0, &r1, &r2, &r3, &r4, &mut exp_vd);
+            pyr_down_vert_u16_row(&r0, &r1, &r2, &r3, &r4, &mut got_vd);
+            assert_eq!(got_vd, exp_vd, "pyr_down_vert mismatch at len={len}");
+
+            // pyr_up vertical: inputs in 0..=2040 (8 * 255)
+            let u0 = make_u16(2040, 10);
+            let u1 = make_u16(2040, 20);
+            let u2 = make_u16(2040, 30);
+            let mut exp_ve = vec![0xAAu8; len];
+            let mut got_ve = vec![0x55u8; len];
+            pyr_up_vert_even_u16_row_scalar(&u0, &u1, &u2, &mut exp_ve);
+            pyr_up_vert_even_u16_row(&u0, &u1, &u2, &mut got_ve);
+            assert_eq!(got_ve, exp_ve, "pyr_up_vert_even mismatch at len={len}");
+
+            let mut exp_vo = vec![0xAAu8; len];
+            let mut got_vo = vec![0x55u8; len];
+            pyr_up_vert_odd_u16_row_scalar(&u1, &u2, &mut exp_vo);
+            pyr_up_vert_odd_u16_row(&u1, &u2, &mut got_vo);
+            assert_eq!(got_vo, exp_vo, "pyr_up_vert_odd mismatch at len={len}");
         }
     }
 

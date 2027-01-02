@@ -9,8 +9,8 @@
 use rustcv::core::mat::{ElementType, Mat, ScratchBuf};
 use rustcv::core::simd_backend;
 use rustcv::imgproc::{
-    box_blur_into, cvt_color_into, gaussian_blur_into, resize_into, sobel_into, BlurKernel,
-    ColorConversionCode, Interpolation,
+    box_blur_into, cvt_color_into, gaussian_blur_into, pyr_down_into, pyr_up_into, resize_into,
+    sobel_into, BlurKernel, ColorConversionCode, Interpolation,
 };
 
 const PAD_SENTINEL: u8 = 0xA5;
@@ -341,6 +341,156 @@ fn simd_parity_gaussian_box_and_sobel_exact_against_scalar_reference() {
             0,
             "sobel parity mismatch at cols={cols}"
         );
+    }
+}
+
+#[test]
+fn simd_parity_pyramid_down_and_up_exact_across_lane_boundaries_and_wide_fallback() {
+    const W: [u32; 5] = [1, 4, 6, 4, 1];
+    let mut dst = Mat::empty();
+    let mut scratch = ScratchBuf::new();
+
+    for channels in [1u8, 3u8, 4u8] {
+        let ch = usize::from(channels);
+        for &(rows, cols) in &[
+            (1, 1),
+            (1, 17),
+            (7, 1),
+            (5, 5),
+            (7, 15),
+            (8, 16),
+            (9, 17),
+            (11, 23),
+            (13, 32),
+            (13, 33),
+            (11, 65),
+            (9, 131),
+        ] {
+            let src = make_strided_pattern(rows, cols, channels, 11);
+
+            // 1. pyr_down exact 0-LSB 2D reference
+            pyr_down_into(&src, &mut dst, &mut scratch).unwrap();
+            let dst_rows = (rows + 1) / 2;
+            let dst_cols = (cols + 1) / 2;
+            let mut expected_down = Mat::try_new(dst_rows, dst_cols, channels).unwrap();
+            for dr in 0..dst_rows {
+                for dc in 0..dst_cols {
+                    let drow = expected_down.row_bytes_mut(dr);
+                    for k in 0..ch {
+                        let mut sum = 0u32;
+                        for (ky, &wy) in W.iter().enumerate() {
+                            let sr = (dr * 2 + ky as i32 - 2).clamp(0, rows - 1);
+                            let srow = src.row_bytes(sr);
+                            for (kx, &wx) in W.iter().enumerate() {
+                                let sc = (dc * 2 + kx as i32 - 2).clamp(0, cols - 1) as usize;
+                                sum += wy * wx * u32::from(srow[sc * ch + k]);
+                            }
+                        }
+                        drow[(dc as usize) * ch + k] = ((sum + 128) >> 8) as u8;
+                    }
+                }
+            }
+            assert_eq!(
+                max_abs_diff(&dst, &expected_down),
+                0,
+                "pyr_down parity mismatch for {channels}ch {rows}x{cols}"
+            );
+
+            // 2. pyr_up exact 0-LSB 2D reference
+            pyr_up_into(&src, &mut dst, &mut scratch).unwrap();
+            let up_rows = rows * 2;
+            let up_cols = cols * 2;
+            let mut expected_up = Mat::try_new(up_rows, up_cols, channels).unwrap();
+            for dr in 0..up_rows {
+                for dc in 0..up_cols {
+                    let drow = expected_up.row_bytes_mut(dr);
+                    for k in 0..ch {
+                        let mut sum = 0u32;
+                        for (ky, &wy) in W.iter().enumerate() {
+                            let uy = dr + ky as i32 - 2;
+                            if uy.rem_euclid(2) != 0 {
+                                continue;
+                            }
+                            let sr = uy.div_euclid(2).clamp(0, rows - 1);
+                            let srow = src.row_bytes(sr);
+                            for (kx, &wx) in W.iter().enumerate() {
+                                let ux = dc + kx as i32 - 2;
+                                if ux.rem_euclid(2) != 0 {
+                                    continue;
+                                }
+                                let sc = ux.div_euclid(2).clamp(0, cols - 1) as usize;
+                                sum += wy * wx * u32::from(srow[sc * ch + k]);
+                            }
+                        }
+                        drow[(dc as usize) * ch + k] = ((sum + 32) >> 6) as u8;
+                    }
+                }
+            }
+            assert_eq!(
+                max_abs_diff(&dst, &expected_up),
+                0,
+                "pyr_up parity mismatch for {channels}ch {rows}x{cols}"
+            );
+        }
+    }
+
+    // 3. Ultra-wide ScratchBuf fallback (`row_elems > 4096`):
+    //    - pyr_down: 5 x 2800 BGR -> dst_cols = 1400, row_elems = 4200 > 4096
+    //    - pyr_up:   5 x 700  BGR -> dst_cols = 1400, row_elems = 4200 > 4096
+    let wide_down = make_strided_pattern(5, 2800, 3, 13);
+    pyr_down_into(&wide_down, &mut dst, &mut scratch).unwrap();
+    assert_eq!((dst.rows, dst.cols, dst.channels), (3, 1400, 3));
+    for dr in 0..dst.rows {
+        for dc in [0i32, 1, 17, 699, 1398, 1399] {
+            for k in 0..3usize {
+                let mut sum = 0u32;
+                for (ky, &wy) in W.iter().enumerate() {
+                    let sr = (dr * 2 + ky as i32 - 2).clamp(0, wide_down.rows - 1);
+                    let srow = wide_down.row_bytes(sr);
+                    for (kx, &wx) in W.iter().enumerate() {
+                        let sc = (dc * 2 + kx as i32 - 2).clamp(0, wide_down.cols - 1) as usize;
+                        sum += wy * wx * u32::from(srow[sc * 3 + k]);
+                    }
+                }
+                assert_eq!(
+                    dst.row_bytes(dr)[(dc as usize) * 3 + k],
+                    ((sum + 128) >> 8) as u8,
+                    "wide pyr_down mismatch at ({dr},{dc},{k})"
+                );
+            }
+        }
+    }
+
+    let wide_up = make_strided_pattern(5, 700, 3, 13);
+    pyr_up_into(&wide_up, &mut dst, &mut scratch).unwrap();
+    assert_eq!((dst.rows, dst.cols, dst.channels), (10, 1400, 3));
+    for dr in 0..dst.rows {
+        for dc in [0i32, 1, 2, 33, 699, 1398, 1399] {
+            for k in 0..3usize {
+                let mut sum = 0u32;
+                for (ky, &wy) in W.iter().enumerate() {
+                    let uy = dr + ky as i32 - 2;
+                    if uy.rem_euclid(2) != 0 {
+                        continue;
+                    }
+                    let sr = uy.div_euclid(2).clamp(0, wide_up.rows - 1);
+                    let srow = wide_up.row_bytes(sr);
+                    for (kx, &wx) in W.iter().enumerate() {
+                        let ux = dc + kx as i32 - 2;
+                        if ux.rem_euclid(2) != 0 {
+                            continue;
+                        }
+                        let sc = ux.div_euclid(2).clamp(0, wide_up.cols - 1) as usize;
+                        sum += wy * wx * u32::from(srow[sc * 3 + k]);
+                    }
+                }
+                assert_eq!(
+                    dst.row_bytes(dr)[(dc as usize) * 3 + k],
+                    ((sum + 32) >> 6) as u8,
+                    "wide pyr_up mismatch at ({dr},{dc},{k})"
+                );
+            }
+        }
     }
 }
 

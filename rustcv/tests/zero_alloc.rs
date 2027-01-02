@@ -507,6 +507,8 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
             .unwrap();
             gaussian_blur_into(&strided_bgr, &mut dst, BlurKernel::Size5, &mut scratch).unwrap();
             sobel_into(&strided_gray, &mut dst).unwrap();
+            pyr_down_into(&strided_bgr, &mut dst, &mut scratch).unwrap();
+            pyr_up_into(&strided_bgr, &mut dst, &mut scratch).unwrap();
             blob_from_image_into(&strided_bgr, &mut blob_dst, &yolov8_cfg).unwrap();
             blob_from_image_into(&strided_bgr, &mut blob_dst, &clip_f16_cfg).unwrap();
         });
@@ -567,6 +569,8 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
                 gaussian_blur_into(&strided_bgr, &mut dst, BlurKernel::Size5, &mut scratch)
                     .unwrap();
                 sobel_into(&strided_gray, &mut dst).unwrap();
+                pyr_down_into(&strided_bgr, &mut dst, &mut scratch).unwrap();
+                pyr_up_into(&strided_bgr, &mut dst, &mut scratch).unwrap();
                 blob_from_image_into(&strided_bgr, &mut blob_dst, &yolov8_cfg).unwrap();
                 blob_from_image_into(&strided_bgr, &mut blob_dst, &clip_f16_cfg).unwrap();
             });
@@ -575,6 +579,27 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
         assert_eq!(
             par_allocs, 0,
             "expected 0 heap allocations in steady-state parallel pipeline, observed {par_allocs}"
+        );
+
+        // Verify ultra-wide `ScratchBuf` fallback (`row_elems > 4096`) for `pyr_down_into` and
+        // `pyr_up_into` also performs 0 steady-state heap allocations in parallel mode.
+        let wide_down_src = Mat::try_new(8, 2800, 3).unwrap();
+        let wide_up_src = Mat::try_new(8, 700, 3).unwrap();
+        let mut wide_dst = Mat::empty();
+        let mut wide_scratch = ScratchBuf::new();
+        par_pool.install(|| {
+            pyr_down_into(&wide_down_src, &mut wide_dst, &mut wide_scratch).unwrap();
+            pyr_up_into(&wide_up_src, &mut wide_dst, &mut wide_scratch).unwrap();
+        });
+        let wide_allocs = measure_allocs(|| {
+            par_pool.install(|| {
+                pyr_down_into(&wide_down_src, &mut wide_dst, &mut wide_scratch).unwrap();
+                pyr_up_into(&wide_up_src, &mut wide_dst, &mut wide_scratch).unwrap();
+            });
+        });
+        assert_eq!(
+            wide_allocs, 0,
+            "expected 0 heap allocations in ultra-wide pyramid fallback, observed {wide_allocs}"
         );
     }
 }

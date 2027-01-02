@@ -25,8 +25,12 @@ use std::arch::x86_64::*;
 use super::{
     bgr_to_bgra_row_scalar, bgr_to_gray_row_scalar, bgr_to_hsv_row_scalar, bgra_to_bgr_row_scalar,
     box_blur_div_u32_row_scalar, box_blur_slide_u32_row_scalar, box_blur_u32_recip,
-    gaussian_3tap_row_scalar, gaussian_5tap_row_scalar, resize_bilinear_vert_row_scalar,
-    sobel_3x3_interior_row_scalar, swap_rb_row_scalar, HSV_HALF_I32, HSV_HDIV_LUT, HSV_SDIV_LUT,
+    gaussian_3tap_row_scalar, gaussian_5tap_row_scalar, pyr_down_horiz_row_ch1_scalar,
+    pyr_down_horiz_row_ch3_scalar, pyr_down_horiz_row_ch4_scalar, pyr_down_vert_u16_row_scalar,
+    pyr_up_horiz_row_ch1_scalar, pyr_up_horiz_row_ch3_scalar, pyr_up_horiz_row_ch4_scalar,
+    pyr_up_vert_even_u16_row_scalar, pyr_up_vert_odd_u16_row_scalar,
+    resize_bilinear_vert_row_scalar, sobel_3x3_interior_row_scalar, swap_rb_row_scalar,
+    HSV_HALF_I32, HSV_HDIV_LUT, HSV_SDIV_LUT,
 };
 
 /// Pack 16 non-negative `i16`/`u16` values (each `<= 32767`) across both 128-bit lanes of a
@@ -782,5 +786,568 @@ pub(crate) unsafe fn sobel_3x3_interior_row_avx2(
             &bot[i..n + 2],
             &mut dst[i..n],
         );
+    }
+}
+
+#[inline]
+fn pyr_down_horiz_tail_scalar<const CH: usize>(
+    src_row: &[u8],
+    dst_u16: &mut [u16],
+    dc_start: usize,
+) {
+    let (src_px, _) = src_row.as_chunks::<CH>();
+    let (dst_px, _) = dst_u16.as_chunks_mut::<CH>();
+    let src_cols = src_px.len();
+    let dst_cols = dst_px.len().min(src_cols.div_ceil(2));
+    let last_c = src_cols - 1;
+    for (offset, dst_p) in dst_px[dc_start..dst_cols].iter_mut().enumerate() {
+        let sc = (dc_start + offset) * 2;
+        let p0 = src_px[sc - 2];
+        let p1 = src_px[sc - 1];
+        let p2 = src_px[sc];
+        let p3 = src_px[(sc + 1).min(last_c)];
+        let p4 = src_px[(sc + 2).min(last_c)];
+        for k in 0..CH {
+            dst_p[k] = u16::from(p0[k])
+                + 4 * u16::from(p1[k])
+                + 6 * u16::from(p2[k])
+                + 4 * u16::from(p3[k])
+                + u16::from(p4[k]);
+        }
+    }
+}
+
+#[inline]
+fn pyr_up_horiz_tail_scalar<const CH: usize>(src_row: &[u8], dst_u16: &mut [u16], c_start: usize) {
+    let (src_px, _) = src_row.as_chunks::<CH>();
+    let (dst_px, _) = dst_u16.as_chunks_mut::<CH>();
+    let src_cols = src_px.len().min(dst_px.len() / 2);
+    let last_c = src_cols - 1;
+    for c in c_start..last_c {
+        let prev = src_px[c - 1];
+        let cur = src_px[c];
+        let next = src_px[c + 1];
+        for k in 0..CH {
+            dst_px[c * 2][k] = u16::from(prev[k]) + 6 * u16::from(cur[k]) + u16::from(next[k]);
+            dst_px[c * 2 + 1][k] = 4 * (u16::from(cur[k]) + u16::from(next[k]));
+        }
+    }
+    let prev = src_px[last_c - 1];
+    let cur = src_px[last_c];
+    for k in 0..CH {
+        dst_px[last_c * 2][k] = u16::from(prev[k]) + 7 * u16::from(cur[k]);
+        dst_px[last_c * 2 + 1][k] = 8 * u16::from(cur[k]);
+    }
+}
+
+/// AVX2 1-channel decimated horizontal 5-tap `[1, 4, 6, 4, 1]` sum (`u8 -> u16`), 8 dst px/iter.
+///
+/// SAFETY: Caller must verify `std::arch::is_x86_feature_detected!("avx2")`.
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn pyr_down_horiz_row_ch1_avx2(src_row: &[u8], dst_u16: &mut [u16]) {
+    let src_cols = src_row.len();
+    let dst_cols = dst_u16.len().min(src_cols.div_ceil(2));
+    if src_cols < 20 || dst_cols < 9 {
+        pyr_down_horiz_row_ch1_scalar(src_row, dst_u16);
+        return;
+    }
+
+    dst_u16[0] = 11 * u16::from(src_row[0]) + 4 * u16::from(src_row[1]) + u16::from(src_row[2]);
+    let mut dc = 1usize;
+    let ev_mask = _mm_setr_epi8(0, 2, 4, 6, 8, 10, 12, 14, -1, -1, -1, -1, -1, -1, -1, -1);
+    let sp = src_row.as_ptr();
+    let dp = dst_u16.as_mut_ptr();
+
+    while dc + 8 <= dst_cols && 2 * dc + 18 <= src_cols {
+        let sc = dc * 2;
+        // SAFETY: `dc >= 1` (`sc >= 2`), `2 * dc + 18 <= src_cols` guarantees 16 readable bytes
+        // at `sc - 2 ..= sc + 2`, and `dc + 8 <= dst_cols` guarantees 16 writable bytes at `dp.add(dc)`.
+        unsafe {
+            let p0 = _mm_cvtepu8_epi16(_mm_shuffle_epi8(
+                _mm_loadu_si128(sp.add(sc - 2).cast::<__m128i>()),
+                ev_mask,
+            ));
+            let p1 = _mm_cvtepu8_epi16(_mm_shuffle_epi8(
+                _mm_loadu_si128(sp.add(sc - 1).cast::<__m128i>()),
+                ev_mask,
+            ));
+            let p2 = _mm_cvtepu8_epi16(_mm_shuffle_epi8(
+                _mm_loadu_si128(sp.add(sc).cast::<__m128i>()),
+                ev_mask,
+            ));
+            let p3 = _mm_cvtepu8_epi16(_mm_shuffle_epi8(
+                _mm_loadu_si128(sp.add(sc + 1).cast::<__m128i>()),
+                ev_mask,
+            ));
+            let p4 = _mm_cvtepu8_epi16(_mm_shuffle_epi8(
+                _mm_loadu_si128(sp.add(sc + 2).cast::<__m128i>()),
+                ev_mask,
+            ));
+
+            let sum = _mm_add_epi16(
+                _mm_add_epi16(
+                    _mm_add_epi16(p0, p4),
+                    _mm_slli_epi16::<2>(_mm_add_epi16(_mm_add_epi16(p1, p3), p2)),
+                ),
+                _mm_slli_epi16::<1>(p2),
+            );
+            _mm_storeu_si128(dp.add(dc).cast::<__m128i>(), sum);
+        }
+        dc += 8;
+    }
+
+    if dc < dst_cols {
+        pyr_down_horiz_tail_scalar::<1>(src_row, dst_u16, dc);
+    }
+}
+
+/// AVX2 3-channel decimated horizontal 5-tap `[1, 4, 6, 4, 1]` sum (`u8 -> u16`), 4 dst px/iter.
+///
+/// SAFETY: Caller must verify `std::arch::is_x86_feature_detected!("avx2")`.
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn pyr_down_horiz_row_ch3_avx2(src_row: &[u8], dst_u16: &mut [u16]) {
+    let src_cols = src_row.len() / 3;
+    let dst_cols = (dst_u16.len() / 3).min(src_cols.div_ceil(2));
+    if src_cols < 12 || dst_cols < 5 {
+        pyr_down_horiz_row_ch3_scalar(src_row, dst_u16);
+        return;
+    }
+
+    for k in 0..3 {
+        dst_u16[k] =
+            11 * u16::from(src_row[k]) + 4 * u16::from(src_row[3 + k]) + u16::from(src_row[6 + k]);
+    }
+    let mut dc = 1usize;
+
+    let m0_v0 = _mm_setr_epi8(0, 1, 2, 6, 7, 8, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+    let m0_v1 = _mm_setr_epi8(-1, -1, -1, -1, -1, -1, 0, 1, 2, 6, 7, 8, -1, -1, -1, -1);
+
+    let m1_v0 = _mm_setr_epi8(3, 4, 5, 9, 10, 11, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+    let m1_v1 = _mm_setr_epi8(-1, -1, -1, -1, -1, -1, 3, 4, 5, 9, 10, 11, -1, -1, -1, -1);
+
+    let m2_v0 = _mm_setr_epi8(6, 7, 8, 12, 13, 14, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+    let m2_v1 = _mm_setr_epi8(-1, -1, -1, -1, -1, -1, 6, 7, 8, 12, 13, 14, -1, -1, -1, -1);
+
+    let m3_v0 = _mm_setr_epi8(
+        9, 10, 11, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    );
+    let m3_v1 = _mm_setr_epi8(-1, -1, -1, 3, 4, 5, 9, 10, 11, -1, -1, -1, -1, -1, -1, -1);
+    let m3_v2 = _mm_setr_epi8(-1, -1, -1, -1, -1, -1, -1, -1, -1, 7, 8, 9, -1, -1, -1, -1);
+
+    let m4_v1 = _mm_setr_epi8(0, 1, 2, 6, 7, 8, 12, 13, 14, -1, -1, -1, -1, -1, -1, -1);
+    let m4_v2 = _mm_setr_epi8(
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, 10, 11, 12, -1, -1, -1, -1,
+    );
+
+    let sp = src_row.as_ptr();
+    let dp = dst_u16.as_mut_ptr();
+
+    while dc + 4 <= dst_cols && 2 * dc + 10 <= src_cols {
+        let base = (dc * 2 - 2) * 3;
+        // SAFETY: `2 * dc + 10 <= src_cols` guarantees `base + 36 <= src_cols * 3` (covering
+        // 16-byte loads at `base`, `base + 12`, `base + 20`), and `dc + 4 <= dst_cols` guarantees
+        // 12 writable `u16` elements (24 bytes) at `dp.add(dc * 3)`.
+        unsafe {
+            let v0 = _mm_loadu_si128(sp.add(base).cast::<__m128i>());
+            let v1 = _mm_loadu_si128(sp.add(base + 12).cast::<__m128i>());
+            let v2 = _mm_loadu_si128(sp.add(base + 20).cast::<__m128i>());
+
+            let p0 = _mm256_cvtepu8_epi16(_mm_or_si128(
+                _mm_shuffle_epi8(v0, m0_v0),
+                _mm_shuffle_epi8(v1, m0_v1),
+            ));
+            let p1 = _mm256_cvtepu8_epi16(_mm_or_si128(
+                _mm_shuffle_epi8(v0, m1_v0),
+                _mm_shuffle_epi8(v1, m1_v1),
+            ));
+            let p2 = _mm256_cvtepu8_epi16(_mm_or_si128(
+                _mm_shuffle_epi8(v0, m2_v0),
+                _mm_shuffle_epi8(v1, m2_v1),
+            ));
+            let p3 = _mm256_cvtepu8_epi16(_mm_or_si128(
+                _mm_or_si128(_mm_shuffle_epi8(v0, m3_v0), _mm_shuffle_epi8(v1, m3_v1)),
+                _mm_shuffle_epi8(v2, m3_v2),
+            ));
+            let p4 = _mm256_cvtepu8_epi16(_mm_or_si128(
+                _mm_shuffle_epi8(v1, m4_v1),
+                _mm_shuffle_epi8(v2, m4_v2),
+            ));
+
+            let sum = _mm256_add_epi16(
+                _mm256_add_epi16(
+                    _mm256_add_epi16(p0, p4),
+                    _mm256_slli_epi16::<2>(_mm256_add_epi16(_mm256_add_epi16(p1, p3), p2)),
+                ),
+                _mm256_slli_epi16::<1>(p2),
+            );
+            let out_ptr = dp.add(dc * 3);
+            _mm_storeu_si128(out_ptr.cast::<__m128i>(), _mm256_castsi256_si128(sum));
+            _mm_storel_epi64(
+                out_ptr.add(8).cast::<__m128i>(),
+                _mm256_extracti128_si256::<1>(sum),
+            );
+        }
+        dc += 4;
+    }
+
+    if dc < dst_cols {
+        pyr_down_horiz_tail_scalar::<3>(src_row, dst_u16, dc);
+    }
+}
+
+/// AVX2 4-channel decimated horizontal 5-tap `[1, 4, 6, 4, 1]` sum (`u8 -> u16`), 4 dst px/iter.
+///
+/// SAFETY: Caller must verify `std::arch::is_x86_feature_detected!("avx2")`.
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn pyr_down_horiz_row_ch4_avx2(src_row: &[u8], dst_u16: &mut [u16]) {
+    let src_cols = src_row.len() / 4;
+    let dst_cols = (dst_u16.len() / 4).min(src_cols.div_ceil(2));
+    if src_cols < 12 || dst_cols < 5 {
+        pyr_down_horiz_row_ch4_scalar(src_row, dst_u16);
+        return;
+    }
+
+    for k in 0..4 {
+        dst_u16[k] =
+            11 * u16::from(src_row[k]) + 4 * u16::from(src_row[4 + k]) + u16::from(src_row[8 + k]);
+    }
+    let mut dc = 1usize;
+    let sp = src_row.as_ptr();
+    let dp = dst_u16.as_mut_ptr();
+
+    while dc + 4 <= dst_cols && 2 * dc + 10 <= src_cols {
+        let sc = dc * 2;
+        // SAFETY: `2 * dc + 10 <= src_cols` guarantees 32 readable bytes (8 RGBA pixels) at
+        // `(sc - 2) * 4 ..= (sc + 2) * 4`, and `dc + 4 <= dst_cols` guarantees 16 writable `u16`s.
+        unsafe {
+            let load_even4 = |px_off: usize| -> __m256i {
+                let lo = _mm_loadu_si128(sp.add(px_off * 4).cast::<__m128i>());
+                let hi = _mm_loadu_si128(sp.add((px_off + 4) * 4).cast::<__m128i>());
+                let evens = _mm_castps_si128(_mm_shuffle_ps::<0x88>(
+                    _mm_castsi128_ps(lo),
+                    _mm_castsi128_ps(hi),
+                ));
+                _mm256_cvtepu8_epi16(evens)
+            };
+            let p0 = load_even4(sc - 2);
+            let p1 = load_even4(sc - 1);
+            let p2 = load_even4(sc);
+            let p3 = load_even4(sc + 1);
+            let p4 = load_even4(sc + 2);
+
+            let sum = _mm256_add_epi16(
+                _mm256_add_epi16(
+                    _mm256_add_epi16(p0, p4),
+                    _mm256_slli_epi16::<2>(_mm256_add_epi16(_mm256_add_epi16(p1, p3), p2)),
+                ),
+                _mm256_slli_epi16::<1>(p2),
+            );
+            _mm256_storeu_si256(dp.add(dc * 4).cast::<__m256i>(), sum);
+        }
+        dc += 4;
+    }
+
+    if dc < dst_cols {
+        pyr_down_horiz_tail_scalar::<4>(src_row, dst_u16, dc);
+    }
+}
+
+/// AVX2 vertical 5-tap `[1, 4, 6, 4, 1]` `u16 -> u8` reduction (`(sum + 128) >> 8`), 16 elems/iter.
+///
+/// SAFETY: Caller must verify `std::arch::is_x86_feature_detected!("avx2")`.
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn pyr_down_vert_u16_row_avx2(
+    s0: &[u16],
+    s1: &[u16],
+    s2: &[u16],
+    s3: &[u16],
+    s4: &[u16],
+    dst: &mut [u8],
+) {
+    let n = dst
+        .len()
+        .min(s0.len())
+        .min(s1.len())
+        .min(s2.len())
+        .min(s3.len())
+        .min(s4.len());
+    let mut i = 0usize;
+
+    if n >= 16 {
+        let bias = _mm256_set1_epi16(128);
+        let p0 = s0.as_ptr();
+        let p1 = s1.as_ptr();
+        let p2 = s2.as_ptr();
+        let p3 = s3.as_ptr();
+        let p4 = s4.as_ptr();
+        let dp = dst.as_mut_ptr();
+
+        while i + 16 <= n {
+            // SAFETY: `i + 16 <= n` guarantees 32 readable bytes in each input slice and 16
+            // writable bytes in `dst`. Max `sum + 128 = 65_408 <= u16::MAX`; logical right shift
+            // by 8 produces `[0..=255]` before saturating pack.
+            unsafe {
+                let a = _mm256_loadu_si256(p0.add(i).cast::<__m256i>());
+                let b = _mm256_loadu_si256(p1.add(i).cast::<__m256i>());
+                let c = _mm256_loadu_si256(p2.add(i).cast::<__m256i>());
+                let e = _mm256_loadu_si256(p3.add(i).cast::<__m256i>());
+                let f = _mm256_loadu_si256(p4.add(i).cast::<__m256i>());
+
+                let sum = _mm256_add_epi16(
+                    _mm256_add_epi16(
+                        _mm256_add_epi16(a, f),
+                        _mm256_slli_epi16::<2>(_mm256_add_epi16(_mm256_add_epi16(b, e), c)),
+                    ),
+                    _mm256_add_epi16(_mm256_slli_epi16::<1>(c), bias),
+                );
+                let out = pack_u16x16_to_u8x16(_mm256_srli_epi16::<8>(sum));
+                _mm_storeu_si128(dp.add(i).cast::<__m128i>(), out);
+            }
+            i += 16;
+        }
+    }
+
+    if i < n {
+        pyr_down_vert_u16_row_scalar(
+            &s0[i..n],
+            &s1[i..n],
+            &s2[i..n],
+            &s3[i..n],
+            &s4[i..n],
+            &mut dst[i..n],
+        );
+    }
+}
+
+/// AVX2 1-channel horizontal polyphase `[1, 6, 1]` / `[4, 4]` upsample (`u8 -> u16`), 8 src px/iter.
+///
+/// SAFETY: Caller must verify `std::arch::is_x86_feature_detected!("avx2")`.
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn pyr_up_horiz_row_ch1_avx2(src_row: &[u8], dst_u16: &mut [u16]) {
+    let src_cols = src_row.len().min(dst_u16.len() / 2);
+    if src_cols < 10 {
+        pyr_up_horiz_row_ch1_scalar(src_row, dst_u16);
+        return;
+    }
+
+    dst_u16[0] = 7 * u16::from(src_row[0]) + u16::from(src_row[1]);
+    dst_u16[1] = 4 * (u16::from(src_row[0]) + u16::from(src_row[1]));
+    let last_c = src_cols - 1;
+    let mut c = 1usize;
+    let sp = src_row.as_ptr();
+    let dp = dst_u16.as_mut_ptr();
+
+    while c + 8 <= last_c {
+        // SAFETY: `c >= 1` and `c + 8 <= last_c` guarantee 8 readable bytes at `c-1, c, c+1`
+        // and 16 writable `u16`s at `c * 2`.
+        unsafe {
+            let p = _mm_cvtepu8_epi16(_mm_loadl_epi64(sp.add(c - 1).cast::<__m128i>()));
+            let cur = _mm_cvtepu8_epi16(_mm_loadl_epi64(sp.add(c).cast::<__m128i>()));
+            let n = _mm_cvtepu8_epi16(_mm_loadl_epi64(sp.add(c + 1).cast::<__m128i>()));
+
+            let even = _mm_add_epi16(
+                _mm_add_epi16(p, n),
+                _mm_add_epi16(_mm_slli_epi16::<2>(cur), _mm_slli_epi16::<1>(cur)),
+            );
+            let odd = _mm_slli_epi16::<2>(_mm_add_epi16(cur, n));
+            _mm_storeu_si128(
+                dp.add(c * 2).cast::<__m128i>(),
+                _mm_unpacklo_epi16(even, odd),
+            );
+            _mm_storeu_si128(
+                dp.add(c * 2 + 8).cast::<__m128i>(),
+                _mm_unpackhi_epi16(even, odd),
+            );
+        }
+        c += 8;
+    }
+
+    pyr_up_horiz_tail_scalar::<1>(src_row, dst_u16, c);
+}
+
+/// AVX2 3-channel horizontal polyphase `[1, 6, 1]` / `[4, 4]` upsample (`u8 -> u16`), 4 src px/iter.
+///
+/// SAFETY: Caller must verify `std::arch::is_x86_feature_detected!("avx2")`.
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn pyr_up_horiz_row_ch3_avx2(src_row: &[u8], dst_u16: &mut [u16]) {
+    let src_cols = (src_row.len() / 3).min(dst_u16.len() / 6);
+    if src_cols < 8 {
+        pyr_up_horiz_row_ch3_scalar(src_row, dst_u16);
+        return;
+    }
+
+    for k in 0..3 {
+        dst_u16[k] = 7 * u16::from(src_row[k]) + u16::from(src_row[3 + k]);
+        dst_u16[3 + k] = 4 * (u16::from(src_row[k]) + u16::from(src_row[3 + k]));
+    }
+    let last_c = src_cols - 1;
+    let mut c = 1usize;
+    let sp = src_row.as_ptr();
+    let mut even_buf = [0u16; 16];
+    let mut odd_buf = [0u16; 16];
+
+    while c + 4 <= last_c && (c + 1) * 3 + 16 <= src_row.len() {
+        // SAFETY: `(c + 1) * 3 + 16 <= src_row.len()` guarantees 16 readable bytes at `(c-1)*3`,
+        // `c*3`, `(c+1)*3`, and `even_buf`/`odd_buf` each hold 16 `u16` elements (32 bytes).
+        unsafe {
+            let p = _mm256_cvtepu8_epi16(_mm_loadu_si128(sp.add((c - 1) * 3).cast::<__m128i>()));
+            let cur = _mm256_cvtepu8_epi16(_mm_loadu_si128(sp.add(c * 3).cast::<__m128i>()));
+            let n = _mm256_cvtepu8_epi16(_mm_loadu_si128(sp.add((c + 1) * 3).cast::<__m128i>()));
+
+            let even = _mm256_add_epi16(
+                _mm256_add_epi16(p, n),
+                _mm256_add_epi16(_mm256_slli_epi16::<2>(cur), _mm256_slli_epi16::<1>(cur)),
+            );
+            let odd = _mm256_slli_epi16::<2>(_mm256_add_epi16(cur, n));
+            _mm256_storeu_si256(even_buf.as_mut_ptr().cast::<__m256i>(), even);
+            _mm256_storeu_si256(odd_buf.as_mut_ptr().cast::<__m256i>(), odd);
+        }
+        let base_out = c * 6;
+        for px_i in 0..4 {
+            let src_off = px_i * 3;
+            let dst_off = base_out + px_i * 6;
+            dst_u16[dst_off..dst_off + 3].copy_from_slice(&even_buf[src_off..src_off + 3]);
+            dst_u16[dst_off + 3..dst_off + 6].copy_from_slice(&odd_buf[src_off..src_off + 3]);
+        }
+        c += 4;
+    }
+
+    pyr_up_horiz_tail_scalar::<3>(src_row, dst_u16, c);
+}
+
+/// AVX2 4-channel horizontal polyphase `[1, 6, 1]` / `[4, 4]` upsample (`u8 -> u16`), 4 src px/iter.
+///
+/// SAFETY: Caller must verify `std::arch::is_x86_feature_detected!("avx2")`.
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn pyr_up_horiz_row_ch4_avx2(src_row: &[u8], dst_u16: &mut [u16]) {
+    let src_cols = (src_row.len() / 4).min(dst_u16.len() / 8);
+    if src_cols < 6 {
+        pyr_up_horiz_row_ch4_scalar(src_row, dst_u16);
+        return;
+    }
+
+    for k in 0..4 {
+        dst_u16[k] = 7 * u16::from(src_row[k]) + u16::from(src_row[4 + k]);
+        dst_u16[4 + k] = 4 * (u16::from(src_row[k]) + u16::from(src_row[4 + k]));
+    }
+    let last_c = src_cols - 1;
+    let mut c = 1usize;
+    let sp = src_row.as_ptr();
+    let dp = dst_u16.as_mut_ptr();
+
+    while c + 4 <= last_c {
+        // SAFETY: `c >= 1` and `c + 4 <= last_c` guarantee 16 readable bytes at `(c-1)*4`, `c*4`,
+        // `(c+1)*4`, and 32 writable `u16`s at `c * 8`.
+        unsafe {
+            let p = _mm256_cvtepu8_epi16(_mm_loadu_si128(sp.add((c - 1) * 4).cast::<__m128i>()));
+            let cur = _mm256_cvtepu8_epi16(_mm_loadu_si128(sp.add(c * 4).cast::<__m128i>()));
+            let n = _mm256_cvtepu8_epi16(_mm_loadu_si128(sp.add((c + 1) * 4).cast::<__m128i>()));
+
+            let even = _mm256_add_epi16(
+                _mm256_add_epi16(p, n),
+                _mm256_add_epi16(_mm256_slli_epi16::<2>(cur), _mm256_slli_epi16::<1>(cur)),
+            );
+            let odd = _mm256_slli_epi16::<2>(_mm256_add_epi16(cur, n));
+
+            let lo = _mm256_unpacklo_epi64(even, odd); // [e0, o0 | e2, o2]
+            let hi = _mm256_unpackhi_epi64(even, odd); // [e1, o1 | e3, o3]
+            let out_base = dp.add(c * 8);
+            _mm_storeu_si128(out_base.cast::<__m128i>(), _mm256_castsi256_si128(lo));
+            _mm_storeu_si128(
+                out_base.add(8).cast::<__m128i>(),
+                _mm256_castsi256_si128(hi),
+            );
+            _mm_storeu_si128(
+                out_base.add(16).cast::<__m128i>(),
+                _mm256_extracti128_si256::<1>(lo),
+            );
+            _mm_storeu_si128(
+                out_base.add(24).cast::<__m128i>(),
+                _mm256_extracti128_si256::<1>(hi),
+            );
+        }
+        c += 4;
+    }
+
+    pyr_up_horiz_tail_scalar::<4>(src_row, dst_u16, c);
+}
+
+/// AVX2 vertical even-row polyphase `[1, 6, 1]` `u16 -> u8` (`(sum + 32) >> 6`), 16 elems/iter.
+///
+/// SAFETY: Caller must verify `std::arch::is_x86_feature_detected!("avx2")`.
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn pyr_up_vert_even_u16_row_avx2(
+    s_prev: &[u16],
+    s_cur: &[u16],
+    s_next: &[u16],
+    dst: &mut [u8],
+) {
+    let n = dst
+        .len()
+        .min(s_prev.len())
+        .min(s_cur.len())
+        .min(s_next.len());
+    let mut i = 0usize;
+
+    if n >= 16 {
+        let bias = _mm256_set1_epi16(32);
+        let p0 = s_prev.as_ptr();
+        let p1 = s_cur.as_ptr();
+        let p2 = s_next.as_ptr();
+        let dp = dst.as_mut_ptr();
+
+        while i + 16 <= n {
+            // SAFETY: `i + 16 <= n` guarantees 32 readable bytes in each input slice and 16
+            // writable bytes in `dst`. Max `sum + 32 = 16_352 << u16::MAX`.
+            unsafe {
+                let a = _mm256_loadu_si256(p0.add(i).cast::<__m256i>());
+                let b = _mm256_loadu_si256(p1.add(i).cast::<__m256i>());
+                let c = _mm256_loadu_si256(p2.add(i).cast::<__m256i>());
+                let sum = _mm256_add_epi16(
+                    _mm256_add_epi16(_mm256_add_epi16(a, c), bias),
+                    _mm256_add_epi16(_mm256_slli_epi16::<2>(b), _mm256_slli_epi16::<1>(b)),
+                );
+                let out = pack_u16x16_to_u8x16(_mm256_srli_epi16::<6>(sum));
+                _mm_storeu_si128(dp.add(i).cast::<__m128i>(), out);
+            }
+            i += 16;
+        }
+    }
+
+    if i < n {
+        pyr_up_vert_even_u16_row_scalar(&s_prev[i..n], &s_cur[i..n], &s_next[i..n], &mut dst[i..n]);
+    }
+}
+
+/// AVX2 vertical odd-row polyphase `[4, 4]` `u16 -> u8` (`(b + c + 8) >> 4`), 16 elems/iter.
+///
+/// SAFETY: Caller must verify `std::arch::is_x86_feature_detected!("avx2")`.
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn pyr_up_vert_odd_u16_row_avx2(s_cur: &[u16], s_next: &[u16], dst: &mut [u8]) {
+    let n = dst.len().min(s_cur.len()).min(s_next.len());
+    let mut i = 0usize;
+
+    if n >= 16 {
+        let bias = _mm256_set1_epi16(8);
+        let p1 = s_cur.as_ptr();
+        let p2 = s_next.as_ptr();
+        let dp = dst.as_mut_ptr();
+
+        while i + 16 <= n {
+            // SAFETY: `i + 16 <= n` guarantees 32 readable bytes in each input slice and 16
+            // writable bytes in `dst`. Max `b + c + 8 = 4_088 << u16::MAX`.
+            unsafe {
+                let b = _mm256_loadu_si256(p1.add(i).cast::<__m256i>());
+                let c = _mm256_loadu_si256(p2.add(i).cast::<__m256i>());
+                let sum = _mm256_add_epi16(_mm256_add_epi16(b, c), bias);
+                let out = pack_u16x16_to_u8x16(_mm256_srli_epi16::<4>(sum));
+                _mm_storeu_si128(dp.add(i).cast::<__m128i>(), out);
+            }
+            i += 16;
+        }
+    }
+
+    if i < n {
+        pyr_up_vert_odd_u16_row_scalar(&s_cur[i..n], &s_next[i..n], &mut dst[i..n]);
     }
 }

@@ -2,13 +2,43 @@
 //! [`pyr_up`], [`pyr_up_into`]).
 //!
 //! Both operators use the standard OpenCV 5×5 separable binomial Gaussian kernel
-//! `w = [1, 4, 6, 4, 1]` with edge-replicate border clamping and single-rounding fixed-point
-//! intermediate accumulation (`u16` sums stored inside `&mut ScratchBuf`), achieving exact
-//! energy conservation on constant images and zero steady-state heap allocations in `*_into`
-//! loops.
+//! `w = [1, 4, 6, 4, 1]` with edge-replicate border clamping and single-rounding 16-bit (`u16`)
+//! SIMD intermediate accumulation:
+//! - For typical image widths (`dst_cols * channels <= 4096`, covering 720p/1080p BGR), horizontal
+//!   and vertical passes are fused inside a single parallel row-stripe sweep using a stack-resident
+//!   L1 ring buffer (5 rows for `pyr_down`, 3 rows for `pyr_up`), eliminating the full-frame DRAM
+//!   intermediate round-trip.
+//! - Ultra-wide images (`dst_cols * channels > 4096`) fall back seamlessly to `&mut ScratchBuf`
+//!   using the same 16-bit SIMD and parallel stripe kernels with zero steady-state allocations.
 
 use crate::core::mat::{ElementType, Mat, ScratchBuf};
+use crate::core::parallel::for_each_uniform_row_stripe_mut;
 use crate::error::{Result, RustCvError};
+
+/// Maximum output elements per row (`dst_cols * channels`) eligible for the stack-resident L1
+/// `u16` ring buffer (covers up to 1080p BGR `pyr_down` at 2880 elems and 720p BGR `pyr_up` at
+/// 3840 elems). Wider rows fall back to `&mut ScratchBuf`.
+const PYR_RING_MAX_ELEMS: usize = 4096;
+
+#[inline]
+fn pyr_down_horiz_dispatch(src_row: &[u8], dst_u16: &mut [u16], ch: usize) {
+    match ch {
+        1 => crate::simd::pyr_down_horiz_row_ch1(src_row, dst_u16),
+        3 => crate::simd::pyr_down_horiz_row_ch3(src_row, dst_u16),
+        4 => crate::simd::pyr_down_horiz_row_ch4(src_row, dst_u16),
+        _ => unreachable!("channels validated as 1, 3, or 4"),
+    }
+}
+
+#[inline]
+fn pyr_up_horiz_dispatch(src_row: &[u8], dst_u16: &mut [u16], ch: usize) {
+    match ch {
+        1 => crate::simd::pyr_up_horiz_row_ch1(src_row, dst_u16),
+        3 => crate::simd::pyr_up_horiz_row_ch3(src_row, dst_u16),
+        4 => crate::simd::pyr_up_horiz_row_ch4(src_row, dst_u16),
+        _ => unreachable!("channels validated as 1, 3, or 4"),
+    }
+}
 
 /// Validates that `src` is a non-empty `U8` interleaved (`HWC`) matrix with `1`, `3`, or `4`
 /// channels and a non-overlapping row stride (`step >= cols * channels`).
@@ -108,10 +138,74 @@ pub fn pyr_down_into(src: &Mat, dst: &mut Mat, scratch: &mut ScratchBuf) -> Resu
     let row_elems = dst_cols_u.checked_mul(ch).ok_or_else(|| {
         RustCvError::InvalidDimensions("pyr_down: row width overflow".to_string())
     })?;
+
+    // Fast path: fused single-pass L1 ring-buffer stripe execution (no DRAM intermediate buffer).
+    if row_elems <= PYR_RING_MAX_ELEMS {
+        dst.ensure_size(dst_rows, dst_cols, src.channels, ElementType::U8)?;
+        dst.color_space = src.color_space;
+        dst.color_range = src.color_range;
+
+        let last_r = src_rows_u - 1;
+        for_each_uniform_row_stripe_mut(
+            &mut dst.data,
+            dst_rows_u,
+            dst_cols_u,
+            row_elems,
+            |dr_start, chunk| {
+                // 5-row stack ring buffer (`<= 40 KiB`), indexed by `sr % 5`.
+                // Because `r4 - r0 <= 4` for every destination row, any two distinct required
+                // source rows differ by `1..=4` and can never collide modulo 5.
+                let mut ring = [0u16; 5 * PYR_RING_MAX_ELEMS];
+                let mut cached_sr = [usize::MAX; 5];
+
+                for (local_dr, dst_row) in chunk.chunks_exact_mut(row_elems).enumerate() {
+                    let sr = (dr_start + local_dr) * 2;
+                    let r_idx = [
+                        sr.saturating_sub(2),
+                        sr.saturating_sub(1),
+                        sr,
+                        (sr + 1).min(last_r),
+                        (sr + 2).min(last_r),
+                    ];
+                    for &r in &r_idx {
+                        let slot = r % 5;
+                        if cached_sr[slot] != r {
+                            let start = slot * row_elems;
+                            pyr_down_horiz_dispatch(
+                                src.row_bytes(r as i32),
+                                &mut ring[start..start + row_elems],
+                                ch,
+                            );
+                            cached_sr[slot] = r;
+                        }
+                    }
+
+                    let s0 = r_idx[0] % 5 * row_elems;
+                    let s1 = r_idx[1] % 5 * row_elems;
+                    let s2 = r_idx[2] % 5 * row_elems;
+                    let s3 = r_idx[3] % 5 * row_elems;
+                    let s4 = r_idx[4] % 5 * row_elems;
+                    crate::simd::pyr_down_vert_u16_row(
+                        &ring[s0..s0 + row_elems],
+                        &ring[s1..s1 + row_elems],
+                        &ring[s2..s2 + row_elems],
+                        &ring[s3..s3 + row_elems],
+                        &ring[s4..s4 + row_elems],
+                        dst_row,
+                    );
+                }
+            },
+        );
+        return Ok(());
+    }
+
+    // Ultra-wide fallback (`row_elems > PYR_RING_MAX_ELEMS`): reuse `&mut ScratchBuf` with
+    // guaranteed 2-byte alignment, SIMD horizontal & vertical passes, and parallel stripes.
+    let total_u16 = src_rows_u.checked_mul(row_elems).ok_or_else(|| {
+        RustCvError::InvalidDimensions("pyr_down: scratch element count overflow".to_string())
+    })?;
     let scratch_bytes = checked_scratch_bytes(
-        src_rows_u
-            .checked_mul(row_elems)
-            .and_then(|v| v.checked_mul(2)),
+        total_u16.checked_mul(2).and_then(|v| v.checked_add(1)),
         "pyr_down",
     )?;
 
@@ -120,144 +214,63 @@ pub fn pyr_down_into(src: &Mat, dst: &mut Mat, scratch: &mut ScratchBuf) -> Resu
     dst.color_space = src.color_space;
     dst.color_range = src.color_range;
 
-    let (tmp_u16, _) = tmp_bytes.as_chunks_mut::<2>();
+    let align_off = tmp_bytes
+        .as_ptr()
+        .align_offset(core::mem::align_of::<u16>());
+    let aligned_bytes = &mut tmp_bytes[align_off..align_off + total_u16 * 2];
+    let tmp_row_bytes = row_elems * 2;
 
-    // Pass 1: Horizontal `[1, 4, 6, 4, 1]` accumulation at even source columns `2 * dc`.
-    match ch {
-        1 => pyr_down_horiz::<1>(src, tmp_u16, dst_cols_u)?,
-        3 => pyr_down_horiz::<3>(src, tmp_u16, dst_cols_u)?,
-        4 => pyr_down_horiz::<4>(src, tmp_u16, dst_cols_u)?,
-        _ => unreachable!("channels validated as 1, 3, or 4"),
-    }
+    // Pass 1: Parallel SIMD horizontal `[1, 4, 6, 4, 1]` into 2-byte-aligned `ScratchBuf`.
+    for_each_uniform_row_stripe_mut(
+        aligned_bytes,
+        src_rows_u,
+        dst_cols_u,
+        tmp_row_bytes,
+        |r_start, chunk| {
+            for (local_r, row_bytes) in chunk.chunks_exact_mut(tmp_row_bytes).enumerate() {
+                // SAFETY: `aligned_bytes` is 2-byte aligned and `tmp_row_bytes = row_elems * 2`
+                // is even, so `row_bytes` is 2-byte aligned with exact length `row_elems * 2`,
+                // initialized `u8` backing, and exclusive mutable borrow.
+                let row_u16 = unsafe {
+                    core::slice::from_raw_parts_mut(row_bytes.as_mut_ptr().cast::<u16>(), row_elems)
+                };
+                pyr_down_horiz_dispatch(src.row_bytes((r_start + local_r) as i32), row_u16, ch);
+            }
+        },
+    );
 
-    // Pass 2: Vertical `[1, 4, 6, 4, 1]` accumulation at even source rows `2 * dr`,
-    // followed by exact single-rounding `(sum + 128) >> 8`.
-    pyr_down_vert(tmp_u16, &mut dst.data, src_rows_u, dst_rows_u, row_elems);
+    // SAFETY: `aligned_bytes` is 2-byte aligned with length `total_u16 * 2`, fully initialized
+    // by Pass 1 above, and borrowed immutably during Pass 2.
+    let tmp_u16 =
+        unsafe { core::slice::from_raw_parts(aligned_bytes.as_ptr().cast::<u16>(), total_u16) };
+
+    // Pass 2: Parallel SIMD vertical `[1, 4, 6, 4, 1]` reduction (`(sum + 128) >> 8`).
+    let last_r = src_rows_u - 1;
+    for_each_uniform_row_stripe_mut(
+        &mut dst.data,
+        dst_rows_u,
+        dst_cols_u,
+        row_elems,
+        |dr_start, chunk| {
+            for (local_dr, dst_row) in chunk.chunks_exact_mut(row_elems).enumerate() {
+                let sr = (dr_start + local_dr) * 2;
+                let r0 = sr.saturating_sub(2) * row_elems;
+                let r1 = sr.saturating_sub(1) * row_elems;
+                let r2 = sr * row_elems;
+                let r3 = (sr + 1).min(last_r) * row_elems;
+                let r4 = (sr + 2).min(last_r) * row_elems;
+                crate::simd::pyr_down_vert_u16_row(
+                    &tmp_u16[r0..r0 + row_elems],
+                    &tmp_u16[r1..r1 + row_elems],
+                    &tmp_u16[r2..r2 + row_elems],
+                    &tmp_u16[r3..r3 + row_elems],
+                    &tmp_u16[r4..r4 + row_elems],
+                    dst_row,
+                );
+            }
+        },
+    );
     Ok(())
-}
-
-/// Horizontal `[1, 4, 6, 4, 1]` pass for [`pyr_down_into`] evaluated at decimated columns `2 * dc`.
-fn pyr_down_horiz<const CH: usize>(src: &Mat, tmp: &mut [[u8; 2]], dst_cols: usize) -> Result<()> {
-    let src_rows = src.rows as usize;
-    let src_cols = src.cols as usize;
-    let last_c = src_cols - 1;
-    let row_elems = dst_cols * CH;
-    // Interior `dc` in `1..interior_end` guarantees `2 * dc >= 2` and `2 * dc + 2 <= last_c`,
-    // eliminating all border clamping branches in the hot inner loop.
-    let interior_end = if src_cols >= 5 { (src_cols - 1) / 2 } else { 1 };
-
-    for r in 0..src_rows {
-        let src_row = src.try_row_bytes(r as i32)?;
-        let (src_px, _) = src_row.as_chunks::<CH>();
-        let tmp_row = &mut tmp[r * row_elems..(r + 1) * row_elems];
-        let (tmp_px, _) = tmp_row.as_chunks_mut::<CH>();
-
-        if src_cols < 5 {
-            for (dc, dst_p) in tmp_px.iter_mut().enumerate() {
-                let sc = dc * 2;
-                let p0 = src_px[sc.saturating_sub(2)];
-                let p1 = src_px[sc.saturating_sub(1)];
-                let p2 = src_px[sc];
-                let p3 = src_px[(sc + 1).min(last_c)];
-                let p4 = src_px[(sc + 2).min(last_c)];
-                for k in 0..CH {
-                    let sum = u16::from(p0[k])
-                        + 4 * u16::from(p1[k])
-                        + 6 * u16::from(p2[k])
-                        + 4 * u16::from(p3[k])
-                        + u16::from(p4[k]);
-                    dst_p[k] = sum.to_ne_bytes();
-                }
-            }
-            continue;
-        }
-
-        // Left border (`dc = 0`, `sc = 0`): clamped taps `[0, 0, 0, 1, 2]`.
-        {
-            let p0 = src_px[0];
-            let p3 = src_px[1];
-            let p4 = src_px[2];
-            for k in 0..CH {
-                let sum = 11 * u16::from(p0[k]) + 4 * u16::from(p3[k]) + u16::from(p4[k]);
-                tmp_px[0][k] = sum.to_ne_bytes();
-            }
-        }
-
-        // Interior decimated columns (`dc in 1..interior_end`): strictly in-bounds 5-tap window.
-        for (idx, dst_p) in tmp_px[1..interior_end].iter_mut().enumerate() {
-            let sc = (idx + 1) * 2;
-            let p0 = src_px[sc - 2];
-            let p1 = src_px[sc - 1];
-            let p2 = src_px[sc];
-            let p3 = src_px[sc + 1];
-            let p4 = src_px[sc + 2];
-            for k in 0..CH {
-                let sum = u16::from(p0[k])
-                    + 4 * u16::from(p1[k])
-                    + 6 * u16::from(p2[k])
-                    + 4 * u16::from(p3[k])
-                    + u16::from(p4[k]);
-                dst_p[k] = sum.to_ne_bytes();
-            }
-        }
-
-        // Right border (`dc in interior_end..dst_cols`).
-        for (offset, dst_p) in tmp_px[interior_end..dst_cols].iter_mut().enumerate() {
-            let sc = (interior_end + offset) * 2;
-            let p0 = src_px[sc - 2];
-            let p1 = src_px[sc - 1];
-            let p2 = src_px[sc];
-            let p3 = src_px[(sc + 1).min(last_c)];
-            let p4 = src_px[(sc + 2).min(last_c)];
-            for k in 0..CH {
-                let sum = u16::from(p0[k])
-                    + 4 * u16::from(p1[k])
-                    + 6 * u16::from(p2[k])
-                    + 4 * u16::from(p3[k])
-                    + u16::from(p4[k]);
-                dst_p[k] = sum.to_ne_bytes();
-            }
-        }
-    }
-
-    Ok(())
-}
-
-/// Vertical `[1, 4, 6, 4, 1]` pass for [`pyr_down_into`] evaluated at decimated rows `2 * dr`.
-fn pyr_down_vert(
-    tmp: &[[u8; 2]],
-    dst: &mut [u8],
-    src_rows: usize,
-    dst_rows: usize,
-    row_elems: usize,
-) {
-    let last_r = src_rows - 1;
-    for dr in 0..dst_rows {
-        let sr = dr * 2;
-        let r0 = sr.saturating_sub(2);
-        let r1 = sr.saturating_sub(1);
-        let r2 = sr;
-        let r3 = (sr + 1).min(last_r);
-        let r4 = (sr + 2).min(last_r);
-
-        let s0 = &tmp[r0 * row_elems..(r0 + 1) * row_elems];
-        let s1 = &tmp[r1 * row_elems..(r1 + 1) * row_elems];
-        let s2 = &tmp[r2 * row_elems..(r2 + 1) * row_elems];
-        let s3 = &tmp[r3 * row_elems..(r3 + 1) * row_elems];
-        let s4 = &tmp[r4 * row_elems..(r4 + 1) * row_elems];
-        let dst_row = &mut dst[dr * row_elems..(dr + 1) * row_elems];
-
-        for (((((d, &a), &b), &c), &e), &f) in
-            dst_row.iter_mut().zip(s0).zip(s1).zip(s2).zip(s3).zip(s4)
-        {
-            let sum = u32::from(u16::from_ne_bytes(a))
-                + 4 * u32::from(u16::from_ne_bytes(b))
-                + 6 * u32::from(u16::from_ne_bytes(c))
-                + 4 * u32::from(u16::from_ne_bytes(e))
-                + u32::from(u16::from_ne_bytes(f));
-            *d = ((sum + 128) >> 8) as u8;
-        }
-    }
 }
 
 /// Upsample `src` by 2× via zero-insertion followed by 4×-scaled 5×5 Gaussian smoothing,
@@ -323,10 +336,75 @@ pub fn pyr_up_into(src: &Mat, dst: &mut Mat, scratch: &mut ScratchBuf) -> Result
     let row_elems = dst_cols_u
         .checked_mul(ch)
         .ok_or_else(|| RustCvError::InvalidDimensions("pyr_up: row width overflow".to_string()))?;
+    let pair_row_bytes = row_elems.checked_mul(2).ok_or_else(|| {
+        RustCvError::InvalidDimensions("pyr_up: paired row stride overflow".to_string())
+    })?;
+
+    // Fast path: fused single-pass L1 3-row ring-buffer stripe execution.
+    if row_elems <= PYR_RING_MAX_ELEMS {
+        dst.ensure_size(dst_rows, dst_cols, src.channels, ElementType::U8)?;
+        dst.color_space = src.color_space;
+        dst.color_range = src.color_range;
+
+        let last_r = src_rows_u - 1;
+        for_each_uniform_row_stripe_mut(
+            &mut dst.data,
+            src_rows_u,
+            dst_cols_u,
+            pair_row_bytes,
+            |sr_start, chunk| {
+                // 3-row stack ring buffer (`<= 24 KiB`), indexed by `sr % 3`.
+                // Because `r_next - r_prev <= 2`, distinct required source rows never collide mod 3.
+                let mut ring = [0u16; 3 * PYR_RING_MAX_ELEMS];
+                let mut cached_sr = [usize::MAX; 3];
+
+                for (local_sr, dst_pair) in chunk.chunks_exact_mut(pair_row_bytes).enumerate() {
+                    let sr = sr_start + local_sr;
+                    let r_prev = sr.saturating_sub(1);
+                    let r_next = (sr + 1).min(last_r);
+
+                    for r in [r_prev, sr, r_next] {
+                        let slot = r % 3;
+                        if cached_sr[slot] != r {
+                            let start = slot * row_elems;
+                            pyr_up_horiz_dispatch(
+                                src.row_bytes(r as i32),
+                                &mut ring[start..start + row_elems],
+                                ch,
+                            );
+                            cached_sr[slot] = r;
+                        }
+                    }
+
+                    let s_prev = r_prev % 3 * row_elems;
+                    let s_cur = sr % 3 * row_elems;
+                    let s_next = r_next % 3 * row_elems;
+                    let (dst_even, dst_odd) = dst_pair.split_at_mut(row_elems);
+
+                    crate::simd::pyr_up_vert_even_u16_row(
+                        &ring[s_prev..s_prev + row_elems],
+                        &ring[s_cur..s_cur + row_elems],
+                        &ring[s_next..s_next + row_elems],
+                        dst_even,
+                    );
+                    crate::simd::pyr_up_vert_odd_u16_row(
+                        &ring[s_cur..s_cur + row_elems],
+                        &ring[s_next..s_next + row_elems],
+                        dst_odd,
+                    );
+                }
+            },
+        );
+        return Ok(());
+    }
+
+    // Ultra-wide fallback (`row_elems > PYR_RING_MAX_ELEMS`): reuse `&mut ScratchBuf` with
+    // guaranteed 2-byte alignment, SIMD horizontal & vertical passes, and parallel stripes.
+    let total_u16 = src_rows_u.checked_mul(row_elems).ok_or_else(|| {
+        RustCvError::InvalidDimensions("pyr_up: scratch element count overflow".to_string())
+    })?;
     let scratch_bytes = checked_scratch_bytes(
-        src_rows_u
-            .checked_mul(row_elems)
-            .and_then(|v| v.checked_mul(2)),
+        total_u16.checked_mul(2).and_then(|v| v.checked_add(1)),
         "pyr_up",
     )?;
 
@@ -335,117 +413,65 @@ pub fn pyr_up_into(src: &Mat, dst: &mut Mat, scratch: &mut ScratchBuf) -> Result
     dst.color_space = src.color_space;
     dst.color_range = src.color_range;
 
-    let (tmp_u16, _) = tmp_bytes.as_chunks_mut::<2>();
+    let align_off = tmp_bytes
+        .as_ptr()
+        .align_offset(core::mem::align_of::<u16>());
+    let aligned_bytes = &mut tmp_bytes[align_off..align_off + total_u16 * 2];
+    let tmp_row_bytes = row_elems * 2;
 
-    // Pass 1: Horizontal polyphase upsampling (`[1, 6, 1]` at `2c`, `[4, 4]` at `2c + 1`).
-    match ch {
-        1 => pyr_up_horiz::<1>(src, tmp_u16, dst_cols_u)?,
-        3 => pyr_up_horiz::<3>(src, tmp_u16, dst_cols_u)?,
-        4 => pyr_up_horiz::<4>(src, tmp_u16, dst_cols_u)?,
-        _ => unreachable!("channels validated as 1, 3, or 4"),
-    }
+    // Pass 1: Parallel SIMD horizontal polyphase upsample into 2-byte-aligned `ScratchBuf`.
+    for_each_uniform_row_stripe_mut(
+        aligned_bytes,
+        src_rows_u,
+        dst_cols_u,
+        tmp_row_bytes,
+        |r_start, chunk| {
+            for (local_r, row_bytes) in chunk.chunks_exact_mut(tmp_row_bytes).enumerate() {
+                // SAFETY: `aligned_bytes` is 2-byte aligned and `tmp_row_bytes = row_elems * 2`
+                // is even, giving an aligned, initialized, exclusively borrowed `&mut [u16]`.
+                let row_u16 = unsafe {
+                    core::slice::from_raw_parts_mut(row_bytes.as_mut_ptr().cast::<u16>(), row_elems)
+                };
+                pyr_up_horiz_dispatch(src.row_bytes((r_start + local_r) as i32), row_u16, ch);
+            }
+        },
+    );
 
-    // Pass 2: Vertical polyphase upsampling (`[1, 6, 1]` at `2r`, `[4, 4]` at `2r + 1`),
-    // normalized by exact single-rounding `(sum + 32) >> 6`.
-    pyr_up_vert(tmp_u16, &mut dst.data, src_rows_u, row_elems);
+    // SAFETY: `aligned_bytes` is 2-byte aligned with length `total_u16 * 2`, fully initialized
+    // by Pass 1 above, and borrowed immutably during Pass 2.
+    let tmp_u16 =
+        unsafe { core::slice::from_raw_parts(aligned_bytes.as_ptr().cast::<u16>(), total_u16) };
+
+    // Pass 2: Parallel SIMD vertical polyphase upsample (`[1, 6, 1]` even / `[4, 4]` odd).
+    let last_r = src_rows_u - 1;
+    for_each_uniform_row_stripe_mut(
+        &mut dst.data,
+        src_rows_u,
+        dst_cols_u,
+        pair_row_bytes,
+        |sr_start, chunk| {
+            for (local_sr, dst_pair) in chunk.chunks_exact_mut(pair_row_bytes).enumerate() {
+                let sr = sr_start + local_sr;
+                let r_prev = sr.saturating_sub(1) * row_elems;
+                let r_cur = sr * row_elems;
+                let r_next = (sr + 1).min(last_r) * row_elems;
+                let (dst_even, dst_odd) = dst_pair.split_at_mut(row_elems);
+
+                crate::simd::pyr_up_vert_even_u16_row(
+                    &tmp_u16[r_prev..r_prev + row_elems],
+                    &tmp_u16[r_cur..r_cur + row_elems],
+                    &tmp_u16[r_next..r_next + row_elems],
+                    dst_even,
+                );
+                crate::simd::pyr_up_vert_odd_u16_row(
+                    &tmp_u16[r_cur..r_cur + row_elems],
+                    &tmp_u16[r_next..r_next + row_elems],
+                    dst_odd,
+                );
+            }
+        },
+    );
     Ok(())
-}
-
-/// Horizontal polyphase pass for [`pyr_up_into`] emitting `dst_cols = 2 * src_cols` `u16` sums.
-fn pyr_up_horiz<const CH: usize>(src: &Mat, tmp: &mut [[u8; 2]], dst_cols: usize) -> Result<()> {
-    let src_rows = src.rows as usize;
-    let src_cols = src.cols as usize;
-    let last_c = src_cols - 1;
-    let row_elems = dst_cols * CH;
-
-    for r in 0..src_rows {
-        let src_row = src.try_row_bytes(r as i32)?;
-        let (src_px, _) = src_row.as_chunks::<CH>();
-        let tmp_row = &mut tmp[r * row_elems..(r + 1) * row_elems];
-        let (tmp_px, _) = tmp_row.as_chunks_mut::<CH>();
-
-        if src_cols == 1 {
-            let p = src_px[0];
-            for k in 0..CH {
-                let v = (8 * u16::from(p[k])).to_ne_bytes();
-                tmp_px[0][k] = v;
-                tmp_px[1][k] = v;
-            }
-            continue;
-        }
-
-        // Left border (`c = 0`): clamped left neighbor `src_px[0]`.
-        {
-            let cur = src_px[0];
-            let next = src_px[1];
-            for k in 0..CH {
-                let even = 7 * u16::from(cur[k]) + u16::from(next[k]);
-                let odd = 4 * (u16::from(cur[k]) + u16::from(next[k]));
-                tmp_px[0][k] = even.to_ne_bytes();
-                tmp_px[1][k] = odd.to_ne_bytes();
-            }
-        }
-
-        // Interior (`c in 1..last_c`): branchless 3-pixel window emitting even & odd output pair.
-        for (idx, win) in src_px.windows(3).enumerate() {
-            let c = idx + 1;
-            let dst_even = &mut tmp_px[c * 2];
-            for k in 0..CH {
-                let even = u16::from(win[0][k]) + 6 * u16::from(win[1][k]) + u16::from(win[2][k]);
-                dst_even[k] = even.to_ne_bytes();
-            }
-            let dst_odd = &mut tmp_px[c * 2 + 1];
-            for k in 0..CH {
-                let odd = 4 * (u16::from(win[1][k]) + u16::from(win[2][k]));
-                dst_odd[k] = odd.to_ne_bytes();
-            }
-        }
-
-        // Right border (`c = last_c`): clamped right neighbor `src_px[last_c]`.
-        {
-            let prev = src_px[last_c - 1];
-            let cur = src_px[last_c];
-            for k in 0..CH {
-                let even = u16::from(prev[k]) + 7 * u16::from(cur[k]);
-                let odd = 8 * u16::from(cur[k]);
-                tmp_px[last_c * 2][k] = even.to_ne_bytes();
-                tmp_px[last_c * 2 + 1][k] = odd.to_ne_bytes();
-            }
-        }
-    }
-
-    Ok(())
-}
-
-/// Vertical polyphase pass for [`pyr_up_into`] emitting `2 * src_rows` output rows.
-fn pyr_up_vert(tmp: &[[u8; 2]], dst: &mut [u8], src_rows: usize, row_elems: usize) {
-    let last_r = src_rows - 1;
-    for sr in 0..src_rows {
-        let r_prev = sr.saturating_sub(1);
-        let r_next = (sr + 1).min(last_r);
-
-        let s_prev = &tmp[r_prev * row_elems..(r_prev + 1) * row_elems];
-        let s_cur = &tmp[sr * row_elems..(sr + 1) * row_elems];
-        let s_next = &tmp[r_next * row_elems..(r_next + 1) * row_elems];
-
-        let even_row_off = (sr * 2) * row_elems;
-        let (dst_even, dst_odd) =
-            dst[even_row_off..even_row_off + 2 * row_elems].split_at_mut(row_elems);
-
-        // Even row `2 * sr`: `[1, 6, 1]` vertical phase -> `(sum + 32) >> 6`.
-        for (((d, &a), &b), &c) in dst_even.iter_mut().zip(s_prev).zip(s_cur).zip(s_next) {
-            let sum = u32::from(u16::from_ne_bytes(a))
-                + 6 * u32::from(u16::from_ne_bytes(b))
-                + u32::from(u16::from_ne_bytes(c));
-            *d = ((sum + 32) >> 6) as u8;
-        }
-
-        // Odd row `2 * sr + 1`: `[4, 4]` vertical phase -> `(4*(b + c) + 32) >> 6 == (b + c + 8) >> 4`.
-        for ((d, &b), &c) in dst_odd.iter_mut().zip(s_cur).zip(s_next) {
-            let sum = u32::from(u16::from_ne_bytes(b)) + u32::from(u16::from_ne_bytes(c));
-            *d = ((sum + 8) >> 4) as u8;
-        }
-    }
 }
 
 #[cfg(test)]

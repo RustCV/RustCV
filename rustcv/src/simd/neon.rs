@@ -27,9 +27,12 @@ use std::arch::aarch64::*;
 use super::{
     bgr_to_bgra_row_scalar, bgr_to_gray_row_scalar, bgr_to_hsv_row_scalar, bgra_to_bgr_row_scalar,
     box_blur_div_u32_row_scalar, box_blur_slide_u32_row_scalar, box_blur_u32_recip,
-    gaussian_3tap_row_scalar, gaussian_5tap_row_scalar, resize_bilinear_vert_row_scalar,
-    sobel_3x3_interior_row_scalar, swap_rb_row_scalar, HSV_HALF_I32, HSV_HALF_U32, HSV_HDIV_LUT,
-    HSV_SDIV_LUT,
+    gaussian_3tap_row_scalar, gaussian_5tap_row_scalar, pyr_down_horiz_row_ch1_scalar,
+    pyr_down_horiz_row_ch3_scalar, pyr_down_horiz_row_ch4_scalar, pyr_down_vert_u16_row_scalar,
+    pyr_up_horiz_row_ch1_scalar, pyr_up_horiz_row_ch3_scalar, pyr_up_horiz_row_ch4_scalar,
+    pyr_up_vert_even_u16_row_scalar, pyr_up_vert_odd_u16_row_scalar,
+    resize_bilinear_vert_row_scalar, sobel_3x3_interior_row_scalar, swap_rb_row_scalar,
+    HSV_HALF_I32, HSV_HALF_U32, HSV_HDIV_LUT, HSV_SDIV_LUT,
 };
 
 /// NEON `BGR <-> RGB` row swap using 16-pixel `vld3q_u8` / `vst3q_u8` (48 B / iter).
@@ -697,5 +700,502 @@ pub(crate) fn sobel_3x3_interior_row_neon(top: &[u8], mid: &[u8], bot: &[u8], ds
             &bot[i..n + 2],
             &mut dst[i..n],
         );
+    }
+}
+
+/// Evaluates `[1, 4, 6, 4, 1]` decimated horizontal 5-tap sum on a single de-interleaved channel:
+/// `a` holds 16 pixels `[sc-2 .. sc+13]` and `b` holds 8 pixels `[sc+14 .. sc+21]`.
+/// Returns 8 `u16` sums for output columns `dc .. dc+8` (range `0..=4080`).
+#[inline(always)]
+unsafe fn neon_pyr_down_5tap_ch(a: uint8x16_t, b: uint8x8_t) -> uint16x8_t {
+    let b_wide = vcombine_u8(b, b);
+    let ev = vuzp1q_u8(a, b_wide); // [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, ...]
+    let od = vuzp2q_u8(a, b_wide); // [1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, ...]
+    let p0 = vget_low_u8(ev);
+    let p2 = vget_low_u8(vextq_u8::<1>(ev, ev));
+    let p4 = vget_low_u8(vextq_u8::<2>(ev, ev));
+    let p1 = vget_low_u8(od);
+    let p3 = vget_low_u8(vextq_u8::<1>(od, od));
+
+    // `(p0 + p4) + 4 * (p1 + p3 + p2) + 2 * p2` — zero multiplies, exact `u16 <= 4080`.
+    let s04 = vaddl_u8(p0, p4);
+    let s13 = vaddl_u8(p1, p3);
+    let s2 = vmovl_u8(p2);
+    vaddq_u16(
+        vaddq_u16(s04, vshlq_n_u16::<2>(vaddq_u16(s13, s2))),
+        vshlq_n_u16::<1>(s2),
+    )
+}
+
+/// Scalar tail helper for `pyr_down_horiz_row_ch*_neon` covering `dc_start..dst_cols` (including
+/// right border clamping).
+#[inline]
+fn pyr_down_horiz_tail_scalar<const CH: usize>(
+    src_row: &[u8],
+    dst_u16: &mut [u16],
+    dc_start: usize,
+) {
+    let (src_px, _) = src_row.as_chunks::<CH>();
+    let (dst_px, _) = dst_u16.as_chunks_mut::<CH>();
+    let src_cols = src_px.len();
+    let dst_cols = dst_px.len().min(src_cols.div_ceil(2));
+    let last_c = src_cols - 1;
+    for (offset, dst_p) in dst_px[dc_start..dst_cols].iter_mut().enumerate() {
+        let sc = (dc_start + offset) * 2;
+        let p0 = src_px[sc - 2];
+        let p1 = src_px[sc - 1];
+        let p2 = src_px[sc];
+        let p3 = src_px[(sc + 1).min(last_c)];
+        let p4 = src_px[(sc + 2).min(last_c)];
+        for k in 0..CH {
+            dst_p[k] = u16::from(p0[k])
+                + 4 * u16::from(p1[k])
+                + 6 * u16::from(p2[k])
+                + 4 * u16::from(p3[k])
+                + u16::from(p4[k]);
+        }
+    }
+}
+
+/// NEON 1-channel decimated horizontal 5-tap `[1, 4, 6, 4, 1]` sum (`u8 -> u16`), 8 dst px/iter.
+pub(crate) fn pyr_down_horiz_row_ch1_neon(src_row: &[u8], dst_u16: &mut [u16]) {
+    let src_cols = src_row.len();
+    let dst_cols = dst_u16.len().min(src_cols.div_ceil(2));
+    if src_cols < 24 || dst_cols < 9 {
+        pyr_down_horiz_row_ch1_scalar(src_row, dst_u16);
+        return;
+    }
+
+    dst_u16[0] = 11 * u16::from(src_row[0]) + 4 * u16::from(src_row[1]) + u16::from(src_row[2]);
+    let mut dc = 1usize;
+    let sp = src_row.as_ptr();
+    let dp = dst_u16.as_mut_ptr();
+
+    // SAFETY: `dc >= 1` ensures `sc = 2 * dc >= 2` (`sc - 2 >= 0`).
+    // `dc + 8 <= dst_cols` guarantees 8 writable `u16` elements at `dp.add(dc)`.
+    // `2 * dc + 22 <= src_cols` guarantees 16 readable bytes at `sc - 2` and 8 readable bytes at `sc + 14`.
+    unsafe {
+        while dc + 8 <= dst_cols && 2 * dc + 22 <= src_cols {
+            let sc = dc * 2;
+            let a = vld1q_u8(sp.add(sc - 2));
+            let b = vld1_u8(sp.add(sc + 14));
+            vst1q_u16(dp.add(dc), neon_pyr_down_5tap_ch(a, b));
+            dc += 8;
+        }
+    }
+
+    if dc < dst_cols {
+        pyr_down_horiz_tail_scalar::<1>(src_row, dst_u16, dc);
+    }
+}
+
+/// NEON 3-channel decimated horizontal 5-tap `[1, 4, 6, 4, 1]` sum (`u8 -> u16`), 8 dst px/iter.
+pub(crate) fn pyr_down_horiz_row_ch3_neon(src_row: &[u8], dst_u16: &mut [u16]) {
+    let src_cols = src_row.len() / 3;
+    let dst_cols = (dst_u16.len() / 3).min(src_cols.div_ceil(2));
+    if src_cols < 24 || dst_cols < 9 {
+        pyr_down_horiz_row_ch3_scalar(src_row, dst_u16);
+        return;
+    }
+
+    for k in 0..3 {
+        dst_u16[k] =
+            11 * u16::from(src_row[k]) + 4 * u16::from(src_row[3 + k]) + u16::from(src_row[6 + k]);
+    }
+    let mut dc = 1usize;
+    let sp = src_row.as_ptr();
+    let dp = dst_u16.as_mut_ptr();
+
+    // SAFETY: `dc >= 1` ensures `sc = 2 * dc >= 2`. `dc + 8 <= dst_cols` guarantees 24 writable
+    // `u16` elements at `dp.add(dc * 3)`. `2 * dc + 22 <= src_cols` guarantees 48 readable bytes
+    // at `(sc - 2) * 3` and 24 readable bytes at `(sc + 14) * 3`.
+    unsafe {
+        while dc + 8 <= dst_cols && 2 * dc + 22 <= src_cols {
+            let sc = dc * 2;
+            let a = vld3q_u8(sp.add((sc - 2) * 3));
+            let b = vld3_u8(sp.add((sc + 14) * 3));
+            let o0 = neon_pyr_down_5tap_ch(a.0, b.0);
+            let o1 = neon_pyr_down_5tap_ch(a.1, b.1);
+            let o2 = neon_pyr_down_5tap_ch(a.2, b.2);
+            vst3q_u16(dp.add(dc * 3), uint16x8x3_t(o0, o1, o2));
+            dc += 8;
+        }
+    }
+
+    if dc < dst_cols {
+        pyr_down_horiz_tail_scalar::<3>(src_row, dst_u16, dc);
+    }
+}
+
+/// NEON 4-channel decimated horizontal 5-tap `[1, 4, 6, 4, 1]` sum (`u8 -> u16`), 8 dst px/iter.
+pub(crate) fn pyr_down_horiz_row_ch4_neon(src_row: &[u8], dst_u16: &mut [u16]) {
+    let src_cols = src_row.len() / 4;
+    let dst_cols = (dst_u16.len() / 4).min(src_cols.div_ceil(2));
+    if src_cols < 24 || dst_cols < 9 {
+        pyr_down_horiz_row_ch4_scalar(src_row, dst_u16);
+        return;
+    }
+
+    for k in 0..4 {
+        dst_u16[k] =
+            11 * u16::from(src_row[k]) + 4 * u16::from(src_row[4 + k]) + u16::from(src_row[8 + k]);
+    }
+    let mut dc = 1usize;
+    let sp = src_row.as_ptr();
+    let dp = dst_u16.as_mut_ptr();
+
+    // SAFETY: `dc >= 1` ensures `sc = 2 * dc >= 2`. `dc + 8 <= dst_cols` guarantees 32 writable
+    // `u16` elements at `dp.add(dc * 4)`. `2 * dc + 22 <= src_cols` guarantees 64 readable bytes
+    // at `(sc - 2) * 4` and 32 readable bytes at `(sc + 14) * 4`.
+    unsafe {
+        while dc + 8 <= dst_cols && 2 * dc + 22 <= src_cols {
+            let sc = dc * 2;
+            let a = vld4q_u8(sp.add((sc - 2) * 4));
+            let b = vld4_u8(sp.add((sc + 14) * 4));
+            let o0 = neon_pyr_down_5tap_ch(a.0, b.0);
+            let o1 = neon_pyr_down_5tap_ch(a.1, b.1);
+            let o2 = neon_pyr_down_5tap_ch(a.2, b.2);
+            let o3 = neon_pyr_down_5tap_ch(a.3, b.3);
+            vst4q_u16(dp.add(dc * 4), uint16x8x4_t(o0, o1, o2, o3));
+            dc += 8;
+        }
+    }
+
+    if dc < dst_cols {
+        pyr_down_horiz_tail_scalar::<4>(src_row, dst_u16, dc);
+    }
+}
+
+/// NEON vertical 5-tap `[1, 4, 6, 4, 1]` `u16 -> u8` reduction (`(sum + 128) >> 8`), 16 elems/iter.
+pub(crate) fn pyr_down_vert_u16_row_neon(
+    s0: &[u16],
+    s1: &[u16],
+    s2: &[u16],
+    s3: &[u16],
+    s4: &[u16],
+    dst: &mut [u8],
+) {
+    let n = dst
+        .len()
+        .min(s0.len())
+        .min(s1.len())
+        .min(s2.len())
+        .min(s3.len())
+        .min(s4.len());
+    let mut i = 0usize;
+
+    if n >= 16 {
+        let p0 = s0.as_ptr();
+        let p1 = s1.as_ptr();
+        let p2 = s2.as_ptr();
+        let p3 = s3.as_ptr();
+        let p4 = s4.as_ptr();
+        let dp = dst.as_mut_ptr();
+        // SAFETY: `i + 16 <= n` guarantees 16 readable `u16`s in each input slice and 16 writable
+        // `u8`s in `dst`. Max sum `16 * 4080 = 65_280 <= u16::MAX`; `vrshrn_n_u16::<8>` computes
+        // exact 17-bit `(sum + 128) >> 8` without overflow.
+        unsafe {
+            while i + 16 <= n {
+                let a0 = vld1q_u16(p0.add(i));
+                let b0 = vld1q_u16(p1.add(i));
+                let c0 = vld1q_u16(p2.add(i));
+                let e0 = vld1q_u16(p3.add(i));
+                let f0 = vld1q_u16(p4.add(i));
+
+                let a1 = vld1q_u16(p0.add(i + 8));
+                let b1 = vld1q_u16(p1.add(i + 8));
+                let c1 = vld1q_u16(p2.add(i + 8));
+                let e1 = vld1q_u16(p3.add(i + 8));
+                let f1 = vld1q_u16(p4.add(i + 8));
+
+                let sum0 = vaddq_u16(
+                    vaddq_u16(
+                        vaddq_u16(a0, f0),
+                        vshlq_n_u16::<2>(vaddq_u16(vaddq_u16(b0, e0), c0)),
+                    ),
+                    vshlq_n_u16::<1>(c0),
+                );
+                let sum1 = vaddq_u16(
+                    vaddq_u16(
+                        vaddq_u16(a1, f1),
+                        vshlq_n_u16::<2>(vaddq_u16(vaddq_u16(b1, e1), c1)),
+                    ),
+                    vshlq_n_u16::<1>(c1),
+                );
+
+                let out = vcombine_u8(vrshrn_n_u16::<8>(sum0), vrshrn_n_u16::<8>(sum1));
+                vst1q_u8(dp.add(i), out);
+                i += 16;
+            }
+        }
+    }
+
+    if i < n {
+        pyr_down_vert_u16_row_scalar(
+            &s0[i..n],
+            &s1[i..n],
+            &s2[i..n],
+            &s3[i..n],
+            &s4[i..n],
+            &mut dst[i..n],
+        );
+    }
+}
+
+/// Scalar tail helper for `pyr_up_horiz_row_ch*_neon` covering `c_start..src_cols` (including
+/// right border clamping at `src_cols - 1`).
+#[inline]
+fn pyr_up_horiz_tail_scalar<const CH: usize>(src_row: &[u8], dst_u16: &mut [u16], c_start: usize) {
+    let (src_px, _) = src_row.as_chunks::<CH>();
+    let (dst_px, _) = dst_u16.as_chunks_mut::<CH>();
+    let src_cols = src_px.len().min(dst_px.len() / 2);
+    let last_c = src_cols - 1;
+    for c in c_start..last_c {
+        let prev = src_px[c - 1];
+        let cur = src_px[c];
+        let next = src_px[c + 1];
+        for k in 0..CH {
+            dst_px[c * 2][k] = u16::from(prev[k]) + 6 * u16::from(cur[k]) + u16::from(next[k]);
+            dst_px[c * 2 + 1][k] = 4 * (u16::from(cur[k]) + u16::from(next[k]));
+        }
+    }
+    let prev = src_px[last_c - 1];
+    let cur = src_px[last_c];
+    for k in 0..CH {
+        dst_px[last_c * 2][k] = u16::from(prev[k]) + 7 * u16::from(cur[k]);
+        dst_px[last_c * 2 + 1][k] = 8 * u16::from(cur[k]);
+    }
+}
+
+/// NEON 1-channel horizontal polyphase `[1, 6, 1]` / `[4, 4]` upsample (`u8 -> u16`), 8 src px/iter.
+pub(crate) fn pyr_up_horiz_row_ch1_neon(src_row: &[u8], dst_u16: &mut [u16]) {
+    let src_cols = src_row.len().min(dst_u16.len() / 2);
+    if src_cols < 10 {
+        pyr_up_horiz_row_ch1_scalar(src_row, dst_u16);
+        return;
+    }
+
+    dst_u16[0] = 7 * u16::from(src_row[0]) + u16::from(src_row[1]);
+    dst_u16[1] = 4 * (u16::from(src_row[0]) + u16::from(src_row[1]));
+    let last_c = src_cols - 1;
+    let mut c = 1usize;
+    let sp = src_row.as_ptr();
+    let dp = dst_u16.as_mut_ptr();
+
+    // SAFETY: `c >= 1` ensures `c - 1 >= 0`, `c + 8 <= last_c` ensures `c + 9 <= src_cols`
+    // (8 readable bytes at `c - 1`, `c`, `c + 1`) and `16` writable `u16`s at `c * 2`.
+    unsafe {
+        while c + 8 <= last_c {
+            let prev = vld1_u8(sp.add(c - 1));
+            let cur = vld1_u8(sp.add(c));
+            let next = vld1_u8(sp.add(c + 1));
+
+            let even = vaddq_u16(
+                vaddl_u8(prev, next),
+                vaddq_u16(vshll_n_u8::<2>(cur), vshll_n_u8::<1>(cur)),
+            );
+            let odd = vshlq_n_u16::<2>(vaddl_u8(cur, next));
+            vst2q_u16(dp.add(c * 2), uint16x8x2_t(even, odd));
+            c += 8;
+        }
+    }
+
+    pyr_up_horiz_tail_scalar::<1>(src_row, dst_u16, c);
+}
+
+/// NEON 3-channel horizontal polyphase `[1, 6, 1]` / `[4, 4]` upsample (`u8 -> u16`), 8 src px/iter.
+pub(crate) fn pyr_up_horiz_row_ch3_neon(src_row: &[u8], dst_u16: &mut [u16]) {
+    let src_cols = (src_row.len() / 3).min(dst_u16.len() / 6);
+    if src_cols < 10 {
+        pyr_up_horiz_row_ch3_scalar(src_row, dst_u16);
+        return;
+    }
+
+    for k in 0..3 {
+        dst_u16[k] = 7 * u16::from(src_row[k]) + u16::from(src_row[3 + k]);
+        dst_u16[3 + k] = 4 * (u16::from(src_row[k]) + u16::from(src_row[3 + k]));
+    }
+    let last_c = src_cols - 1;
+    let mut c = 1usize;
+    let sp = src_row.as_ptr();
+    let dp = dst_u16.as_mut_ptr();
+
+    // SAFETY: `c >= 1` and `c + 8 <= last_c` guarantee 24 readable bytes at `(c-1)*3`, `c*3`,
+    // `(c+1)*3`, and 48 writable `u16`s at `c * 6`.
+    unsafe {
+        while c + 8 <= last_c {
+            let p = vld3_u8(sp.add((c - 1) * 3));
+            let cur = vld3_u8(sp.add(c * 3));
+            let n = vld3_u8(sp.add((c + 1) * 3));
+
+            let e0 = vaddq_u16(
+                vaddl_u8(p.0, n.0),
+                vaddq_u16(vshll_n_u8::<2>(cur.0), vshll_n_u8::<1>(cur.0)),
+            );
+            let e1 = vaddq_u16(
+                vaddl_u8(p.1, n.1),
+                vaddq_u16(vshll_n_u8::<2>(cur.1), vshll_n_u8::<1>(cur.1)),
+            );
+            let e2 = vaddq_u16(
+                vaddl_u8(p.2, n.2),
+                vaddq_u16(vshll_n_u8::<2>(cur.2), vshll_n_u8::<1>(cur.2)),
+            );
+
+            let o0 = vshlq_n_u16::<2>(vaddl_u8(cur.0, n.0));
+            let o1 = vshlq_n_u16::<2>(vaddl_u8(cur.1, n.1));
+            let o2 = vshlq_n_u16::<2>(vaddl_u8(cur.2, n.2));
+
+            let lo = uint16x8x3_t(vzip1q_u16(e0, o0), vzip1q_u16(e1, o1), vzip1q_u16(e2, o2));
+            let hi = uint16x8x3_t(vzip2q_u16(e0, o0), vzip2q_u16(e1, o1), vzip2q_u16(e2, o2));
+            vst3q_u16(dp.add(c * 6), lo);
+            vst3q_u16(dp.add(c * 6 + 24), hi);
+            c += 8;
+        }
+    }
+
+    pyr_up_horiz_tail_scalar::<3>(src_row, dst_u16, c);
+}
+
+/// NEON 4-channel horizontal polyphase `[1, 6, 1]` / `[4, 4]` upsample (`u8 -> u16`), 4 src px/iter.
+pub(crate) fn pyr_up_horiz_row_ch4_neon(src_row: &[u8], dst_u16: &mut [u16]) {
+    let src_cols = (src_row.len() / 4).min(dst_u16.len() / 8);
+    if src_cols < 6 {
+        pyr_up_horiz_row_ch4_scalar(src_row, dst_u16);
+        return;
+    }
+
+    for k in 0..4 {
+        dst_u16[k] = 7 * u16::from(src_row[k]) + u16::from(src_row[4 + k]);
+        dst_u16[4 + k] = 4 * (u16::from(src_row[k]) + u16::from(src_row[4 + k]));
+    }
+    let last_c = src_cols - 1;
+    let mut c = 1usize;
+    let sp = src_row.as_ptr();
+    let dp = dst_u16.as_mut_ptr();
+
+    // SAFETY: `c >= 1` and `c + 4 <= last_c` guarantee 16 readable bytes at `(c-1)*4`, `c*4`,
+    // `(c+1)*4`, and 32 writable `u16`s at `c * 8`.
+    unsafe {
+        while c + 4 <= last_c {
+            let p = vld1q_u8(sp.add((c - 1) * 4));
+            let cur = vld1q_u8(sp.add(c * 4));
+            let n = vld1q_u8(sp.add((c + 1) * 4));
+
+            let e_lo = vaddq_u16(
+                vaddl_u8(vget_low_u8(p), vget_low_u8(n)),
+                vaddq_u16(
+                    vshll_n_u8::<2>(vget_low_u8(cur)),
+                    vshll_n_u8::<1>(vget_low_u8(cur)),
+                ),
+            );
+            let o_lo = vshlq_n_u16::<2>(vaddl_u8(vget_low_u8(cur), vget_low_u8(n)));
+
+            let e_hi = vaddq_u16(
+                vaddl_u8(vget_high_u8(p), vget_high_u8(n)),
+                vaddq_u16(
+                    vshll_n_u8::<2>(vget_high_u8(cur)),
+                    vshll_n_u8::<1>(vget_high_u8(cur)),
+                ),
+            );
+            let o_hi = vshlq_n_u16::<2>(vaddl_u8(vget_high_u8(cur), vget_high_u8(n)));
+
+            let out_base = dp.add(c * 8);
+            vst1q_u16(
+                out_base,
+                vcombine_u16(vget_low_u16(e_lo), vget_low_u16(o_lo)),
+            );
+            vst1q_u16(
+                out_base.add(8),
+                vcombine_u16(vget_high_u16(e_lo), vget_high_u16(o_lo)),
+            );
+            vst1q_u16(
+                out_base.add(16),
+                vcombine_u16(vget_low_u16(e_hi), vget_low_u16(o_hi)),
+            );
+            vst1q_u16(
+                out_base.add(24),
+                vcombine_u16(vget_high_u16(e_hi), vget_high_u16(o_hi)),
+            );
+            c += 4;
+        }
+    }
+
+    pyr_up_horiz_tail_scalar::<4>(src_row, dst_u16, c);
+}
+
+/// NEON vertical even-row polyphase `[1, 6, 1]` `u16 -> u8` (`(sum + 32) >> 6`), 16 elems/iter.
+pub(crate) fn pyr_up_vert_even_u16_row_neon(
+    s_prev: &[u16],
+    s_cur: &[u16],
+    s_next: &[u16],
+    dst: &mut [u8],
+) {
+    let n = dst
+        .len()
+        .min(s_prev.len())
+        .min(s_cur.len())
+        .min(s_next.len());
+    let mut i = 0usize;
+
+    if n >= 16 {
+        let p0 = s_prev.as_ptr();
+        let p1 = s_cur.as_ptr();
+        let p2 = s_next.as_ptr();
+        let dp = dst.as_mut_ptr();
+        // SAFETY: `i + 16 <= n` guarantees 16 readable `u16`s in each input and 16 writable `u8`s.
+        // Max sum `8 * 2040 = 16_320 << u16::MAX`; `vrshrn_n_u16::<6>` computes exact `(sum + 32) >> 6`.
+        unsafe {
+            while i + 16 <= n {
+                let a0 = vld1q_u16(p0.add(i));
+                let b0 = vld1q_u16(p1.add(i));
+                let c0 = vld1q_u16(p2.add(i));
+                let a1 = vld1q_u16(p0.add(i + 8));
+                let b1 = vld1q_u16(p1.add(i + 8));
+                let c1 = vld1q_u16(p2.add(i + 8));
+
+                let sum0 = vaddq_u16(
+                    vaddq_u16(a0, c0),
+                    vaddq_u16(vshlq_n_u16::<2>(b0), vshlq_n_u16::<1>(b0)),
+                );
+                let sum1 = vaddq_u16(
+                    vaddq_u16(a1, c1),
+                    vaddq_u16(vshlq_n_u16::<2>(b1), vshlq_n_u16::<1>(b1)),
+                );
+                let out = vcombine_u8(vrshrn_n_u16::<6>(sum0), vrshrn_n_u16::<6>(sum1));
+                vst1q_u8(dp.add(i), out);
+                i += 16;
+            }
+        }
+    }
+
+    if i < n {
+        pyr_up_vert_even_u16_row_scalar(&s_prev[i..n], &s_cur[i..n], &s_next[i..n], &mut dst[i..n]);
+    }
+}
+
+/// NEON vertical odd-row polyphase `[4, 4]` `u16 -> u8` (`(b + c + 8) >> 4`), 16 elems/iter.
+pub(crate) fn pyr_up_vert_odd_u16_row_neon(s_cur: &[u16], s_next: &[u16], dst: &mut [u8]) {
+    let n = dst.len().min(s_cur.len()).min(s_next.len());
+    let mut i = 0usize;
+
+    if n >= 16 {
+        let p1 = s_cur.as_ptr();
+        let p2 = s_next.as_ptr();
+        let dp = dst.as_mut_ptr();
+        // SAFETY: `i + 16 <= n` guarantees 16 readable `u16`s in each input and 16 writable `u8`s.
+        // Max sum `2 * 2040 = 4080 << u16::MAX`; `vrshrn_n_u16::<4>` computes exact `(sum + 8) >> 4`.
+        unsafe {
+            while i + 16 <= n {
+                let sum0 = vaddq_u16(vld1q_u16(p1.add(i)), vld1q_u16(p2.add(i)));
+                let sum1 = vaddq_u16(vld1q_u16(p1.add(i + 8)), vld1q_u16(p2.add(i + 8)));
+                let out = vcombine_u8(vrshrn_n_u16::<4>(sum0), vrshrn_n_u16::<4>(sum1));
+                vst1q_u8(dp.add(i), out);
+                i += 16;
+            }
+        }
+    }
+
+    if i < n {
+        pyr_up_vert_odd_u16_row_scalar(&s_cur[i..n], &s_next[i..n], &mut dst[i..n]);
     }
 }
