@@ -159,7 +159,7 @@ Measured via `python3 tools/bench-opencv/run_compare.py --tracks python` (`100` 
 | :--- | :--- | :--- | :--- |
 | **Build & Deployment** | Pure Rust (`cargo add rustcv`), zero CMake/Clang/C++ runtime required on Linux/Windows/WASM | Requires system `libopencv-dev` + Clang/libclang + matching ABI headers | Pure Rust camera capture (no `imgproc` / AI tensor pipeline) |
 | **Zero-Alloc Steady State** | CI-enforced **0 heap allocations** (`tests/zero_alloc.rs`, sequential & parallel) | Manual `cv::Mat` reuse; hidden allocator/pool behavior varies by backend | Per-frame `Vec<u8>` buffer allocations in common decode paths |
-| **Cross-Arch Footprint** | `x86_64` (AVX2) + `aarch64` (NEON) + `riscv64gc` (QEMU-tested) + `wasm32` (`+simd128` 47.6 KiB) | Large multi-MB shared libraries; WASM (`opencv.js`) is ~8–10 MB | Native desktop focus; no WASM `imgproc` engine |
+| **Cross-Arch Footprint** | `x86_64` (AVX2) + `aarch64` (NEON) + `riscv64gc` (QEMU-tested) + `wasm32` (`+simd128`) | Large multi-MB shared libraries; WASM (`opencv.js`) is ~8–10 MB | Native desktop focus; no WASM `imgproc` engine |
 | **AI / VLA Bridge** | Built-in single-pass fused `blob_from_image_into` (`F32`/`F16`), zero-dep CPU **DLPack v1.0**, opt-in `ndarray` | `cv::dnn::blobFromImage` (F32 only); no native Rust DLPack / `ndarray` bridge | N/A |
 | **Thread Control** | Lock-free seqlock `ParallelConfig` + scoped `ParallelPool` shared across `imgproc` & camera decode | Global `cv::setNumThreads` (no per-pipeline scoped pools) | N/A |
 
@@ -170,7 +170,7 @@ Measured via `python3 tools/bench-opencv/run_compare.py --tracks python` (`100` 
 | Metric | `v0.6.0` Wave 1 Measurement | Policy Gate |
 | :--- | :---: | :---: |
 | Packaged `rustcv` `.crate` payload (pure Rust source only) | **0 bundled binary assets** (down from 8.3 MB bundled font in `v0.2.1`) | Zero binary assets (CI enforced) |
-| Website WASM bundle (`rustcv_wasm_demo_bg.wasm`, `+simd128`) | **48,747 B (~47.6 KiB)** | `< 60 KiB` (61,440 B, CI enforced) |
+| Website WASM bundle (`rustcv_wasm_demo_bg.wasm`, `+simd128`) | Passes CI size gate | `< 60 KiB` (61,440 B, CI enforced) |
 | Steady-state heap allocations across all `*_into` operators | **0 allocations** (sequential & `--features parallel,ndarray`) | `== 0` (`tests/zero_alloc.rs`) |
 | `fuzz_imgproc_ops` libFuzzer smoke check | **197,641 runs / 16 s, 0 crashes** | 0 crashes / panics / UB |
 

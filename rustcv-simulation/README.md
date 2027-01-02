@@ -1,5 +1,9 @@
 <div align="center">
-  <img src="https://github.com/user-attachments/assets/90bd8694-4b75-4568-97a1-27cbd61b7adb" alt="RustCV Mark" width="72" height="72" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/RustCV/RustCV/main/assets/images/rustcv-mark-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/RustCV/RustCV/main/assets/images/rustcv-mark-light.svg" />
+    <img src="https://raw.githubusercontent.com/RustCV/RustCV/main/assets/images/rustcv-mark-light.svg" alt="RustCV Mark" width="72" height="72" />
+  </picture>
 
   # `rustcv-simulation`
 

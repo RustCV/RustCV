@@ -1,18 +1,22 @@
 <div align="center">
   <br />
-  <img src="https://github.com/user-attachments/assets/a999b73c-3dea-403d-a570-9a983ed920a4" alt="RustCV" width="420" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/RustCV/RustCV/main/assets/images/rustcv-lockup-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/RustCV/RustCV/main/assets/images/rustcv-lockup-light.svg" />
+    <img src="https://raw.githubusercontent.com/RustCV/RustCV/main/assets/images/rustcv-lockup-light.svg" alt="RustCV" width="420" />
+  </picture>
   <br />
   <br />
 
   [English](https://github.com/RustCV/RustCV/blob/main/README.md) | 简体中文
 
-  ### 纯 Rust 编写的计算机视觉与摄像头采集库。
+  ### 纯 Rust 编写的计算机视觉与摄像头采集库
 
   [![Crates.io](https://img.shields.io/crates/v/rustcv.svg)](https://crates.io/crates/rustcv)
   [![CI](https://github.com/RustCV/RustCV/actions/workflows/ci.yml/badge.svg)](https://github.com/RustCV/RustCV/actions/workflows/ci.yml)
   [![MSRV 1.88](https://img.shields.io/badge/MSRV-1.88-orange)](#安装)
   [![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20Android%20%7C%20WASM-blue)](#平台支持)
-  [![WASM](https://img.shields.io/badge/wasm32-~47.6%20KiB-654FF0)](https://rustcv.org)
+  [![WebAssembly](https://img.shields.io/badge/WebAssembly-SIMD128-654FF0)](https://rustcv.org)
   [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#参与贡献与许可证)
 
   [官网与在线演示 (rustcv.org)](https://rustcv.org) · [基准测试](#基准测试) · [硬件兼容性](https://github.com/RustCV/RustCV/blob/main/docs/HCL.md) · [路线图](https://github.com/RustCV/RustCV/blob/main/docs/ROADMAP.md) · [Discord](https://discord.gg/HkskXFgWAE)
@@ -27,7 +31,7 @@
 - **Cargo 直接构建**：在 `Cargo.toml` 中添加 `rustcv`，即可在 Linux、macOS、Windows、Android 或 WebAssembly 上原生编译。
 - **可预测的帧循环**：核心图像算子提供 `*_into` 接口以复用预分配缓冲区，让稳态处理循环避免每帧堆内存分配。
 - **CPU 硬件加速**：自动启用 SIMD 加速（x86_64 AVX2、ARM64 NEON、WASM SIMD128），并可选开启受控的多核并行（`--features parallel`）。
-- **从边缘设备到浏览器按需裁剪**：关闭桌面特性即可构建精简的无头版本或约 47.6 KiB 的 WebAssembly 模块，也可使用官方 Python 包（`rustcv-python`）。
+- **从边缘设备到浏览器按需裁剪**：关闭桌面特性即可构建精简的无头版本或 WebAssembly（`SIMD128`）模块，也可使用官方 Python 包（`rustcv-python`）。
 
 ## 能做什么
 
@@ -227,7 +231,11 @@ cargo test --workspace --features parallel && cargo test -p rustcv --test zero_a
 ---
 
 <div align="center">
-  <img src="https://github.com/user-attachments/assets/90bd8694-4b75-4568-97a1-27cbd61b7adb" alt="RustCV Mark" width="36" height="36" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/RustCV/RustCV/main/assets/images/rustcv-mark-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/RustCV/RustCV/main/assets/images/rustcv-mark-light.svg" />
+    <img src="https://raw.githubusercontent.com/RustCV/RustCV/main/assets/images/rustcv-mark-light.svg" alt="RustCV Mark" width="36" height="36" />
+  </picture>
   <br />
   <a href="https://rustcv.org">rustcv.org</a>
 </div>

@@ -1,18 +1,22 @@
 <div align="center">
   <br />
-  <img src="https://github.com/user-attachments/assets/a999b73c-3dea-403d-a570-9a983ed920a4" alt="RustCV" width="420" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/RustCV/RustCV/main/assets/images/rustcv-lockup-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/RustCV/RustCV/main/assets/images/rustcv-lockup-light.svg" />
+    <img src="https://raw.githubusercontent.com/RustCV/RustCV/main/assets/images/rustcv-lockup-light.svg" alt="RustCV" width="420" />
+  </picture>
   <br />
   <br />
 
   English | [简体中文](https://github.com/RustCV/RustCV/blob/main/README_zh.md)
 
-  ### A pure-Rust computer vision and camera capture library.
+  ### A pure-Rust computer vision and camera capture library
 
   [![Crates.io](https://img.shields.io/crates/v/rustcv.svg)](https://crates.io/crates/rustcv)
   [![CI](https://github.com/RustCV/RustCV/actions/workflows/ci.yml/badge.svg)](https://github.com/RustCV/RustCV/actions/workflows/ci.yml)
   [![MSRV 1.88](https://img.shields.io/badge/MSRV-1.88-orange)](#installation)
   [![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20Android%20%7C%20WASM-blue)](#platform-support)
-  [![WASM](https://img.shields.io/badge/wasm32-~47.6%20KiB-654FF0)](https://rustcv.org)
+  [![WebAssembly](https://img.shields.io/badge/WebAssembly-SIMD128-654FF0)](https://rustcv.org)
   [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#contributing--license)
 
   [Website & Live Demo (rustcv.org)](https://rustcv.org) · [Benchmarks](#benchmarks) · [Hardware Compatibility](https://github.com/RustCV/RustCV/blob/main/docs/HCL.md) · [Roadmap](https://github.com/RustCV/RustCV/blob/main/docs/ROADMAP.md) · [Discord](https://discord.gg/HkskXFgWAE)
@@ -27,7 +31,7 @@
 - **Simple Cargo build**: Add `rustcv` to `Cargo.toml` and build natively on Linux, macOS, Windows, Android, or WebAssembly.
 - **Predictable frame loops**: Core image operators provide `*_into` variants that reuse pre-allocated buffers, keeping steady-state pipelines free of per-frame heap allocations.
 - **Hardware-accelerated on CPU**: Automatic SIMD acceleration (x86_64 AVX2, ARM64 NEON, WASM SIMD128) and optional bounded multi-core parallelism (`--features parallel`).
-- **Modular from edge to browser**: Disable desktop features for minimal headless or ~47.6 KiB WebAssembly builds, or use the official Python package (`rustcv-python`).
+- **Modular from edge to browser**: Disable desktop features for minimal headless or WebAssembly (`SIMD128`) builds, or use the official Python package (`rustcv-python`).
 
 ## What You Can Do
 
@@ -227,7 +231,11 @@ Dual-licensed under either [Apache License, Version 2.0](https://github.com/Rust
 ---
 
 <div align="center">
-  <img src="https://github.com/user-attachments/assets/90bd8694-4b75-4568-97a1-27cbd61b7adb" alt="RustCV Mark" width="36" height="36" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/RustCV/RustCV/main/assets/images/rustcv-mark-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/RustCV/RustCV/main/assets/images/rustcv-mark-light.svg" />
+    <img src="https://raw.githubusercontent.com/RustCV/RustCV/main/assets/images/rustcv-mark-light.svg" alt="RustCV Mark" width="36" height="36" />
+  </picture>
   <br />
   <a href="https://rustcv.org">rustcv.org</a>
 </div>

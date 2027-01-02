@@ -8,11 +8,11 @@ This living list tracks physical and virtual cameras verified with **RustCV** vi
 
 ---
 
-## Verified Cameras (`v0.3.1` – `v0.5.0`)
+## Verified Cameras (`v0.3.1` – `v0.6.0`)
 
 | Device / Model | OS & Backend | Verified Modes | Measured FPS & Drops | Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| **Orbbec Gemini 335** (3D RGB-D Multi-Node UVC) | Linux (Ubuntu 22.04 V4L2), macOS (26.5 M4 + 13.7 Intel AVFoundation), Windows 11 (MSMF) | `640x480`, `1280x720` (MJPG / YUYV / NV12 / BGRA32, `max_fps`) | 60.0–60.6 FPS, 0% drops | Verified 480p↔720p hot-reload across all 4 platforms, live USB hot-unplug (30–47 ms Linux/Windows) & auto-replug recovery, and clean IR/Depth node skip ([`v0.5.0` QA](./test-reports/v0.5.0/SUMMARY.md)) |
+| **Orbbec Gemini 335** (3D RGB-D Multi-Node UVC) | Linux (Ubuntu 22.04 V4L2 & **userspace `uvc`** via `nusb`), macOS (26.5 M4 + 13.7 Intel AVFoundation), Windows 11 (MSMF) | `640x480`, `1280x720` (MJPG / YUYV / NV12 / BGRA32, `max_fps`) | 27.2 FPS (`uvc` 640×480) · 60.0–60.6 FPS (native), 0% drops | Verified composite VC/VS + multi-transfer Bulk UVC capture (0 decode errors, 0 timeouts, `CameraControls` OK) on Ubuntu, 480p↔720p hot-reload across all 4 native platforms, and USB hot-unplug/replug recovery ([`v0.5.0` QA](./test-reports/v0.5.0/SUMMARY.md)) |
 | **DJI Osmo Pocket 4** (USB UVC) | Linux (Ubuntu 22.04 V4L2), macOS (13.7 AVFoundation), Windows 11 (MSMF) | `1920x1080`, `1080x1920` (MJPG / NV12 / BGRA32) | 29.6–30.7 FPS, 0% drops | Verified resolution hot-reload + live USB hot-unplug (6–12 ms Linux/Windows) & auto-replug recovery ([`v0.4.0` QA](./test-reports/v0.4.0/SUMMARY.md)) |
 | **USB2.0 FHD UVC WebCam** (Built-in RGB + IR) | Linux (Ubuntu 22.04 V4L2), Windows 11 (MSMF) | `640x480` YUYV/NV12, `1280x720` MJPG/NV12 (`max_fps`) | 28.0–31.3 FPS, 0% drops (p99 `36.4ms` Linux / `37.6ms` Win) | Verified `CameraControls`, 480p↔720p hot-reload, and clean IR (`GREY`) node skip ([`v0.5.0` QA](./test-reports/v0.5.0/SUMMARY.md)) |
 | **Apple FaceTime HD Camera** (Built-in) | macOS (13.7 AVFoundation) | `640x480`, `1280x720` (`BGRA32`) | 26.1–30.1 FPS, 0% drops | Native `activeFormat` + `vImage` scaling, 11/11 hot-reloads OK ([`v0.5.0` QA](./test-reports/v0.5.0/macos-x86_64.md)) |

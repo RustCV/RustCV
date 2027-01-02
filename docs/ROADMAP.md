@@ -4,7 +4,7 @@
 
 - **4-Crate Core Workspace:** `rustcv 0.5.0` (OpenCV-compatible facade, multi-type `Mat`/`MatView` ROI with `F16`/`I16` & `TensorLayout::{Hwc, Chw}`, 64-byte `AlignedBuf` & `MatPool`, cross-arch NEON/AVX2/WASM-SIMD128 + RISC-V 64 support, opt-in bounded `parallel` & `ndarray`, single-pass fused AI/VLA `blob_from_image_into`, zero-dep CPU DLPack v1.0, `wasm32`), `rustcv-camera 0.5.0` (synchronous zero-copy capture engine, SIMD YUYV/NV12 decoders & pluggable `CameraBackend` HAL), `rustcv-doctor 0.5.0` (hardware diagnostics & capture soak CLI), and `rustcv-simulation 0.5.0` (hardware-free CI `CameraBackend` generator).
 - **Cross-Platform Capture:** Direct Linux V4L2 (`ioctl` + `mmap`), macOS AVFoundation (`bridge.m` native `activeFormat` + discrete UVC FPS negotiation + Accelerate `vImage`), and pure-synchronous Windows Media Foundation—with explicit `CameraConfig::max_fps()` support and verified parity against OpenCV 5.1.0 (e.g., Orbbec Gemini 335 at 60 FPS with 0% drops).
-- **WebAssembly & Website:** `wasm32-unknown-unknown` support (~45.1 KiB `+simd128` WASM bundle) directly invoking `rustcv::imgproc::*_into` + `ScratchBuf` for all 7 live browser modes (Color + 6 `imgproc` operators) at [rustcv.org](https://rustcv.org).
+- **WebAssembly & Website:** `wasm32-unknown-unknown` support (`+simd128` SIMD acceleration) directly invoking `rustcv::imgproc::*_into` + `ScratchBuf` for all 7 live browser modes (Color + 6 `imgproc` operators) at [rustcv.org](https://rustcv.org).
 - **Production Standards & Benchmarks:** See [PRODUCTION_STANDARDS.md](./PRODUCTION_STANDARDS.md) for the 38-point commercial-grade engineering checklist and [BENCHMARKS.md](./BENCHMARKS.md) for reproducible Criterion `v0.5` SIMD/parallel & `v0.3` scalar benchmarks.
 
 ---

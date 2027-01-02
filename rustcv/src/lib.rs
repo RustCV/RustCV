@@ -13,8 +13,10 @@
 //! | `imgcodecs` | Yes | Image file and memory codecs (`imread`, `imwrite`, `imdecode`, `imencode`) with EXIF orientation and decode limits. |
 //! | `video-io` | No | Pure-Rust video container reading/writing (`VideoCapture::from_file`, `VideoWriter`, AVI/MP4/image-sequence, `H264`/`H265`/`Mjpeg` `EncodedPacket` passthrough; enables `camera` + `imgcodecs`). |
 //! | `ttf-font` | No | Optional TrueType/OpenType font loading (`Font::from_file` / `Font::from_bytes`) via `ab_glyph`. |
-//! | `parallel` | No | Optional controllable multi-core Rayon acceleration for large-frame decode and `imgproc` kernels (forwarded to `rustcv-camera` when `camera` is also enabled). |
+//! | `parallel` | No | Optional bounded multi-core CPU acceleration (`InlineWorkPool`) for `imgproc` kernels and camera decode (forwarded to `rustcv-camera` when `camera` is also enabled). |
 //! | `ndarray` | No | Optional zero-copy `ndarray` 3D/4D views (`as_array_view3`, `as_array_view4`, mutable & ROI views) respecting `step` and `TensorLayout`. |
+//! | `uvc` | No | Pure-Rust userspace USB/UVC 1.1/1.5 camera backend via `nusb` (enables `camera`). |
+//! | `libcamera` | No | Experimental Linux `libcamera` backend for ISP and MIPI CSI-2 cameras (enables `camera`). |
 //! | `turbojpeg` | No | Optional SIMD-accelerated MJPEG decoding via `libjpeg-turbo` (enables `camera`). |
 //! | `tracing` | No | Optional structured `tracing` diagnostics forwarded to `rustcv-camera` (enables `camera`). |
 //!
