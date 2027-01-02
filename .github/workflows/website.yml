@@ -35,6 +35,10 @@ jobs:
         working-directory: website
         run: npm ci
 
+      - name: Run unit tests
+        working-directory: website
+        run: npm test
+
       - name: Build Astro site
         working-directory: website
         run: npm run build

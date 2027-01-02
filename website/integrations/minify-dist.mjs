@@ -1,7 +1,6 @@
 import { readdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
 import { extname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
-// Provided transitively by Astro/Vite (pinned in website/package-lock.json).
 import { transform } from 'esbuild';
 
 const JS_SCRIPT_TYPES = new Set([
