@@ -14,11 +14,12 @@ use rustcv::imgproc::{
     clahe_into, connected_components_with_stats_into, cvt_color_into, dilate_into,
     distance_transform_into, equalize_hist_into, erode_into, find_contours_into, flip_into,
     gaussian_blur_into, get_rotation_matrix_2d, get_structuring_element, letterbox_into, line,
-    morphology_ex_into, polylines, put_text, pyr_down_into, pyr_up_into, rectangle, remap_into,
-    resize_into, rotate_into, sharpen_into, sobel_into, threshold_into, warp_affine_into,
-    warp_perspective_into, BlobConfig, BlurKernel, BorderMode, ColorConversionCode, ColorMap,
-    Connectivity, ContourApprox, DistanceType, FlipCode, Interpolation, MorphOp, MorphShape, Point,
-    Rect, RetrievalMode, RotateCode, Scalar, ThresholdType,
+    match_template_into, min_max_loc, morphology_ex_into, polylines, put_text, pyr_down_into,
+    pyr_up_into, rectangle, remap_into, resize_into, rotate_into, sharpen_into, sobel_into,
+    threshold_into, warp_affine_into, warp_perspective_into, BlobConfig, BlurKernel, BorderMode,
+    ColorConversionCode, ColorMap, Connectivity, ContourApprox, DistanceType, FlipCode,
+    Interpolation, MorphOp, MorphShape, Point, Rect, RetrievalMode, RotateCode, Scalar,
+    TemplateMatchMethod, ThresholdType,
 };
 
 struct CountingAllocator;
@@ -144,6 +145,8 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
     let homography = [1.0, 0.02, 0.0, -0.01, 1.0, 0.0, 0.0001, 0.0, 1.0];
     let morph_rect5 = get_structuring_element(MorphShape::Rect, 5, 5).unwrap();
     let morph_ellipse5 = get_structuring_element(MorphShape::Ellipse, 5, 5).unwrap();
+    let tmpl_gray = Mat::try_new(9, 11, 1).unwrap();
+    let tmpl_bgr = Mat::try_new(9, 11, 3).unwrap();
 
     // Warm up destination buffer to cover 280x280x4 (exceeding resize X_TILE=128 & Y_TILE=256)
     // and scratch workspace to peak byte capacity.
@@ -270,6 +273,22 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
         ContourApprox::Simple,
         &mut contours_buf,
         &mut hierarchy_buf,
+        &mut scratch,
+    )
+    .unwrap();
+    match_template_into(
+        &strided_bgr,
+        &tmpl_bgr,
+        &mut dst,
+        TemplateMatchMethod::CCoeffNormed,
+        &mut scratch,
+    )
+    .unwrap();
+    match_template_into(
+        &strided_gray,
+        &tmpl_gray,
+        &mut dst,
+        TemplateMatchMethod::CCoeffNormed,
         &mut scratch,
     )
     .unwrap();
@@ -445,6 +464,20 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
             &mut scratch,
         )
         .unwrap();
+
+        // v0.6.0 Wave 2: Template Matching (all 6 methods, 1ch & 3ch strided) + min_max_loc
+        for method in [
+            TemplateMatchMethod::SqDiff,
+            TemplateMatchMethod::SqDiffNormed,
+            TemplateMatchMethod::CCorr,
+            TemplateMatchMethod::CCorrNormed,
+            TemplateMatchMethod::CCoeff,
+            TemplateMatchMethod::CCoeffNormed,
+        ] {
+            match_template_into(&strided_gray, &tmpl_gray, &mut dst, method, &mut scratch).unwrap();
+            std::hint::black_box(min_max_loc(&dst).unwrap());
+            match_template_into(&strided_bgr, &tmpl_bgr, &mut dst, method, &mut scratch).unwrap();
+        }
 
         // v0.5.0 Stage 5: Fused AI / VLA blob preprocessing (CHW F32 + F16, Letterbox + Resize)
         blob_from_image_into(&strided_bgr, &mut blob_dst, &yolov8_cfg).unwrap();
@@ -686,6 +719,14 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
                 &mut scratch,
             )
             .unwrap();
+            match_template_into(
+                &strided_bgr,
+                &tmpl_bgr,
+                &mut dst,
+                TemplateMatchMethod::CCoeffNormed,
+                &mut scratch,
+            )
+            .unwrap();
             blob_from_image_into(&strided_bgr, &mut blob_dst, &yolov8_cfg).unwrap();
             blob_from_image_into(&strided_bgr, &mut blob_dst, &clip_f16_cfg).unwrap();
         });
@@ -803,6 +844,16 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
                     &mut scratch,
                 )
                 .unwrap();
+                for method in [
+                    TemplateMatchMethod::SqDiffNormed,
+                    TemplateMatchMethod::CCorrNormed,
+                    TemplateMatchMethod::CCoeffNormed,
+                ] {
+                    match_template_into(&strided_gray, &tmpl_gray, &mut dst, method, &mut scratch)
+                        .unwrap();
+                    match_template_into(&strided_bgr, &tmpl_bgr, &mut dst, method, &mut scratch)
+                        .unwrap();
+                }
                 blob_from_image_into(&strided_bgr, &mut blob_dst, &yolov8_cfg).unwrap();
                 blob_from_image_into(&strided_bgr, &mut blob_dst, &clip_f16_cfg).unwrap();
             });

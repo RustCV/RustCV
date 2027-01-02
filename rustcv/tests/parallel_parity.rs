@@ -7,9 +7,10 @@ use rustcv::core::types::Scalar;
 use rustcv::imgproc::{
     blob_from_image_into, canny_into, clahe_into, cvt_color_into, dilate_into, equalize_hist_into,
     erode_into, gaussian_blur_into, get_rotation_matrix_2d, get_structuring_element,
-    letterbox_into, morphology_ex_into, pyr_down_into, pyr_up_into, remap_into, resize_into,
-    sobel_into, warp_affine_into, warp_perspective_into, BlobConfig, BlobResizeMode, BlurKernel,
-    BorderMode, ColorConversionCode, Interpolation, MorphOp, MorphShape,
+    letterbox_into, match_template_into, morphology_ex_into, pyr_down_into, pyr_up_into,
+    remap_into, resize_into, sobel_into, warp_affine_into, warp_perspective_into, BlobConfig,
+    BlobResizeMode, BlurKernel, BorderMode, ColorConversionCode, Interpolation, MorphOp,
+    MorphShape, TemplateMatchMethod,
 };
 
 fn make_strided(rows: i32, cols: i32, channels: u8, pad: usize) -> Mat {
@@ -454,7 +455,33 @@ fn multi_thread_matches_single_thread_bit_exact_across_all_parallel_operators() 
         }
     }
 
-    // 11. Verify uniform stripe sizing helper matches coarse ~num_threads partitioning.
+    // 11. match_template_into (all 6 methods across 1ch & 3ch strided inputs)
+    let tmpl_gray = make_strided(11, 13, 1, 7);
+    let tmpl_bgr = make_strided(11, 13, 3, 5);
+    for (src, tmpl) in [(&gray, &tmpl_gray), (&bgr, &tmpl_bgr)] {
+        for method in [
+            TemplateMatchMethod::SqDiff,
+            TemplateMatchMethod::SqDiffNormed,
+            TemplateMatchMethod::CCorr,
+            TemplateMatchMethod::CCorrNormed,
+            TemplateMatchMethod::CCoeff,
+            TemplateMatchMethod::CCoeffNormed,
+        ] {
+            seq_pool.install(|| {
+                match_template_into(src, tmpl, &mut d_seq, method, &mut s_seq).unwrap()
+            });
+            par_pool.install(|| {
+                match_template_into(src, tmpl, &mut d_par, method, &mut s_par).unwrap()
+            });
+            assert_eq!(
+                d_par.data, d_seq.data,
+                "match_template {}ch {method:?} parallel mismatch",
+                src.channels
+            );
+        }
+    }
+
+    // 12. Verify uniform stripe sizing helper matches coarse ~num_threads partitioning.
     let uniform_cfg = ParallelConfig::new()
         .with_num_threads(4)
         .with_min_pixels(1)

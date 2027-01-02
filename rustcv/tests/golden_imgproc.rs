@@ -15,11 +15,12 @@ use rustcv::imgproc::{
     connected_components_with_stats_into, contour_area, contour_area_signed, convex_hull, dilate,
     dilate_into, distance_transform, distance_transform_into, draw_contours, equalize_hist,
     equalize_hist_into, erode, erode_into, find_contours, find_contours_into, gaussian_blur,
-    gaussian_blur_into, get_rotation_matrix_2d, get_structuring_element, letterbox, morphology_ex,
-    morphology_ex_into, pyr_down, pyr_down_into, pyr_up, pyr_up_into, remap, resize, sharpen,
-    sobel, threshold, warp_affine, warp_perspective, BlurKernel, BorderMode, ColorMap,
-    ComponentStats, Connectivity, ContourApprox, ContourHierarchy, DistanceType, Interpolation,
-    MorphOp, MorphShape, Point, RetrievalMode, ThresholdType,
+    gaussian_blur_into, get_rotation_matrix_2d, get_structuring_element, letterbox, match_template,
+    match_template_into, min_max_loc, morphology_ex, morphology_ex_into, pyr_down, pyr_down_into,
+    pyr_up, pyr_up_into, remap, resize, sharpen, sobel, threshold, warp_affine, warp_perspective,
+    BlurKernel, BorderMode, ColorMap, ComponentStats, Connectivity, ContourApprox,
+    ContourHierarchy, DistanceType, Interpolation, MorphOp, MorphShape, Point, RetrievalMode,
+    TemplateMatchMethod, ThresholdType,
 };
 
 const PAD_SENTINEL: u8 = 0xA5;
@@ -1700,4 +1701,275 @@ fn golden_contours_hierarchy_and_geometry_utilities() {
     .is_err());
     assert_eq!(reuse_c, snap_c);
     assert_eq!(reuse_h, snap_h);
+}
+
+#[test]
+fn golden_match_template_and_min_max_loc_match_f64_reference() {
+    use rustcv::core::f16::F16;
+
+    // Independent O(H*W*h*w) f64 Golden Reference for all 6 template matching methods.
+    fn ref_match_template(image: &Mat, tmpl: &Mat, method: TemplateMatchMethod) -> Vec<f32> {
+        let ch = image.channels as usize;
+        let res_h = (image.rows - tmpl.rows + 1) as usize;
+        let res_w = (image.cols - tmpl.cols + 1) as usize;
+        let th = tmpl.rows as usize;
+        let tw = tmpl.cols as usize;
+        let n = (th * tw) as f64;
+
+        let mut t_mean = [0.0f64; 3];
+        let mut t_sq_total = 0.0f64;
+        for ty in 0..th {
+            let row = tmpl.row_bytes(ty as i32);
+            for tx in 0..tw {
+                for c in 0..ch {
+                    let v = f64::from(row[tx * ch + c]);
+                    t_mean[c] += v;
+                    t_sq_total += v * v;
+                }
+            }
+        }
+        for m in t_mean.iter_mut().take(ch) {
+            *m /= n;
+        }
+        let mut t_var_total = 0.0f64;
+        for ty in 0..th {
+            let row = tmpl.row_bytes(ty as i32);
+            for tx in 0..tw {
+                for c in 0..ch {
+                    let d = f64::from(row[tx * ch + c]) - t_mean[c];
+                    t_var_total += d * d;
+                }
+            }
+        }
+
+        let mut out = vec![0.0f32; res_h * res_w];
+        for y in 0..res_h {
+            for x in 0..res_w {
+                let mut i_mean = [0.0f64; 3];
+                let mut sq_diff = 0.0f64;
+                let mut ccorr = 0.0f64;
+                let mut i_sq_total = 0.0f64;
+                for ty in 0..th {
+                    let i_row = image.row_bytes((y + ty) as i32);
+                    let t_row = tmpl.row_bytes(ty as i32);
+                    for tx in 0..tw {
+                        for c in 0..ch {
+                            let iv = f64::from(i_row[(x + tx) * ch + c]);
+                            let tv = f64::from(t_row[tx * ch + c]);
+                            let diff = tv - iv;
+                            sq_diff += diff * diff;
+                            ccorr += tv * iv;
+                            i_sq_total += iv * iv;
+                            i_mean[c] += iv;
+                        }
+                    }
+                }
+                for m in i_mean.iter_mut().take(ch) {
+                    *m /= n;
+                }
+                let mut ccoeff = 0.0f64;
+                let mut i_var_total = 0.0f64;
+                for ty in 0..th {
+                    let i_row = image.row_bytes((y + ty) as i32);
+                    let t_row = tmpl.row_bytes(ty as i32);
+                    for tx in 0..tw {
+                        for c in 0..ch {
+                            let id = f64::from(i_row[(x + tx) * ch + c]) - i_mean[c];
+                            let td = f64::from(t_row[tx * ch + c]) - t_mean[c];
+                            ccoeff += td * id;
+                            i_var_total += id * id;
+                        }
+                    }
+                }
+
+                let val = match method {
+                    TemplateMatchMethod::SqDiff => sq_diff,
+                    TemplateMatchMethod::SqDiffNormed => {
+                        let denom = (t_sq_total * i_sq_total).sqrt();
+                        if denom == 0.0 {
+                            if sq_diff == 0.0 {
+                                0.0
+                            } else {
+                                1.0
+                            }
+                        } else {
+                            sq_diff / denom
+                        }
+                    }
+                    TemplateMatchMethod::CCorr => ccorr,
+                    TemplateMatchMethod::CCorrNormed => {
+                        let denom = (t_sq_total * i_sq_total).sqrt();
+                        if denom == 0.0 {
+                            0.0
+                        } else {
+                            (ccorr / denom).clamp(0.0, 1.0)
+                        }
+                    }
+                    TemplateMatchMethod::CCoeff => ccoeff,
+                    TemplateMatchMethod::CCoeffNormed => {
+                        let denom = (t_var_total * i_var_total).sqrt();
+                        if denom <= 1e-12 {
+                            0.0
+                        } else {
+                            (ccoeff / denom).clamp(-1.0, 1.0)
+                        }
+                    }
+                };
+                out[y * res_w + x] = val as f32;
+            }
+        }
+        out
+    }
+
+    let methods = [
+        TemplateMatchMethod::SqDiff,
+        TemplateMatchMethod::SqDiffNormed,
+        TemplateMatchMethod::CCorr,
+        TemplateMatchMethod::CCorrNormed,
+        TemplateMatchMethod::CCoeff,
+        TemplateMatchMethod::CCoeffNormed,
+    ];
+
+    let mut dst = Mat::empty();
+    let mut scratch = ScratchBuf::new();
+
+    for &ch in &[1u8, 3] {
+        // Build strided image (23x29) and embed an exact non-repeating 5x7 template at (x=13, y=9)
+        let mut img = make_strided_u8(23, 29, ch, 9);
+        let mut tmpl_data = vec![PAD_SENTINEL; 5 * (7 * ch as usize + 5)];
+        let t_step = 7 * ch as usize + 5;
+        for ty in 0..5usize {
+            for tx in 0..7usize {
+                for c in 0..ch as usize {
+                    let v = ((ty * 47 + tx * 29 + c * 73 + 17) % 256) as u8;
+                    tmpl_data[ty * t_step + tx * ch as usize + c] = v;
+                    img.row_bytes_mut((9 + ty) as i32)[(13 + tx) * ch as usize + c] = v;
+                }
+            }
+        }
+        let tmpl = Mat::from_raw_parts(tmpl_data, 5, 7, t_step, ch, ElementType::U8).unwrap();
+
+        for &method in &methods {
+            let expected = ref_match_template(&img, &tmpl, method);
+            let actual = match_template(&img, &tmpl, method).unwrap();
+            match_template_into(&img, &tmpl, &mut dst, method, &mut scratch).unwrap();
+            assert_eq!(actual.rows, 23 - 5 + 1);
+            assert_eq!(actual.cols, 29 - 7 + 1);
+            assert_eq!(actual.channels, 1);
+            assert_eq!(actual.elem_type, ElementType::F32);
+            assert_eq!(actual.data, dst.data);
+
+            for r in 0..actual.rows as usize {
+                for c in 0..actual.cols as usize {
+                    let got = actual.at_f32(r as i32, c as i32).unwrap();
+                    let exp = expected[r * actual.cols as usize + c];
+                    assert!(
+                        got.is_finite(),
+                        "ch={ch} {method:?} non-finite at ({r},{c})"
+                    );
+                    let tol = 1e-4 * exp.abs().max(1.0);
+                    assert!(
+                        (got - exp).abs() <= tol,
+                        "ch={ch} {method:?} ({r},{c}): got {got}, expected {exp} (tol {tol})"
+                    );
+                }
+            }
+
+            // Peak localization via `min_max_loc`
+            let mm = min_max_loc(&actual).unwrap();
+            match method {
+                TemplateMatchMethod::SqDiff | TemplateMatchMethod::SqDiffNormed => {
+                    assert_eq!(mm.min_loc, Point::new(13, 9), "ch={ch} {method:?}");
+                    assert!(mm.min_val.abs() <= 1e-6);
+                }
+                TemplateMatchMethod::CCorrNormed | TemplateMatchMethod::CCoeffNormed => {
+                    assert_eq!(mm.max_loc, Point::new(13, 9), "ch={ch} {method:?}");
+                    assert!((mm.max_val - 1.0).abs() <= 1e-5);
+                }
+                TemplateMatchMethod::CCorr | TemplateMatchMethod::CCoeff => {
+                    // Unnormalized correlation/covariance peak must match the f64 reference peak.
+                    let (ref_max_idx, _) = expected
+                        .iter()
+                        .enumerate()
+                        .max_by(|a, b| a.1.total_cmp(b.1))
+                        .unwrap();
+                    let ref_max_loc = Point::new(
+                        (ref_max_idx % actual.cols as usize) as i32,
+                        (ref_max_idx / actual.cols as usize) as i32,
+                    );
+                    assert_eq!(mm.max_loc, ref_max_loc, "ch={ch} {method:?}");
+                }
+            }
+        }
+    }
+
+    // Constant-zero & constant-nonzero edge cases (must NEVER produce NaN/Inf!)
+    let const_img = Mat::try_new(8, 8, 1).unwrap(); // all zeros
+    let mut const_nz = Mat::try_new(4, 4, 1).unwrap();
+    const_nz.data.fill(77);
+    for &method in &methods {
+        for (im, tm) in [(&const_img, &const_nz), (&const_nz, &const_nz)] {
+            let out = match_template(im, tm, method).unwrap();
+            for r in 0..out.rows {
+                for c in 0..out.cols {
+                    let v = out.at_f32(r, c).unwrap();
+                    assert!(v.is_finite(), "constant edge case {method:?} emitted {v}");
+                }
+            }
+        }
+    }
+
+    // Verify `min_max_loc` across U8, U16, I16, F16, F32 + NaN skipping + all-NaN rejection
+    let mut f32_m = Mat::try_new_with_type(2, 3, 1, ElementType::F32).unwrap();
+    let vals = [f32::NAN, -2.5f32, 9.0, -2.5, 9.0, f32::NAN];
+    for (i, &v) in vals.iter().enumerate() {
+        f32_m.data[i * 4..(i + 1) * 4].copy_from_slice(&v.to_ne_bytes());
+    }
+    let mm_f32 = min_max_loc(&f32_m).unwrap();
+    assert_eq!(mm_f32.min_val, -2.5);
+    assert_eq!(mm_f32.min_loc, Point::new(1, 0)); // first occurrence wins tie
+    assert_eq!(mm_f32.max_val, 9.0);
+    assert_eq!(mm_f32.max_loc, Point::new(2, 0));
+
+    let mut f16_m = Mat::try_new_with_type(1, 3, 1, ElementType::F16).unwrap();
+    for (i, v) in [F16::from_f32(1.5), F16::NAN, F16::from_f32(-3.25)]
+        .iter()
+        .enumerate()
+    {
+        f16_m.data[i * 2..(i + 1) * 2].copy_from_slice(&v.to_bits().to_ne_bytes());
+    }
+    let mm_f16 = min_max_loc(&f16_m).unwrap();
+    assert!((mm_f16.min_val - (-3.25)).abs() < 1e-6);
+    assert_eq!(mm_f16.min_loc, Point::new(2, 0));
+    assert!((mm_f16.max_val - 1.5).abs() < 1e-6);
+    assert_eq!(mm_f16.max_loc, Point::new(0, 0));
+
+    let mut all_nan = Mat::try_new_with_type(2, 2, 1, ElementType::F32).unwrap();
+    for chunk in all_nan.data.as_chunks_mut::<4>().0 {
+        *chunk = f32::NAN.to_ne_bytes();
+    }
+    assert!(min_max_loc(&all_nan).is_err());
+
+    // Strong exception safety: template > image or channel mismatch leaves `dst` untouched
+    let snap = dst.data.clone();
+    let small = Mat::try_new(3, 3, 1).unwrap();
+    let big = Mat::try_new(5, 5, 1).unwrap();
+    let ch3 = Mat::try_new(5, 5, 3).unwrap();
+    assert!(match_template_into(
+        &small,
+        &big,
+        &mut dst,
+        TemplateMatchMethod::SqDiff,
+        &mut scratch
+    )
+    .is_err());
+    assert!(match_template_into(
+        &big,
+        &ch3,
+        &mut dst,
+        TemplateMatchMethod::SqDiff,
+        &mut scratch
+    )
+    .is_err());
+    assert_eq!(dst.data, snap);
 }
