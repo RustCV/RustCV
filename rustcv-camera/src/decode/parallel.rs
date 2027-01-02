@@ -239,7 +239,9 @@ mod gcd {
             panicked: AtomicBool::new(false),
             panic_payload: Mutex::new(None),
         };
-        let ctx_ptr = (&ctx as *const GcdContext<'_, F>).cast_mut().cast::<c_void>();
+        let ctx_ptr = (&ctx as *const GcdContext<'_, F>)
+            .cast_mut()
+            .cast::<c_void>();
         // SAFETY: `DISPATCH_APPLY_AUTO` (`NULL`), synchronous call, `F: Sync`, panics caught.
         unsafe {
             dispatch_apply_f(iterations, ptr::null_mut(), ctx_ptr, trampoline::<F>);
@@ -497,11 +499,7 @@ where
                 if can_gcd {
                     let min_chunk = cfg.min_rows_per_chunk.max(1);
                     let target_chunks = host_logical_cpus().max(1).saturating_mul(4);
-                    let chunk_rows = rows
-                        .div_ceil(target_chunks)
-                        .max(min_chunk)
-                        .min(rows)
-                        .max(1);
+                    let chunk_rows = rows.div_ceil(target_chunks).max(min_chunk).min(rows).max(1);
                     let num_chunks = rows.div_ceil(chunk_rows);
                     let base = SendMutPtr(active.as_mut_ptr());
                     gcd::dispatch_apply_sync(num_chunks, cfg, |chunk_idx| {
