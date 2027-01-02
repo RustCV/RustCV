@@ -18,7 +18,7 @@ mod imp {
     use std::sync::Arc;
     use std::task::{Context, Poll, Wake, Waker};
     use std::thread::{self, JoinHandle, Thread};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use nusb::transfer::{Control, ControlType, Recipient, RequestBuffer, TransferError};
     use nusb::{Device, Interface};
@@ -58,6 +58,88 @@ mod imp {
 
     /// Upper bound for a single USB bulk transfer buffer.
     const MAX_BULK_CHUNK_BYTES: usize = 256 * 1024;
+
+    /// Bounded timeout for draining cancelled USB bulk-IN URBs during stop or recovery.
+    const BULK_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
+
+    /// Consecutive `TransferError::Fault | Unknown` count before marking the device disconnected.
+    const MAX_CONSECUTIVE_BULK_FAULTS: u8 = 3;
+
+    /// Escalating recovery decision for repeated USB bulk transfer faults.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum BulkFaultAction {
+        /// Cancel pending URBs, drain, reset assembler, and resubmit.
+        DrainAndResubmit,
+        /// Cancel pending URBs, drain, issue `CLEAR_FEATURE(ENDPOINT_HALT)`, reset, and resubmit.
+        ClearHaltAndResubmit,
+        /// Too many consecutive faults; report disconnect to the consumer.
+        Disconnect,
+    }
+
+    /// Pure-Rust state tracker for bounded recovery from transient USB bulk transfer faults.
+    #[derive(Debug, Default)]
+    struct BulkFaultTracker {
+        consecutive_faults: u8,
+    }
+
+    impl BulkFaultTracker {
+        fn on_success(&mut self) {
+            self.consecutive_faults = 0;
+        }
+
+        fn on_fault(&mut self) -> BulkFaultAction {
+            self.consecutive_faults = self.consecutive_faults.saturating_add(1);
+            if self.consecutive_faults >= MAX_CONSECUTIVE_BULK_FAULTS {
+                BulkFaultAction::Disconnect
+            } else if self.consecutive_faults == 1 {
+                BulkFaultAction::DrainAndResubmit
+            } else {
+                BulkFaultAction::ClearHaltAndResubmit
+            }
+        }
+    }
+
+    /// Result of draining cancelled USB bulk-IN URBs.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct DrainOutcome {
+        /// True if all pending URBs completed (`queue.pending() == 0`).
+        drained: bool,
+        /// True if any drained completion reported `TransferError::Disconnected`.
+        disconnected: bool,
+    }
+
+    /// Cancel all pending bulk-IN transfers and wait up to `timeout` for them to drain.
+    fn drain_cancelled_queue(
+        queue: &mut nusb::transfer::Queue<RequestBuffer>,
+        cx: &mut Context<'_>,
+        timeout: Duration,
+    ) -> DrainOutcome {
+        queue.cancel_all();
+        let start = Instant::now();
+        let mut disconnected = false;
+        while queue.pending() > 0 {
+            if start.elapsed() >= timeout {
+                return DrainOutcome {
+                    drained: false,
+                    disconnected,
+                };
+            }
+            match queue.poll_next(cx) {
+                Poll::Ready(completion) => {
+                    if matches!(completion.status, Err(TransferError::Disconnected)) {
+                        disconnected = true;
+                    }
+                }
+                Poll::Pending => {
+                    thread::park_timeout(Duration::from_millis(5));
+                }
+            }
+        }
+        DrainOutcome {
+            drained: true,
+            disconnected,
+        }
+    }
 
     /// Zero-dependency [`Wake`] implementation backed by [`Thread::unpark`].
     struct ThreadWaker(Thread);
@@ -454,6 +536,9 @@ mod imp {
         let mut cx = Context::from_waker(&waker);
         let mut assembler = UvcPayloadAssembler::new(decode_limits);
         let mut sequence = 0u64;
+        let mut disconnected = false;
+        let mut drained_on_exit = false;
+        let mut fault_tracker = BulkFaultTracker::default();
 
         while !stop_flag.load(Ordering::Acquire) {
             if queue.pending() == 0 {
@@ -465,6 +550,7 @@ mod imp {
                 }
                 Poll::Ready(completion) => match completion.status {
                     Ok(()) => {
+                        fault_tracker.on_success();
                         let buf = completion.data;
                         match assembler.push_bulk_transfer(
                             &buf,
@@ -506,6 +592,7 @@ mod imp {
                         }
                     }
                     Err(TransferError::Disconnected) => {
+                        disconnected = true;
                         slot.set_disconnected("UVC USB device disconnected");
                         break;
                     }
@@ -516,32 +603,129 @@ mod imp {
                         queue.submit(RequestBuffer::reuse(completion.data, chunk_size));
                     }
                     Err(TransferError::Stall) => {
-                        queue.cancel_all();
-                        while queue.pending() > 0 {
-                            if queue.poll_next(&mut cx).is_pending() {
-                                thread::park_timeout(Duration::from_millis(5));
+                        if stop_flag.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let outcome =
+                            drain_cancelled_queue(&mut queue, &mut cx, BULK_DRAIN_TIMEOUT);
+                        if outcome.disconnected || !outcome.drained {
+                            disconnected = true;
+                            drained_on_exit = true;
+                            if !stop_flag.load(Ordering::Acquire) {
+                                slot.set_disconnected(
+                                    "UVC bulk endpoint stalled and failed to drain pending transfers",
+                                );
                             }
+                            break;
+                        }
+                        if stop_flag.load(Ordering::Acquire) {
+                            drained_on_exit = true;
+                            break;
                         }
                         if queue.clear_halt().is_err() {
-                            slot.set_disconnected(
-                                "UVC bulk endpoint stalled and clear_halt failed",
-                            );
+                            disconnected = true;
+                            drained_on_exit = true;
+                            if !stop_flag.load(Ordering::Acquire) {
+                                slot.set_disconnected(
+                                    "UVC bulk endpoint stalled and clear_halt failed",
+                                );
+                            }
                             break;
                         }
                         assembler.reset();
-                        for _ in 0..INFLIGHT_TRANSFERS {
-                            queue.submit(RequestBuffer::new(chunk_size));
+                        if !stop_flag.load(Ordering::Acquire) {
+                            for _ in 0..INFLIGHT_TRANSFERS {
+                                queue.submit(RequestBuffer::new(chunk_size));
+                            }
                         }
                     }
                     Err(TransferError::Fault | TransferError::Unknown) => {
-                        slot.set_disconnected("UVC USB transfer fault");
-                        break;
+                        if stop_flag.load(Ordering::Acquire) {
+                            break;
+                        }
+                        match fault_tracker.on_fault() {
+                            BulkFaultAction::DrainAndResubmit => {
+                                let outcome =
+                                    drain_cancelled_queue(&mut queue, &mut cx, BULK_DRAIN_TIMEOUT);
+                                if outcome.disconnected || !outcome.drained {
+                                    disconnected = true;
+                                    drained_on_exit = true;
+                                    if !stop_flag.load(Ordering::Acquire) {
+                                        slot.set_disconnected(
+                                            "UVC bulk transfer fault and failed to drain pending transfers",
+                                        );
+                                    }
+                                    break;
+                                }
+                                if stop_flag.load(Ordering::Acquire) {
+                                    drained_on_exit = true;
+                                    break;
+                                }
+                                assembler.reset();
+                                for _ in 0..INFLIGHT_TRANSFERS {
+                                    queue.submit(RequestBuffer::new(chunk_size));
+                                }
+                            }
+                            BulkFaultAction::ClearHaltAndResubmit => {
+                                let outcome =
+                                    drain_cancelled_queue(&mut queue, &mut cx, BULK_DRAIN_TIMEOUT);
+                                if outcome.disconnected || !outcome.drained {
+                                    disconnected = true;
+                                    drained_on_exit = true;
+                                    if !stop_flag.load(Ordering::Acquire) {
+                                        slot.set_disconnected(
+                                            "UVC bulk transfer fault and failed to drain pending transfers",
+                                        );
+                                    }
+                                    break;
+                                }
+                                if stop_flag.load(Ordering::Acquire) {
+                                    drained_on_exit = true;
+                                    break;
+                                }
+                                if queue.clear_halt().is_err() {
+                                    disconnected = true;
+                                    drained_on_exit = true;
+                                    if !stop_flag.load(Ordering::Acquire) {
+                                        slot.set_disconnected(
+                                            "UVC bulk transfer fault and clear_halt failed",
+                                        );
+                                    }
+                                    break;
+                                }
+                                assembler.reset();
+                                if !stop_flag.load(Ordering::Acquire) {
+                                    for _ in 0..INFLIGHT_TRANSFERS {
+                                        queue.submit(RequestBuffer::new(chunk_size));
+                                    }
+                                }
+                            }
+                            BulkFaultAction::Disconnect => {
+                                disconnected = true;
+                                slot.set_disconnected("UVC USB transfer fault");
+                                break;
+                            }
+                        }
                     }
                 },
             }
         }
 
-        queue.cancel_all();
+        let drained = if drained_on_exit {
+            !disconnected
+        } else {
+            let outcome = drain_cancelled_queue(&mut queue, &mut cx, BULK_DRAIN_TIMEOUT);
+            if outcome.disconnected {
+                disconnected = true;
+            }
+            outcome.drained
+        };
+        // Per nusb::transfer::Queue::clear_halt, only call clear_halt once queue.pending() == 0.
+        // For bulk-streaming UVC endpoints (alt_setting == 0), CLEAR_FEATURE(ENDPOINT_HALT)
+        // cleanly stops the device stream and resets its Data0/Data1 toggle before re-open.
+        if drained && !disconnected {
+            let _ = queue.clear_halt();
+        }
     }
 
     impl CameraBackend for UvcBackend {
@@ -830,6 +1014,20 @@ mod imp {
             assert_eq!(nominal_stride(640, PixelFormat::Nv12), 640);
             assert_eq!(nominal_stride(640, PixelFormat::Y16), 1280);
             assert_eq!(nominal_stride(640, PixelFormat::Mjpeg), 0);
+        }
+
+        #[test]
+        fn bulk_fault_tracker_escalates_and_resets_on_success() {
+            let mut tracker = BulkFaultTracker::default();
+            assert_eq!(tracker.on_fault(), BulkFaultAction::DrainAndResubmit);
+            assert_eq!(tracker.on_fault(), BulkFaultAction::ClearHaltAndResubmit);
+
+            // A successful transfer resets the escalation sequence.
+            tracker.on_success();
+            assert_eq!(tracker.on_fault(), BulkFaultAction::DrainAndResubmit);
+            assert_eq!(tracker.on_fault(), BulkFaultAction::ClearHaltAndResubmit);
+            assert_eq!(tracker.on_fault(), BulkFaultAction::Disconnect);
+            assert_eq!(tracker.on_fault(), BulkFaultAction::Disconnect);
         }
     }
 }
