@@ -1,10 +1,12 @@
-//! Black-box contract tests for `.github/workflows/ci.yml` and
-//! `.github/workflows/macos-ci.yml` (Issue #46).
+//! Black-box contract tests for `.github/workflows/` (`ci.yml`, `macos-ci.yml`,
+//! `security-verify.yml`, `release.yml`, `website.yml`) and `.github/dependabot.yml`
+//! (Issue #46).
 //!
-//! These tests validate structural YAML sanity and enforce CI coverage
-//! invariants (ARM64 NEON QEMU runtime tests, `turbojpeg` clippy + tests,
-//! macOS path & feature parity, and 32-bit `i686-unknown-linux-gnu` tests)
-//! without external YAML crate dependencies.
+//! These tests validate structural YAML sanity, enforce CI coverage invariants
+//! (ARM64 NEON QEMU runtime tests, `turbojpeg` clippy + tests, macOS path &
+//! feature parity, and 32-bit `i686-unknown-linux-gnu` tests), and guard
+//! workflow supply-chain pinning and Dependabot rules without external YAML
+//! crate dependencies.
 
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
@@ -39,10 +41,19 @@ struct Step {
     run: String,
 }
 
-fn workflows_dir() -> Option<PathBuf> {
+fn github_dir() -> Option<PathBuf> {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let workspace_root = manifest_dir.parent()?;
-    let dir = workspace_root.join(".github").join("workflows");
+    let dir = workspace_root.join(".github");
+    if dir.is_dir() {
+        Some(dir)
+    } else {
+        None
+    }
+}
+
+fn workflows_dir() -> Option<PathBuf> {
+    let dir = github_dir()?.join("workflows");
     if dir.is_dir() {
         Some(dir)
     } else {
@@ -1084,9 +1095,259 @@ fn validate_security_verify_ci(wf: &Workflow) -> Result<(), String> {
     Ok(())
 }
 
+fn is_full_commit_sha(git_ref: &str) -> bool {
+    git_ref.len() == 40
+        && git_ref
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn validate_workflow_supply_chain(file_name: &str, wf: &Workflow) -> Result<(), String> {
+    if !wf.top_level_keys.contains("permissions") {
+        return Err(format!(
+            "`{file_name}` must declare top-level `permissions:` for least-privilege tokens"
+        ));
+    }
+
+    for job in &wf.jobs {
+        for step in &job.steps {
+            let Some(uses) = step.uses.as_deref() else {
+                continue;
+            };
+            if uses.starts_with("./") {
+                continue;
+            }
+            let Some((_, git_ref)) = uses.rsplit_once('@') else {
+                return Err(format!(
+                    "`{file_name}` job `{}` uses action `{uses}` without an `@<sha>` pin",
+                    job.id
+                ));
+            };
+            if !is_full_commit_sha(git_ref) {
+                return Err(format!(
+                    "`{file_name}` job `{}` uses `{uses}`, which is not pinned to a 40-char lowercase commit SHA",
+                    job.id
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn check_dependabot_schedule(interval: Option<&str>, has_day: bool) -> Result<(), String> {
+    if interval == Some("monthly") && has_day {
+        return Err(
+            "`dependabot.yml` schedule cannot specify `day:` when `interval` is `monthly`"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn validate_dependabot_config(content: &str) -> Result<(), String> {
+    if content.trim().is_empty() {
+        return Err("`dependabot.yml` is empty".to_string());
+    }
+
+    let mut has_version_2 = false;
+    let mut in_updates = false;
+    let mut update_item_indent: Option<usize> = None;
+    let mut in_ignore_indent: Option<usize> = None;
+    let mut in_schedule_indent: Option<usize> = None;
+
+    let mut current_ecosystem: Option<String> = None;
+    let mut current_has_groups = false;
+    let mut current_ignores_toolchain = false;
+    let mut current_schedule_interval: Option<String> = None;
+    let mut current_schedule_has_day = false;
+
+    let mut found_github_actions = false;
+    let mut github_actions_has_groups = false;
+    let mut github_actions_ignores_toolchain = false;
+
+    for (zero_idx, raw_line) in content.lines().enumerate() {
+        let line_no = zero_idx + 1;
+        let line = raw_line.trim_end_matches('\r');
+
+        if line
+            .chars()
+            .take_while(|c| c.is_whitespace())
+            .any(|c| c == '\t')
+        {
+            return Err(format!(
+                "tab indentation detected in dependabot.yml at line {line_no}"
+            ));
+        }
+
+        let indent = line.bytes().take_while(|&b| b == b' ').count();
+        let trimmed_start = &line[indent..];
+        if trimmed_start.is_empty() || trimmed_start.starts_with('#') {
+            continue;
+        }
+
+        check_balanced_quotes(line, line_no)?;
+        let clean = strip_inline_comment(trimmed_start);
+        if clean.is_empty() {
+            continue;
+        }
+
+        let is_list_item = clean == "-" || clean.starts_with("- ");
+
+        if indent == 0 && !is_list_item {
+            if in_schedule_indent.take().is_some() {
+                check_dependabot_schedule(
+                    current_schedule_interval.as_deref(),
+                    current_schedule_has_day,
+                )?;
+                current_schedule_interval = None;
+                current_schedule_has_day = false;
+            }
+            if current_ecosystem.as_deref() == Some("github-actions") {
+                found_github_actions = true;
+                github_actions_has_groups |= current_has_groups;
+                github_actions_ignores_toolchain |= current_ignores_toolchain;
+            }
+            current_ecosystem = None;
+            current_has_groups = false;
+            current_ignores_toolchain = false;
+            update_item_indent = None;
+            in_ignore_indent = None;
+            in_updates = false;
+
+            if let Some((key, val)) = split_key_value(clean) {
+                if key == "version" && strip_quotes(val) == "2" {
+                    has_version_2 = true;
+                } else if key == "updates" {
+                    in_updates = true;
+                }
+            }
+            continue;
+        }
+
+        if !in_updates {
+            continue;
+        }
+
+        if is_list_item && update_item_indent.is_none_or(|ui| indent <= ui) {
+            if in_schedule_indent.take().is_some() {
+                check_dependabot_schedule(
+                    current_schedule_interval.as_deref(),
+                    current_schedule_has_day,
+                )?;
+                current_schedule_interval = None;
+                current_schedule_has_day = false;
+            }
+            if current_ecosystem.as_deref() == Some("github-actions") {
+                found_github_actions = true;
+                github_actions_has_groups |= current_has_groups;
+                github_actions_ignores_toolchain |= current_ignores_toolchain;
+            }
+            current_ecosystem = None;
+            current_has_groups = false;
+            current_ignores_toolchain = false;
+            in_ignore_indent = None;
+            update_item_indent = Some(indent);
+
+            if let Some(rest) = clean.strip_prefix("- ") {
+                if let Some((key, val)) = split_key_value(rest.trim_start()) {
+                    if key == "package-ecosystem" {
+                        current_ecosystem = Some(strip_quotes(val).to_string());
+                    }
+                }
+            }
+            continue;
+        }
+
+        if in_ignore_indent.is_some_and(|ii| indent <= ii) {
+            in_ignore_indent = None;
+        }
+        if in_schedule_indent.is_some_and(|si| indent <= si) {
+            check_dependabot_schedule(
+                current_schedule_interval.as_deref(),
+                current_schedule_has_day,
+            )?;
+            in_schedule_indent = None;
+            current_schedule_interval = None;
+            current_schedule_has_day = false;
+        }
+
+        let kv_text = clean
+            .strip_prefix("- ")
+            .map(str::trim_start)
+            .unwrap_or(clean);
+        let Some((key, val)) = split_key_value(kv_text) else {
+            continue;
+        };
+
+        if in_ignore_indent.is_some() {
+            if key == "dependency-name" && strip_quotes(val) == "dtolnay/rust-toolchain" {
+                current_ignores_toolchain = true;
+            }
+        } else if in_schedule_indent.is_some() {
+            match key {
+                "interval" => current_schedule_interval = Some(strip_quotes(val).to_string()),
+                "day" => current_schedule_has_day = true,
+                _ => {}
+            }
+        } else if update_item_indent.is_some_and(|ui| indent == ui + 2) {
+            match key {
+                "package-ecosystem" => current_ecosystem = Some(strip_quotes(val).to_string()),
+                "ignore" => in_ignore_indent = Some(indent),
+                "schedule" => in_schedule_indent = Some(indent),
+                "groups" => current_has_groups = true,
+                _ => {}
+            }
+        }
+    }
+
+    if in_schedule_indent.is_some() {
+        check_dependabot_schedule(
+            current_schedule_interval.as_deref(),
+            current_schedule_has_day,
+        )?;
+    }
+    if current_ecosystem.as_deref() == Some("github-actions") {
+        found_github_actions = true;
+        github_actions_has_groups |= current_has_groups;
+        github_actions_ignores_toolchain |= current_ignores_toolchain;
+    }
+
+    if !has_version_2 {
+        return Err("`dependabot.yml` must declare `version: 2`".to_string());
+    }
+    if !found_github_actions {
+        return Err(
+            "`dependabot.yml` must configure `package-ecosystem: \"github-actions\"`".to_string(),
+        );
+    }
+    if !github_actions_ignores_toolchain {
+        return Err(
+            "`dependabot.yml` must ignore `dtolnay/rust-toolchain` under `github-actions` updates"
+                .to_string(),
+        );
+    }
+    if !github_actions_has_groups {
+        return Err(
+            "`dependabot.yml` must define a `groups:` block under `github-actions` updates"
+                .to_string(),
+        );
+    }
+
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Live Repository Workflow Contract Tests
 // ---------------------------------------------------------------------------
+
+const ALL_WORKFLOW_FILES: &[&str] = &[
+    "ci.yml",
+    "macos-ci.yml",
+    "security-verify.yml",
+    "release.yml",
+    "website.yml",
+];
 
 #[test]
 fn workflows_structural_sanity() {
@@ -1094,13 +1355,40 @@ fn workflows_structural_sanity() {
         return;
     };
 
-    for file in ["ci.yml", "macos-ci.yml", "security-verify.yml"] {
+    for file in ALL_WORKFLOW_FILES {
         let path = dir.join(file);
         let content = fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
         parse_workflow(&content)
             .unwrap_or_else(|e| panic!("structural validation failed for {file}: {e}"));
     }
+}
+
+#[test]
+fn all_workflows_declare_permissions_and_pin_actions_to_full_sha() {
+    let Some(dir) = workflows_dir() else {
+        return;
+    };
+
+    for file in ALL_WORKFLOW_FILES {
+        let path = dir.join(file);
+        let content = fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        let wf = parse_workflow(&content).unwrap_or_else(|e| panic!("parse {file}: {e}"));
+        validate_workflow_supply_chain(file, &wf)
+            .unwrap_or_else(|e| panic!("supply-chain contract failed for {file}: {e}"));
+    }
+}
+
+#[test]
+fn dependabot_config_ignores_rust_toolchain_and_groups_actions() {
+    let Some(dir) = github_dir() else {
+        return;
+    };
+    let path = dir.join("dependabot.yml");
+    let content = fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+    validate_dependabot_config(&content).expect("dependabot.yml contract");
 }
 
 #[test]
@@ -1300,4 +1588,139 @@ jobs:
     let wf = parse_workflow(missing_runner).expect("structurally valid YAML");
     let err = validate_aarch64_cross(&wf).expect_err("missing qemu-aarch64 runner must fail");
     assert!(err.contains("qemu-aarch64"), "unexpected error: {err}");
+}
+
+#[test]
+fn validator_rejects_missing_permissions_and_unpinned_actions() {
+    let valid_wf = "\
+name: Valid
+on:
+  push:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/foo
+";
+    let wf = parse_workflow(valid_wf).expect("structurally valid YAML");
+    validate_workflow_supply_chain("valid.yml", &wf)
+        .expect("40-char SHA and local action must pass");
+
+    let missing_perms = "\
+name: NoPerms
+on:
+  push:
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+";
+    let wf = parse_workflow(missing_perms).expect("structurally valid YAML");
+    let err = validate_workflow_supply_chain("no-perms.yml", &wf)
+        .expect_err("missing permissions must fail");
+    assert!(err.contains("permissions"), "unexpected error: {err}");
+
+    for bad_uses in [
+        "actions/checkout@v7",
+        "dtolnay/rust-toolchain@nightly",
+        "actions/checkout@3d3c42e5aac5ba",
+        "actions/checkout@3D3C42E5AAC5BA805825DA76410C181273BA90B1",
+        "actions/checkout",
+    ] {
+        let bad_wf = format!(
+            "\
+name: BadPin
+on:
+  push:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: {bad_uses}
+"
+        );
+        let wf = parse_workflow(&bad_wf).expect("structurally valid YAML");
+        validate_workflow_supply_chain("bad-pin.yml", &wf)
+            .expect_err(&format!("expected `{bad_uses}` to be rejected"));
+    }
+}
+
+#[test]
+fn validator_rejects_dependabot_missing_toolchain_ignore_or_groups() {
+    let missing_ignore = "\
+version: 2
+updates:
+  - package-ecosystem: \"github-actions\"
+    directory: \"/\"
+    schedule:
+      interval: \"monthly\"
+    groups:
+      github-actions-minor-patch:
+        patterns:
+          - \"*\"
+";
+    let err = validate_dependabot_config(missing_ignore)
+        .expect_err("missing dtolnay/rust-toolchain ignore must fail");
+    assert!(
+        err.contains("dtolnay/rust-toolchain"),
+        "unexpected error: {err}"
+    );
+
+    let missing_groups = "\
+version: 2
+updates:
+  - package-ecosystem: \"github-actions\"
+    directory: \"/\"
+    schedule:
+      interval: \"monthly\"
+    ignore:
+      - dependency-name: \"dtolnay/rust-toolchain\"
+";
+    let err = validate_dependabot_config(missing_groups).expect_err("missing groups must fail");
+    assert!(err.contains("groups"), "unexpected error: {err}");
+
+    let monthly_with_day = "\
+version: 2
+updates:
+  - package-ecosystem: \"github-actions\"
+    directory: \"/\"
+    schedule:
+      interval: \"monthly\"
+      day: \"monday\"
+    ignore:
+      - dependency-name: \"dtolnay/rust-toolchain\"
+    groups:
+      github-actions-minor-patch:
+        patterns:
+          - \"*\"
+";
+    let err = validate_dependabot_config(monthly_with_day)
+        .expect_err("monthly schedule with day must fail");
+    assert!(err.contains("monthly"), "unexpected error: {err}");
+    assert!(err.contains("day"), "unexpected error: {err}");
+
+    let day_before_monthly = "\
+version: 2
+updates:
+  - package-ecosystem: \"github-actions\"
+    directory: \"/\"
+    schedule:
+      day: \"monday\"
+      interval: \"monthly\"
+    ignore:
+      - dependency-name: \"dtolnay/rust-toolchain\"
+    groups:
+      github-actions-minor-patch:
+        patterns:
+          - \"*\"
+";
+    let err = validate_dependabot_config(day_before_monthly)
+        .expect_err("monthly schedule with preceding day must fail");
+    assert!(err.contains("monthly"), "unexpected error: {err}");
 }

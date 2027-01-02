@@ -3,4 +3,30 @@ updates:
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
-      interval: "weekly"
+      interval: "monthly"
+      time: "09:00"
+      timezone: "Asia/Shanghai"
+    # Wait 7 days before proposing non-security version updates to mitigate supply-chain attacks.
+    # Note: github-actions supports default-days only (not semver-*-days); security updates are unaffected.
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: "chore"
+      include: "scope"
+    labels:
+      - "dependencies"
+      - "github_actions"
+      - "area: ci"
+    ignore:
+      # dtolnay/rust-toolchain selects toolchains via branch names (stable, nightly, 1.88.0) rather
+      # than semver tags; pinned branch SHAs cause Dependabot to overwrite MSRV/nightly with stable (#165).
+      - dependency-name: "dtolnay/rust-toolchain"
+    groups:
+      # Batch low-risk minor/patch updates into a single PR while keeping major bumps separate for review.
+      github-actions-minor-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
