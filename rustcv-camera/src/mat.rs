@@ -15,6 +15,13 @@ use crate::hal::{ColorRange, ColorSpace};
 ///
 /// Cloning copies the pixels and metadata. The clone allocates its own MJPEG
 /// scratch buffer on demand.
+///
+/// ## Scope Boundary (`ADR-0001`)
+///
+/// This type is intentionally scoped to **8-bit, 3-channel `BGR24`** decoded capture buffers.
+/// Non-`BGR24`, high-bit-depth, depth, and encoded payloads (`Y16`, `P010`, future `Z16`/RAW/H.264)
+/// travel through [`crate::Frame`] / [`crate::RawFrame`] and target `rustcv::Mat` directly rather
+/// than expanding this container.
 #[derive(Debug)]
 pub struct Mat {
     /// Raw BGR pixel data in `[B, G, R, B, G, R, ...]` layout.

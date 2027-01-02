@@ -4,6 +4,14 @@
 //! Unlike async-channel wrappers, [`VideoCapture`] runs directly on the caller's thread
 //! with zero hidden background threads and reuses the caller's [`Mat`] allocation across
 //! frames after the first decode.
+//!
+//! ## `Mat` Boundary (`ADR-0001`)
+//!
+//! For 8-bit `BGR24` capture, [`VideoCapture`] decodes into `rustcv_camera::Mat` and transfers
+//! ownership of the backing `Vec<u8>` into [`Mat`] with zero pixel copies (guarded by an RAII
+//! decode guard). High-bit-depth and raw streams (`Y16`, `P010`, future `Z16`/Bayer/encoded
+//! passthrough) travel via [`Frame`] / [`rustcv_camera::RawFrame`] and target [`Mat`] directly,
+//! bypassing `rustcv_camera::Mat`.
 
 use crate::core::mat::{ColorRange, ColorSpace, ElementType, Mat, TensorLayout};
 use crate::error::{Result, RustCvError};
