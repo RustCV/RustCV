@@ -518,6 +518,8 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
             .unwrap();
             gaussian_blur_into(&strided_bgr, &mut dst, BlurKernel::Size5, &mut scratch).unwrap();
             sobel_into(&strided_gray, &mut dst).unwrap();
+            equalize_hist_into(&strided_gray, &mut dst).unwrap();
+            equalize_hist_into(&gray, &mut dst).unwrap();
             pyr_down_into(&strided_bgr, &mut dst, &mut scratch).unwrap();
             pyr_up_into(&strided_bgr, &mut dst, &mut scratch).unwrap();
             blob_from_image_into(&strided_bgr, &mut blob_dst, &yolov8_cfg).unwrap();
@@ -601,6 +603,8 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
                 gaussian_blur_into(&strided_bgr, &mut dst, BlurKernel::Size5, &mut scratch)
                     .unwrap();
                 sobel_into(&strided_gray, &mut dst).unwrap();
+                equalize_hist_into(&strided_gray, &mut dst).unwrap();
+                equalize_hist_into(&gray, &mut dst).unwrap();
                 pyr_down_into(&strided_bgr, &mut dst, &mut scratch).unwrap();
                 pyr_up_into(&strided_bgr, &mut dst, &mut scratch).unwrap();
                 blob_from_image_into(&strided_bgr, &mut blob_dst, &yolov8_cfg).unwrap();

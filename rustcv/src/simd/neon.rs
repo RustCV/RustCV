@@ -27,10 +27,10 @@ use std::arch::aarch64::*;
 use super::{
     bgr_to_bgra_row_scalar, bgr_to_gray_row_scalar, bgr_to_hsv_row_scalar, bgra_to_bgr_row_scalar,
     box_blur_div_u32_row_scalar, box_blur_slide_u32_row_scalar, box_blur_u32_recip,
-    gaussian_3tap_row_scalar, gaussian_5tap_row_scalar, pyr_down_horiz_row_ch1_scalar,
-    pyr_down_horiz_row_ch3_scalar, pyr_down_horiz_row_ch4_scalar, pyr_down_vert_u16_row_scalar,
-    pyr_up_horiz_row_ch1_scalar, pyr_up_horiz_row_ch3_scalar, pyr_up_horiz_row_ch4_scalar,
-    pyr_up_vert_even_u16_row_scalar, pyr_up_vert_odd_u16_row_scalar,
+    gaussian_3tap_row_scalar, gaussian_5tap_row_scalar, lut_remap_u8_row_scalar,
+    pyr_down_horiz_row_ch1_scalar, pyr_down_horiz_row_ch3_scalar, pyr_down_horiz_row_ch4_scalar,
+    pyr_down_vert_u16_row_scalar, pyr_up_horiz_row_ch1_scalar, pyr_up_horiz_row_ch3_scalar,
+    pyr_up_horiz_row_ch4_scalar, pyr_up_vert_even_u16_row_scalar, pyr_up_vert_odd_u16_row_scalar,
     resize_bilinear_horiz_2x_ch1_scalar, resize_bilinear_horiz_2x_ch3_scalar,
     resize_bilinear_horiz_2x_ch4_scalar, resize_bilinear_horiz_row_ch1_scalar,
     resize_bilinear_horiz_row_ch3_scalar, resize_bilinear_horiz_row_ch4_scalar,
@@ -1924,5 +1924,76 @@ pub(crate) fn warp_affine_bilinear_interior_ch4_neon(
                 step_y,
             );
         }
+    }
+}
+
+/// NEON in-register 256-entry `u8` LUT remap using four 64-byte `vqtbl4q_u8` quarters
+/// (2× unrolled 32 bytes / iter + 16-byte loop + scalar tail, `0 LSB` bit-exact).
+///
+/// ## Quarter-Partition Wrap-Around Proof
+///
+/// `vqtbl4q_u8(table, idx)` returns `table[idx]` for `idx < 64` and `0` for `idx >= 64`.
+/// Splitting `lut[0..256]` into four 64-byte quarters `t0..t3` and indexing with wrapping
+/// unsigned subtractions `idx`, `idx - 64`, `idx - 128`, `idx - 192` guarantees that for
+/// every `idx ∈ 0..=255`, **exactly one** quarter sees an offset in `0..64` while the other
+/// three see offsets in `64..=255` and emit `0`. Bitwise OR-merging all four results therefore
+/// equals `lut[idx]` identically with zero memory loads from `lut` inside the hot loop.
+pub(crate) fn lut_remap_u8_row_neon(src: &[u8], dst: &mut [u8], lut: &[u8; 256]) {
+    let n = src.len().min(dst.len());
+    let mut i = 0usize;
+
+    if n >= 16 {
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        let lp = lut.as_ptr();
+
+        // SAFETY: `lut` is a 256-byte array (`[u8; 256]`), so loading 4 × 64 bytes (`t0..t3`)
+        // at offsets `0, 64, 128, 192` is strictly in-bounds. Inside the loops, `i + 32 <= n`
+        // and `i + 16 <= n` guarantee readable bytes in `src` and writable bytes in `dst`.
+        unsafe {
+            let t0 = vld1q_u8_x4(lp);
+            let t1 = vld1q_u8_x4(lp.add(64));
+            let t2 = vld1q_u8_x4(lp.add(128));
+            let t3 = vld1q_u8_x4(lp.add(192));
+            let v64 = vdupq_n_u8(64);
+            let v128 = vdupq_n_u8(128);
+            let v192 = vdupq_n_u8(192);
+
+            while i + 32 <= n {
+                let idx0 = vld1q_u8(sp.add(i));
+                let idx1 = vld1q_u8(sp.add(i + 16));
+
+                let r0_0 = vqtbl4q_u8(t0, idx0);
+                let r0_1 = vqtbl4q_u8(t1, vsubq_u8(idx0, v64));
+                let r0_2 = vqtbl4q_u8(t2, vsubq_u8(idx0, v128));
+                let r0_3 = vqtbl4q_u8(t3, vsubq_u8(idx0, v192));
+                let out0 = vorrq_u8(vorrq_u8(r0_0, r0_1), vorrq_u8(r0_2, r0_3));
+
+                let r1_0 = vqtbl4q_u8(t0, idx1);
+                let r1_1 = vqtbl4q_u8(t1, vsubq_u8(idx1, v64));
+                let r1_2 = vqtbl4q_u8(t2, vsubq_u8(idx1, v128));
+                let r1_3 = vqtbl4q_u8(t3, vsubq_u8(idx1, v192));
+                let out1 = vorrq_u8(vorrq_u8(r1_0, r1_1), vorrq_u8(r1_2, r1_3));
+
+                vst1q_u8(dp.add(i), out0);
+                vst1q_u8(dp.add(i + 16), out1);
+                i += 32;
+            }
+
+            if i + 16 <= n {
+                let idx = vld1q_u8(sp.add(i));
+                let r0 = vqtbl4q_u8(t0, idx);
+                let r1 = vqtbl4q_u8(t1, vsubq_u8(idx, v64));
+                let r2 = vqtbl4q_u8(t2, vsubq_u8(idx, v128));
+                let r3 = vqtbl4q_u8(t3, vsubq_u8(idx, v192));
+                let out = vorrq_u8(vorrq_u8(r0, r1), vorrq_u8(r2, r3));
+                vst1q_u8(dp.add(i), out);
+                i += 16;
+            }
+        }
+    }
+
+    if i < n {
+        lut_remap_u8_row_scalar(&src[i..n], &mut dst[i..n], lut);
     }
 }

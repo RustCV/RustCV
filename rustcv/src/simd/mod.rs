@@ -1923,6 +1923,42 @@ pub(crate) fn warp_affine_bilinear_interior_ch4(
     }
 }
 
+/// Scalar fallback (and x86_64/WASM L1-resident fast path): 8× unrolled 256-entry `u8` LUT
+/// remap (`dst[i] = lut[src[i]]`), hiding L1 load latency across independent lookups.
+pub(crate) fn lut_remap_u8_row_scalar(src: &[u8], dst: &mut [u8], lut: &[u8; 256]) {
+    let n = src.len().min(dst.len());
+    let (src_chunks, src_rem) = src[..n].as_chunks::<8>();
+    let (dst_chunks, dst_rem) = dst[..n].as_chunks_mut::<8>();
+    for (s, d) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+        d[0] = lut[usize::from(s[0])];
+        d[1] = lut[usize::from(s[1])];
+        d[2] = lut[usize::from(s[2])];
+        d[3] = lut[usize::from(s[3])];
+        d[4] = lut[usize::from(s[4])];
+        d[5] = lut[usize::from(s[5])];
+        d[6] = lut[usize::from(s[6])];
+        d[7] = lut[usize::from(s[7])];
+    }
+    for (&s, d) in src_rem.iter().zip(dst_rem.iter_mut()) {
+        *d = lut[usize::from(s)];
+    }
+}
+
+/// Dispatches 256-entry `u8` LUT remap (`dst[i] = lut[src[i]]`):
+/// - ARM64 NEON: in-register `vqtbl4q_u8` across 4×64-byte table quarters (32 B / iter).
+/// - x86_64 / WASM / other: 8× unrolled L1-resident scalar lookup (`0 LSB` bit-exact).
+#[inline]
+pub(crate) fn lut_remap_u8_row(src: &[u8], dst: &mut [u8], lut: &[u8; 256]) {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+    {
+        neon::lut_remap_u8_row_neon(src, dst, lut);
+    }
+    #[cfg(any(miri, not(all(target_arch = "aarch64", target_feature = "neon"))))]
+    {
+        lut_remap_u8_row_scalar(src, dst, lut);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2692,6 +2728,43 @@ mod tests {
                     "invalid Q16 bounds mutated dst for ch={ch} cfg=({fx},{fy},{sx},{sy})"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn lut_remap_u8_row_simd_matches_scalar_bit_exact() {
+        // Non-monotonic bijective LUT hitting every value in 0..=255 and every 64-byte quarter.
+        let mut perm_lut = [0u8; 256];
+        for (i, slot) in perm_lut.iter_mut().enumerate() {
+            *slot = ((i * 197 + 43) & 0xFF) as u8;
+        }
+        let mut inv_lut = [0u8; 256];
+        for (i, slot) in inv_lut.iter_mut().enumerate() {
+            *slot = 255 - (i as u8);
+        }
+        let const_lut = [0x7Bu8; 256];
+
+        // 1. Exhaustive 256-byte ramp covering every quarter boundary (0, 63, 64, 127, 128, 191, 192, 255).
+        let ramp: Vec<u8> = (0u8..=255).collect();
+        for lut in [&perm_lut, &inv_lut, &const_lut] {
+            let mut exp = vec![0xAAu8; 256];
+            let mut got = vec![0x55u8; 256];
+            lut_remap_u8_row_scalar(&ramp, &mut exp, lut);
+            lut_remap_u8_row(&ramp, &mut got, lut);
+            assert_eq!(got, exp, "lut_remap_u8_row 256-byte ramp mismatch");
+            for i in 0..256 {
+                assert_eq!(got[i], lut[i], "lut_remap_u8_row wrong value at idx={i}");
+            }
+        }
+
+        // 2. All SIMD lane boundaries (`0..=131`), including 15/16/17, 31/32/33, 63/64/65, 131.
+        for &len in TEST_LENGTHS {
+            let src = pattern_bytes(len, 91);
+            let mut exp = vec![0xAAu8; len];
+            let mut got = vec![0x55u8; len];
+            lut_remap_u8_row_scalar(&src, &mut exp, &perm_lut);
+            lut_remap_u8_row(&src, &mut got, &perm_lut);
+            assert_eq!(got, exp, "lut_remap_u8_row mismatch at len={len}");
         }
     }
 }

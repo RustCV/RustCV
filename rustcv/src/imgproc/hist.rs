@@ -18,30 +18,123 @@
 use crate::core::mat::{ElementType, Mat, MatView};
 use crate::error::{Result, RustCvError};
 
-/// Accumulates one active scanline's selected `channel` into a 256-bin histogram using
-/// fixed-width `as_chunks` slicing for multi-channel images.
+/// Accumulates one active scanline's selected `channel` across four independent 256-bin stack
+/// banks (`b0..b3`), breaking store-to-load forwarding stalls on consecutive equal-intensity
+/// pixels in natural images (`4 KiB` stack workspace, 0 heap allocations).
 #[inline]
-fn accumulate_row(row: &[u8], channels: u8, channel: u8, hist: &mut [u32; 256]) {
+fn accumulate_row_4bank(
+    row: &[u8],
+    channels: u8,
+    channel: u8,
+    b0: &mut [u32; 256],
+    b1: &mut [u32; 256],
+    b2: &mut [u32; 256],
+    b3: &mut [u32; 256],
+) {
     let ch = usize::from(channel);
     match channels {
         1 => {
-            for &px in row {
-                hist[usize::from(px)] += 1;
+            let (quads, rem) = row.as_chunks::<4>();
+            for &[p0, p1, p2, p3] in quads {
+                b0[usize::from(p0)] += 1;
+                b1[usize::from(p1)] += 1;
+                b2[usize::from(p2)] += 1;
+                b3[usize::from(p3)] += 1;
+            }
+            for &px in rem {
+                b0[usize::from(px)] += 1;
             }
         }
         3 => {
             let (pixels, _) = row.as_chunks::<3>();
-            for px in pixels {
-                hist[usize::from(px[ch])] += 1;
+            let (quads, rem) = pixels.as_chunks::<4>();
+            for &[p0, p1, p2, p3] in quads {
+                b0[usize::from(p0[ch])] += 1;
+                b1[usize::from(p1[ch])] += 1;
+                b2[usize::from(p2[ch])] += 1;
+                b3[usize::from(p3[ch])] += 1;
+            }
+            for px in rem {
+                b0[usize::from(px[ch])] += 1;
             }
         }
         4 => {
             let (pixels, _) = row.as_chunks::<4>();
-            for px in pixels {
-                hist[usize::from(px[ch])] += 1;
+            let (quads, rem) = pixels.as_chunks::<4>();
+            for &[p0, p1, p2, p3] in quads {
+                b0[usize::from(p0[ch])] += 1;
+                b1[usize::from(p1[ch])] += 1;
+                b2[usize::from(p2[ch])] += 1;
+                b3[usize::from(p3[ch])] += 1;
+            }
+            for px in rem {
+                b0[usize::from(px[ch])] += 1;
             }
         }
         _ => unreachable!("channels validated as 1, 3, or 4"),
+    }
+}
+
+/// Merges four `u32` histogram banks into `hist` (exact when total pixels `<= u32::MAX`).
+#[inline]
+fn merge_4bank_u32(
+    b0: &[u32; 256],
+    b1: &[u32; 256],
+    b2: &[u32; 256],
+    b3: &[u32; 256],
+    hist: &mut [u32; 256],
+) {
+    for i in 0..256 {
+        hist[i] = b0[i] + b1[i] + b2[i] + b3[i];
+    }
+}
+
+/// Accumulates rows `[r_start, r_end)` of a single-channel `U8` buffer into `out: &mut [u64; 256]`
+/// using 4-bank `u32` stack unrolling, flushing periodically so `u32` banks never overflow even
+/// on hypothetical `> 4 GP` images.
+#[inline]
+fn accumulate_gray_rows_4bank_u64(
+    src_data: &[u8],
+    src_step: usize,
+    cols: usize,
+    r_start: usize,
+    r_end: usize,
+    out: &mut [u64; 256],
+) {
+    // Each row contributes at most `cols` increments across all 4 banks (`cols <= i32::MAX < u32::MAX`).
+    let max_rows_per_flush = (u32::MAX as usize / cols.max(1)).max(1);
+    let mut b0 = [0u32; 256];
+    let mut b1 = [0u32; 256];
+    let mut b2 = [0u32; 256];
+    let mut b3 = [0u32; 256];
+    let mut r = r_start;
+
+    while r < r_end {
+        let flush_end = r.saturating_add(max_rows_per_flush).min(r_end);
+        for row_idx in r..flush_end {
+            let off = row_idx * src_step;
+            let row = &src_data[off..off + cols];
+            let (quads, rem) = row.as_chunks::<4>();
+            for &[p0, p1, p2, p3] in quads {
+                b0[usize::from(p0)] += 1;
+                b1[usize::from(p1)] += 1;
+                b2[usize::from(p2)] += 1;
+                b3[usize::from(p3)] += 1;
+            }
+            for &px in rem {
+                b0[usize::from(px)] += 1;
+            }
+        }
+        for i in 0..256 {
+            out[i] += u64::from(b0[i]) + u64::from(b1[i]) + u64::from(b2[i]) + u64::from(b3[i]);
+        }
+        if flush_end < r_end {
+            b0.fill(0);
+            b1.fill(0);
+            b2.fill(0);
+            b3.fill(0);
+        }
+        r = flush_end;
     }
 }
 
@@ -148,13 +241,25 @@ pub fn calc_hist_channel_into(src: &Mat, channel: u8, hist: &mut [u32; 256]) -> 
     }
     let _ = src.try_row_bytes(src.rows - 1)?;
 
-    // All input validation has passed; safe to clear `hist` and accumulate row-by-row
-    // over only the active columns (ignoring any trailing stride padding).
-    hist.fill(0);
+    // All input validation has passed; accumulate across 4 stack banks (`4 KiB`, 0 heap allocs)
+    // over only active columns (ignoring trailing stride padding), then merge into `hist`.
+    let mut b0 = [0u32; 256];
+    let mut b1 = [0u32; 256];
+    let mut b2 = [0u32; 256];
+    let mut b3 = [0u32; 256];
     for r in 0..src.rows {
         let row = src.try_row_bytes(r)?;
-        accumulate_row(row, src.channels, channel, hist);
+        accumulate_row_4bank(
+            row,
+            src.channels,
+            channel,
+            &mut b0,
+            &mut b1,
+            &mut b2,
+            &mut b3,
+        );
     }
+    merge_4bank_u32(&b0, &b1, &b2, &b3, hist);
     Ok(())
 }
 
@@ -256,11 +361,23 @@ pub fn calc_hist_view_channel_into(
         ));
     }
 
-    hist.fill(0);
+    let mut b0 = [0u32; 256];
+    let mut b1 = [0u32; 256];
+    let mut b2 = [0u32; 256];
+    let mut b3 = [0u32; 256];
     for r in 0..view.rows() {
         let row = view.row_bytes(r);
-        accumulate_row(row, view.channels(), channel, hist);
+        accumulate_row_4bank(
+            row,
+            view.channels(),
+            channel,
+            &mut b0,
+            &mut b1,
+            &mut b2,
+            &mut b3,
+        );
     }
+    merge_4bank_u32(&b0, &b1, &b2, &b3, hist);
     Ok(())
 }
 
@@ -328,12 +445,51 @@ pub fn equalize_hist_into(src: &Mat, dst: &mut Mat) -> Result<()> {
     dst.color_space = src.color_space;
     dst.color_range = src.color_range;
 
-    // Pass 1: accumulate a 64-bit histogram on the stack (handles >4 GP images without overflow).
+    let rows_u = src.rows as usize;
+    let cols_u = src.cols as usize;
+    let src_step = src.step;
+    let src_data = src.data.as_slice();
+
+    // Pass 1: accumulate a 64-bit histogram using 4-bank stack unrolling (`0` heap allocations).
+    // Under `--features parallel`, each coarse stripe accumulates into its own thread-local 4-bank
+    // arrays and merges once into a stack-resident `[AtomicU64; 256]` (zero per-pixel contention
+    // and exact `0 LSB` parallel parity).
     let mut hist = [0u64; 256];
-    for r in 0..src.rows {
-        for &px in src.try_row_bytes(r)? {
-            hist[usize::from(px)] += 1;
+    #[cfg(all(
+        feature = "parallel",
+        not(target_arch = "wasm32"),
+        target_has_atomic = "64"
+    ))]
+    {
+        if crate::core::parallel::parallel_config().should_parallelize(rows_u, cols_u) {
+            use std::sync::atomic::{AtomicU64, Ordering};
+
+            let mut atomic_hist: [AtomicU64; 256] = std::array::from_fn(|_| AtomicU64::new(0));
+            crate::core::parallel::for_each_uniform_row_range(rows_u, cols_u, |r_start, r_end| {
+                let mut local = [0u64; 256];
+                accumulate_gray_rows_4bank_u64(
+                    src_data, src_step, cols_u, r_start, r_end, &mut local,
+                );
+                for (bin, &cnt) in local.iter().enumerate() {
+                    if cnt != 0 {
+                        atomic_hist[bin].fetch_add(cnt, Ordering::Relaxed);
+                    }
+                }
+            });
+            for (dst_bin, src_bin) in hist.iter_mut().zip(atomic_hist.iter_mut()) {
+                *dst_bin = *src_bin.get_mut();
+            }
+        } else {
+            accumulate_gray_rows_4bank_u64(src_data, src_step, cols_u, 0, rows_u, &mut hist);
         }
+    }
+    #[cfg(not(all(
+        feature = "parallel",
+        not(target_arch = "wasm32"),
+        target_has_atomic = "64"
+    )))]
+    {
+        accumulate_gray_rows_4bank_u64(src_data, src_step, cols_u, 0, rows_u, &mut hist);
     }
 
     // Locate the minimum occupied intensity `first_idx` so `cdf_min = cdf[first_idx]` maps to 0.
@@ -362,14 +518,36 @@ pub fn equalize_hist_into(src: &Mat, dst: &mut Mat) -> Result<()> {
         lut[bin] = scaled.min(255) as u8;
     }
 
-    // Pass 3: remap active pixels through `lut` into tightly packed `dst`.
-    for r in 0..src.rows {
-        let src_row = src.try_row_bytes(r)?;
-        let dst_row = dst.try_row_bytes_mut(r)?;
-        for (d, &s) in dst_row.iter_mut().zip(src_row) {
-            *d = lut[usize::from(s)];
-        }
-    }
+    // Pass 3: remap active pixels through `lut` across coarse parallel stripes using SIMD
+    // (`vqtbl4q_u8` on ARM64 NEON, 8× unrolled L1 lookup on x86_64/WASM). When `src` is tightly
+    // packed (`src_step == cols_u`), process each stripe in a single contiguous call so the
+    // 256-byte LUT is loaded into vector registers only once per stripe.
+    let packed_src = src_step == cols_u;
+    crate::core::parallel::for_each_uniform_row_stripe_mut(
+        &mut dst.data,
+        rows_u,
+        cols_u,
+        cols_u,
+        |r_start, chunk| {
+            if packed_src {
+                let src_start = r_start * cols_u;
+                crate::simd::lut_remap_u8_row(
+                    &src_data[src_start..src_start + chunk.len()],
+                    chunk,
+                    &lut,
+                );
+            } else {
+                for (local_r, dst_row) in chunk.chunks_exact_mut(cols_u).enumerate() {
+                    let src_off = (r_start + local_r) * src_step;
+                    crate::simd::lut_remap_u8_row(
+                        &src_data[src_off..src_off + cols_u],
+                        dst_row,
+                        &lut,
+                    );
+                }
+            }
+        },
+    );
 
     Ok(())
 }
@@ -684,5 +862,33 @@ mod tests {
         // Strong exception safety: neither `hist` nor `dst` was modified by any error
         assert!(hist.iter().all(|&v| v == 123));
         assert_eq!(dst.data, dst_snap);
+    }
+
+    #[test]
+    fn four_bank_histogram_tail_lengths_and_multichannel_exact() {
+        for &cols in &[1i32, 2, 3, 4, 5, 7, 15, 16, 17, 131] {
+            for &pad in &[0usize, 7] {
+                for channels in [1u8, 3, 4] {
+                    let img = make_strided_mat(9, cols, channels, pad);
+                    for ch in 0..channels {
+                        let mut got = [0xBEEFu32; 256];
+                        calc_hist_channel_into(&img, ch, &mut got).unwrap();
+                        let mut exp = [0u32; 256];
+                        for r in 0..img.rows {
+                            let row = img.row_bytes(r);
+                            for c in 0..cols as usize {
+                                exp[usize::from(
+                                    row[c * usize::from(channels) + usize::from(ch)],
+                                )] += 1;
+                            }
+                        }
+                        assert_eq!(
+                            got, exp,
+                            "4-bank mismatch ch={ch}/{channels} cols={cols} pad={pad}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

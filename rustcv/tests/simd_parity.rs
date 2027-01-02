@@ -10,9 +10,9 @@ use rustcv::core::mat::{ElementType, Mat, ScratchBuf};
 use rustcv::core::simd_backend;
 use rustcv::core::types::Scalar;
 use rustcv::imgproc::{
-    box_blur_into, cvt_color_into, gaussian_blur_into, get_rotation_matrix_2d, pyr_down_into,
-    pyr_up_into, resize_into, sobel_into, warp_affine_into, BlurKernel, BorderMode,
-    ColorConversionCode, Interpolation,
+    box_blur_into, calc_hist_channel_into, calc_hist_into, cvt_color_into, equalize_hist_into,
+    gaussian_blur_into, get_rotation_matrix_2d, pyr_down_into, pyr_up_into, resize_into,
+    sobel_into, warp_affine_into, BlurKernel, BorderMode, ColorConversionCode, Interpolation,
 };
 
 const PAD_SENTINEL: u8 = 0xA5;
@@ -1093,6 +1093,78 @@ fn simd_parity_warp_affine_interior_clipping_and_q16_matches_f64_reference() {
                     diff <= 1,
                     "warp_affine small {sr}x{sc} ch={ch} {border:?}: max_abs_diff={diff} > 1"
                 );
+            }
+        }
+    }
+}
+
+#[test]
+fn simd_parity_equalize_hist_and_calc_hist_across_lane_boundaries_and_strides() {
+    let mut dst = Mat::empty();
+    let mut hist = [0u32; 256];
+
+    for &cols in &[1i32, 2, 3, 4, 5, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 131] {
+        for &pad in &[0usize, 13] {
+            // 1. Grayscale `calc_hist_into` + `equalize_hist_into` exact 0-LSB reference
+            let gray = make_strided_pattern(19, cols, 1, pad);
+            calc_hist_into(&gray, &mut hist).unwrap();
+            let mut ref_hist = [0u32; 256];
+            for r in 0..gray.rows {
+                for &px in gray.row_bytes(r) {
+                    ref_hist[usize::from(px)] += 1;
+                }
+            }
+            assert_eq!(hist, ref_hist, "calc_hist mismatch cols={cols} pad={pad}");
+
+            equalize_hist_into(&gray, &mut dst).unwrap();
+            let total = u64::from(gray.rows as u32) * u64::from(gray.cols as u32);
+            let first = ref_hist.iter().position(|&c| c > 0).unwrap();
+            let cdf_min = u64::from(ref_hist[first]);
+            let mut ref_eq = Mat::try_new(gray.rows, gray.cols, 1).unwrap();
+            if cdf_min == total {
+                ref_eq.data.fill(first as u8);
+            } else {
+                let denom = u128::from(total - cdf_min);
+                let half = denom / 2;
+                let mut lut = [0u8; 256];
+                let mut cdf = 0u64;
+                for (bin, &cnt) in ref_hist.iter().enumerate().skip(first) {
+                    cdf += u64::from(cnt);
+                    lut[bin] = ((u128::from(cdf - cdf_min) * 255 + half) / denom).min(255) as u8;
+                }
+                for r in 0..gray.rows {
+                    for (d, &s) in ref_eq
+                        .row_bytes_mut(r)
+                        .iter_mut()
+                        .zip(gray.row_bytes(r).iter())
+                    {
+                        *d = lut[usize::from(s)];
+                    }
+                }
+            }
+            assert_eq!(
+                max_abs_diff(&dst, &ref_eq),
+                0,
+                "equalize_hist parity mismatch cols={cols} pad={pad}"
+            );
+
+            // 2. Multi-channel 4-bank histogram parity across ch=3, 4
+            for ch in [3u8, 4] {
+                let img = make_strided_pattern(11, cols, ch, pad);
+                for c_idx in 0..ch {
+                    calc_hist_channel_into(&img, c_idx, &mut hist).unwrap();
+                    let mut exp = [0u32; 256];
+                    for r in 0..img.rows {
+                        let row = img.row_bytes(r);
+                        for x in 0..cols as usize {
+                            exp[usize::from(row[x * usize::from(ch) + usize::from(c_idx)])] += 1;
+                        }
+                    }
+                    assert_eq!(
+                        hist, exp,
+                        "calc_hist_channel mismatch {ch}ch c_idx={c_idx} cols={cols} pad={pad}"
+                    );
+                }
             }
         }
     }

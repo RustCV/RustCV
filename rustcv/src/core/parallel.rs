@@ -755,6 +755,53 @@ pub(crate) fn for_each_uniform_row_stripe_mut<F>(
     for_each_row_chunk_mut_impl(dst, rows, cols, row_stride, true, row_fn);
 }
 
+/// Executes `range_fn(row_start, row_end)` across disjoint coarse uniform row ranges covering
+/// `0..rows` (`~num_threads` stripes via [`ParallelConfig::chunk_rows_uniform`]) with zero
+/// steady-state heap allocations.
+///
+/// Designed for read-only parallel reductions (such as stripe-local 4-bank histogram
+/// accumulation merged into stack-resident atomics) where there is no mutable output slice.
+#[inline]
+#[allow(dead_code)] // Used by parallel reductions (hist / filter) when `--features parallel` is active.
+pub(crate) fn for_each_uniform_row_range<F>(rows: usize, cols: usize, range_fn: F)
+where
+    F: Fn(usize, usize) + Sync,
+{
+    if rows == 0 {
+        return;
+    }
+
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    {
+        use rayon::prelude::*;
+
+        let dispatch = |cfg: ParallelConfig| {
+            let chunk_rows = cfg.chunk_rows_uniform(rows).max(1);
+            let num_chunks = rows.div_ceil(chunk_rows);
+            (0..num_chunks).into_par_iter().for_each(|chunk_idx| {
+                let start = chunk_idx * chunk_rows;
+                let end = (start + chunk_rows).min(rows);
+                range_fn(start, end);
+            });
+        };
+
+        match resolve_parallel_dispatch(rows, cols) {
+            DispatchPlan::Sequential => {}
+            DispatchPlan::CurrentPool(cfg) => {
+                dispatch(cfg);
+                return;
+            }
+            DispatchPlan::BoundedPool(cfg, pool) => {
+                pool.install(|| dispatch(cfg));
+                return;
+            }
+        }
+    }
+
+    let _ = cols;
+    range_fn(0, rows);
+}
+
 /// Executes `row_fn(row_start, p0_chunk, p1_chunk, p2_chunk)` across disjoint row stripes
 /// covering `rows` rows of `row_stride` bytes each across three planar (`CHW`) buffers.
 ///

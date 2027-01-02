@@ -5,10 +5,10 @@ use rustcv::core::mat::{ElementType, Mat, ScratchBuf, TensorLayout};
 use rustcv::core::parallel::{ParallelConfig, ParallelPool};
 use rustcv::core::types::Scalar;
 use rustcv::imgproc::{
-    blob_from_image_into, canny_into, cvt_color_into, gaussian_blur_into, get_rotation_matrix_2d,
-    letterbox_into, pyr_down_into, pyr_up_into, remap_into, resize_into, sobel_into,
-    warp_affine_into, warp_perspective_into, BlobConfig, BlobResizeMode, BlurKernel, BorderMode,
-    ColorConversionCode, Interpolation,
+    blob_from_image_into, canny_into, cvt_color_into, equalize_hist_into, gaussian_blur_into,
+    get_rotation_matrix_2d, letterbox_into, pyr_down_into, pyr_up_into, remap_into, resize_into,
+    sobel_into, warp_affine_into, warp_perspective_into, BlobConfig, BlobResizeMode, BlurKernel,
+    BorderMode, ColorConversionCode, Interpolation,
 };
 
 fn make_strided(rows: i32, cols: i32, channels: u8, pad: usize) -> Mat {
@@ -340,7 +340,44 @@ fn multi_thread_matches_single_thread_bit_exact_across_all_parallel_operators() 
     par_pool.install(|| pyr_up_into(&wide_pyr_up, &mut d_par, &mut s_par).unwrap());
     assert_eq!(d_par.data, d_seq.data, "wide pyr_up mismatch");
 
-    // 9. Verify uniform stripe sizing helper matches coarse ~num_threads partitioning.
+    // 9. equalize_hist_into (packed, strided, constant, skewed, 1xN, Nx1, 1x1)
+    let packed_gray = gray.clone_packed();
+    let mut const_gray = Mat::try_new(97, 131, 1).unwrap();
+    const_gray.data.fill(117);
+    let mut skewed_gray = make_strided(131, 163, 1, 19);
+    for r in 0..skewed_gray.rows {
+        for (c, px) in skewed_gray.row_bytes_mut(r).iter_mut().enumerate() {
+            *px = if (r + c as i32) % 7 == 0 {
+                240
+            } else {
+                12 + ((c % 5) as u8)
+            };
+        }
+    }
+    for (label, src) in [
+        ("strided", &gray),
+        ("packed", &packed_gray),
+        ("constant", &const_gray),
+        ("skewed", &skewed_gray),
+    ] {
+        seq_pool.install(|| equalize_hist_into(src, &mut d_seq).unwrap());
+        par_pool.install(|| equalize_hist_into(src, &mut d_par).unwrap());
+        assert_eq!(
+            d_par.data, d_seq.data,
+            "equalize_hist ({label}) parallel mismatch"
+        );
+    }
+    for &(r, c) in &[(65, 1), (1, 65), (1, 1)] {
+        let strip_gray = make_strided(r, c, 1, 5);
+        seq_pool.install(|| equalize_hist_into(&strip_gray, &mut d_seq).unwrap());
+        fine_par_pool.install(|| equalize_hist_into(&strip_gray, &mut d_par).unwrap());
+        assert_eq!(
+            d_par.data, d_seq.data,
+            "equalize_hist strip {r}x{c} mismatch"
+        );
+    }
+
+    // 10. Verify uniform stripe sizing helper matches coarse ~num_threads partitioning.
     let uniform_cfg = ParallelConfig::new()
         .with_num_threads(4)
         .with_min_pixels(1)
