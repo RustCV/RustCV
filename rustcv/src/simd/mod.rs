@@ -1192,6 +1192,48 @@ pub(crate) fn gaussian_5tap_row(
     }
 }
 
+/// Dispatches horizontal interior 5-tap `[1, 4, 6, 4, 1] / 16` Gaussian convolution across a
+/// single source row (`dst_interior.len() == (cols - 4) * CH`).
+///
+/// Uses rolling-load in-register `vextq_u8` NEON kernels on `aarch64` (reducing L1 loads by 80%)
+/// and delegates to [`gaussian_5tap_row`] on all other targets.
+#[inline]
+pub(crate) fn gaussian_horiz_5tap_interior_row<const CH: usize>(
+    src_row: &[u8],
+    dst_interior: &mut [u8],
+) {
+    let n = dst_interior.len().min(src_row.len().saturating_sub(4 * CH));
+    if n == 0 {
+        return;
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+    {
+        match CH {
+            1 => {
+                neon::gaussian_horiz_5tap_ch1_neon(src_row, &mut dst_interior[..n]);
+                return;
+            }
+            3 => {
+                neon::gaussian_horiz_5tap_ch3_neon(src_row, &mut dst_interior[..n]);
+                return;
+            }
+            4 => {
+                neon::gaussian_horiz_5tap_ch4_neon(src_row, &mut dst_interior[..n]);
+                return;
+            }
+            _ => {}
+        }
+    }
+    gaussian_5tap_row(
+        &src_row[..n],
+        &src_row[CH..CH + n],
+        &src_row[2 * CH..2 * CH + n],
+        &src_row[3 * CH..3 * CH + n],
+        &src_row[4 * CH..4 * CH + n],
+        &mut dst_interior[..n],
+    );
+}
+
 #[inline]
 pub(crate) fn box_blur_div_u32_row(col_sums_bytes: &[u8], dst: &mut [u8], k: u32) {
     if k == 0 {
@@ -2968,6 +3010,69 @@ mod tests {
                 got_max_acc, exp_max_acc,
                 "morph_max_acc mismatch at len={len}"
             );
+        }
+    }
+
+    #[test]
+    fn pyr_down_rolling_and_gaussian_horiz_5tap_match_scalar_bit_exact() {
+        // Cover every rolling-loop, trailing single-step, and scalar-tail boundary width.
+        let widths: Vec<usize> = (1..=49)
+            .chain([63, 64, 65, 127, 128, 129, 320, 640, 1280])
+            .collect();
+        for &src_cols in &widths {
+            let dst_cols = src_cols.div_ceil(2);
+            for ch in [1usize, 3, 4] {
+                let src = pattern_bytes(src_cols * ch, ch * 53 + src_cols);
+                let mut exp = vec![0xAA55u16; dst_cols * ch];
+                let mut got = vec![0x55AAu16; dst_cols * ch];
+                match ch {
+                    1 => {
+                        pyr_down_horiz_row_ch1_scalar(&src, &mut exp);
+                        pyr_down_horiz_row_ch1(&src, &mut got);
+                    }
+                    3 => {
+                        pyr_down_horiz_row_ch3_scalar(&src, &mut exp);
+                        pyr_down_horiz_row_ch3(&src, &mut got);
+                    }
+                    4 => {
+                        pyr_down_horiz_row_ch4_scalar(&src, &mut exp);
+                        pyr_down_horiz_row_ch4(&src, &mut got);
+                    }
+                    _ => unreachable!(),
+                }
+                assert_eq!(
+                    got, exp,
+                    "pyr_down_horiz rolling mismatch ch={ch} src_cols={src_cols}"
+                );
+            }
+        }
+
+        let gauss_widths: Vec<usize> = (5..=140).chain([320, 640, 1280]).collect();
+        for &cols in &gauss_widths {
+            for ch in [1usize, 3, 4] {
+                let src = pattern_bytes(cols * ch, ch * 71 + cols);
+                let n = (cols - 4) * ch;
+                let mut exp = vec![0xAAu8; n];
+                let mut got = vec![0x55u8; n];
+                gaussian_5tap_row_scalar(
+                    &src[..n],
+                    &src[ch..ch + n],
+                    &src[2 * ch..2 * ch + n],
+                    &src[3 * ch..3 * ch + n],
+                    &src[4 * ch..4 * ch + n],
+                    &mut exp,
+                );
+                match ch {
+                    1 => gaussian_horiz_5tap_interior_row::<1>(&src, &mut got),
+                    3 => gaussian_horiz_5tap_interior_row::<3>(&src, &mut got),
+                    4 => gaussian_horiz_5tap_interior_row::<4>(&src, &mut got),
+                    _ => unreachable!(),
+                }
+                assert_eq!(
+                    got, exp,
+                    "gaussian_horiz_5tap_interior_row mismatch ch={ch} cols={cols}"
+                );
+            }
         }
     }
 }

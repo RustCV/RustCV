@@ -234,14 +234,7 @@ fn gaussian_horiz_5_row<const CH: usize>(src_row: &[u8], tmp_row: &mut [u8], col
     }
 
     let n = (cols - 4) * CH;
-    crate::simd::gaussian_5tap_row(
-        &src_row[..n],
-        &src_row[CH..CH + n],
-        &src_row[2 * CH..2 * CH + n],
-        &src_row[3 * CH..3 * CH + n],
-        &src_row[4 * CH..4 * CH + n],
-        &mut tmp_row[2 * CH..2 * CH + n],
-    );
+    crate::simd::gaussian_horiz_5tap_interior_row::<CH>(src_row, &mut tmp_row[2 * CH..2 * CH + n]);
 }
 
 /// Fused single-pass 3×3 Gaussian blur using a worker-persistent 3-row L1 stack sliding-window
