@@ -654,6 +654,57 @@ fn resolve_parallel_dispatch(active_rows: usize, cols: usize) -> DispatchPlan {
     }
 }
 
+/// Resolves the parallel dispatch plan for a tile-grid workload `(num_tiles, total_work_pixels)`
+/// using the same lock-free TLS and global seqlock fast paths as [`resolve_parallel_dispatch`],
+/// gating on `num_tiles >= 2` and `total_work_pixels >= cfg.min_pixels` (rather than
+/// `min_rows_per_chunk * 2`, since tile grids like `4×4` or `8×8` have few tiles with large
+/// per-tile pixel work).
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+#[inline]
+fn resolve_parallel_dispatch_for_tiles(num_tiles: usize, total_work_pixels: usize) -> DispatchPlan {
+    let should_run = |cfg: ParallelConfig| -> bool {
+        parallel_enabled()
+            && cfg.num_threads != 1
+            && num_tiles >= 2
+            && total_work_pixels >= cfg.min_pixels
+    };
+
+    let scoped = SCOPED_CONFIG.with(Cell::get);
+    let worker = WORKER_CONFIG.with(Cell::get);
+    if let Some(cfg) = scoped.or(worker) {
+        if !should_run(cfg) {
+            return DispatchPlan::Sequential;
+        }
+        if IN_RUSTCV_POOL.with(Cell::get) || cfg.num_threads == 0 {
+            return DispatchPlan::CurrentPool(cfg);
+        }
+        return DispatchPlan::Sequential;
+    }
+
+    let cfg = load_global_config_lock_free();
+    if !should_run(cfg) {
+        return DispatchPlan::Sequential;
+    }
+    if IN_RUSTCV_POOL.with(Cell::get) || cfg.num_threads == 0 {
+        return DispatchPlan::CurrentPool(cfg);
+    }
+
+    let guard = global_state_lock()
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    let locked_cfg = guard.config;
+    if !should_run(locked_cfg) {
+        return DispatchPlan::Sequential;
+    }
+    if locked_cfg.num_threads == 0 {
+        return DispatchPlan::CurrentPool(locked_cfg);
+    }
+    match guard.pool.as_ref().map(Arc::clone) {
+        Some(pool) => DispatchPlan::BoundedPool(locked_cfg, pool),
+        None => DispatchPlan::Sequential,
+    }
+}
+
 #[inline]
 fn for_each_row_chunk_mut_impl<F>(
     dst: &mut [u8],
@@ -800,6 +851,145 @@ where
 
     let _ = cols;
     range_fn(0, rows);
+}
+
+/// Executes `row_fn(row_start, chunk_a, chunk_b)` across disjoint coarse uniform row stripes
+/// covering `rows` rows of `stride_a` bytes in `dst_a` and `stride_b` bytes in `dst_b` with
+/// zero steady-state heap allocations.
+///
+/// Used by multi-output kernels such as Canny Stage 2 (`buf_mag: u16` and `dir_buf: u8`).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn for_each_uniform_row_stripe_pair_mut<F>(
+    dst_a: &mut [u8],
+    stride_a: usize,
+    dst_b: &mut [u8],
+    stride_b: usize,
+    rows: usize,
+    cols: usize,
+    row_fn: F,
+) where
+    F: Fn(usize, &mut [u8], &mut [u8]) + Sync,
+{
+    if rows == 0 || stride_a == 0 || stride_b == 0 {
+        return;
+    }
+    let Some(total_a) = rows.checked_mul(stride_a) else {
+        return;
+    };
+    let Some(total_b) = rows.checked_mul(stride_b) else {
+        return;
+    };
+    let active_rows =
+        (dst_a.len().min(total_a) / stride_a).min(dst_b.len().min(total_b) / stride_b);
+    if active_rows == 0 {
+        return;
+    }
+    let active_a = &mut dst_a[..active_rows * stride_a];
+    let active_b = &mut dst_b[..active_rows * stride_b];
+
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    {
+        use rayon::prelude::*;
+
+        let dispatch = |cfg: ParallelConfig, sa: &mut [u8], sb: &mut [u8]| {
+            let chunk_rows = cfg.chunk_rows_uniform(active_rows).max(1);
+            if let (Some(bytes_a), Some(bytes_b)) = (
+                chunk_rows.checked_mul(stride_a),
+                chunk_rows.checked_mul(stride_b),
+            ) {
+                sa.par_chunks_mut(bytes_a)
+                    .zip(sb.par_chunks_mut(bytes_b))
+                    .enumerate()
+                    .for_each(|(chunk_idx, (ca, cb))| {
+                        row_fn(chunk_idx * chunk_rows, ca, cb);
+                    });
+            } else {
+                row_fn(0, sa, sb);
+            }
+        };
+
+        match resolve_parallel_dispatch(active_rows, cols) {
+            DispatchPlan::Sequential => {}
+            DispatchPlan::CurrentPool(cfg) => {
+                dispatch(cfg, active_a, active_b);
+                return;
+            }
+            DispatchPlan::BoundedPool(cfg, pool) => {
+                pool.install(|| dispatch(cfg, active_a, active_b));
+                return;
+            }
+        }
+    }
+
+    let _ = cols;
+    row_fn(0, active_a, active_b);
+}
+
+/// Executes `tile_fn(tile_start, chunk_bytes)` across disjoint coarse tile chunks covering
+/// `num_tiles` fixed-size tiles of `tile_bytes` bytes each inside `dst`, gating parallel
+/// dispatch on `total_work_pixels >= min_pixels` and `num_tiles >= 2` with zero steady-state
+/// heap allocations.
+#[inline]
+pub(crate) fn for_each_tile_chunk_mut<F>(
+    dst: &mut [u8],
+    num_tiles: usize,
+    tile_bytes: usize,
+    total_work_pixels: usize,
+    tile_fn: F,
+) where
+    F: Fn(usize, &mut [u8]) + Sync,
+{
+    if num_tiles == 0 || tile_bytes == 0 {
+        return;
+    }
+    let Some(total_bytes) = num_tiles.checked_mul(tile_bytes) else {
+        return;
+    };
+    let active_tiles = dst.len().min(total_bytes) / tile_bytes;
+    if active_tiles == 0 {
+        return;
+    }
+    let active = &mut dst[..active_tiles * tile_bytes];
+
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    {
+        use rayon::prelude::*;
+
+        let dispatch = |cfg: ParallelConfig, slice: &mut [u8]| {
+            let target_chunks = if cfg.num_threads >= 2 {
+                cfg.num_threads
+            } else {
+                rayon::current_num_threads().max(1)
+            };
+            let chunk_tiles = active_tiles.div_ceil(target_chunks).max(1);
+            if let Some(chunk_bytes) = chunk_tiles.checked_mul(tile_bytes) {
+                slice
+                    .par_chunks_mut(chunk_bytes)
+                    .enumerate()
+                    .for_each(|(chunk_idx, chunk)| {
+                        tile_fn(chunk_idx * chunk_tiles, chunk);
+                    });
+            } else {
+                tile_fn(0, slice);
+            }
+        };
+
+        match resolve_parallel_dispatch_for_tiles(active_tiles, total_work_pixels) {
+            DispatchPlan::Sequential => {}
+            DispatchPlan::CurrentPool(cfg) => {
+                dispatch(cfg, active);
+                return;
+            }
+            DispatchPlan::BoundedPool(cfg, pool) => {
+                pool.install(|| dispatch(cfg, active));
+                return;
+            }
+        }
+    }
+
+    let _ = total_work_pixels;
+    tile_fn(0, active);
 }
 
 /// Executes `row_fn(row_start, p0_chunk, p1_chunk, p2_chunk)` across disjoint row stripes
@@ -1329,5 +1519,99 @@ mod tests {
         }
         done.store(true, Ordering::Release);
         reader.join().expect("reader thread panicked");
+    }
+
+    #[test]
+    fn uniform_row_stripe_pair_and_tile_chunk_cover_all_elements_exactly() {
+        let rows = 97usize;
+        let cols = 53usize;
+        let stride_a = cols * 2;
+        let stride_b = cols;
+        let mut buf_a = vec![0u8; rows * stride_a];
+        let mut buf_b = vec![0u8; rows * stride_b];
+
+        let pool = ParallelPool::new(
+            ParallelConfig::new()
+                .with_num_threads(4)
+                .with_min_pixels(1)
+                .with_min_rows_per_chunk(5),
+        )
+        .unwrap();
+
+        pool.install(|| {
+            for_each_uniform_row_stripe_pair_mut(
+                &mut buf_a,
+                stride_a,
+                &mut buf_b,
+                stride_b,
+                rows,
+                cols,
+                |r_start, ca, cb| {
+                    assert_eq!(ca.len() / stride_a, cb.len() / stride_b);
+                    for (local_r, (ra, rb)) in ca
+                        .chunks_exact_mut(stride_a)
+                        .zip(cb.chunks_exact_mut(stride_b))
+                        .enumerate()
+                    {
+                        let r = r_start + local_r;
+                        for c in 0..cols {
+                            let v = ((r * 31 + c * 7) & 0xFFFF) as u16;
+                            ra[c * 2..c * 2 + 2].copy_from_slice(&v.to_ne_bytes());
+                            rb[c] = (r ^ c) as u8;
+                        }
+                    }
+                },
+            );
+        });
+
+        for r in 0..rows {
+            for c in 0..cols {
+                let exp_a = ((r * 31 + c * 7) & 0xFFFF) as u16;
+                let got_a = u16::from_ne_bytes(
+                    buf_a[r * stride_a + c * 2..r * stride_a + c * 2 + 2]
+                        .try_into()
+                        .unwrap(),
+                );
+                assert_eq!(got_a, exp_a);
+                assert_eq!(buf_b[r * stride_b + c], (r ^ c) as u8);
+            }
+        }
+
+        // Tile chunk helper must cover all 64 tiles even when `min_rows_per_chunk` is larger
+        // than tile count (`num_tiles = 16`, `min_rows_per_chunk = 16`!).
+        let tile_pool = ParallelPool::new(
+            ParallelConfig::new()
+                .with_num_threads(4)
+                .with_min_pixels(100)
+                .with_min_rows_per_chunk(16),
+        )
+        .unwrap();
+        let mut tiles = vec![0u8; 16 * 256];
+        tile_pool.install(|| {
+            for_each_tile_chunk_mut(&mut tiles, 16, 256, 65_536, |t_start, chunk| {
+                let (tile_chunks, _) = chunk.as_chunks_mut::<256>();
+                for (local_t, tile) in tile_chunks.iter_mut().enumerate() {
+                    let tid = (t_start + local_t) as u8;
+                    for (i, slot) in tile.iter_mut().enumerate() {
+                        *slot = tid.wrapping_add(i as u8);
+                    }
+                }
+            });
+        });
+        for tid in 0..16usize {
+            for i in 0..256usize {
+                assert_eq!(tiles[tid * 256 + i], (tid as u8).wrapping_add(i as u8));
+            }
+        }
+
+        // Edge cases: empty slices / 0 tiles must not panic or run callback.
+        let mut empty_a = Vec::new();
+        let mut empty_b = Vec::new();
+        for_each_uniform_row_stripe_pair_mut(&mut empty_a, 2, &mut empty_b, 1, 0, 16, |_, _, _| {
+            panic!("must not execute")
+        });
+        for_each_tile_chunk_mut(&mut empty_a, 0, 256, 65_536, |_, _| {
+            panic!("must not execute")
+        });
     }
 }

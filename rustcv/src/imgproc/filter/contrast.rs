@@ -251,43 +251,88 @@ pub fn clahe_into(
     let cols_u64 = cols as u64;
     let eff_tx_u64 = eff_tx as u64;
     let eff_ty_u64 = eff_ty as u64;
+    let total_tiles = eff_tx * eff_ty;
+    let src_data = src.data.as_slice();
+    let src_step = src.step;
 
-    // Build one 256-entry CDF LUT per tile directly into `scratch`.
-    for gy in 0..eff_ty {
-        let y0 = ((gy as u64 * rows_u64) / eff_ty_u64) as usize;
-        let y1 = (((gy as u64 + 1) * rows_u64) / eff_ty_u64) as usize;
+    // Stage 1: build one 256-entry CDF LUT per tile in parallel directly into `scratch` using
+    // 4-bank stack histograms (`4 KiB` per thread, 0 heap allocs) to break store-forwarding stalls.
+    crate::core::parallel::for_each_tile_chunk_mut(
+        luts,
+        total_tiles,
+        256,
+        rows.saturating_mul(cols),
+        |tile_start, lut_chunk| {
+            let (tile_luts, _) = lut_chunk.as_chunks_mut::<256>();
+            for (local_t, tile_lut) in tile_luts.iter_mut().enumerate() {
+                let tile_idx = tile_start + local_t;
+                let gy = tile_idx / eff_tx;
+                let gx = tile_idx % eff_tx;
 
-        for gx in 0..eff_tx {
-            let x0 = ((gx as u64 * cols_u64) / eff_tx_u64) as usize;
-            let x1 = (((gx as u64 + 1) * cols_u64) / eff_tx_u64) as usize;
+                let y0 = ((gy as u64 * rows_u64) / eff_ty_u64) as usize;
+                let y1 = (((gy as u64 + 1) * rows_u64) / eff_ty_u64) as usize;
+                let x0 = ((gx as u64 * cols_u64) / eff_tx_u64) as usize;
+                let x1 = (((gx as u64 + 1) * cols_u64) / eff_tx_u64) as usize;
+                let tile_w = x1 - x0;
 
-            let mut hist = [0u64; 256];
-            for y in y0..y1 {
-                let row = src.try_row_bytes(y as i32)?;
-                for &px in &row[x0..x1] {
-                    hist[usize::from(px)] += 1;
+                let mut hist = [0u64; 256];
+                accumulate_tile_hist_4bank(src_data, src_step, y0, y1, x0, x1, &mut hist);
+
+                let tile_pixels = (tile_w as u64) * ((y1 - y0) as u64);
+
+                // Iterative contrast limiting + uniform excess redistribution across all 256 bins.
+                if clip_limit > 0.0 {
+                    let min_limit = tile_pixels.div_ceil(256);
+                    let raw_limit =
+                        (f64::from(clip_limit) * (tile_pixels as f64) / 256.0).round() as u64;
+                    let limit = raw_limit.max(min_limit);
+                    clip_and_redistribute(&mut hist, limit);
                 }
+
+                // Map cumulative histogram directly into `[0..=255]`.
+                build_tile_cdf_lut(&hist, tile_pixels, tile_lut);
             }
+        },
+    );
 
-            let tile_pixels = ((x1 - x0) as u64) * ((y1 - y0) as u64);
-
-            // Iterative contrast limiting + uniform excess redistribution across all 256 bins.
-            if clip_limit > 0.0 {
-                let min_limit = tile_pixels.div_ceil(256);
-                let raw_limit =
-                    (f64::from(clip_limit) * (tile_pixels as f64) / 256.0).round() as u64;
-                let limit = raw_limit.max(min_limit);
-                clip_and_redistribute(&mut hist, limit);
-            }
-
-            // Map cumulative histogram directly into `[0..=255]`.
-            let lut_off = (gy * eff_tx + gx) * 256;
-            let tile_lut = &mut luts[lut_off..lut_off + 256];
-            build_tile_cdf_lut(&hist, tile_pixels, tile_lut);
-        }
+    // Stage 2: seamless bilinear tile-LUT interpolation across coarse parallel row stripes.
+    // Fast path for a single tile (`eff_tx == 1 && eff_ty == 1`): pure SIMD LUT remap.
+    let luts_ro: &[u8] = &*luts;
+    if eff_tx == 1 && eff_ty == 1 {
+        let single_lut: &[u8; 256] = luts_ro[..256].try_into().unwrap();
+        let packed_src = src_step == cols;
+        crate::core::parallel::for_each_uniform_row_stripe_mut(
+            &mut dst.data,
+            rows,
+            cols,
+            cols,
+            |r_start, chunk| {
+                if packed_src {
+                    let src_start = r_start * cols;
+                    crate::simd::lut_remap_u8_row(
+                        &src_data[src_start..src_start + chunk.len()],
+                        chunk,
+                        single_lut,
+                    );
+                } else {
+                    for (local_r, dst_row) in chunk.chunks_exact_mut(cols).enumerate() {
+                        let off = (r_start + local_r) * src_step;
+                        crate::simd::lut_remap_u8_row(
+                            &src_data[off..off + cols],
+                            dst_row,
+                            single_lut,
+                        );
+                    }
+                }
+            },
+        );
+        return Ok(());
     }
 
-    // Interpolate each pixel bilinearly across its 4 nearest tile centers.
+    // Stack-resident horizontal tile interpolation table (`12 KiB` stack, 0 heap allocs):
+    // `eff_tx <= MAX_CLAHE_TILES (65_536)` guarantees `gx0, gx1 <= 65_535` fit in `u16`, and
+    // Q12 weights `wx_q12 ∈ 0..=4096` satisfy `255 * 4096^2 + 2^23 = 4_286_578_688 <= u32::MAX`.
+    const CLAHE_X_BLOCK: usize = 2048;
     let eff_tx_f = eff_tx as f64;
     let eff_ty_f = eff_ty as f64;
     let cols_f = cols as f64;
@@ -295,39 +340,272 @@ pub fn clahe_into(
     let max_gx = (eff_tx - 1) as f64;
     let max_gy = (eff_ty - 1) as f64;
 
-    for y in 0..rows {
-        let gy_f = (((y as f64) + 0.5) * eff_ty_f / rows_f - 0.5).clamp(0.0, max_gy);
-        let gy0 = gy_f.floor() as usize;
-        let gy1 = (gy0 + 1).min(eff_ty - 1);
-        let wy = gy_f - (gy0 as f64);
-        let inv_wy = 1.0 - wy;
+    if cols <= CLAHE_X_BLOCK {
+        // Common path (up to 1080p/2K): compute horizontal tile LUTs ONCE and share read-only
+        // across all worker threads.
+        let mut gx0_buf = [0u16; CLAHE_X_BLOCK];
+        let mut gx1_buf = [0u16; CLAHE_X_BLOCK];
+        let mut wx_buf = [0u16; CLAHE_X_BLOCK];
+        fill_clahe_x_block(
+            0,
+            cols,
+            eff_tx,
+            eff_tx_f,
+            cols_f,
+            max_gx,
+            &mut gx0_buf[..cols],
+            &mut gx1_buf[..cols],
+            &mut wx_buf[..cols],
+        );
+        let gx0_ro = &gx0_buf[..cols];
+        let gx1_ro = &gx1_buf[..cols];
+        let wx_ro = &wx_buf[..cols];
 
-        let row_lut0 = gy0 * eff_tx;
-        let row_lut1 = gy1 * eff_tx;
-
-        let src_row = src.try_row_bytes(y as i32)?;
-        let dst_row = dst.try_row_bytes_mut(y as i32)?;
-
-        for x in 0..cols {
-            let gx_f = (((x as f64) + 0.5) * eff_tx_f / cols_f - 0.5).clamp(0.0, max_gx);
-            let gx0 = gx_f.floor() as usize;
-            let gx1 = (gx0 + 1).min(eff_tx - 1);
-            let wx = gx_f - (gx0 as f64);
-            let inv_wx = 1.0 - wx;
-
-            let v = usize::from(src_row[x]);
-            let c00 = f64::from(luts[(row_lut0 + gx0) * 256 + v]);
-            let c01 = f64::from(luts[(row_lut0 + gx1) * 256 + v]);
-            let c10 = f64::from(luts[(row_lut1 + gx0) * 256 + v]);
-            let c11 = f64::from(luts[(row_lut1 + gx1) * 256 + v]);
-
-            let top = c00 * inv_wx + c01 * wx;
-            let bot = c10 * inv_wx + c11 * wx;
-            dst_row[x] = (top * inv_wy + bot * wy).round().clamp(0.0, 255.0) as u8;
-        }
+        crate::core::parallel::for_each_uniform_row_stripe_mut(
+            &mut dst.data,
+            rows,
+            cols,
+            cols,
+            |y_start, chunk| {
+                for (local_y, dst_row) in chunk.chunks_exact_mut(cols).enumerate() {
+                    let y = y_start + local_y;
+                    let src_off = y * src_step;
+                    let src_row = &src_data[src_off..src_off + cols];
+                    clahe_interpolate_row_span(
+                        src_row, dst_row, luts_ro, eff_tx, eff_ty, eff_ty_f, rows_f, max_gy, y,
+                        gx0_ro, gx1_ro, wx_ro,
+                    );
+                }
+            },
+        );
+    } else {
+        // Ultra-wide path (`cols > 2048`, e.g. 4K/8K): process 2048-pixel column blocks per
+        // stripe using stripe-local stack tables (0 heap allocs, L1-cache friendly).
+        crate::core::parallel::for_each_uniform_row_stripe_mut(
+            &mut dst.data,
+            rows,
+            cols,
+            cols,
+            |y_start, chunk| {
+                let mut gx0_buf = [0u16; CLAHE_X_BLOCK];
+                let mut gx1_buf = [0u16; CLAHE_X_BLOCK];
+                let mut wx_buf = [0u16; CLAHE_X_BLOCK];
+                let mut bx = 0usize;
+                while bx < cols {
+                    let bx_end = (bx + CLAHE_X_BLOCK).min(cols);
+                    let blen = bx_end - bx;
+                    fill_clahe_x_block(
+                        bx,
+                        bx_end,
+                        eff_tx,
+                        eff_tx_f,
+                        cols_f,
+                        max_gx,
+                        &mut gx0_buf[..blen],
+                        &mut gx1_buf[..blen],
+                        &mut wx_buf[..blen],
+                    );
+                    for (local_y, dst_row) in chunk.chunks_exact_mut(cols).enumerate() {
+                        let y = y_start + local_y;
+                        let src_off = y * src_step + bx;
+                        clahe_interpolate_row_span(
+                            &src_data[src_off..src_off + blen],
+                            &mut dst_row[bx..bx_end],
+                            luts_ro,
+                            eff_tx,
+                            eff_ty,
+                            eff_ty_f,
+                            rows_f,
+                            max_gy,
+                            y,
+                            &gx0_buf[..blen],
+                            &gx1_buf[..blen],
+                            &wx_buf[..blen],
+                        );
+                    }
+                    bx = bx_end;
+                }
+            },
+        );
     }
 
     Ok(())
+}
+
+/// Accumulates a tile rectangle `[y0..y1) × [x0..x1)` into `hist` using 4-bank `u32` stack
+/// unrolling (`4 KiB` stack, 0 heap allocs) with periodic overflow-safe flush to `u64`.
+#[inline]
+fn accumulate_tile_hist_4bank(
+    src_data: &[u8],
+    src_step: usize,
+    y0: usize,
+    y1: usize,
+    x0: usize,
+    x1: usize,
+    hist: &mut [u64; 256],
+) {
+    let tile_w = x1 - x0;
+    let max_rows_per_flush = (u32::MAX as usize / tile_w.max(1)).max(1);
+    let mut b0 = [0u32; 256];
+    let mut b1 = [0u32; 256];
+    let mut b2 = [0u32; 256];
+    let mut b3 = [0u32; 256];
+    let mut y = y0;
+
+    while y < y1 {
+        let flush_end = y.saturating_add(max_rows_per_flush).min(y1);
+        for row_idx in y..flush_end {
+            let off = row_idx * src_step + x0;
+            let row = &src_data[off..off + tile_w];
+            let (quads, rem) = row.as_chunks::<4>();
+            for &[p0, p1, p2, p3] in quads {
+                b0[usize::from(p0)] += 1;
+                b1[usize::from(p1)] += 1;
+                b2[usize::from(p2)] += 1;
+                b3[usize::from(p3)] += 1;
+            }
+            for &px in rem {
+                b0[usize::from(px)] += 1;
+            }
+        }
+        for i in 0..256 {
+            hist[i] += u64::from(b0[i]) + u64::from(b1[i]) + u64::from(b2[i]) + u64::from(b3[i]);
+        }
+        if flush_end < y1 {
+            b0.fill(0);
+            b1.fill(0);
+            b2.fill(0);
+            b3.fill(0);
+        }
+        y = flush_end;
+    }
+}
+
+/// Precomputes horizontal tile indices `(gx0, gx1)` and Q12 weights `wx_q12 ∈ 0..=4096` for
+/// columns `x_start..x_end`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn fill_clahe_x_block(
+    x_start: usize,
+    x_end: usize,
+    eff_tx: usize,
+    eff_tx_f: f64,
+    cols_f: f64,
+    max_gx: f64,
+    gx0_out: &mut [u16],
+    gx1_out: &mut [u16],
+    wx_out: &mut [u16],
+) {
+    let last_gx = eff_tx - 1;
+    for (idx, x) in (x_start..x_end).enumerate() {
+        let gx_f = (((x as f64) + 0.5) * eff_tx_f / cols_f - 0.5).clamp(0.0, max_gx);
+        let gx0 = gx_f.floor() as usize;
+        let gx1 = (gx0 + 1).min(last_gx);
+        let wx = gx_f - (gx0 as f64);
+        gx0_out[idx] = gx0 as u16;
+        gx1_out[idx] = gx1 as u16;
+        wx_out[idx] = (wx * 4096.0 + 0.5) as u16;
+    }
+}
+
+/// Bilinearly interpolates a horizontal span of row `y` across its 4 nearest tile CDF LUTs in
+/// pure 32-bit Q12 integer arithmetic, grouping runs of constant `(gx0, gx1)` to hoist the 4
+/// 256-byte LUT slice references outside the inner pixel loop.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn clahe_interpolate_row_span(
+    src_span: &[u8],
+    dst_span: &mut [u8],
+    luts: &[u8],
+    eff_tx: usize,
+    eff_ty: usize,
+    eff_ty_f: f64,
+    rows_f: f64,
+    max_gy: f64,
+    y: usize,
+    gx0_slice: &[u16],
+    gx1_slice: &[u16],
+    wx_slice: &[u16],
+) {
+    let gy_f = (((y as f64) + 0.5) * eff_ty_f / rows_f - 0.5).clamp(0.0, max_gy);
+    let gy0 = gy_f.floor() as usize;
+    let gy1 = (gy0 + 1).min(eff_ty - 1);
+    let wy_q12 = ((gy_f - (gy0 as f64)) * 4096.0 + 0.5) as u32;
+    let iwy_q12 = 4096u32 - wy_q12;
+    let row_lut0 = gy0 * eff_tx;
+    let row_lut1 = gy1 * eff_tx;
+    let len = src_span.len();
+
+    let mut x = 0usize;
+    while x < len {
+        let g0 = gx0_slice[x];
+        let g1 = gx1_slice[x];
+        let mut run_end = x + 1;
+        while run_end < len && gx0_slice[run_end] == g0 && gx1_slice[run_end] == g1 {
+            run_end += 1;
+        }
+
+        let g0_u = usize::from(g0);
+        let g1_u = usize::from(g1);
+        let lut00: &[u8; 256] = luts[(row_lut0 + g0_u) * 256..(row_lut0 + g0_u + 1) * 256]
+            .try_into()
+            .unwrap();
+        let lut10: &[u8; 256] = luts[(row_lut1 + g0_u) * 256..(row_lut1 + g0_u + 1) * 256]
+            .try_into()
+            .unwrap();
+
+        if g0 == g1 {
+            if gy0 == gy1 {
+                crate::simd::lut_remap_u8_row(
+                    &src_span[x..run_end],
+                    &mut dst_span[x..run_end],
+                    lut00,
+                );
+            } else {
+                for (&s, d) in src_span[x..run_end].iter().zip(&mut dst_span[x..run_end]) {
+                    let v = usize::from(s);
+                    let acc = u32::from(lut00[v]) * iwy_q12 + u32::from(lut10[v]) * wy_q12;
+                    *d = ((acc + 2048) >> 12) as u8;
+                }
+            }
+        } else {
+            let lut01: &[u8; 256] = luts[(row_lut0 + g1_u) * 256..(row_lut0 + g1_u + 1) * 256]
+                .try_into()
+                .unwrap();
+            if gy0 == gy1 {
+                for ((&s, &wx_u16), d) in src_span[x..run_end]
+                    .iter()
+                    .zip(&wx_slice[x..run_end])
+                    .zip(&mut dst_span[x..run_end])
+                {
+                    let v = usize::from(s);
+                    let wx = u32::from(wx_u16);
+                    let iwx = 4096u32 - wx;
+                    let acc = u32::from(lut00[v]) * iwx + u32::from(lut01[v]) * wx;
+                    *d = ((acc + 2048) >> 12) as u8;
+                }
+            } else {
+                let lut11: &[u8; 256] = luts[(row_lut1 + g1_u) * 256..(row_lut1 + g1_u + 1) * 256]
+                    .try_into()
+                    .unwrap();
+                for ((&s, &wx_u16), d) in src_span[x..run_end]
+                    .iter()
+                    .zip(&wx_slice[x..run_end])
+                    .zip(&mut dst_span[x..run_end])
+                {
+                    let v = usize::from(s);
+                    let wx = u32::from(wx_u16);
+                    let iwx = 4096u32 - wx;
+                    let top = u32::from(lut00[v]) * iwx + u32::from(lut01[v]) * wx;
+                    let bot = u32::from(lut10[v]) * iwx + u32::from(lut11[v]) * wx;
+                    let acc = top * iwy_q12 + bot * wy_q12;
+                    *d = ((acc + (1u32 << 23)) >> 24) as u8;
+                }
+            }
+        }
+
+        x = run_end;
+    }
 }
 
 /// Clips histogram bins exceeding `limit` and iteratively redistributes the clipped excess

@@ -5,10 +5,10 @@ use rustcv::core::mat::{ElementType, Mat, ScratchBuf, TensorLayout};
 use rustcv::core::parallel::{ParallelConfig, ParallelPool};
 use rustcv::core::types::Scalar;
 use rustcv::imgproc::{
-    blob_from_image_into, canny_into, cvt_color_into, equalize_hist_into, gaussian_blur_into,
-    get_rotation_matrix_2d, letterbox_into, pyr_down_into, pyr_up_into, remap_into, resize_into,
-    sobel_into, warp_affine_into, warp_perspective_into, BlobConfig, BlobResizeMode, BlurKernel,
-    BorderMode, ColorConversionCode, Interpolation,
+    blob_from_image_into, canny_into, clahe_into, cvt_color_into, equalize_hist_into,
+    gaussian_blur_into, get_rotation_matrix_2d, letterbox_into, pyr_down_into, pyr_up_into,
+    remap_into, resize_into, sobel_into, warp_affine_into, warp_perspective_into, BlobConfig,
+    BlobResizeMode, BlurKernel, BorderMode, ColorConversionCode, Interpolation,
 };
 
 fn make_strided(rows: i32, cols: i32, channels: u8, pad: usize) -> Mat {
@@ -207,14 +207,43 @@ fn multi_thread_matches_single_thread_bit_exact_across_all_parallel_operators() 
         assert_eq!(d_par.data, d_seq.data, "wide gaussian {kernel:?} mismatch");
     }
 
-    // 5. sobel_into & canny_into (Stage 1 of Canny invokes parallel Gaussian 5x5)
+    // 5. sobel_into, canny_into (all stages parallelized) & clahe_into (tiles + interp parallelized)
     seq_pool.install(|| sobel_into(&gray, &mut d_seq).unwrap());
     par_pool.install(|| sobel_into(&gray, &mut d_par).unwrap());
     assert_eq!(d_par.data, d_seq.data, "sobel_into mismatch");
 
-    seq_pool.install(|| canny_into(&gray, &mut d_seq, 35, 95, &mut s_seq).unwrap());
-    par_pool.install(|| canny_into(&gray, &mut d_par, 35, 95, &mut s_par).unwrap());
-    assert_eq!(d_par.data, d_seq.data, "canny_into mismatch");
+    for &(low, high) in &[(20u8, 60u8), (35, 95), (80, 180)] {
+        seq_pool.install(|| canny_into(&gray, &mut d_seq, low, high, &mut s_seq).unwrap());
+        par_pool.install(|| canny_into(&gray, &mut d_par, low, high, &mut s_par).unwrap());
+        assert_eq!(
+            d_par.data, d_seq.data,
+            "canny_into ({low}, {high}) parallel mismatch"
+        );
+    }
+    for &(r, c) in &[(3, 131), (131, 3)] {
+        let thin_gray = make_strided(r, c, 1, 7);
+        seq_pool.install(|| canny_into(&thin_gray, &mut d_seq, 30, 90, &mut s_seq).unwrap());
+        par_pool.install(|| canny_into(&thin_gray, &mut d_par, 30, 90, &mut s_par).unwrap());
+        assert_eq!(
+            d_par.data, d_seq.data,
+            "canny_into thin {r}x{c} parallel mismatch"
+        );
+    }
+
+    for &grid in &[(8, 8), (4, 4), (3, 5), (1, 1), (1, 8), (8, 1)] {
+        for &clip in &[0.0f32, 2.5, 4.0] {
+            seq_pool.install(|| clahe_into(&gray, &mut d_seq, clip, grid, &mut s_seq).unwrap());
+            par_pool.install(|| clahe_into(&gray, &mut d_par, clip, grid, &mut s_par).unwrap());
+            assert_eq!(
+                d_par.data, d_seq.data,
+                "clahe_into grid={grid:?} clip={clip} parallel mismatch"
+            );
+        }
+    }
+    let wide_clahe = make_strided(37, 2200, 1, 11);
+    seq_pool.install(|| clahe_into(&wide_clahe, &mut d_seq, 2.5, (8, 4), &mut s_seq).unwrap());
+    par_pool.install(|| clahe_into(&wide_clahe, &mut d_par, 2.5, (8, 4), &mut s_par).unwrap());
+    assert_eq!(d_par.data, d_seq.data, "clahe_into wide 2200px mismatch");
 
     // 6. Thin strips & 1x1 edge dimensions with `min_rows_per_chunk = 1`
     let fine_par_pool = ParallelPool::new(

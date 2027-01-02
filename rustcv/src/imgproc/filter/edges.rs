@@ -46,7 +46,7 @@ pub fn sobel_into(src: &Mat, dst: &mut Mat) -> Result<()> {
     let last_r = rows - 1;
     let last_c = cols - 1;
 
-    crate::core::parallel::for_each_row_chunk_mut(
+    crate::core::parallel::for_each_uniform_row_stripe_mut(
         &mut dst.data,
         rows as usize,
         cols,
@@ -222,114 +222,162 @@ pub fn canny_into(
     // ------------------------------------------------------------------------
     // Stage 2: 3×3 Sobel Gradients (`buf_b -> buf_mag (u16), buf_a (dir)`)
     // ------------------------------------------------------------------------
-    // Every pixel (including the 1-pixel border) is computed so interior NMS reads fresh
-    // neighbor magnitudes without stale bytes from prior ScratchBuf uses.
-    let (mag_chunks, _) = buf_mag.as_chunks_mut::<2>();
+    // Parallelized across disjoint row stripes of `(buf_mag, dir_buf)`. Every pixel (including
+    // the 1-pixel border) is computed so interior NMS reads fresh neighbor magnitudes without
+    // stale bytes from prior ScratchBuf uses.
     let dir_buf = buf_a;
+    let smoothed: &[u8] = &*buf_b;
     let last_r = rows - 1;
     let last_c = cols - 1;
 
-    for r in 0..rows {
-        let top = &buf_b[r.saturating_sub(1) * cols..(r.saturating_sub(1) + 1) * cols];
-        let mid = &buf_b[r * cols..(r + 1) * cols];
-        let bot = &buf_b[(r + 1).min(last_r) * cols..((r + 1).min(last_r) + 1) * cols];
+    crate::core::parallel::for_each_uniform_row_stripe_pair_mut(
+        buf_mag,
+        cols * 2,
+        dir_buf,
+        cols,
+        rows,
+        cols,
+        |r_start, mag_chunk, dir_chunk| {
+            let (mag_chunk_u16, _) = mag_chunk.as_chunks_mut::<2>();
+            for (local_r, (mag_row, dir_row)) in mag_chunk_u16
+                .chunks_exact_mut(cols)
+                .zip(dir_chunk.chunks_exact_mut(cols))
+                .enumerate()
+            {
+                let r = r_start + local_r;
+                let top = &smoothed[r.saturating_sub(1) * cols..(r.saturating_sub(1) + 1) * cols];
+                let mid = &smoothed[r * cols..(r + 1) * cols];
+                let bot = &smoothed[(r + 1).min(last_r) * cols..((r + 1).min(last_r) + 1) * cols];
 
-        let row_off = r * cols;
-        let mag_row = &mut mag_chunks[row_off..row_off + cols];
-        let dir_row = &mut dir_buf[row_off..row_off + cols];
+                // Left border (c = 0).
+                {
+                    let (gx, gy) = sobel_3x3(
+                        top[0], top[0], top[1], mid[0], mid[1], bot[0], bot[0], bot[1],
+                    );
+                    let mag = (gx.abs() + gy.abs()) as u16;
+                    mag_row[0] = mag.to_ne_bytes();
+                    dir_row[0] = quantize_gradient_dir(gx, gy);
+                }
 
-        // Left border (c = 0).
-        {
-            let (gx, gy) = sobel_3x3(
-                top[0], top[0], top[1], mid[0], mid[1], bot[0], bot[0], bot[1],
-            );
-            let mag = (gx.abs() + gy.abs()) as u16;
-            mag_row[0] = mag.to_ne_bytes();
-            dir_row[0] = quantize_gradient_dir(gx, gy);
-        }
+                // Interior (c in 1..cols-1).
+                for ((((m_slot, d_slot), t), m), b) in mag_row[1..last_c]
+                    .iter_mut()
+                    .zip(dir_row[1..last_c].iter_mut())
+                    .zip(top.windows(3))
+                    .zip(mid.windows(3))
+                    .zip(bot.windows(3))
+                {
+                    let (gx, gy) = sobel_3x3(t[0], t[1], t[2], m[0], m[2], b[0], b[1], b[2]);
+                    let mag = (gx.abs() + gy.abs()) as u16;
+                    *m_slot = mag.to_ne_bytes();
+                    *d_slot = quantize_gradient_dir(gx, gy);
+                }
 
-        // Interior (c in 1..cols-1).
-        for ((((m_slot, d_slot), t), m), b) in mag_row[1..last_c]
-            .iter_mut()
-            .zip(dir_row[1..last_c].iter_mut())
-            .zip(top.windows(3))
-            .zip(mid.windows(3))
-            .zip(bot.windows(3))
-        {
-            let (gx, gy) = sobel_3x3(t[0], t[1], t[2], m[0], m[2], b[0], b[1], b[2]);
-            let mag = (gx.abs() + gy.abs()) as u16;
-            *m_slot = mag.to_ne_bytes();
-            *d_slot = quantize_gradient_dir(gx, gy);
-        }
-
-        // Right border (c = cols - 1).
-        {
-            let (gx, gy) = sobel_3x3(
-                top[last_c - 1],
-                top[last_c],
-                top[last_c],
-                mid[last_c - 1],
-                mid[last_c],
-                bot[last_c - 1],
-                bot[last_c],
-                bot[last_c],
-            );
-            let mag = (gx.abs() + gy.abs()) as u16;
-            mag_row[last_c] = mag.to_ne_bytes();
-            dir_row[last_c] = quantize_gradient_dir(gx, gy);
-        }
-    }
+                // Right border (c = cols - 1).
+                {
+                    let (gx, gy) = sobel_3x3(
+                        top[last_c - 1],
+                        top[last_c],
+                        top[last_c],
+                        mid[last_c - 1],
+                        mid[last_c],
+                        bot[last_c - 1],
+                        bot[last_c],
+                        bot[last_c],
+                    );
+                    let mag = (gx.abs() + gy.abs()) as u16;
+                    mag_row[last_c] = mag.to_ne_bytes();
+                    dir_row[last_c] = quantize_gradient_dir(gx, gy);
+                }
+            }
+        },
+    );
 
     // ------------------------------------------------------------------------
-    // Stage 3: Non-Maximum Suppression + Double Thresholding (`-> dst.data`)
+    // Stage 3: Parallel Non-Maximum Suppression + Double Thresholding (`-> dst.data`)
     // ------------------------------------------------------------------------
     let high = u16::from(high_threshold);
     let low = u16::from(low_threshold);
+    let (mag_chunks, _) = buf_mag.as_chunks::<2>();
+    let dir_ro: &[u8] = &*dir_buf;
 
     // Explicitly zero top and bottom border rows so reused `dst` buffers never leak stale data.
     dst.data[0..cols].fill(0);
     dst.data[last_r * cols..rows * cols].fill(0);
 
+    // Evaluate NMS across disjoint interior row stripes `1..last_r`, writing `{0, WEAK, STRONG}`.
+    crate::core::parallel::for_each_uniform_row_stripe_mut(
+        &mut dst.data[cols..last_r * cols],
+        rows - 2,
+        cols,
+        cols,
+        |local_start, dst_chunk| {
+            for (local_r, dst_row) in dst_chunk.chunks_exact_mut(cols).enumerate() {
+                let r = 1 + local_start + local_r;
+                let row_off = r * cols;
+                dst_row[0] = 0;
+                dst_row[last_c] = 0;
+
+                for (offset, dst_slot) in dst_row[1..last_c].iter_mut().enumerate() {
+                    let c = offset + 1;
+                    let idx = row_off + c;
+                    let mag = u16::from_ne_bytes(mag_chunks[idx]);
+                    if mag < low || mag == 0 {
+                        *dst_slot = 0;
+                        continue;
+                    }
+
+                    let (n1_idx, n2_idx) = match dir_ro[idx] {
+                        // 0° horizontal gradient: left vs right.
+                        0 => (idx - 1, idx + 1),
+                        // 45° diagonal gradient (Gx*Gy >= 0): up-left vs down-right.
+                        1 => (idx - cols - 1, idx + cols + 1),
+                        // 90° vertical gradient: up vs down.
+                        2 => (idx - cols, idx + cols),
+                        // 135° anti-diagonal gradient (Gx*Gy < 0): up-right vs down-left.
+                        _ => (idx - cols + 1, idx + cols - 1),
+                    };
+                    let n1 = u16::from_ne_bytes(mag_chunks[n1_idx]);
+                    let n2 = u16::from_ne_bytes(mag_chunks[n2_idx]);
+
+                    *dst_slot = if mag > n1 && mag >= n2 {
+                        if mag >= high {
+                            STRONG
+                        } else {
+                            WEAK
+                        }
+                    } else {
+                        0
+                    };
+                }
+            }
+        },
+    );
+
+    // Deterministic row-major collection of `STRONG` seeds into `stack_slots`, using 8-byte
+    // zero-skip (`u64::from_ne_bytes == 0`) to skim non-edge background regions quickly.
     let (stack_slots, _) = buf_stack.as_chunks_mut::<4>();
     let mut sp: usize = 0;
-
-    for r in 1..last_r {
-        let row_off = r * cols;
-        dst.data[row_off] = 0;
-        dst.data[row_off + last_c] = 0;
-
-        for c in 1..last_c {
-            let idx = row_off + c;
-            let mag = u16::from_ne_bytes(mag_chunks[idx]);
-            if mag < low || mag == 0 {
-                dst.data[idx] = 0;
-                continue;
+    let interior_start = cols;
+    let interior = &dst.data[interior_start..last_r * cols];
+    let (words, rem) = interior.as_chunks::<8>();
+    for (wi, &word) in words.iter().enumerate() {
+        if u64::from_ne_bytes(word) == 0 {
+            continue;
+        }
+        let base = interior_start + wi * 8;
+        for (k, &v) in word.iter().enumerate() {
+            if v == STRONG {
+                stack_slots[sp] = ((base + k) as u32).to_ne_bytes();
+                sp += 1;
             }
-
-            let (n1_idx, n2_idx) = match dir_buf[idx] {
-                // 0° horizontal gradient: left vs right.
-                0 => (idx - 1, idx + 1),
-                // 45° diagonal gradient (Gx*Gy >= 0): up-left vs down-right.
-                1 => (idx - cols - 1, idx + cols + 1),
-                // 90° vertical gradient: up vs down.
-                2 => (idx - cols, idx + cols),
-                // 135° anti-diagonal gradient (Gx*Gy < 0): up-right vs down-left.
-                _ => (idx - cols + 1, idx + cols - 1),
-            };
-            let n1 = u16::from_ne_bytes(mag_chunks[n1_idx]);
-            let n2 = u16::from_ne_bytes(mag_chunks[n2_idx]);
-
-            if mag > n1 && mag >= n2 {
-                if mag >= high {
-                    dst.data[idx] = STRONG;
-                    stack_slots[sp] = (idx as u32).to_ne_bytes();
-                    sp += 1;
-                } else {
-                    dst.data[idx] = WEAK;
-                }
-            } else {
-                dst.data[idx] = 0;
-            }
+        }
+    }
+    let rem_base = interior_start + words.len() * 8;
+    for (k, &v) in rem.iter().enumerate() {
+        if v == STRONG {
+            stack_slots[sp] = ((rem_base + k) as u32).to_ne_bytes();
+            sp += 1;
         }
     }
 
@@ -361,9 +409,17 @@ pub fn canny_into(
     }
 
     // Final binary map: strong/promoted pixels become `255`, suppressed/unconnected become `0`.
-    for px in &mut dst.data {
-        *px = if *px == STRONG { 255 } else { 0 };
-    }
+    crate::core::parallel::for_each_uniform_row_stripe_mut(
+        &mut dst.data,
+        rows,
+        cols,
+        cols,
+        |_, chunk| {
+            for px in chunk {
+                *px = if *px == STRONG { 255 } else { 0 };
+            }
+        },
+    );
 
     Ok(())
 }

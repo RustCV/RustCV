@@ -702,3 +702,140 @@ fn into_variants_preserve_dst_strong_exception_safety_on_error() {
     assert!(apply_color_map_into(&truncated, &mut dst, ColorMap::Inferno).is_err());
     assert_dst_untouched(&dst);
 }
+
+#[test]
+fn clahe_q12_matches_f64_reference_across_grids_and_wide_rows() {
+    fn ref_clahe_f64(src: &Mat, clip_limit: f32, grid: (i32, i32)) -> Mat {
+        let rows = src.rows as usize;
+        let cols = src.cols as usize;
+        let eff_tx = (grid.0 as usize).min(cols);
+        let eff_ty = (grid.1 as usize).min(rows);
+        let mut luts = vec![0u8; eff_tx * eff_ty * 256];
+
+        for gy in 0..eff_ty {
+            let y0 = ((gy as u64 * rows as u64) / eff_ty as u64) as usize;
+            let y1 = (((gy as u64 + 1) * rows as u64) / eff_ty as u64) as usize;
+            for gx in 0..eff_tx {
+                let x0 = ((gx as u64 * cols as u64) / eff_tx as u64) as usize;
+                let x1 = (((gx as u64 + 1) * cols as u64) / eff_tx as u64) as usize;
+                let mut hist = [0u64; 256];
+                for y in y0..y1 {
+                    let row = src.row_bytes(y as i32);
+                    for &px in &row[x0..x1] {
+                        hist[usize::from(px)] += 1;
+                    }
+                }
+                let tile_pixels = ((x1 - x0) as u64) * ((y1 - y0) as u64);
+                if clip_limit > 0.0 {
+                    let min_limit = tile_pixels.div_ceil(256);
+                    let raw_limit =
+                        (f64::from(clip_limit) * (tile_pixels as f64) / 256.0).round() as u64;
+                    let limit = raw_limit.max(min_limit);
+                    let mut excess = 0u64;
+                    for b in &mut hist {
+                        if *b > limit {
+                            excess += *b - limit;
+                            *b = limit;
+                        }
+                    }
+                    while excess > 0 {
+                        let avg = excess / 256;
+                        if avg > 0 {
+                            let mut rem = excess % 256;
+                            for b in &mut hist {
+                                let room = limit - *b;
+                                if avg <= room {
+                                    *b += avg;
+                                } else {
+                                    *b = limit;
+                                    rem += avg - room;
+                                }
+                            }
+                            excess = rem;
+                        } else {
+                            let step = (256 / excess).max(1) as usize;
+                            let mut offset = 0usize;
+                            while excess > 0 {
+                                let mut i = offset;
+                                while i < 256 && excess > 0 {
+                                    if hist[i] < limit {
+                                        hist[i] += 1;
+                                        excess -= 1;
+                                    }
+                                    i += step;
+                                }
+                                offset = (offset + 1) % step;
+                            }
+                        }
+                    }
+                }
+                let denom = u128::from(tile_pixels);
+                let half = denom / 2;
+                let mut cdf = 0u64;
+                let off = (gy * eff_tx + gx) * 256;
+                for v in 0..256 {
+                    cdf += hist[v];
+                    luts[off + v] = ((u128::from(cdf) * 255 + half) / denom).min(255) as u8;
+                }
+            }
+        }
+
+        let mut out = Mat::try_new(src.rows, src.cols, 1).unwrap();
+        let max_gx = (eff_tx - 1) as f64;
+        let max_gy = (eff_ty - 1) as f64;
+        for y in 0..rows {
+            let gy_f =
+                (((y as f64) + 0.5) * (eff_ty as f64) / (rows as f64) - 0.5).clamp(0.0, max_gy);
+            let gy0 = gy_f.floor() as usize;
+            let gy1 = (gy0 + 1).min(eff_ty - 1);
+            let wy = gy_f - gy0 as f64;
+            let srow = src.row_bytes(y as i32);
+            let drow = out.row_bytes_mut(y as i32);
+            for x in 0..cols {
+                let gx_f =
+                    (((x as f64) + 0.5) * (eff_tx as f64) / (cols as f64) - 0.5).clamp(0.0, max_gx);
+                let gx0 = gx_f.floor() as usize;
+                let gx1 = (gx0 + 1).min(eff_tx - 1);
+                let wx = gx_f - gx0 as f64;
+                let v = usize::from(srow[x]);
+                let c00 = f64::from(luts[(gy0 * eff_tx + gx0) * 256 + v]);
+                let c01 = f64::from(luts[(gy0 * eff_tx + gx1) * 256 + v]);
+                let c10 = f64::from(luts[(gy1 * eff_tx + gx0) * 256 + v]);
+                let c11 = f64::from(luts[(gy1 * eff_tx + gx1) * 256 + v]);
+                let top = c00 * (1.0 - wx) + c01 * wx;
+                let bot = c10 * (1.0 - wx) + c11 * wx;
+                drow[x] = (top * (1.0 - wy) + bot * wy).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        out
+    }
+
+    let mut dst = Mat::empty();
+    let mut scratch = ScratchBuf::new();
+
+    let strided = make_strided_u8(53, 71, 1, 13);
+    for grid in [(1, 1), (3, 5), (8, 8), (1, 7), (7, 1)] {
+        for clip in [0.0f32, 2.5, 4.0] {
+            clahe_into(&strided, &mut dst, clip, grid, &mut scratch).unwrap();
+            let expected = ref_clahe_f64(&strided, clip, grid);
+            let diff = max_abs_diff(&dst, &expected);
+            if grid == (1, 1) {
+                assert_eq!(diff, 0, "CLAHE (1,1) clip={clip} must be 0 LSB exact");
+            } else {
+                assert!(
+                    diff <= 1,
+                    "CLAHE grid={grid:?} clip={clip} exceeded 1 LSB: max_abs_diff={diff}"
+                );
+            }
+        }
+    }
+
+    // Wide image (`cols = 2100 > 2048`) exercises multi-block stack horizontal table path.
+    let wide = make_strided_u8(17, 2100, 1, 9);
+    clahe_into(&wide, &mut dst, 2.5, (8, 4), &mut scratch).unwrap();
+    let expected_wide = ref_clahe_f64(&wide, 2.5, (8, 4));
+    assert!(
+        max_abs_diff(&dst, &expected_wide) <= 1,
+        "CLAHE wide 2100px row exceeded 1 LSB"
+    );
+}

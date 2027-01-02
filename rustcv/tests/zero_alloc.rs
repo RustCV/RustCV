@@ -518,6 +518,8 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
             .unwrap();
             gaussian_blur_into(&strided_bgr, &mut dst, BlurKernel::Size5, &mut scratch).unwrap();
             sobel_into(&strided_gray, &mut dst).unwrap();
+            canny_into(&strided_gray, &mut dst, 30, 90, &mut scratch).unwrap();
+            clahe_into(&strided_gray, &mut dst, 2.5, (8, 8), &mut scratch).unwrap();
             equalize_hist_into(&strided_gray, &mut dst).unwrap();
             equalize_hist_into(&gray, &mut dst).unwrap();
             pyr_down_into(&strided_bgr, &mut dst, &mut scratch).unwrap();
@@ -603,6 +605,9 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
                 gaussian_blur_into(&strided_bgr, &mut dst, BlurKernel::Size5, &mut scratch)
                     .unwrap();
                 sobel_into(&strided_gray, &mut dst).unwrap();
+                canny_into(&strided_gray, &mut dst, 30, 90, &mut scratch).unwrap();
+                clahe_into(&strided_gray, &mut dst, 2.5, (4, 4), &mut scratch).unwrap();
+                clahe_into(&strided_gray, &mut dst, 2.5, (8, 8), &mut scratch).unwrap();
                 equalize_hist_into(&strided_gray, &mut dst).unwrap();
                 equalize_hist_into(&gray, &mut dst).unwrap();
                 pyr_down_into(&strided_bgr, &mut dst, &mut scratch).unwrap();
