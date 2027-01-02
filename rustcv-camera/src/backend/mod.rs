@@ -20,8 +20,16 @@ mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
 
+#[cfg(any(target_os = "android", test))]
+mod android;
+
 #[cfg(any(
-    not(any(target_os = "linux", target_os = "macos", target_os = "windows")),
+    not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "android"
+    )),
     test
 ))]
 mod unsupported;
@@ -62,8 +70,17 @@ pub use macos::AvfBackend as PlatformBackend;
 #[cfg(target_os = "windows")]
 pub use windows::MsmfBackend as PlatformBackend;
 
+/// Default native OS camera backend for the current compilation target.
+#[cfg(target_os = "android")]
+pub use android::AndroidNdkBackend as PlatformBackend;
+
 /// Fallback stub camera backend for targets without native camera capture support.
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "android"
+)))]
 pub use unsupported::UnsupportedBackend as PlatformBackend;
 
 // ─── Platform discovery & permission hooks ───────────────────────────────────
@@ -82,7 +99,16 @@ pub(crate) fn list_devices() -> Result<Vec<DeviceInfo>> {
     {
         windows::list_devices()
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "android")]
+    {
+        android::list_devices()
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "android"
+    )))]
     {
         unsupported::list_devices()
     }
@@ -102,7 +128,16 @@ pub(crate) fn permission_status() -> PermissionStatus {
     {
         windows::permission_status()
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "android")]
+    {
+        android::permission_status()
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "android"
+    )))]
     {
         unsupported::permission_status()
     }
@@ -122,7 +157,16 @@ pub(crate) fn request_permission() -> PermissionStatus {
     {
         windows::permission_status()
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "android")]
+    {
+        android::permission_status()
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "android"
+    )))]
     {
         unsupported::request_permission()
     }

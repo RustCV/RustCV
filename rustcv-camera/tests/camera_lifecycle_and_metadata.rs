@@ -884,7 +884,7 @@ fn backend_mod_defines_unsupported_target_fallback_for_platform_backend_and_hook
     let compact = compact_whitespace(&code);
 
     let fallback_cfg =
-        "#[cfg(not(any(target_os=\"linux\",target_os=\"macos\",target_os=\"windows\")))]";
+        "#[cfg(not(any(target_os=\"linux\",target_os=\"macos\",target_os=\"windows\",target_os=\"android\")))]";
     assert!(
         compact.contains(fallback_cfg),
         "src/backend/mod.rs must define an explicit fallback under {fallback_cfg}"
