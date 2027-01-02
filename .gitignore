@@ -14,5 +14,6 @@ tools/bench-opencv/results
 fuzz/target
 fuzz/artifacts
 fuzz/corpus
+fuzz/Cargo.lock
 __pycache__/
 *.pyc
