@@ -146,21 +146,42 @@ impl SimulatedCamera {
             }
         }
 
-        let seq = self.sequence;
-        self.sequence += 1;
-        let ts_us = seq.saturating_mul(1_000_000) / u64::from(self.fps.max(1));
-
+        let seq = self.next_sequence();
         let (data, stride) = self.render_raw();
-        let frame = Frame::from_slice(
-            &data,
-            self.width,
-            self.height,
+        Some(Frame::from_raw(self.raw_frame(&data, stride, seq)).to_owned())
+    }
+
+    fn next_sequence(&mut self) -> u64 {
+        let seq = self.sequence;
+        self.sequence = seq.saturating_add(1);
+        seq
+    }
+
+    fn raw_frame<'a>(&self, data: &'a [u8], stride: usize, seq: u64) -> RawFrame<'a> {
+        let ts_us = seq.saturating_mul(1_000_000) / u64::from(self.fps.max(1));
+        let (color_space, color_range) = match self.pixel_format {
+            PixelFormat::Yuyv | PixelFormat::Nv12 => (ColorSpace::Bt601, ColorRange::Limited),
+            PixelFormat::Bgr24 | PixelFormat::Rgb24 | PixelFormat::Bgra32 => {
+                (ColorSpace::Srgb, ColorRange::Full)
+            }
+            _ => (ColorSpace::Unknown, ColorRange::Unknown),
+        };
+
+        RawFrame {
+            index: 0,
+            data,
+            width: self.width,
+            height: self.height,
             stride,
-            self.pixel_format,
-            seq,
-            ts_us,
-        );
-        Some(frame.to_owned())
+            pixel_format: self.pixel_format,
+            sequence: seq,
+            sensor_timestamp_us: ts_us,
+            host_arrival_timestamp_us: monotonic_now_us(),
+            clock_domain: ClockDomain::StreamRelative,
+            color_space,
+            color_range,
+            metadata: None,
+        }
     }
 
     fn pixel_bgr(&self, x: u32, y: u32) -> [u8; 3] {
@@ -355,32 +376,10 @@ impl CameraBackend for SimulatedCamera {
             }
         }
 
-        let seq = self.sequence;
-        self.sequence += 1;
-        let ts_us = seq.saturating_mul(1_000_000) / u64::from(self.fps.max(1));
+        let seq = self.next_sequence();
         let (data, stride) = self.render_raw();
         self.buf = data;
-
-        let (color_space, color_range) = match self.pixel_format {
-            PixelFormat::Yuyv | PixelFormat::Nv12 => (ColorSpace::Bt601, ColorRange::Limited),
-            _ => (ColorSpace::Srgb, ColorRange::Full),
-        };
-
-        Ok(RawFrame {
-            index: 0,
-            data: &self.buf,
-            width: self.width,
-            height: self.height,
-            stride,
-            pixel_format: self.pixel_format,
-            sequence: seq,
-            sensor_timestamp_us: ts_us,
-            host_arrival_timestamp_us: monotonic_now_us(),
-            clock_domain: ClockDomain::StreamRelative,
-            color_space,
-            color_range,
-            metadata: None,
-        })
+        Ok(self.raw_frame(&self.buf, stride, seq))
     }
 
     fn cancel_handle(&self) -> Option<CancelHandle> {
@@ -576,6 +575,49 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{label}: decode_into failed: {e}"));
             assert_eq!((mat.cols(), mat.rows()), (5, 4), "{label}");
         }
+    }
+
+    #[test]
+    fn next_frame_matches_dequeue_clock_and_colorimetry() {
+        for (format, space, range) in [
+            (PixelFormat::Bgr24, ColorSpace::Srgb, ColorRange::Full),
+            (PixelFormat::Rgb24, ColorSpace::Srgb, ColorRange::Full),
+            (PixelFormat::Bgra32, ColorSpace::Srgb, ColorRange::Full),
+            (PixelFormat::Yuyv, ColorSpace::Bt601, ColorRange::Limited),
+            (PixelFormat::Nv12, ColorSpace::Bt601, ColorRange::Limited),
+        ] {
+            let mut cam = SimulatedCamera::new(4, 4).with_pixel_format(format);
+            let mut backend = cam.clone();
+            backend.open("sim", &CameraConfig::new()).unwrap();
+            backend.start().unwrap();
+
+            let owned = cam.next_frame().unwrap();
+            let raw = backend.dequeue().unwrap();
+            assert_eq!(owned.clock_domain(), ClockDomain::StreamRelative);
+            assert_eq!(owned.color_space(), space);
+            assert_eq!(owned.color_range(), range);
+            assert_eq!(raw.clock_domain, owned.clock_domain());
+            assert_eq!(raw.color_space, owned.color_space());
+            assert_eq!(raw.color_range, owned.color_range());
+        }
+    }
+
+    #[test]
+    fn unsupported_fixture_format_keeps_unknown_colorimetry() {
+        let mut cam = SimulatedCamera::new(4, 4).with_pixel_format(PixelFormat::Mjpeg);
+        let frame = cam.next_frame().unwrap();
+        assert_eq!(frame.color_space(), ColorSpace::Unknown);
+        assert_eq!(frame.color_range(), ColorRange::Unknown);
+    }
+
+    #[test]
+    fn sequence_saturates_at_u64_max() {
+        let mut cam = SimulatedCamera::new(4, 4);
+        cam.start().unwrap();
+        cam.sequence = u64::MAX;
+        assert_eq!(cam.next_frame().unwrap().sequence(), u64::MAX);
+        assert_eq!(cam.dequeue().unwrap().sequence, u64::MAX);
+        assert_eq!(cam.sequence, u64::MAX);
     }
 
     #[test]
