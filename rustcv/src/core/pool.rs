@@ -703,10 +703,24 @@ mod tests {
         let ptr = mat.as_ptr();
         drop(mat);
 
-        let (rows, cols) = oom_acquire_dims();
+        #[cfg(not(miri))]
+        {
+            let (rows, cols) = oom_acquire_dims();
+            assert!(matches!(
+                pool.acquire_aligned(rows, cols, 1, ElementType::F32, TensorLayout::Hwc, 1),
+                Err(RustCvError::MemoryLimitExceeded(_))
+            ));
+        }
         assert!(matches!(
-            pool.acquire_aligned(rows, cols, 1, ElementType::F32, TensorLayout::Hwc, 1),
-            Err(RustCvError::MemoryLimitExceeded(_))
+            pool.acquire_aligned(
+                i32::MAX,
+                i32::MAX,
+                4,
+                ElementType::F32,
+                TensorLayout::Hwc,
+                1
+            ),
+            Err(RustCvError::InvalidDimensions(_))
         ));
         let guard = pool.buffers.lock().unwrap();
         assert_eq!(guard.len(), 1);
