@@ -18,6 +18,7 @@
 //! executes sequentially with zero overhead.
 
 use std::cell::Cell;
+use std::marker::PhantomData;
 use std::sync::atomic::{fence, AtomicUsize, Ordering};
 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
 use std::sync::Arc;
@@ -134,6 +135,49 @@ impl ParallelConfig {
         }
     }
 
+    /// Computes a coarse, uniform row stripe height for a workload with `total_rows` rows,
+    /// using an explicit `effective_threads` count (avoiding touching Rayon's global pool when
+    /// running on macOS native GCD).
+    #[inline]
+    pub(crate) fn chunk_rows_uniform_for(
+        self,
+        total_rows: usize,
+        effective_threads: usize,
+    ) -> usize {
+        if total_rows == 0 {
+            return 1;
+        }
+        if self.num_threads == 1 {
+            return total_rows;
+        }
+        let min_chunk = self.min_rows_per_chunk.max(1);
+        let target_chunks = if self.num_threads >= 2 {
+            self.num_threads
+        } else {
+            effective_threads.max(1)
+        };
+        let balanced = total_rows.div_ceil(target_chunks);
+        balanced.max(min_chunk).min(total_rows)
+    }
+
+    /// Computes a fine-grained row stripe height targeting `~4 * effective_threads` stripes
+    /// (clamped to `[min_rows_per_chunk.max(1), total_rows]`) for dynamic load balancing on
+    /// heterogeneous P+E CPUs (e.g., Apple Silicon, ARM big.LITTLE, Intel hybrid) and non-uniform
+    /// per-row workloads such as affine warping or HSV conversion.
+    #[inline]
+    pub(crate) fn chunk_rows_dynamic(self, total_rows: usize, effective_threads: usize) -> usize {
+        if total_rows == 0 {
+            return 1;
+        }
+        if self.num_threads == 1 {
+            return total_rows;
+        }
+        let min_chunk = self.min_rows_per_chunk.max(1);
+        let target_chunks = effective_threads.max(1).saturating_mul(4);
+        let balanced = total_rows.div_ceil(target_chunks);
+        balanced.max(min_chunk).min(total_rows)
+    }
+
     /// Computes a coarse, uniform row stripe height for a workload with `total_rows` rows.
     ///
     /// Unlike [`Self::chunk_rows`], which targets `~2 * num_threads` stripes for dynamic load
@@ -150,28 +194,43 @@ impl ParallelConfig {
     ///   compiled with `--features parallel` (non-`wasm32`), or `1` when sequential.
     #[inline]
     pub fn chunk_rows_uniform(self, total_rows: usize) -> usize {
-        if total_rows == 0 {
-            return 1;
-        }
-        if self.num_threads == 1 {
-            return total_rows;
-        }
-        let min_chunk = self.min_rows_per_chunk.max(1);
-        let target_chunks = if self.num_threads >= 2 {
+        let effective = if self.num_threads >= 2 {
             self.num_threads
         } else {
             #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
             {
-                rayon::current_num_threads().max(1)
+                #[cfg(all(target_os = "macos", not(miri)))]
+                {
+                    if rayon::current_thread_index().is_some() {
+                        rayon::current_num_threads().max(1)
+                    } else {
+                        host_logical_cpus()
+                    }
+                }
+                #[cfg(not(all(target_os = "macos", not(miri))))]
+                {
+                    rayon::current_num_threads().max(1)
+                }
             }
             #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
             {
                 1
             }
         };
-        let balanced = total_rows.div_ceil(target_chunks);
-        balanced.max(min_chunk).min(total_rows)
+        self.chunk_rows_uniform_for(total_rows, effective)
     }
+}
+
+/// Cached logical CPU count of the host machine (queried once via `available_parallelism`).
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+#[inline]
+fn host_logical_cpus() -> usize {
+    static CPUS: OnceLock<usize> = OnceLock::new();
+    *CPUS.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+    })
 }
 
 /// Returns `true` when `rustcv` is built with `--features parallel` on a multi-threaded target
@@ -194,13 +253,215 @@ const fn to_decode_parallel_config(
 }
 
 thread_local! {
-    /// Explicit thread-local override active during [`ParallelPool::install`].
+    /// Explicit thread-local override active during [`ParallelPool::install`] or GCD callbacks.
     static SCOPED_CONFIG: Cell<Option<ParallelConfig>> = const { Cell::new(None) };
     /// Immutable per-worker default installed by [`ParallelPool::new`]'s `start_handler` so
     /// tasks stolen across sibling worker threads inside `install` keep the pool's exact config.
     static WORKER_CONFIG: Cell<Option<ParallelConfig>> = const { Cell::new(None) };
     /// `true` on worker threads owned by a `rustcv` bounded pool (`ParallelPool` or global pool).
     static IN_RUSTCV_POOL: Cell<bool> = const { Cell::new(false) };
+    /// `true` while executing inside a macOS `dispatch_apply_f` stripe callback to keep nested
+    /// operator calls sequential and avoid oversubscription.
+    #[cfg(all(target_os = "macos", feature = "parallel", not(miri)))]
+    static IN_GCD_DISPATCH: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Thin zero-dependency bridge to macOS Grand Central Dispatch (`libSystem` / `dispatch_apply_f`).
+///
+/// Running auto/full-machine parallel dispatches through `dispatch_apply_f(..., DISPATCH_APPLY_AUTO, ...)`
+/// executes iteration 0 directly on the calling thread (avoiding `rayon::ThreadPool::install`'s
+/// cross-thread `Condvar` park), wakes XNU kernel workqueue threads in ~3–5 µs at the caller's
+/// QoS class, and dynamically balances iterations across Apple Silicon P-cores and E-cores.
+///
+/// Bounded robotics thread caps (`2 <= num_threads < host_logical_cpus()`) and scoped
+/// [`ParallelPool`] sessions continue routing through `rayon::ThreadPool` so CPU-budget
+/// isolation remains strictly enforced.
+#[cfg(all(target_os = "macos", feature = "parallel", not(miri)))]
+mod gcd {
+    use std::any::Any;
+    use std::ffi::c_void;
+    use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+    use std::ptr;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+
+    use super::{ParallelConfig, ScopedConfigGuard, IN_GCD_DISPATCH};
+
+    extern "C" {
+        /// Apple `libSystem` (`<dispatch/apply.h>`) synchronous parallel loop dispatcher.
+        ///
+        /// Passing `queue = NULL` selects `DISPATCH_APPLY_AUTO`, inheriting the caller's QoS
+        /// and executing directly on the calling thread alongside XNU workqueue threads.
+        fn dispatch_apply_f(
+            iterations: usize,
+            queue: *mut c_void,
+            context: *mut c_void,
+            work: unsafe extern "C" fn(*mut c_void, usize),
+        );
+    }
+
+    struct GcdDispatchGuard {
+        prev: bool,
+        #[cfg(feature = "camera")]
+        prev_decode_gcd: bool,
+    }
+
+    impl GcdDispatchGuard {
+        #[inline]
+        fn enter() -> Self {
+            Self {
+                prev: IN_GCD_DISPATCH.with(|flag| flag.replace(true)),
+                #[cfg(feature = "camera")]
+                prev_decode_gcd: rustcv_camera::decode::enter_gcd_decode(),
+            }
+        }
+    }
+
+    impl Drop for GcdDispatchGuard {
+        #[inline]
+        fn drop(&mut self) {
+            #[cfg(feature = "camera")]
+            rustcv_camera::decode::restore_gcd_decode(self.prev_decode_gcd);
+            let _ = IN_GCD_DISPATCH.try_with(|flag| flag.set(self.prev));
+        }
+    }
+
+    struct GcdContext<'a, F> {
+        func: &'a F,
+        cfg: ParallelConfig,
+        panicked: AtomicBool,
+        panic_payload: Mutex<Option<Box<dyn Any + Send + 'static>>>,
+    }
+
+    /// C-ABI callback invoked by `dispatch_apply_f` for each `idx` in `0..iterations`.
+    ///
+    /// # Safety
+    ///
+    /// `ctx_ptr` must be a non-null pointer to a live `GcdContext<'_, F>` stored on the caller's
+    /// stack frame that outlives the synchronous `dispatch_apply_f` call. No Rust panic is ever
+    /// permitted to unwind across this `extern "C"` boundary.
+    unsafe extern "C" fn trampoline<F>(ctx_ptr: *mut c_void, idx: usize)
+    where
+        F: Fn(usize) + Sync,
+    {
+        // SAFETY: `dispatch_apply_sync` passes `&ctx` and blocks synchronously until every
+        // invocation of `trampoline` returns, so `&*ctx_ptr.cast::<GcdContext<'_, F>>()` is valid
+        // and aliased strictly as shared (`&`) across concurrent worker threads.
+        let ctx = unsafe { &*ctx_ptr.cast::<GcdContext<'_, F>>() };
+        if ctx.panicked.load(Ordering::Relaxed) {
+            return;
+        }
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let _gcd_guard = GcdDispatchGuard::enter();
+            let _cfg_guard = ScopedConfigGuard::enter(ctx.cfg);
+            (ctx.func)(idx);
+        }));
+        if let Err(payload) = result {
+            // Catch any panic triggered while locking or dropping a duplicate panic payload so
+            // unwinding can never escape this `extern "C"` boundary. Store payload before
+            // publishing `panicked = true` with `Release`.
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                let mut slot = ctx.panic_payload.lock().unwrap_or_else(|e| e.into_inner());
+                if slot.is_none() {
+                    *slot = Some(payload);
+                }
+            }));
+            ctx.panicked.store(true, Ordering::Release);
+        }
+    }
+
+    /// Executes `f(0..iterations)` synchronously using macOS `dispatch_apply_f` with zero
+    /// steady-state heap allocations and panic-safe unwinding back to the calling thread.
+    #[inline]
+    pub(super) fn dispatch_apply_sync<F>(iterations: usize, cfg: ParallelConfig, f: F)
+    where
+        F: Fn(usize) + Sync,
+    {
+        if iterations == 0 {
+            return;
+        }
+        if iterations == 1 {
+            let _gcd_guard = GcdDispatchGuard::enter();
+            let _cfg_guard = ScopedConfigGuard::enter(cfg);
+            f(0);
+            return;
+        }
+
+        let ctx = GcdContext {
+            func: &f,
+            cfg,
+            panicked: AtomicBool::new(false),
+            panic_payload: Mutex::new(None),
+        };
+        let ctx_ptr = (&ctx as *const GcdContext<'_, F>).cast_mut().cast::<c_void>();
+
+        // SAFETY:
+        // - `queue` is `ptr::null_mut()` (`DISPATCH_APPLY_AUTO`), which is valid per Apple's
+        //   `dispatch_apply_f` contract.
+        // - `ctx_ptr` points to `ctx` on this stack frame, and `dispatch_apply_f` is strictly
+        //   synchronous (all worker invocations complete before it returns).
+        // - `F: Sync` and `GcdContext` fields are `Sync`, so shared access from concurrent GCD
+        //   workers is data-race-free.
+        // - `trampoline` catches all panics via `catch_unwind` before returning across C ABI.
+        unsafe {
+            dispatch_apply_f(iterations, ptr::null_mut(), ctx_ptr, trampoline::<F>);
+        }
+
+        if ctx.panicked.load(Ordering::Acquire) {
+            let payload = ctx
+                .panic_payload
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(p) = payload {
+                resume_unwind(p);
+            }
+        }
+    }
+}
+
+/// Crate-private raw mutable byte pointer wrapper for strictly disjoint parallel stripe writes.
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+#[derive(Clone, Copy)]
+struct SendMutPtr(*mut u8);
+
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+impl SendMutPtr {
+    #[inline]
+    fn as_ptr(self) -> *mut u8 {
+        self.0
+    }
+}
+
+// SAFETY: `SendMutPtr` is only constructed inside `core::parallel` immediately before a
+// synchronous parallel dispatch (`gcd::dispatch_apply_sync` or `rayon::par_iter`) where every
+// worker mutates strictly disjoint byte ranges proven by monotonic chunk indices or
+// `AtomicUsize::fetch_add(1)`. The backing slice stays exclusively borrowed for the full call.
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+unsafe impl Send for SendMutPtr {}
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+unsafe impl Sync for SendMutPtr {}
+
+/// Returns `true` when the active call on macOS may dispatch directly through native `libSystem`
+/// GCD (`dispatch_apply_f`) without violating bounded thread caps or nesting inside another pool.
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+#[inline]
+fn can_use_macos_gcd(cfg: ParallelConfig, in_scoped_or_worker: bool) -> bool {
+    #[cfg(all(target_os = "macos", not(miri)))]
+    {
+        if IN_RUSTCV_POOL.with(Cell::get)
+            || IN_GCD_DISPATCH.with(Cell::get)
+            || rayon::current_thread_index().is_some()
+        {
+            return false;
+        }
+        cfg.num_threads == 0 || (!in_scoped_or_worker && cfg.num_threads >= host_logical_cpus())
+    }
+    #[cfg(not(all(target_os = "macos", not(miri))))]
+    {
+        let _ = (cfg, in_scoped_or_worker);
+        false
+    }
 }
 
 struct ScopedConfigGuard {
@@ -524,8 +785,9 @@ pub fn set_parallel_config(config: ParallelConfig) -> Result<()> {
 ///   thread and forces strictly sequential execution for all `rustcv` operators and camera decode.
 /// - Calling [`ParallelPool::install`] with `num_threads == 0` runs on the caller thread with the
 ///   pool's `min_pixels` / `min_rows_per_chunk` thresholds: if called outside any Rayon pool it
-///   uses Rayon's default pool (ignoring any process-wide `set_parallel_config` thread cap); if
-///   nested inside an enclosing `ParallelPool`, it remains within the enclosing pool to avoid
+///   dispatches via native `libSystem` GCD (`dispatch_apply_f`) on macOS (non-Miri) or Rayon's
+///   default pool on other platforms (ignoring any process-wide `set_parallel_config` thread cap);
+///   if nested inside an enclosing `ParallelPool`, it remains within the enclosing pool to avoid
 ///   oversubscribing threads.
 pub struct ParallelPool {
     config: ParallelConfig,
@@ -597,6 +859,9 @@ impl ParallelPool {
 enum DispatchPlan {
     /// Execute sequentially on the caller thread.
     Sequential,
+    /// Execute in parallel via macOS native `libSystem` GCD (`dispatch_apply_f`).
+    #[cfg(all(target_os = "macos", not(miri)))]
+    Gcd(ParallelConfig),
     /// Execute in parallel on the current pool (either an enclosing `rustcv` worker pool or
     /// Rayon's default pool when `num_threads == 0`).
     CurrentPool(ParallelConfig),
@@ -607,6 +872,11 @@ enum DispatchPlan {
 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
 #[inline]
 fn resolve_parallel_dispatch_with_work(active_rows: usize, work_pixels: usize) -> DispatchPlan {
+    #[cfg(all(target_os = "macos", not(miri)))]
+    if IN_GCD_DISPATCH.with(Cell::get) {
+        return DispatchPlan::Sequential;
+    }
+
     let should_run = |cfg: ParallelConfig| -> bool {
         if !parallel_enabled() || cfg.num_threads == 1 {
             return false;
@@ -621,6 +891,10 @@ fn resolve_parallel_dispatch_with_work(active_rows: usize, work_pixels: usize) -
         if !should_run(cfg) {
             return DispatchPlan::Sequential;
         }
+        #[cfg(all(target_os = "macos", not(miri)))]
+        if can_use_macos_gcd(cfg, true) {
+            return DispatchPlan::Gcd(cfg);
+        }
         if IN_RUSTCV_POOL.with(Cell::get) || cfg.num_threads == 0 {
             return DispatchPlan::CurrentPool(cfg);
         }
@@ -630,10 +904,15 @@ fn resolve_parallel_dispatch_with_work(active_rows: usize, work_pixels: usize) -
 
     // Lock-free fast path for global config: avoids `RwLock::read()` and `Arc::clone()` for
     // below-threshold frames, single-threaded mode (`num_threads == 1`), `num_threads == 0`
-    // auto mode, and threads already executing inside a `rustcv` worker pool.
+    // auto mode, full-machine macOS GCD mode, and threads already executing inside a `rustcv`
+    // worker pool.
     let cfg = load_global_config_lock_free();
     if !should_run(cfg) {
         return DispatchPlan::Sequential;
+    }
+    #[cfg(all(target_os = "macos", not(miri)))]
+    if can_use_macos_gcd(cfg, false) {
+        return DispatchPlan::Gcd(cfg);
     }
     if IN_RUSTCV_POOL.with(Cell::get) || cfg.num_threads == 0 {
         return DispatchPlan::CurrentPool(cfg);
@@ -647,6 +926,10 @@ fn resolve_parallel_dispatch_with_work(active_rows: usize, work_pixels: usize) -
     let locked_cfg = guard.config;
     if !should_run(locked_cfg) {
         return DispatchPlan::Sequential;
+    }
+    #[cfg(all(target_os = "macos", not(miri)))]
+    if can_use_macos_gcd(locked_cfg, false) {
+        return DispatchPlan::Gcd(locked_cfg);
     }
     if locked_cfg.num_threads == 0 {
         return DispatchPlan::CurrentPool(locked_cfg);
@@ -676,6 +959,11 @@ fn resolve_parallel_dispatch(active_rows: usize, cols: usize) -> DispatchPlan {
 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
 #[inline]
 fn resolve_parallel_dispatch_for_tiles(num_tiles: usize, total_work_pixels: usize) -> DispatchPlan {
+    #[cfg(all(target_os = "macos", not(miri)))]
+    if IN_GCD_DISPATCH.with(Cell::get) {
+        return DispatchPlan::Sequential;
+    }
+
     let should_run = |cfg: ParallelConfig| -> bool {
         parallel_enabled()
             && cfg.num_threads != 1
@@ -689,6 +977,10 @@ fn resolve_parallel_dispatch_for_tiles(num_tiles: usize, total_work_pixels: usiz
         if !should_run(cfg) {
             return DispatchPlan::Sequential;
         }
+        #[cfg(all(target_os = "macos", not(miri)))]
+        if can_use_macos_gcd(cfg, true) {
+            return DispatchPlan::Gcd(cfg);
+        }
         if IN_RUSTCV_POOL.with(Cell::get) || cfg.num_threads == 0 {
             return DispatchPlan::CurrentPool(cfg);
         }
@@ -698,6 +990,10 @@ fn resolve_parallel_dispatch_for_tiles(num_tiles: usize, total_work_pixels: usiz
     let cfg = load_global_config_lock_free();
     if !should_run(cfg) {
         return DispatchPlan::Sequential;
+    }
+    #[cfg(all(target_os = "macos", not(miri)))]
+    if can_use_macos_gcd(cfg, false) {
+        return DispatchPlan::Gcd(cfg);
     }
     if IN_RUSTCV_POOL.with(Cell::get) || cfg.num_threads == 0 {
         return DispatchPlan::CurrentPool(cfg);
@@ -710,6 +1006,10 @@ fn resolve_parallel_dispatch_for_tiles(num_tiles: usize, total_work_pixels: usiz
     if !should_run(locked_cfg) {
         return DispatchPlan::Sequential;
     }
+    #[cfg(all(target_os = "macos", not(miri)))]
+    if can_use_macos_gcd(locked_cfg, false) {
+        return DispatchPlan::Gcd(locked_cfg);
+    }
     if locked_cfg.num_threads == 0 {
         return DispatchPlan::CurrentPool(locked_cfg);
     }
@@ -719,6 +1019,18 @@ fn resolve_parallel_dispatch_for_tiles(num_tiles: usize, total_work_pixels: usiz
     }
 }
 
+/// Chunking strategy for row-striped parallel execution.
+#[derive(Clone, Copy)]
+enum RowChunkMode {
+    /// Default `chunk_rows` (~2× threads).
+    Balanced,
+    /// Coarse `chunk_rows_uniform` (~1× threads) for short uniform memory-bound kernels.
+    Uniform,
+    /// Fine-grained `chunk_rows_dynamic` (~4× threads) for P+E load balancing and non-uniform
+    /// per-row compute kernels (e.g., `warp_affine`, `cvt_bgr_to_hsv`).
+    Dynamic,
+}
+
 #[inline]
 fn for_each_row_chunk_mut_impl<F>(
     dst: &mut [u8],
@@ -726,7 +1038,7 @@ fn for_each_row_chunk_mut_impl<F>(
     cols: usize,
     work_pixels: usize,
     row_stride: usize,
-    uniform: bool,
+    mode: RowChunkMode,
     row_fn: F,
 ) where
     F: Fn(usize, &mut [u8]) + Sync,
@@ -747,12 +1059,25 @@ fn for_each_row_chunk_mut_impl<F>(
     {
         use rayon::prelude::*;
 
-        let dispatch = |cfg: ParallelConfig, slice: &mut [u8]| {
-            let chunk_rows = if uniform {
-                cfg.chunk_rows_uniform(active_rows).max(1)
+        let compute_chunk_rows = |cfg: ParallelConfig, effective_threads: usize| -> usize {
+            match mode {
+                RowChunkMode::Balanced => cfg.chunk_rows(active_rows).max(1),
+                RowChunkMode::Uniform => cfg
+                    .chunk_rows_uniform_for(active_rows, effective_threads)
+                    .max(1),
+                RowChunkMode::Dynamic => cfg
+                    .chunk_rows_dynamic(active_rows, effective_threads)
+                    .max(1),
+            }
+        };
+
+        let dispatch_rayon = |cfg: ParallelConfig, slice: &mut [u8]| {
+            let effective_threads = if cfg.num_threads >= 2 {
+                cfg.num_threads
             } else {
-                cfg.chunk_rows(active_rows).max(1)
+                rayon::current_num_threads().max(1)
             };
+            let chunk_rows = compute_chunk_rows(cfg, effective_threads);
             if let Some(chunk_bytes) = chunk_rows.checked_mul(row_stride) {
                 slice
                     .par_chunks_mut(chunk_bytes)
@@ -768,18 +1093,39 @@ fn for_each_row_chunk_mut_impl<F>(
         let _ = cols;
         match resolve_parallel_dispatch_with_work(active_rows, work_pixels) {
             DispatchPlan::Sequential => {}
+            #[cfg(all(target_os = "macos", not(miri)))]
+            DispatchPlan::Gcd(cfg) => {
+                let chunk_rows = compute_chunk_rows(cfg, host_logical_cpus());
+                let num_chunks = active_rows.div_ceil(chunk_rows);
+                let base = SendMutPtr(active.as_mut_ptr());
+                gcd::dispatch_apply_sync(num_chunks, cfg, |chunk_idx| {
+                    let r_start = chunk_idx * chunk_rows;
+                    let r_end = r_start.saturating_add(chunk_rows).min(active_rows);
+                    let byte_start = r_start * row_stride;
+                    let byte_len = (r_end - r_start) * row_stride;
+                    // SAFETY: `chunk_idx ∈ 0..num_chunks` partitions `[0, active_rows)` into
+                    // strictly disjoint row intervals, so `[byte_start..byte_start + byte_len)`
+                    // ranges never overlap and remain within `active.len()`. `dispatch_apply_sync`
+                    // joins synchronously before `active` is used again.
+                    let chunk = unsafe {
+                        std::slice::from_raw_parts_mut(base.as_ptr().add(byte_start), byte_len)
+                    };
+                    row_fn(r_start, chunk);
+                });
+                return;
+            }
             DispatchPlan::CurrentPool(cfg) => {
-                dispatch(cfg, active);
+                dispatch_rayon(cfg, active);
                 return;
             }
             DispatchPlan::BoundedPool(cfg, pool) => {
-                pool.install(|| dispatch(cfg, active));
+                pool.install(|| dispatch_rayon(cfg, active));
                 return;
             }
         }
     }
 
-    let _ = (cols, work_pixels, uniform);
+    let _ = (cols, work_pixels, mode);
     row_fn(0, active);
 }
 
@@ -804,7 +1150,35 @@ pub(crate) fn for_each_row_chunk_mut<F>(
         cols,
         rows.saturating_mul(cols),
         row_stride,
-        false,
+        RowChunkMode::Balanced,
+        row_fn,
+    );
+}
+
+/// Executes `row_fn(row_start, chunk_bytes)` across disjoint fine-grained row stripes
+/// (`~4 * effective_threads` stripes via [`ParallelConfig::chunk_rows_dynamic`]) covering `rows`
+/// rows of `row_stride` bytes each inside `dst`.
+///
+/// Preferred for compute-bound or spatially non-uniform kernels (such as affine warping and
+/// HSV conversion) on heterogeneous P+E CPUs so fast P-cores pull more stripes than E-cores.
+#[inline]
+#[allow(dead_code)] // Consumed by Unit 2 (`warp_affine`, `cvt_bgr_to_hsv`).
+pub(crate) fn for_each_dynamic_row_stripe_mut<F>(
+    dst: &mut [u8],
+    rows: usize,
+    cols: usize,
+    row_stride: usize,
+    row_fn: F,
+) where
+    F: Fn(usize, &mut [u8]) + Sync,
+{
+    for_each_row_chunk_mut_impl(
+        dst,
+        rows,
+        cols,
+        rows.saturating_mul(cols),
+        row_stride,
+        RowChunkMode::Dynamic,
         row_fn,
     );
 }
@@ -833,7 +1207,7 @@ pub(crate) fn for_each_uniform_row_stripe_mut<F>(
         cols,
         rows.saturating_mul(cols),
         row_stride,
-        true,
+        RowChunkMode::Uniform,
         row_fn,
     );
 }
@@ -852,7 +1226,210 @@ pub(crate) fn for_each_uniform_row_stripe_with_work_mut<F>(
 ) where
     F: Fn(usize, &mut [u8]) + Sync,
 {
-    for_each_row_chunk_mut_impl(dst, rows, cols, work_pixels, row_stride, true, row_fn);
+    for_each_row_chunk_mut_impl(
+        dst,
+        rows,
+        cols,
+        work_pixels,
+        row_stride,
+        RowChunkMode::Uniform,
+        row_fn,
+    );
+}
+
+/// Shared atomic cursor handing strictly disjoint `(row_start, chunk_bytes)` tiles to a
+/// persistent worker closure inside [`for_each_worker_dynamic_row_tiles_mut`].
+///
+/// Workers initialize per-thread scratch state (such as L1 sliding-window ring buffers for
+/// Gaussian blur or image pyramids) **once** outside the `while let Some((r_start, chunk)) =
+/// claimer.next_tile()` loop, enabling fine-grained P+E dynamic load balancing without
+/// multiplying stack initialization or halo setup overhead per tile.
+#[allow(dead_code)] // Consumed by Unit 2 (`blur.rs`, `pyramid.rs`).
+pub(crate) struct RowTileClaimer<'a> {
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    base: SendMutPtr,
+    #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
+    base: *mut u8,
+    active_rows: usize,
+    row_stride: usize,
+    tile_rows: usize,
+    num_tiles: usize,
+    next_tile: &'a AtomicUsize,
+    _marker: PhantomData<&'a mut [u8]>,
+}
+
+#[allow(dead_code)] // Consumed by Unit 2 (`blur.rs`, `pyramid.rs`).
+impl<'a> RowTileClaimer<'a> {
+    #[inline]
+    fn new(
+        base: *mut u8,
+        active_rows: usize,
+        row_stride: usize,
+        tile_rows: usize,
+        num_tiles: usize,
+        next_tile: &'a AtomicUsize,
+    ) -> Self {
+        Self {
+            #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+            base: SendMutPtr(base),
+            #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
+            base,
+            active_rows,
+            row_stride,
+            tile_rows,
+            num_tiles,
+            next_tile,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Claims the next disjoint `(row_start, chunk_bytes)` tile from the shared atomic cursor,
+    /// returning `None` once all rows in `[0, active_rows)` have been distributed.
+    #[inline]
+    pub(crate) fn next_tile(&mut self) -> Option<(usize, &'a mut [u8])> {
+        let tile_idx = self.next_tile.fetch_add(1, Ordering::Relaxed);
+        if tile_idx >= self.num_tiles {
+            return None;
+        }
+        let r_start = tile_idx * self.tile_rows;
+        let r_end = r_start.saturating_add(self.tile_rows).min(self.active_rows);
+        let byte_start = r_start * self.row_stride;
+        let byte_len = (r_end - r_start) * self.row_stride;
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+        let ptr = self.base.0;
+        #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
+        let ptr = self.base;
+        // SAFETY:
+        // - `next_tile.fetch_add(1, Ordering::Relaxed)` assigns each `tile_idx ∈ 0..num_tiles`
+        //   to at most one invocation across all workers, so yielded byte slices are strictly
+        //   disjoint and never alias.
+        // - `active_rows * row_stride <= dst.len()` was verified before constructing the claimer,
+        //   and `r_start < r_end <= active_rows`, so `byte_start + byte_len <= dst.len()`.
+        // - The backing buffer stays exclusively borrowed for `'a`, which strictly outlives the
+        //   synchronous parallel dispatch barrier.
+        let slice = unsafe { std::slice::from_raw_parts_mut(ptr.add(byte_start), byte_len) };
+        Some((r_start, slice))
+    }
+}
+
+/// Spawns at most `effective_threads` persistent workers that dynamically claim row tiles of
+/// height `tile_rows` from a shared `AtomicUsize` cursor.
+///
+/// In sequential mode, invokes `worker_fn` once with a single full-frame tile (`tile_rows =
+/// active_rows`), avoiding extra ring-buffer priming or halo recomputation.
+#[inline]
+#[allow(dead_code)] // Consumed by Unit 2 (`blur.rs`, `pyramid.rs`).
+pub(crate) fn for_each_worker_dynamic_row_tiles_mut<F>(
+    dst: &mut [u8],
+    rows: usize,
+    cols: usize,
+    work_pixels: usize,
+    row_stride: usize,
+    tile_rows: usize,
+    worker_fn: F,
+) where
+    F: Fn(RowTileClaimer<'_>) + Sync,
+{
+    if rows == 0 || row_stride == 0 {
+        return;
+    }
+    let Some(total_bytes) = rows.checked_mul(row_stride) else {
+        return;
+    };
+    let active_rows = dst.len().min(total_bytes) / row_stride;
+    if active_rows == 0 {
+        return;
+    }
+    let active = &mut dst[..active_rows * row_stride];
+
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    {
+        use rayon::prelude::*;
+
+        let effective_tile_rows = tile_rows.max(1).min(active_rows);
+        let num_tiles = active_rows.div_ceil(effective_tile_rows);
+        let _ = cols;
+
+        match resolve_parallel_dispatch_with_work(active_rows, work_pixels) {
+            DispatchPlan::Sequential => {}
+            #[cfg(all(target_os = "macos", not(miri)))]
+            DispatchPlan::Gcd(cfg) => {
+                let num_workers = host_logical_cpus().max(1).min(num_tiles);
+                let next_tile = AtomicUsize::new(0);
+                let base = SendMutPtr(active.as_mut_ptr());
+                gcd::dispatch_apply_sync(num_workers, cfg, |_| {
+                    let claimer = RowTileClaimer::new(
+                        base.as_ptr(),
+                        active_rows,
+                        row_stride,
+                        effective_tile_rows,
+                        num_tiles,
+                        &next_tile,
+                    );
+                    worker_fn(claimer);
+                });
+                return;
+            }
+            DispatchPlan::CurrentPool(cfg) => {
+                let effective_threads = if cfg.num_threads >= 2 {
+                    cfg.num_threads
+                } else {
+                    rayon::current_num_threads().max(1)
+                };
+                let num_workers = effective_threads.min(num_tiles);
+                let next_tile = AtomicUsize::new(0);
+                let base = SendMutPtr(active.as_mut_ptr());
+                (0..num_workers).into_par_iter().for_each(|_| {
+                    let claimer = RowTileClaimer::new(
+                        base.as_ptr(),
+                        active_rows,
+                        row_stride,
+                        effective_tile_rows,
+                        num_tiles,
+                        &next_tile,
+                    );
+                    worker_fn(claimer);
+                });
+                return;
+            }
+            DispatchPlan::BoundedPool(cfg, pool) => {
+                pool.install(|| {
+                    let effective_threads = if cfg.num_threads >= 2 {
+                        cfg.num_threads
+                    } else {
+                        rayon::current_num_threads().max(1)
+                    };
+                    let num_workers = effective_threads.min(num_tiles);
+                    let next_tile = AtomicUsize::new(0);
+                    let base = SendMutPtr(active.as_mut_ptr());
+                    (0..num_workers).into_par_iter().for_each(|_| {
+                        let claimer = RowTileClaimer::new(
+                            base.as_ptr(),
+                            active_rows,
+                            row_stride,
+                            effective_tile_rows,
+                            num_tiles,
+                            &next_tile,
+                        );
+                        worker_fn(claimer);
+                    });
+                });
+                return;
+            }
+        }
+    }
+
+    let _ = (cols, work_pixels, tile_rows);
+    let next_tile = AtomicUsize::new(0);
+    let claimer = RowTileClaimer::new(
+        active.as_mut_ptr(),
+        active_rows,
+        row_stride,
+        active_rows,
+        1,
+        &next_tile,
+    );
+    worker_fn(claimer);
 }
 
 /// Executes `range_fn(row_start, row_end)` across disjoint coarse uniform row ranges covering
@@ -887,6 +1464,17 @@ where
 
         match resolve_parallel_dispatch(rows, cols) {
             DispatchPlan::Sequential => {}
+            #[cfg(all(target_os = "macos", not(miri)))]
+            DispatchPlan::Gcd(cfg) => {
+                let chunk_rows = cfg.chunk_rows_uniform_for(rows, host_logical_cpus()).max(1);
+                let num_chunks = rows.div_ceil(chunk_rows);
+                gcd::dispatch_apply_sync(num_chunks, cfg, |chunk_idx| {
+                    let start = chunk_idx * chunk_rows;
+                    let end = start.saturating_add(chunk_rows).min(rows);
+                    range_fn(start, end);
+                });
+                return;
+            }
             DispatchPlan::CurrentPool(cfg) => {
                 dispatch(cfg);
                 return;
@@ -960,6 +1548,36 @@ pub(crate) fn for_each_uniform_row_stripe_pair_mut<F>(
 
         match resolve_parallel_dispatch(active_rows, cols) {
             DispatchPlan::Sequential => {}
+            #[cfg(all(target_os = "macos", not(miri)))]
+            DispatchPlan::Gcd(cfg) => {
+                let chunk_rows = cfg
+                    .chunk_rows_uniform_for(active_rows, host_logical_cpus())
+                    .max(1);
+                let num_chunks = active_rows.div_ceil(chunk_rows);
+                let ptr_a = SendMutPtr(active_a.as_mut_ptr());
+                let ptr_b = SendMutPtr(active_b.as_mut_ptr());
+                gcd::dispatch_apply_sync(num_chunks, cfg, |chunk_idx| {
+                    let r_start = chunk_idx * chunk_rows;
+                    let r_end = r_start.saturating_add(chunk_rows).min(active_rows);
+                    let count = r_end - r_start;
+                    // SAFETY: `chunk_idx ∈ 0..num_chunks` partitions `[0, active_rows)` into
+                    // strictly disjoint intervals across both `active_a` and `active_b`.
+                    let (ca, cb) = unsafe {
+                        (
+                            std::slice::from_raw_parts_mut(
+                                ptr_a.as_ptr().add(r_start * stride_a),
+                                count * stride_a,
+                            ),
+                            std::slice::from_raw_parts_mut(
+                                ptr_b.as_ptr().add(r_start * stride_b),
+                                count * stride_b,
+                            ),
+                        )
+                    };
+                    row_fn(r_start, ca, cb);
+                });
+                return;
+            }
             DispatchPlan::CurrentPool(cfg) => {
                 dispatch(cfg, active_a, active_b);
                 return;
@@ -1026,6 +1644,26 @@ pub(crate) fn for_each_tile_chunk_mut<F>(
 
         match resolve_parallel_dispatch_for_tiles(active_tiles, total_work_pixels) {
             DispatchPlan::Sequential => {}
+            #[cfg(all(target_os = "macos", not(miri)))]
+            DispatchPlan::Gcd(cfg) => {
+                let target_chunks = host_logical_cpus().max(1);
+                let chunk_tiles = active_tiles.div_ceil(target_chunks).max(1);
+                let num_chunks = active_tiles.div_ceil(chunk_tiles);
+                let base = SendMutPtr(active.as_mut_ptr());
+                gcd::dispatch_apply_sync(num_chunks, cfg, |chunk_idx| {
+                    let t_start = chunk_idx * chunk_tiles;
+                    let t_end = t_start.saturating_add(chunk_tiles).min(active_tiles);
+                    let byte_start = t_start * tile_bytes;
+                    let byte_len = (t_end - t_start) * tile_bytes;
+                    // SAFETY: `chunk_idx ∈ 0..num_chunks` partitions `[0, active_tiles)` into
+                    // strictly disjoint tile ranges within `active.len()`.
+                    let chunk = unsafe {
+                        std::slice::from_raw_parts_mut(base.as_ptr().add(byte_start), byte_len)
+                    };
+                    tile_fn(t_start, chunk);
+                });
+                return;
+            }
             DispatchPlan::CurrentPool(cfg) => {
                 dispatch(cfg, active);
                 return;
@@ -1045,7 +1683,8 @@ pub(crate) fn for_each_tile_chunk_mut<F>(
 /// covering `rows` rows of `row_stride` bytes each across three planar (`CHW`) buffers.
 ///
 /// Mirrors [`for_each_row_chunk_mut`] with identical [`ParallelConfig`] / [`ParallelPool`]
-/// routing and zero steady-state heap allocations.
+/// routing and zero steady-state heap allocations. On macOS native GCD dispatches (non-Miri),
+/// uses `~4 * host_logical_cpus()` dynamic row stripes for heterogeneous P+E load balancing.
 #[inline]
 pub(crate) fn for_each_planar3_row_chunk_mut<F>(
     p0: &mut [u8],
@@ -1095,6 +1734,33 @@ pub(crate) fn for_each_planar3_row_chunk_mut<F>(
 
         match resolve_parallel_dispatch(active_rows, cols) {
             DispatchPlan::Sequential => {}
+            #[cfg(all(target_os = "macos", not(miri)))]
+            DispatchPlan::Gcd(cfg) => {
+                let chunk_rows = cfg
+                    .chunk_rows_dynamic(active_rows, host_logical_cpus())
+                    .max(1);
+                let num_chunks = active_rows.div_ceil(chunk_rows);
+                let ptr_0 = SendMutPtr(a0.as_mut_ptr());
+                let ptr_1 = SendMutPtr(a1.as_mut_ptr());
+                let ptr_2 = SendMutPtr(a2.as_mut_ptr());
+                gcd::dispatch_apply_sync(num_chunks, cfg, |chunk_idx| {
+                    let r_start = chunk_idx * chunk_rows;
+                    let r_end = r_start.saturating_add(chunk_rows).min(active_rows);
+                    let byte_start = r_start * row_stride;
+                    let byte_len = (r_end - r_start) * row_stride;
+                    // SAFETY: `chunk_idx ∈ 0..num_chunks` partitions `[0, active_rows)` into
+                    // strictly disjoint row ranges across all three independent planes.
+                    let (c0, c1, c2) = unsafe {
+                        (
+                            std::slice::from_raw_parts_mut(ptr_0.as_ptr().add(byte_start), byte_len),
+                            std::slice::from_raw_parts_mut(ptr_1.as_ptr().add(byte_start), byte_len),
+                            std::slice::from_raw_parts_mut(ptr_2.as_ptr().add(byte_start), byte_len),
+                        )
+                    };
+                    row_fn(r_start, c0, c1, c2);
+                });
+                return;
+            }
             DispatchPlan::CurrentPool(cfg) => {
                 dispatch(cfg, a0, a1, a2);
                 return;
@@ -1721,5 +2387,307 @@ mod tests {
         for r in 0..rows {
             assert!(buf[r * cols..(r + 1) * cols].iter().all(|&b| b == r as u8));
         }
+    }
+
+    #[test]
+    fn gcd_and_dynamic_stripes_cover_all_rows_and_propagate_panics_safely() {
+        let _test_lock = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = GlobalConfigRestore(parallel_config());
+
+        let auto_cfg = ParallelConfig::new()
+            .with_num_threads(0)
+            .with_min_pixels(1)
+            .with_min_rows_per_chunk(4);
+        set_parallel_config(auto_cfg).unwrap();
+
+        // Exercise every dispatch helper under auto (GCD on macOS) across odd/prime row counts.
+        for &rows in &[13usize, 67, 131, 720] {
+            let cols = 17usize;
+            let stride = cols;
+
+            // 1. Dynamic row stripes
+            let mut dyn_buf = vec![0u8; rows * stride];
+            let seen_rows: Vec<AtomicUsize> = (0..rows).map(|_| AtomicUsize::new(0)).collect();
+            for_each_dynamic_row_stripe_mut(&mut dyn_buf, rows, cols, stride, |r_start, chunk| {
+                assert_eq!(parallel_config(), auto_cfg);
+                for (local_r, row) in chunk.chunks_exact_mut(stride).enumerate() {
+                    let r = r_start + local_r;
+                    seen_rows[r].fetch_add(1, Ordering::Relaxed);
+                    row.fill(((r * 13) & 0xFF) as u8);
+                }
+            });
+            for (r, slot) in seen_rows.iter().enumerate() {
+                assert_eq!(
+                    slot.load(Ordering::Relaxed),
+                    1,
+                    "row {r} visited wrong count for rows={rows}"
+                );
+                assert!(dyn_buf[r * stride..(r + 1) * stride]
+                    .iter()
+                    .all(|&b| b == ((r * 13) & 0xFF) as u8));
+            }
+
+            // 2. Uniform row stripes
+            let mut uni_buf = vec![0u8; rows * stride];
+            for_each_uniform_row_stripe_mut(&mut uni_buf, rows, cols, stride, |r_start, chunk| {
+                for (local_r, row) in chunk.chunks_exact_mut(stride).enumerate() {
+                    row.fill((((r_start + local_r) * 7) & 0xFF) as u8);
+                }
+            });
+            for r in 0..rows {
+                assert!(uni_buf[r * stride..(r + 1) * stride]
+                    .iter()
+                    .all(|&b| b == ((r * 7) & 0xFF) as u8));
+            }
+
+            // 3. Uniform row range reduction
+            let total_rows_seen = AtomicUsize::new(0);
+            for_each_uniform_row_range(rows, cols, |start, end| {
+                total_rows_seen.fetch_add(end - start, Ordering::Relaxed);
+            });
+            assert_eq!(total_rows_seen.load(Ordering::Relaxed), rows);
+
+            // 4. Worker-persistent dynamic row-tile claimer
+            let mut tile_buf = vec![0u8; rows * stride];
+            let tile_seen: Vec<AtomicUsize> = (0..rows).map(|_| AtomicUsize::new(0)).collect();
+            for_each_worker_dynamic_row_tiles_mut(
+                &mut tile_buf,
+                rows,
+                cols,
+                rows * cols,
+                stride,
+                16,
+                |mut claimer| {
+                    assert_eq!(parallel_config(), auto_cfg);
+                    while let Some((r_start, chunk)) = claimer.next_tile() {
+                        for (local_r, row) in chunk.chunks_exact_mut(stride).enumerate() {
+                            let r = r_start + local_r;
+                            tile_seen[r].fetch_add(1, Ordering::Relaxed);
+                            row.fill(((r * 19 + 3) & 0xFF) as u8);
+                        }
+                    }
+                },
+            );
+            for (r, slot) in tile_seen.iter().enumerate() {
+                assert_eq!(
+                    slot.load(Ordering::Relaxed),
+                    1,
+                    "tile row {r} visited wrong count for rows={rows}"
+                );
+                assert!(tile_buf[r * stride..(r + 1) * stride]
+                    .iter()
+                    .all(|&b| b == ((r * 19 + 3) & 0xFF) as u8));
+            }
+
+            // 5. Uniform stripe pair
+            let mut pair_a = vec![0u8; rows * cols * 2];
+            let mut pair_b = vec![0u8; rows * cols];
+            for_each_uniform_row_stripe_pair_mut(
+                &mut pair_a,
+                cols * 2,
+                &mut pair_b,
+                cols,
+                rows,
+                cols,
+                |r_start, ca, cb| {
+                    for (local_r, (ra, rb)) in ca
+                        .chunks_exact_mut(cols * 2)
+                        .zip(cb.chunks_exact_mut(cols))
+                        .enumerate()
+                    {
+                        let r = (r_start + local_r) as u8;
+                        ra.fill(r);
+                        rb.fill(r.wrapping_add(1));
+                    }
+                },
+            );
+            for r in 0..rows {
+                assert!(pair_a[r * cols * 2..(r + 1) * cols * 2]
+                    .iter()
+                    .all(|&b| b == r as u8));
+                assert!(pair_b[r * cols..(r + 1) * cols]
+                    .iter()
+                    .all(|&b| b == (r as u8).wrapping_add(1)));
+            }
+
+            // 6. Planar3 row chunks
+            let mut p0 = vec![0u8; rows * stride];
+            let mut p1 = vec![0u8; rows * stride];
+            let mut p2 = vec![0u8; rows * stride];
+            for_each_planar3_row_chunk_mut(
+                &mut p0,
+                &mut p1,
+                &mut p2,
+                rows,
+                cols,
+                stride,
+                |r_start, c0, c1, c2| {
+                    let h = c0.len() / stride;
+                    for lr in 0..h {
+                        let v = (r_start + lr) as u8;
+                        c0[lr * stride..(lr + 1) * stride].fill(v);
+                        c1[lr * stride..(lr + 1) * stride].fill(v.wrapping_add(2));
+                        c2[lr * stride..(lr + 1) * stride].fill(v.wrapping_add(4));
+                    }
+                },
+            );
+            for r in 0..rows {
+                assert!(p0[r * stride..(r + 1) * stride]
+                    .iter()
+                    .all(|&b| b == r as u8));
+                assert!(p1[r * stride..(r + 1) * stride]
+                    .iter()
+                    .all(|&b| b == (r as u8).wrapping_add(2)));
+                assert!(p2[r * stride..(r + 1) * stride]
+                    .iter()
+                    .all(|&b| b == (r as u8).wrapping_add(4)));
+            }
+        }
+
+        // 7. Tile chunk helper under auto (GCD on macOS)
+        let mut tiles = vec![0u8; 16 * 32];
+        for_each_tile_chunk_mut(&mut tiles, 16, 32, 4096, |t_start, chunk| {
+            for (lt, tile) in chunk.as_chunks_mut::<32>().0.iter_mut().enumerate() {
+                tile.fill((t_start + lt) as u8);
+            }
+        });
+        for tid in 0..16usize {
+            assert!(tiles[tid * 32..(tid + 1) * 32]
+                .iter()
+                .all(|&b| b == tid as u8));
+        }
+
+        // 8. Panic propagation across FFI (`dispatch_apply_f`) and TLS restoration.
+        let mut panic_buf = vec![0u8; 128 * 16];
+        let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            for_each_dynamic_row_stripe_mut(&mut panic_buf, 128, 16, 16, |r_start, _| {
+                if !parallel_enabled() || r_start >= 32 {
+                    panic!("gcd stripe panic marker");
+                }
+            });
+        }));
+        let payload = err.expect_err("expected panic to propagate out of dispatch");
+        let msg = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("");
+        assert!(
+            msg.contains("gcd stripe panic marker"),
+            "unexpected panic payload: {msg}"
+        );
+        assert_eq!(parallel_config(), auto_cfg);
+
+        // Subsequent worker-tile dispatch succeeds cleanly after caught panic.
+        let err2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            for_each_worker_dynamic_row_tiles_mut(
+                &mut panic_buf,
+                128,
+                16,
+                128 * 16,
+                16,
+                16,
+                |mut claimer| {
+                    while let Some((r_start, _)) = claimer.next_tile() {
+                        if !parallel_enabled() || r_start == 64 {
+                            panic!("gcd worker tile panic marker");
+                        }
+                    }
+                },
+            );
+        }));
+        let payload2 = err2.expect_err("expected worker tile panic to propagate");
+        let msg2 = payload2
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload2.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("");
+        assert!(msg2.contains("gcd worker tile panic marker"));
+        assert_eq!(parallel_config(), auto_cfg);
+
+        // Subsequent normal call works with zero stale panic state.
+        panic_buf.fill(0);
+        for_each_dynamic_row_stripe_mut(&mut panic_buf, 128, 16, 16, |_, chunk| chunk.fill(0x5A));
+        assert!(panic_buf.iter().all(|&b| b == 0x5A));
+
+        // 9. Bounded `ParallelPool(3)` stays isolated on Rayon (never escapes to GCD).
+        let pool3 = ParallelPool::new(
+            ParallelConfig::new()
+                .with_num_threads(3)
+                .with_min_pixels(1)
+                .with_min_rows_per_chunk(4),
+        )
+        .unwrap();
+        pool3.install(|| {
+            let mut local = vec![0u8; 64 * 16];
+            for_each_worker_dynamic_row_tiles_mut(
+                &mut local,
+                64,
+                16,
+                64 * 16,
+                16,
+                8,
+                |mut claimer| {
+                    assert_eq!(parallel_config().num_threads, 3);
+                    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+                    assert!(IN_RUSTCV_POOL.with(Cell::get));
+                    while let Some((r_start, chunk)) = claimer.next_tile() {
+                        for (lr, row) in chunk.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+                            row.fill((r_start + lr) as u8);
+                        }
+                    }
+                },
+            );
+            for r in 0..64usize {
+                assert!(local[r * 16..(r + 1) * 16].iter().all(|&b| b == r as u8));
+            }
+        });
+
+        // 10. Nested dispatch inside a callback stays sequential and never deadlocks.
+        let mut nested = vec![0u8; 64 * 16];
+        for_each_dynamic_row_stripe_mut(&mut nested, 64, 16, 16, |r_start, chunk| {
+            let inner_rows = chunk.len() / 16;
+            for_each_dynamic_row_stripe_mut(chunk, inner_rows, 16, 16, |inner_start, inner| {
+                for (lr, row) in inner.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+                    row.fill((r_start + inner_start + lr) as u8);
+                }
+            });
+        });
+        for r in 0..64usize {
+            assert!(nested[r * 16..(r + 1) * 16].iter().all(|&b| b == r as u8));
+        }
+
+        // 11. `num_threads == 1` executes sequentially as a single tile.
+        set_parallel_config(auto_cfg.with_num_threads(1)).unwrap();
+        let mut seq_buf = vec![0u8; 64 * 16];
+        let seq_tiles = AtomicUsize::new(0);
+        for_each_worker_dynamic_row_tiles_mut(
+            &mut seq_buf,
+            64,
+            16,
+            64 * 16,
+            16,
+            8,
+            |mut claimer| {
+                while let Some((r_start, chunk)) = claimer.next_tile() {
+                    assert_eq!(r_start, 0);
+                    assert_eq!(chunk.len(), 64 * 16);
+                    seq_tiles.fetch_add(1, Ordering::Relaxed);
+                    chunk.fill(0x3C);
+                }
+            },
+        );
+        assert_eq!(seq_tiles.load(Ordering::Relaxed), 1);
+        assert!(seq_buf.iter().all(|&b| b == 0x3C));
+
+        // 12. `chunk_rows_dynamic` targets `4 * effective_threads` and handles edge cases.
+        assert_eq!(auto_cfg.chunk_rows_dynamic(0, 10), 1);
+        assert_eq!(auto_cfg.with_num_threads(1).chunk_rows_dynamic(720, 10), 720);
+        let dyn_cfg = ParallelConfig::new()
+            .with_num_threads(0)
+            .with_min_rows_per_chunk(16);
+        assert_eq!(dyn_cfg.chunk_rows_dynamic(720, 10), 18);
+        assert_eq!(dyn_cfg.chunk_rows_dynamic(480, 10), 16);
+        assert_eq!(dyn_cfg.chunk_rows_dynamic(10, 10), 10);
     }
 }

@@ -28,6 +28,8 @@ use crate::simd::YuvCoeffs;
 pub use dht::ensure_mjpeg_huffman_tables;
 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
 pub use parallel::sync_decode_parallel_pool;
+#[cfg(all(target_os = "macos", feature = "parallel", not(miri)))]
+pub use parallel::{enter_gcd_decode, restore_gcd_decode};
 pub use parallel::{
     decode_parallel_config, enter_scoped_decode_config, restore_scoped_decode_config,
     set_decode_parallel_config, set_worker_decode_config, DecodeParallelConfig,
