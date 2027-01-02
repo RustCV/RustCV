@@ -163,6 +163,8 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
     };
     let mut undist_map_x = Mat::empty();
     let mut undist_map_y = Mat::empty();
+    #[cfg(all(feature = "camera", not(target_arch = "wasm32")))]
+    let y16_strided_bytes = vec![0x34u8; 64 * (96 * 2 + 10)];
 
     // Warm up destination buffer to cover 280x280x4 (exceeding resize X_TILE=128 & Y_TILE=256)
     // and scratch workspace to peak byte capacity.
@@ -530,6 +532,22 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
             &mut undist_map_y,
         )
         .unwrap();
+
+        // v0.6.0 Wave 3: Direct Y16 camera Frame decode into U16 Mat (ADR-0001)
+        #[cfg(all(feature = "camera", not(target_arch = "wasm32")))]
+        {
+            use rustcv::videoio::FrameDecodeExt;
+            let y16_frame = rustcv::Frame::from_slice(
+                &y16_strided_bytes,
+                96,
+                64,
+                96 * 2 + 10,
+                rustcv::PixelFormat::Y16,
+                1,
+                1000,
+            );
+            y16_frame.decode_into_u16_mat(&mut dst).unwrap();
+        }
 
         // v0.5.0 Stage 5: Fused AI / VLA blob preprocessing (CHW F32 + F16, Letterbox + Resize)
         blob_from_image_into(&strided_bgr, &mut blob_dst, &yolov8_cfg).unwrap();

@@ -60,6 +60,12 @@ pub mod fcc {
     pub const Y16: u32 = fourcc(b'Y', b'1', b'6', b' ');
     /// 10-bit semi-planar YUV 4:2:0 (`P010`).
     pub const P010: u32 = fourcc(b'P', b'0', b'1', b'0');
+    /// H.264 / AVC elementary bitstream (`H264`).
+    pub const H264: u32 = fourcc(b'H', b'2', b'6', b'4');
+    /// H.265 / HEVC elementary bitstream (`HEVC`).
+    pub const HEVC: u32 = fourcc(b'H', b'E', b'V', b'C');
+    /// H.265 / HEVC alternate FourCC (`H265`).
+    pub const H265: u32 = fourcc(b'H', b'2', b'6', b'5');
 }
 
 impl PixelFormat {
@@ -104,6 +110,16 @@ impl PixelFormat {
         ];
         String::from_utf8_lossy(&bytes).into_owned()
     }
+
+    /// Returns `true` if this pixel format carries a compressed bitstream (`MJPEG`, `H264`,
+    /// `HEVC`, or `H265`) rather than uncompressed raw pixels.
+    #[inline]
+    pub const fn is_compressed(self) -> bool {
+        matches!(
+            self,
+            Self::Mjpeg | Self::Other(fcc::H264 | fcc::HEVC | fcc::H265)
+        )
+    }
 }
 
 impl std::fmt::Display for PixelFormat {
@@ -138,5 +154,36 @@ mod tests {
         let fmt = PixelFormat::from_fourcc(unknown);
         assert_eq!(fmt, PixelFormat::Other(unknown));
         assert_eq!(fmt.to_fourcc(), unknown);
+    }
+
+    #[test]
+    fn h264_hevc_fourccs_and_is_compressed() {
+        let h264 = PixelFormat::from_fourcc(fcc::H264);
+        let hevc = PixelFormat::from_fourcc(fcc::HEVC);
+        let h265 = PixelFormat::from_fourcc(fcc::H265);
+        assert_eq!(h264, PixelFormat::Other(fcc::H264));
+        assert_eq!(hevc, PixelFormat::Other(fcc::HEVC));
+        assert_eq!(h265, PixelFormat::Other(fcc::H265));
+        assert_eq!(h264.fourcc_str(), "H264");
+        assert_eq!(hevc.fourcc_str(), "HEVC");
+        assert_eq!(h265.fourcc_str(), "H265");
+
+        assert!(PixelFormat::Mjpeg.is_compressed());
+        assert!(h264.is_compressed());
+        assert!(hevc.is_compressed());
+        assert!(h265.is_compressed());
+
+        for raw in [
+            PixelFormat::Yuyv,
+            PixelFormat::Nv12,
+            PixelFormat::Bgr24,
+            PixelFormat::Rgb24,
+            PixelFormat::Bgra32,
+            PixelFormat::Y16,
+            PixelFormat::P010,
+            PixelFormat::Other(0xDEADBEEF),
+        ] {
+            assert!(!raw.is_compressed(), "{raw} must not be compressed");
+        }
     }
 }

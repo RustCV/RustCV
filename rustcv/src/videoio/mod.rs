@@ -18,7 +18,7 @@ use crate::error::{Result, RustCvError};
 use rustcv_camera::{
     Camera, CameraBackend, CameraConfig, CameraControls, CancelHandle, ColorRange as CamColorRange,
     ColorSpace as CamColorSpace, DeviceInfo, Frame, FrameDecodeLimits, OwnedFrame,
-    PermissionStatus, StreamStats,
+    PermissionStatus, PixelFormat, StreamStats,
 };
 
 /// Legacy frame producer trait retained for backward compatibility with `v0.3`.
@@ -348,6 +348,26 @@ pub trait FrameDecodeExt {
     /// Decode this frame into a newly allocated BGR24 [`Mat`].
     fn decode_bgr_mat(&self) -> Result<Mat>;
 
+    /// Decode a 16-bit monochrome / depth / thermal [`PixelFormat::Y16`] frame directly into an
+    /// existing reusable 1-channel [`ElementType::U16`] [`Mat`] using default
+    /// [`FrameDecodeLimits`], bypassing `rustcv_camera::Mat` per ADR-0001.
+    ///
+    /// Preserves exact 16-bit little-endian sample values without 8-bit truncation and performs
+    /// zero steady-state heap allocations once `dst` capacity suffices. On error, `dst` is left
+    /// completely untouched (strong exception safety).
+    fn decode_into_u16_mat(&self, dst: &mut Mat) -> Result<()>;
+
+    /// Decode a [`PixelFormat::Y16`] frame directly into an existing reusable 1-channel
+    /// [`ElementType::U16`] [`Mat`] while enforcing explicit [`FrameDecodeLimits`].
+    ///
+    /// Validates pixel format, dimensions, `limits`, row stride, and source buffer length before
+    /// mutating `dst`, preserving strong exception safety on every failure path.
+    fn decode_into_u16_mat_with_limits(
+        &self,
+        dst: &mut Mat,
+        limits: FrameDecodeLimits,
+    ) -> Result<()>;
+
     /// Return the frame's capture driver color space mapped to [`ColorSpace`].
     fn rustcv_color_space(&self) -> ColorSpace;
 
@@ -382,6 +402,109 @@ impl FrameDecodeExt for Frame<'_> {
         Ok(dst)
     }
 
+    fn decode_into_u16_mat(&self, dst: &mut Mat) -> Result<()> {
+        self.decode_into_u16_mat_with_limits(dst, FrameDecodeLimits::default())
+    }
+
+    fn decode_into_u16_mat_with_limits(
+        &self,
+        dst: &mut Mat,
+        limits: FrameDecodeLimits,
+    ) -> Result<()> {
+        if self.pixel_format() != PixelFormat::Y16 {
+            return Err(RustCvError::UnsupportedFormat(format!(
+                "decode_into_u16_mat requires PixelFormat::Y16, got {}",
+                self.pixel_format()
+            )));
+        }
+
+        let w = self.width();
+        let h = self.height();
+        if w == 0 || h == 0 {
+            return Err(RustCvError::InvalidDimensions(format!(
+                "Y16 frame dimensions must be positive, got {w}x{h}"
+            )));
+        }
+        if w > limits.max_width || h > limits.max_height {
+            return Err(RustCvError::InvalidDimensions(format!(
+                "Y16 frame dimensions ({w}x{h}) exceed FrameDecodeLimits ({}x{})",
+                limits.max_width, limits.max_height
+            )));
+        }
+
+        let rows = dim_to_i32(h, "height")?;
+        let cols = dim_to_i32(w, "width")?;
+        let rows_u = rows as usize;
+        let cols_u = cols as usize;
+        let row_bytes = cols_u.checked_mul(2).ok_or_else(|| {
+            RustCvError::InvalidDimensions("Y16 row byte width overflow".to_string())
+        })?;
+        let total_bytes = rows_u.checked_mul(row_bytes).ok_or_else(|| {
+            RustCvError::MemoryLimitExceeded("Y16 frame byte size overflow".to_string())
+        })?;
+        if total_bytes > limits.max_output_bytes {
+            return Err(RustCvError::MemoryLimitExceeded(format!(
+                "Y16 output size ({total_bytes} bytes) exceeds FrameDecodeLimits::max_output_bytes ({} bytes)",
+                limits.max_output_bytes
+            )));
+        }
+
+        let src_stride = if self.stride() == 0 {
+            row_bytes
+        } else {
+            self.stride()
+        };
+        if src_stride < row_bytes {
+            return Err(RustCvError::InvalidDimensions(format!(
+                "Y16 source stride ({src_stride}) is smaller than packed row width ({row_bytes})"
+            )));
+        }
+        let min_src_bytes = (rows_u - 1)
+            .checked_mul(src_stride)
+            .and_then(|v| v.checked_add(row_bytes))
+            .ok_or_else(|| {
+                RustCvError::InvalidDimensions("Y16 source buffer span overflow".to_string())
+            })?;
+        let src_data = self.data();
+        if src_data.len() < min_src_bytes {
+            return Err(RustCvError::InvalidDimensions(format!(
+                "Y16 source buffer too small: got {} bytes, need at least {min_src_bytes} bytes",
+                src_data.len()
+            )));
+        }
+
+        // All preconditions verified — safe to resize `dst` and copy scanlines.
+        dst.ensure_size(rows, cols, 1, ElementType::U16)?;
+        dst.color_space = self.rustcv_color_space();
+        dst.color_range = self.rustcv_color_range();
+
+        #[cfg(target_endian = "little")]
+        {
+            if src_stride == row_bytes {
+                dst.data.copy_from_slice(&src_data[..total_bytes]);
+            } else {
+                for (r, dst_row) in dst.data.chunks_exact_mut(row_bytes).enumerate() {
+                    let s_off = r * src_stride;
+                    dst_row.copy_from_slice(&src_data[s_off..s_off + row_bytes]);
+                }
+            }
+        }
+        #[cfg(target_endian = "big")]
+        {
+            for (r, dst_row) in dst.data.chunks_exact_mut(row_bytes).enumerate() {
+                let s_off = r * src_stride;
+                let src_row = &src_data[s_off..s_off + row_bytes];
+                let (s_pairs, _) = src_row.as_chunks::<2>();
+                let (d_pairs, _) = dst_row.as_chunks_mut::<2>();
+                for (d_px, &s_px) in d_pairs.iter_mut().zip(s_pairs) {
+                    *d_px = u16::from_le_bytes(s_px).to_ne_bytes();
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     fn rustcv_color_space(&self) -> ColorSpace {
         self.color_space().into()
     }
@@ -402,6 +525,18 @@ impl FrameDecodeExt for OwnedFrame {
 
     fn decode_bgr_mat(&self) -> Result<Mat> {
         self.as_frame().decode_bgr_mat()
+    }
+
+    fn decode_into_u16_mat(&self, dst: &mut Mat) -> Result<()> {
+        self.as_frame().decode_into_u16_mat(dst)
+    }
+
+    fn decode_into_u16_mat_with_limits(
+        &self,
+        dst: &mut Mat,
+        limits: FrameDecodeLimits,
+    ) -> Result<()> {
+        self.as_frame().decode_into_u16_mat_with_limits(dst, limits)
     }
 
     fn rustcv_color_space(&self) -> ColorSpace {
@@ -1064,5 +1199,97 @@ mod tests {
         assert!(caught2.is_err());
         assert!(dst2.is_empty() && dst2.data.is_empty());
         assert!(dst2.data.capacity() >= initial_cap2);
+    }
+
+    #[test]
+    fn y16_direct_decode_into_u16_mat_packed_strided_limits_and_exception_safety() {
+        // 1. Packed 4x6 Y16 frame (little-endian 16-bit samples)
+        let (w, h) = (6u32, 4u32);
+        let mut packed_bytes = Vec::with_capacity((w * h * 2) as usize);
+        for r in 0..h {
+            for c in 0..w {
+                let sample = ((r * 1000 + c * 137 + 500) % 65535) as u16;
+                packed_bytes.extend_from_slice(&sample.to_le_bytes());
+            }
+        }
+        let packed_frame = Frame::from_slice(&packed_bytes, w, h, 0, PixelFormat::Y16, 1, 1000)
+            .with_colorimetry(CamColorSpace::Bt709, CamColorRange::Limited);
+
+        let mut dst = Mat::empty();
+        packed_frame.decode_into_u16_mat(&mut dst).unwrap();
+        assert_eq!(dst.rows, h as i32);
+        assert_eq!(dst.cols, w as i32);
+        assert_eq!(dst.channels, 1);
+        assert_eq!(dst.elem_type, ElementType::U16);
+        assert_eq!(dst.layout, TensorLayout::Hwc);
+        assert_eq!(dst.color_space, ColorSpace::Bt709);
+        assert_eq!(dst.color_range, ColorRange::Limited);
+        for r in 0..h {
+            for c in 0..w {
+                let expected = ((r * 1000 + c * 137 + 500) % 65535) as u16;
+                assert_eq!(dst.at_u16(r as i32, c as i32), Some(expected));
+            }
+        }
+
+        // 2. Strided OwnedFrame (stride = w*2 + 6 pad bytes filled with 0xA5)
+        let stride = (w as usize) * 2 + 6;
+        let mut strided_bytes = vec![0xA5u8; (h as usize) * stride];
+        for r in 0..h as usize {
+            for c in 0..w as usize {
+                let sample = (40000 - r * 300 + c * 71) as u16;
+                let off = r * stride + c * 2;
+                strided_bytes[off..off + 2].copy_from_slice(&sample.to_le_bytes());
+            }
+        }
+        let owned =
+            Frame::from_slice(&strided_bytes, w, h, stride, PixelFormat::Y16, 2, 2000).to_owned();
+        let ptr_before = dst.data.as_ptr();
+        owned.decode_into_u16_mat(&mut dst).unwrap();
+        assert_eq!(dst.data.as_ptr(), ptr_before, "buffer must be reused");
+        for r in 0..h as usize {
+            for c in 0..w as usize {
+                let expected = (40000 - r * 300 + c * 71) as u16;
+                assert_eq!(dst.at_u16(r as i32, c as i32), Some(expected));
+            }
+        }
+
+        // 3. Strong exception safety on FrameDecodeLimits, non-Y16, and truncated buffer
+        let snap_data = dst.data.clone();
+        let snap_meta = (dst.rows, dst.cols, dst.channels, dst.elem_type);
+
+        let tight_dims = FrameDecodeLimits {
+            max_width: 4,
+            max_height: 4,
+            max_output_bytes: 1024,
+        };
+        assert!(owned
+            .decode_into_u16_mat_with_limits(&mut dst, tight_dims)
+            .is_err());
+
+        let tight_bytes = FrameDecodeLimits {
+            max_width: 64,
+            max_height: 64,
+            max_output_bytes: 16,
+        };
+        assert!(matches!(
+            owned.decode_into_u16_mat_with_limits(&mut dst, tight_bytes),
+            Err(RustCvError::MemoryLimitExceeded(_))
+        ));
+
+        let bgr_frame = Frame::from_slice(&[0u8; 6 * 4 * 3], w, h, 0, PixelFormat::Bgr24, 3, 3000);
+        assert!(matches!(
+            bgr_frame.decode_into_u16_mat(&mut dst),
+            Err(RustCvError::UnsupportedFormat(_))
+        ));
+
+        let trunc = Frame::from_slice(&packed_bytes[..10], w, h, 0, PixelFormat::Y16, 4, 4000);
+        assert!(matches!(
+            trunc.decode_into_u16_mat(&mut dst),
+            Err(RustCvError::InvalidDimensions(_))
+        ));
+
+        // dst must remain completely untouched after every rejected call!
+        assert_eq!(dst.data, snap_data);
+        assert_eq!((dst.rows, dst.cols, dst.channels, dst.elem_type), snap_meta);
     }
 }
