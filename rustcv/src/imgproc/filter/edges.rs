@@ -3,7 +3,7 @@
 use crate::core::mat::{ElementType, Mat, ScratchBuf};
 use crate::error::{Result, RustCvError};
 
-use super::blur::{gaussian_horiz_5, gaussian_vert_5};
+use super::blur::gaussian_5x5_gray_to_slice;
 use super::{checked_scratch_bytes, validate_u8_single_channel};
 
 // ============================================================================
@@ -215,10 +215,9 @@ pub fn canny_into(
     let (buf_mag, buf_stack) = rest.split_at_mut(pixels * 2);
 
     // ------------------------------------------------------------------------
-    // Stage 1: 5×5 Separable Gaussian Smoothing (`src -> buf_a -> buf_b`)
+    // Stage 1: 5×5 Separable Gaussian Smoothing (fused L1 ring-buffer -> `buf_b`)
     // ------------------------------------------------------------------------
-    gaussian_horiz_5::<1>(src, buf_a, cols)?;
-    gaussian_vert_5(buf_a, buf_b, rows, cols, cols);
+    gaussian_5x5_gray_to_slice(src, buf_b, buf_a);
 
     // ------------------------------------------------------------------------
     // Stage 2: 3×3 Sobel Gradients (`buf_b -> buf_mag (u16), buf_a (dir)`)

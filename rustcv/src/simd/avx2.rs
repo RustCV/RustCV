@@ -586,7 +586,8 @@ pub(crate) unsafe fn gaussian_3tap_row_avx2(s0: &[u8], s1: &[u8], s2: &[u8], dst
     }
 }
 
-/// AVX2 5-tap binomial `[1, 4, 6, 4, 1] / 16` row kernel, 16 bytes / iter.
+/// AVX2 5-tap binomial `[1, 4, 6, 4, 1] / 16` row kernel, 2× unrolled (32 bytes / iter) using
+/// multiply-free shift-add `(a + e) + 4*(b + d + c) + 2*c + 8`.
 ///
 /// SAFETY: Caller must verify `std::arch::is_x86_feature_detected!("avx2")`.
 #[target_feature(enable = "avx2")]
@@ -608,7 +609,6 @@ pub(crate) unsafe fn gaussian_5tap_row_avx2(
     let mut i = 0usize;
 
     if n >= 16 {
-        let v6 = _mm256_set1_epi16(6);
         let v8 = _mm256_set1_epi16(8);
         let p0 = s0.as_ptr();
         let p1 = s1.as_ptr();
@@ -617,7 +617,47 @@ pub(crate) unsafe fn gaussian_5tap_row_avx2(
         let p4 = s4.as_ptr();
         let dp = dst.as_mut_ptr();
 
-        while i + 16 <= n {
+        // 2× unrolled loop: 32 bytes / iter.
+        while i + 32 <= n {
+            // SAFETY: `i + 32 <= n` guarantees 32 readable bytes in `s0..s4` and 32 writable bytes
+            // in `dst`. Max sum `16 * 255 + 8 = 4_088 << i16::MAX`.
+            unsafe {
+                let a0 = _mm256_cvtepu8_epi16(_mm_loadu_si128(p0.add(i).cast::<__m128i>()));
+                let b0 = _mm256_cvtepu8_epi16(_mm_loadu_si128(p1.add(i).cast::<__m128i>()));
+                let c0 = _mm256_cvtepu8_epi16(_mm_loadu_si128(p2.add(i).cast::<__m128i>()));
+                let d0 = _mm256_cvtepu8_epi16(_mm_loadu_si128(p3.add(i).cast::<__m128i>()));
+                let e0 = _mm256_cvtepu8_epi16(_mm_loadu_si128(p4.add(i).cast::<__m128i>()));
+
+                let a1 = _mm256_cvtepu8_epi16(_mm_loadu_si128(p0.add(i + 16).cast::<__m128i>()));
+                let b1 = _mm256_cvtepu8_epi16(_mm_loadu_si128(p1.add(i + 16).cast::<__m128i>()));
+                let c1 = _mm256_cvtepu8_epi16(_mm_loadu_si128(p2.add(i + 16).cast::<__m128i>()));
+                let d1 = _mm256_cvtepu8_epi16(_mm_loadu_si128(p3.add(i + 16).cast::<__m128i>()));
+                let e1 = _mm256_cvtepu8_epi16(_mm_loadu_si128(p4.add(i + 16).cast::<__m128i>()));
+
+                let acc0 = _mm256_add_epi16(
+                    _mm256_add_epi16(
+                        _mm256_add_epi16(a0, e0),
+                        _mm256_slli_epi16::<2>(_mm256_add_epi16(_mm256_add_epi16(b0, d0), c0)),
+                    ),
+                    _mm256_add_epi16(_mm256_slli_epi16::<1>(c0), v8),
+                );
+                let acc1 = _mm256_add_epi16(
+                    _mm256_add_epi16(
+                        _mm256_add_epi16(a1, e1),
+                        _mm256_slli_epi16::<2>(_mm256_add_epi16(_mm256_add_epi16(b1, d1), c1)),
+                    ),
+                    _mm256_add_epi16(_mm256_slli_epi16::<1>(c1), v8),
+                );
+
+                let out0 = pack_u16x16_to_u8x16(_mm256_srli_epi16::<4>(acc0));
+                let out1 = pack_u16x16_to_u8x16(_mm256_srli_epi16::<4>(acc1));
+                _mm_storeu_si128(dp.add(i).cast::<__m128i>(), out0);
+                _mm_storeu_si128(dp.add(i + 16).cast::<__m128i>(), out1);
+            }
+            i += 32;
+        }
+
+        if i + 16 <= n {
             // SAFETY: `i + 16 <= n` guarantees 16 valid bytes in all six slices.
             unsafe {
                 let a = _mm256_cvtepu8_epi16(_mm_loadu_si128(p0.add(i).cast::<__m128i>()));
@@ -629,9 +669,9 @@ pub(crate) unsafe fn gaussian_5tap_row_avx2(
                 let acc = _mm256_add_epi16(
                     _mm256_add_epi16(
                         _mm256_add_epi16(a, e),
-                        _mm256_slli_epi16::<2>(_mm256_add_epi16(b, d)),
+                        _mm256_slli_epi16::<2>(_mm256_add_epi16(_mm256_add_epi16(b, d), c)),
                     ),
-                    _mm256_add_epi16(_mm256_mullo_epi16(c, v6), v8),
+                    _mm256_add_epi16(_mm256_slli_epi16::<1>(c), v8),
                 );
                 let out = pack_u16x16_to_u8x16(_mm256_srli_epi16::<4>(acc));
                 _mm_storeu_si128(dp.add(i).cast::<__m128i>(), out);

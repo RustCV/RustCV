@@ -136,7 +136,7 @@ fn multi_thread_matches_single_thread_bit_exact_across_all_parallel_operators() 
         }
     }
 
-    // 4. gaussian_blur_into (Size3 & Size5 across 1/3/4ch)
+    // 4. gaussian_blur_into (Size3 & Size5 across 1/3/4ch, thin heights & ultra-wide fallback)
     for kernel in [BlurKernel::Size3, BlurKernel::Size5] {
         for src in [&gray, &bgr, &bgra] {
             seq_pool.install(|| gaussian_blur_into(src, &mut d_seq, kernel, &mut s_seq).unwrap());
@@ -147,6 +147,14 @@ fn multi_thread_matches_single_thread_bit_exact_across_all_parallel_operators() 
                 src.channels
             );
         }
+    }
+    let wide_gauss = make_strided(25, 3000, 3, 13);
+    for kernel in [BlurKernel::Size3, BlurKernel::Size5] {
+        seq_pool
+            .install(|| gaussian_blur_into(&wide_gauss, &mut d_seq, kernel, &mut s_seq).unwrap());
+        par_pool
+            .install(|| gaussian_blur_into(&wide_gauss, &mut d_par, kernel, &mut s_par).unwrap());
+        assert_eq!(d_par.data, d_seq.data, "wide gaussian {kernel:?} mismatch");
     }
 
     // 5. sobel_into & canny_into (Stage 1 of Canny invokes parallel Gaussian 5x5)

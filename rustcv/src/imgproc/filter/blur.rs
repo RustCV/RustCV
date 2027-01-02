@@ -1,12 +1,19 @@
 //! Separable Gaussian blur, O(1) sliding-window box blur, and Laplacian sharpening operators.
 
 use crate::core::mat::{ElementType, Mat, ScratchBuf};
+use crate::core::parallel::for_each_uniform_row_stripe_mut;
 use crate::error::{Result, RustCvError};
 
 use super::{checked_scratch_bytes, validate_u8_multi_channel, BlurKernel};
 
+/// Maximum active row width in bytes (`cols * channels`) eligible for the single-pass fused L1
+/// stack ring-buffer Gaussian blur (3 rows = 24 KiB for `Size3`, 5 rows = 40 KiB for `Size5`,
+/// covering up to 1080p RGBA and 2560p BGR without DRAM round-trips). Wider rows fall back to
+/// `&mut ScratchBuf`.
+const GAUSS_RING_MAX_ROW_BYTES: usize = 8192;
+
 // ============================================================================
-// Gaussian Blur (Separable 3x3 & 5x5 Binomial)
+// Gaussian Blur (Separable 3x3 & 5x5 Binomial — Fused L1 Ring-Buffer Stripes)
 // ============================================================================
 
 /// Apply a separable 3×3 or 5×5 Gaussian blur to `src` (`U8`, 1/3/4 channels).
@@ -21,16 +28,20 @@ pub fn gaussian_blur(src: &Mat, kernel: BlurKernel) -> Result<Mat> {
     Ok(dst)
 }
 
-/// Apply a separable 3×3 or 5×5 Gaussian blur into `dst`, using `scratch` for the horizontal
-/// intermediate pass with zero steady-state heap allocations.
+/// Apply a separable 3×3 or 5×5 Gaussian blur into `dst` with zero steady-state heap allocations.
 ///
 /// ## Algorithm
 ///
-/// Separates the 2D binomial kernel `K_2D = w^T * w` into a horizontal pass (`src -> scratch`)
-/// followed by a vertical pass (`scratch -> dst`), reducing complexity from `O(k^2)` to `O(2k)`
-/// per pixel:
+/// Separates the 2D binomial kernel `K_2D = w^T * w` into a horizontal pass followed by a
+/// vertical pass (`O(2k)` per pixel):
 /// - [`BlurKernel::Size3`]: 1D weights `[1, 2, 1]`, rounded via `(sum + 2) >> 2`.
 /// - [`BlurKernel::Size5`]: 1D weights `[1, 4, 6, 4, 1]`, rounded via `(sum + 8) >> 4`.
+///
+/// For typical image widths (`cols * channels <= 8192`), both passes are fused inside a single
+/// parallel row-stripe sweep using a stack-resident L1 ring buffer (3 rows for `Size3`, 5 rows
+/// for `Size5`) with 1-row/2-row stripe halos, eliminating the intermediate full-frame DRAM buffer
+/// and second synchronization barrier. Ultra-wide rows (`> 8192` bytes) fall back to
+/// `&mut ScratchBuf` with bit-exact (`0 LSB`) parity.
 ///
 /// Edge pixels use replicate clamping (`clamp(idx, 0, len - 1)`), preserving constant images
 /// and avoiding dark borders even on `1×1` or `2×2` matrices.
@@ -54,28 +65,55 @@ pub fn gaussian_blur_into(
     let row_bytes = cols
         .checked_mul(ch)
         .ok_or_else(|| RustCvError::InvalidDimensions("gaussian_blur: row overflow".to_string()))?;
-    let total_bytes = checked_scratch_bytes(rows.checked_mul(row_bytes), "gaussian_blur")?;
 
+    // Fast path: fused single-pass L1 ring-buffer stripes (no `scratch` DRAM round-trip).
+    if row_bytes <= GAUSS_RING_MAX_ROW_BYTES {
+        dst.ensure_size(src.rows, src.cols, src.channels, ElementType::U8)?;
+        dst.color_space = src.color_space;
+        dst.color_range = src.color_range;
+
+        match (kernel, ch) {
+            (BlurKernel::Size3, 1) => {
+                gaussian_fused_3::<1>(src, &mut dst.data, rows, cols, row_bytes)
+            }
+            (BlurKernel::Size3, 3) => {
+                gaussian_fused_3::<3>(src, &mut dst.data, rows, cols, row_bytes)
+            }
+            (BlurKernel::Size3, 4) => {
+                gaussian_fused_3::<4>(src, &mut dst.data, rows, cols, row_bytes)
+            }
+            (BlurKernel::Size5, 1) => {
+                gaussian_fused_5::<1>(src, &mut dst.data, rows, cols, row_bytes)
+            }
+            (BlurKernel::Size5, 3) => {
+                gaussian_fused_5::<3>(src, &mut dst.data, rows, cols, row_bytes)
+            }
+            (BlurKernel::Size5, 4) => {
+                gaussian_fused_5::<4>(src, &mut dst.data, rows, cols, row_bytes)
+            }
+            _ => unreachable!("channels validated as 1, 3, or 4"),
+        }
+        return Ok(());
+    }
+
+    // Ultra-wide fallback (`row_bytes > GAUSS_RING_MAX_ROW_BYTES`): two-pass via `&mut ScratchBuf`.
+    let total_bytes = checked_scratch_bytes(rows.checked_mul(row_bytes), "gaussian_blur")?;
     let tmp = scratch.try_as_mut_slice(total_bytes)?;
 
     dst.ensure_size(src.rows, src.cols, src.channels, ElementType::U8)?;
     dst.color_space = src.color_space;
     dst.color_range = src.color_range;
 
-    // Pass 1: Horizontal separable convolution from strided `src` into tightly packed `tmp`.
     match (kernel, ch) {
-        (BlurKernel::Size3, 1) => gaussian_horiz_3::<1>(src, tmp, row_bytes)?,
-        (BlurKernel::Size3, 3) => gaussian_horiz_3::<3>(src, tmp, row_bytes)?,
-        (BlurKernel::Size3, 4) => gaussian_horiz_3::<4>(src, tmp, row_bytes)?,
-        (BlurKernel::Size5, 1) => gaussian_horiz_5::<1>(src, tmp, row_bytes)?,
-        (BlurKernel::Size5, 3) => gaussian_horiz_5::<3>(src, tmp, row_bytes)?,
-        (BlurKernel::Size5, 4) => gaussian_horiz_5::<4>(src, tmp, row_bytes)?,
+        (BlurKernel::Size3, 1) => gaussian_horiz_3::<1>(src, tmp, row_bytes),
+        (BlurKernel::Size3, 3) => gaussian_horiz_3::<3>(src, tmp, row_bytes),
+        (BlurKernel::Size3, 4) => gaussian_horiz_3::<4>(src, tmp, row_bytes),
+        (BlurKernel::Size5, 1) => gaussian_horiz_5::<1>(src, tmp, row_bytes),
+        (BlurKernel::Size5, 3) => gaussian_horiz_5::<3>(src, tmp, row_bytes),
+        (BlurKernel::Size5, 4) => gaussian_horiz_5::<4>(src, tmp, row_bytes),
         _ => unreachable!("channels validated as 1, 3, or 4"),
     }
 
-    // Pass 2: Vertical separable convolution from packed `tmp` into packed `dst`.
-    // Because each byte column is independent across channels, the vertical pass operates
-    // uniformly on contiguous row byte slices for every channel count.
     match kernel {
         BlurKernel::Size3 => gaussian_vert_3(tmp, &mut dst.data, rows, cols, row_bytes),
         BlurKernel::Size5 => gaussian_vert_5(tmp, &mut dst.data, rows, cols, row_bytes),
@@ -84,139 +122,245 @@ pub fn gaussian_blur_into(
     Ok(())
 }
 
-/// Horizontal `[1, 2, 1] / 4` Gaussian pass for compile-time channel count `CH`.
-fn gaussian_horiz_3<const CH: usize>(src: &Mat, tmp: &mut [u8], row_bytes: usize) -> Result<()> {
+/// Applies a single-channel 5×5 Gaussian blur from `src` into tightly packed `dst_slice`,
+/// using the fused L1 ring-buffer fast path when `cols <= GAUSS_RING_MAX_ROW_BYTES` and
+/// `fallback_tmp` otherwise (shared by `canny_into` Stage 1 with `0 LSB` parity).
+pub(super) fn gaussian_5x5_gray_to_slice(src: &Mat, dst_slice: &mut [u8], fallback_tmp: &mut [u8]) {
     let rows = src.rows as usize;
     let cols = src.cols as usize;
-
-    crate::core::parallel::for_each_row_chunk_mut(tmp, rows, cols, row_bytes, |r_start, chunk| {
-        for (local_r, tmp_row) in chunk.chunks_exact_mut(row_bytes).enumerate() {
-            let src_row = src.row_bytes((r_start + local_r) as i32);
-            let (src_px, _) = src_row.as_chunks::<CH>();
-            // Left border (c = 0) and right border (c = cols - 1) before running the interior SIMD pass.
-            {
-                let (tmp_px, _) = tmp_row.as_chunks_mut::<CH>();
-                if cols == 1 {
-                    tmp_px[0] = src_px[0];
-                    continue;
-                }
-                for k in 0..CH {
-                    let acc = 3 * u32::from(src_px[0][k]) + u32::from(src_px[1][k]);
-                    tmp_px[0][k] = ((acc + 2) >> 2) as u8;
-                }
-                let last = cols - 1;
-                for k in 0..CH {
-                    let acc = u32::from(src_px[last - 1][k]) + 3 * u32::from(src_px[last][k]);
-                    tmp_px[last][k] = ((acc + 2) >> 2) as u8;
-                }
-            }
-
-            // Interior (c in 1..cols-1): channel-agnostic SIMD 3-tap row kernel.
-            if cols > 2 {
-                let n = (cols - 2) * CH;
-                crate::simd::gaussian_3tap_row(
-                    &src_row[..n],
-                    &src_row[CH..CH + n],
-                    &src_row[2 * CH..2 * CH + n],
-                    &mut tmp_row[CH..CH + n],
-                );
-            }
-        }
-    });
-
-    Ok(())
+    if cols <= GAUSS_RING_MAX_ROW_BYTES {
+        gaussian_fused_5::<1>(src, dst_slice, rows, cols, cols);
+    } else {
+        gaussian_horiz_5::<1>(src, fallback_tmp, cols);
+        gaussian_vert_5(fallback_tmp, dst_slice, rows, cols, cols);
+    }
 }
 
-/// Horizontal `[1, 4, 6, 4, 1] / 16` Gaussian pass for compile-time channel count `CH`.
-pub(super) fn gaussian_horiz_5<const CH: usize>(
-    src: &Mat,
-    tmp: &mut [u8],
-    row_bytes: usize,
-) -> Result<()> {
-    let rows = src.rows as usize;
-    let cols = src.cols as usize;
+/// Single-row horizontal `[1, 2, 1] / 4` Gaussian kernel for compile-time channel count `CH`.
+#[inline]
+fn gaussian_horiz_3_row<const CH: usize>(src_row: &[u8], tmp_row: &mut [u8], cols: usize) {
+    let (src_px, _) = src_row.as_chunks::<CH>();
+    {
+        let (tmp_px, _) = tmp_row.as_chunks_mut::<CH>();
+        if cols == 1 {
+            tmp_px[0] = src_px[0];
+            return;
+        }
+        for k in 0..CH {
+            let acc = 3 * u32::from(src_px[0][k]) + u32::from(src_px[1][k]);
+            tmp_px[0][k] = ((acc + 2) >> 2) as u8;
+        }
+        let last = cols - 1;
+        for k in 0..CH {
+            let acc = u32::from(src_px[last - 1][k]) + 3 * u32::from(src_px[last][k]);
+            tmp_px[last][k] = ((acc + 2) >> 2) as u8;
+        }
+    }
+
+    if cols > 2 {
+        let n = (cols - 2) * CH;
+        crate::simd::gaussian_3tap_row(
+            &src_row[..n],
+            &src_row[CH..CH + n],
+            &src_row[2 * CH..2 * CH + n],
+            &mut tmp_row[CH..CH + n],
+        );
+    }
+}
+
+/// Single-row horizontal `[1, 4, 6, 4, 1] / 16` Gaussian kernel for compile-time channel count `CH`.
+#[inline]
+fn gaussian_horiz_5_row<const CH: usize>(src_row: &[u8], tmp_row: &mut [u8], cols: usize) {
+    let (src_px, _) = src_row.as_chunks::<CH>();
     let last = cols - 1;
-
-    crate::core::parallel::for_each_row_chunk_mut(tmp, rows, cols, row_bytes, |r_start, chunk| {
-        for (local_r, tmp_row) in chunk.chunks_exact_mut(row_bytes).enumerate() {
-            let src_row = src.row_bytes((r_start + local_r) as i32);
-            let (src_px, _) = src_row.as_chunks::<CH>();
-            if cols < 5 {
-                let (tmp_px, _) = tmp_row.as_chunks_mut::<CH>();
-                for c in 0..cols {
-                    let p0 = src_px[c.saturating_sub(2)];
-                    let p1 = src_px[c.saturating_sub(1)];
-                    let p2 = src_px[c];
-                    let p3 = src_px[(c + 1).min(last)];
-                    let p4 = src_px[(c + 2).min(last)];
-                    for k in 0..CH {
-                        let acc = u32::from(p0[k])
-                            + 4 * u32::from(p1[k])
-                            + 6 * u32::from(p2[k])
-                            + 4 * u32::from(p3[k])
-                            + u32::from(p4[k]);
-                        tmp_px[c][k] = ((acc + 8) >> 4) as u8;
-                    }
-                }
-                continue;
+    if cols < 5 {
+        let (tmp_px, _) = tmp_row.as_chunks_mut::<CH>();
+        for c in 0..cols {
+            let p0 = src_px[c.saturating_sub(2)];
+            let p1 = src_px[c.saturating_sub(1)];
+            let p2 = src_px[c];
+            let p3 = src_px[(c + 1).min(last)];
+            let p4 = src_px[(c + 2).min(last)];
+            for k in 0..CH {
+                let acc = u32::from(p0[k])
+                    + 4 * u32::from(p1[k])
+                    + 6 * u32::from(p2[k])
+                    + 4 * u32::from(p3[k])
+                    + u32::from(p4[k]);
+                tmp_px[c][k] = ((acc + 8) >> 4) as u8;
             }
+        }
+        return;
+    }
 
-            // Left border (c = 0, 1) and right border (c = cols - 2, cols - 1) before SIMD interior.
-            {
-                let (tmp_px, _) = tmp_row.as_chunks_mut::<CH>();
-                for c in 0..2usize {
-                    let p0 = src_px[c.saturating_sub(2)];
-                    let p1 = src_px[c.saturating_sub(1)];
-                    let p2 = src_px[c];
-                    let p3 = src_px[c + 1];
-                    let p4 = src_px[c + 2];
-                    for k in 0..CH {
-                        let acc = u32::from(p0[k])
-                            + 4 * u32::from(p1[k])
-                            + 6 * u32::from(p2[k])
-                            + 4 * u32::from(p3[k])
-                            + u32::from(p4[k]);
-                        tmp_px[c][k] = ((acc + 8) >> 4) as u8;
-                    }
-                }
-                for c in (cols - 2)..cols {
-                    let p0 = src_px[c - 2];
-                    let p1 = src_px[c - 1];
-                    let p2 = src_px[c];
-                    let p3 = src_px[(c + 1).min(last)];
-                    let p4 = src_px[(c + 2).min(last)];
-                    for k in 0..CH {
-                        let acc = u32::from(p0[k])
-                            + 4 * u32::from(p1[k])
-                            + 6 * u32::from(p2[k])
-                            + 4 * u32::from(p3[k])
-                            + u32::from(p4[k]);
-                        tmp_px[c][k] = ((acc + 8) >> 4) as u8;
-                    }
+    {
+        let (tmp_px, _) = tmp_row.as_chunks_mut::<CH>();
+        for c in 0..2usize {
+            let p0 = src_px[c.saturating_sub(2)];
+            let p1 = src_px[c.saturating_sub(1)];
+            let p2 = src_px[c];
+            let p3 = src_px[c + 1];
+            let p4 = src_px[c + 2];
+            for k in 0..CH {
+                let acc = u32::from(p0[k])
+                    + 4 * u32::from(p1[k])
+                    + 6 * u32::from(p2[k])
+                    + 4 * u32::from(p3[k])
+                    + u32::from(p4[k]);
+                tmp_px[c][k] = ((acc + 8) >> 4) as u8;
+            }
+        }
+        for c in (cols - 2)..cols {
+            let p0 = src_px[c - 2];
+            let p1 = src_px[c - 1];
+            let p2 = src_px[c];
+            let p3 = src_px[(c + 1).min(last)];
+            let p4 = src_px[(c + 2).min(last)];
+            for k in 0..CH {
+                let acc = u32::from(p0[k])
+                    + 4 * u32::from(p1[k])
+                    + 6 * u32::from(p2[k])
+                    + 4 * u32::from(p3[k])
+                    + u32::from(p4[k]);
+                tmp_px[c][k] = ((acc + 8) >> 4) as u8;
+            }
+        }
+    }
+
+    let n = (cols - 4) * CH;
+    crate::simd::gaussian_5tap_row(
+        &src_row[..n],
+        &src_row[CH..CH + n],
+        &src_row[2 * CH..2 * CH + n],
+        &src_row[3 * CH..3 * CH + n],
+        &src_row[4 * CH..4 * CH + n],
+        &mut tmp_row[2 * CH..2 * CH + n],
+    );
+}
+
+/// Fused single-pass 3×3 Gaussian blur using a 3-row L1 stack ring buffer (`row_bytes <= 8192`).
+fn gaussian_fused_3<const CH: usize>(
+    src: &Mat,
+    dst: &mut [u8],
+    rows: usize,
+    cols: usize,
+    row_bytes: usize,
+) {
+    let last_r = rows - 1;
+    for_each_uniform_row_stripe_mut(dst, rows, cols, row_bytes, |r_start, chunk| {
+        // 3-row stack ring buffer (`<= 24 KiB`) indexed by `sr % 3`. Because `r_next - r_prev <= 2`,
+        // distinct source rows required for any output row never collide modulo 3.
+        let mut ring = [0u8; 3 * GAUSS_RING_MAX_ROW_BYTES];
+        let mut cached_sr = [usize::MAX; 3];
+
+        for (local_r, dst_row) in chunk.chunks_exact_mut(row_bytes).enumerate() {
+            let r = r_start + local_r;
+            let r0 = r.saturating_sub(1);
+            let r2 = (r + 1).min(last_r);
+            for sr in [r0, r, r2] {
+                let slot = sr % 3;
+                if cached_sr[slot] != sr {
+                    let start = slot * row_bytes;
+                    gaussian_horiz_3_row::<CH>(
+                        src.row_bytes(sr as i32),
+                        &mut ring[start..start + row_bytes],
+                        cols,
+                    );
+                    cached_sr[slot] = sr;
                 }
             }
-
-            // Interior columns (c in 2..cols-2): channel-agnostic SIMD 5-tap row kernel.
-            // `cols >= 5` is guaranteed by the early `if cols < 5` guard above.
-            let n = (cols - 4) * CH;
-            crate::simd::gaussian_5tap_row(
-                &src_row[..n],
-                &src_row[CH..CH + n],
-                &src_row[2 * CH..2 * CH + n],
-                &src_row[3 * CH..3 * CH + n],
-                &src_row[4 * CH..4 * CH + n],
-                &mut tmp_row[2 * CH..2 * CH + n],
+            let s0 = r0 % 3 * row_bytes;
+            let s1 = r % 3 * row_bytes;
+            let s2 = r2 % 3 * row_bytes;
+            crate::simd::gaussian_3tap_row(
+                &ring[s0..s0 + row_bytes],
+                &ring[s1..s1 + row_bytes],
+                &ring[s2..s2 + row_bytes],
+                dst_row,
             );
         }
     });
-
-    Ok(())
 }
 
-/// Vertical `[1, 2, 1] / 4` Gaussian pass from packed `tmp` into packed `dst`.
+/// Fused single-pass 5×5 Gaussian blur using a 5-row L1 stack ring buffer (`row_bytes <= 8192`).
+fn gaussian_fused_5<const CH: usize>(
+    src: &Mat,
+    dst: &mut [u8],
+    rows: usize,
+    cols: usize,
+    row_bytes: usize,
+) {
+    let last_r = rows - 1;
+    for_each_uniform_row_stripe_mut(dst, rows, cols, row_bytes, |r_start, chunk| {
+        // 5-row stack ring buffer (`<= 40 KiB`) indexed by `sr % 5`. Because `r4 - r0 <= 4`,
+        // distinct source rows required for any output row never collide modulo 5.
+        let mut ring = [0u8; 5 * GAUSS_RING_MAX_ROW_BYTES];
+        let mut cached_sr = [usize::MAX; 5];
+
+        for (local_r, dst_row) in chunk.chunks_exact_mut(row_bytes).enumerate() {
+            let r = r_start + local_r;
+            let r_idx = [
+                r.saturating_sub(2),
+                r.saturating_sub(1),
+                r,
+                (r + 1).min(last_r),
+                (r + 2).min(last_r),
+            ];
+            for &sr in &r_idx {
+                let slot = sr % 5;
+                if cached_sr[slot] != sr {
+                    let start = slot * row_bytes;
+                    gaussian_horiz_5_row::<CH>(
+                        src.row_bytes(sr as i32),
+                        &mut ring[start..start + row_bytes],
+                        cols,
+                    );
+                    cached_sr[slot] = sr;
+                }
+            }
+            let s0 = r_idx[0] % 5 * row_bytes;
+            let s1 = r_idx[1] % 5 * row_bytes;
+            let s2 = r_idx[2] % 5 * row_bytes;
+            let s3 = r_idx[3] % 5 * row_bytes;
+            let s4 = r_idx[4] % 5 * row_bytes;
+            crate::simd::gaussian_5tap_row(
+                &ring[s0..s0 + row_bytes],
+                &ring[s1..s1 + row_bytes],
+                &ring[s2..s2 + row_bytes],
+                &ring[s3..s3 + row_bytes],
+                &ring[s4..s4 + row_bytes],
+                dst_row,
+            );
+        }
+    });
+}
+
+/// Horizontal `[1, 2, 1] / 4` Gaussian pass for ultra-wide fallback (`row_bytes > 8192`).
+fn gaussian_horiz_3<const CH: usize>(src: &Mat, tmp: &mut [u8], row_bytes: usize) {
+    let rows = src.rows as usize;
+    let cols = src.cols as usize;
+    for_each_uniform_row_stripe_mut(tmp, rows, cols, row_bytes, |r_start, chunk| {
+        for (local_r, tmp_row) in chunk.chunks_exact_mut(row_bytes).enumerate() {
+            gaussian_horiz_3_row::<CH>(src.row_bytes((r_start + local_r) as i32), tmp_row, cols);
+        }
+    });
+}
+
+/// Horizontal `[1, 4, 6, 4, 1] / 16` Gaussian pass for ultra-wide fallback (`row_bytes > 8192`).
+fn gaussian_horiz_5<const CH: usize>(src: &Mat, tmp: &mut [u8], row_bytes: usize) {
+    let rows = src.rows as usize;
+    let cols = src.cols as usize;
+    for_each_uniform_row_stripe_mut(tmp, rows, cols, row_bytes, |r_start, chunk| {
+        for (local_r, tmp_row) in chunk.chunks_exact_mut(row_bytes).enumerate() {
+            gaussian_horiz_5_row::<CH>(src.row_bytes((r_start + local_r) as i32), tmp_row, cols);
+        }
+    });
+}
+
+/// Vertical `[1, 2, 1] / 4` Gaussian pass for ultra-wide fallback (`row_bytes > 8192`).
 fn gaussian_vert_3(tmp: &[u8], dst: &mut [u8], rows: usize, cols: usize, row_bytes: usize) {
     let last_r = rows - 1;
-    crate::core::parallel::for_each_row_chunk_mut(dst, rows, cols, row_bytes, |r_start, chunk| {
+    for_each_uniform_row_stripe_mut(dst, rows, cols, row_bytes, |r_start, chunk| {
         for (local_r, dst_row) in chunk.chunks_exact_mut(row_bytes).enumerate() {
             let r = r_start + local_r;
             let s0 = &tmp[r.saturating_sub(1) * row_bytes..(r.saturating_sub(1) + 1) * row_bytes];
@@ -228,16 +372,10 @@ fn gaussian_vert_3(tmp: &[u8], dst: &mut [u8], rows: usize, cols: usize, row_byt
     });
 }
 
-/// Vertical `[1, 4, 6, 4, 1] / 16` Gaussian pass from packed `tmp` into packed `dst`.
-pub(super) fn gaussian_vert_5(
-    tmp: &[u8],
-    dst: &mut [u8],
-    rows: usize,
-    cols: usize,
-    row_bytes: usize,
-) {
+/// Vertical `[1, 4, 6, 4, 1] / 16` Gaussian pass for ultra-wide fallback (`row_bytes > 8192`).
+fn gaussian_vert_5(tmp: &[u8], dst: &mut [u8], rows: usize, cols: usize, row_bytes: usize) {
     let last_r = rows - 1;
-    crate::core::parallel::for_each_row_chunk_mut(dst, rows, cols, row_bytes, |r_start, chunk| {
+    for_each_uniform_row_stripe_mut(dst, rows, cols, row_bytes, |r_start, chunk| {
         for (local_r, dst_row) in chunk.chunks_exact_mut(row_bytes).enumerate() {
             let r = r_start + local_r;
             let r0 = r.saturating_sub(2);
@@ -635,4 +773,28 @@ fn sharpen_impl<const CH: usize>(src: &Mat, dst: &mut Mat) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gaussian_blur_uses_stack_ring_buffer_without_scratch_alloc_up_to_8192_row_bytes() {
+        let mut src = Mat::try_new(17, 65, 3).unwrap();
+        for (i, b) in src.data.iter_mut().enumerate() {
+            *b = ((i * 29 + 7) & 0xFF) as u8;
+        }
+        let mut dst = Mat::empty();
+        let mut scratch = ScratchBuf::new();
+
+        for kernel in [BlurKernel::Size3, BlurKernel::Size5] {
+            gaussian_blur_into(&src, &mut dst, kernel, &mut scratch).unwrap();
+            assert_eq!(
+                scratch.capacity(),
+                0,
+                "gaussian_blur {kernel:?} with row_bytes <= 8192 must stay in L1 stack ring buffer without growing ScratchBuf"
+            );
+        }
+    }
 }

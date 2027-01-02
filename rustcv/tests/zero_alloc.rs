@@ -581,25 +581,47 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
             "expected 0 heap allocations in steady-state parallel pipeline, observed {par_allocs}"
         );
 
-        // Verify ultra-wide `ScratchBuf` fallback (`row_elems > 4096`) for `pyr_down_into` and
-        // `pyr_up_into` also performs 0 steady-state heap allocations in parallel mode.
+        // Verify ultra-wide `ScratchBuf` fallback (`row_elems > 4096` / `row_bytes > 8192`) for
+        // `pyr_down_into`, `pyr_up_into`, and `gaussian_blur_into` performs 0 steady-state allocs.
         let wide_down_src = Mat::try_new(8, 2800, 3).unwrap();
         let wide_up_src = Mat::try_new(8, 700, 3).unwrap();
+        let wide_gauss_src = Mat::try_new(8, 3000, 3).unwrap();
         let mut wide_dst = Mat::empty();
         let mut wide_scratch = ScratchBuf::new();
         par_pool.install(|| {
             pyr_down_into(&wide_down_src, &mut wide_dst, &mut wide_scratch).unwrap();
             pyr_up_into(&wide_up_src, &mut wide_dst, &mut wide_scratch).unwrap();
+            gaussian_blur_into(
+                &wide_gauss_src,
+                &mut wide_dst,
+                BlurKernel::Size5,
+                &mut wide_scratch,
+            )
+            .unwrap();
         });
         let wide_allocs = measure_allocs(|| {
             par_pool.install(|| {
                 pyr_down_into(&wide_down_src, &mut wide_dst, &mut wide_scratch).unwrap();
                 pyr_up_into(&wide_up_src, &mut wide_dst, &mut wide_scratch).unwrap();
+                gaussian_blur_into(
+                    &wide_gauss_src,
+                    &mut wide_dst,
+                    BlurKernel::Size3,
+                    &mut wide_scratch,
+                )
+                .unwrap();
+                gaussian_blur_into(
+                    &wide_gauss_src,
+                    &mut wide_dst,
+                    BlurKernel::Size5,
+                    &mut wide_scratch,
+                )
+                .unwrap();
             });
         });
         assert_eq!(
             wide_allocs, 0,
-            "expected 0 heap allocations in ultra-wide pyramid fallback, observed {wide_allocs}"
+            "expected 0 heap allocations in ultra-wide pyramid/gaussian fallback, observed {wide_allocs}"
         );
     }
 }

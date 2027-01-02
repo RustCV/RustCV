@@ -432,7 +432,8 @@ pub(crate) fn gaussian_3tap_row_neon(s0: &[u8], s1: &[u8], s2: &[u8], dst: &mut 
     }
 }
 
-/// NEON 5-tap binomial `[1, 4, 6, 4, 1] / 16` kernel, 16 bytes / iter.
+/// NEON 5-tap binomial `[1, 4, 6, 4, 1] / 16` kernel, 2× unrolled (32 bytes / iter) using
+/// multiply-free shift-add `(v0 + v4) + 4*(v1 + v3 + v2) + 2*v2` + `vrshrn_n_u16::<4>`.
 pub(crate) fn gaussian_5tap_row_neon(
     s0: &[u8],
     s1: &[u8],
@@ -457,31 +458,74 @@ pub(crate) fn gaussian_5tap_row_neon(
         let p3 = s3.as_ptr();
         let p4 = s4.as_ptr();
         let dp = dst.as_mut_ptr();
-        // SAFETY: `i + 16 <= n` guarantees 16 valid bytes in all six slices.
+        // SAFETY: `aarch64` with NEON is enforced by the module `#[cfg]`.
+        // - In the 2× unrolled loop, `i + 32 <= n` guarantees 32 readable bytes in `s0..s4`
+        //   and 32 writable bytes in `dst`.
+        // - In the 16-byte remainder, `i + 16 <= n` guarantees 16 valid bytes in all six slices.
+        // - Max weighted sum `16 * 255 = 4_080 << u16::MAX`, and `vrshrn_n_u16::<4>` computes
+        //   exact `(sum + 8) >> 4` without overflow.
         unsafe {
-            let v6 = vdupq_n_u16(6);
-            while i + 16 <= n {
-                let v0 = vld1q_u8(p0.add(i));
-                let v1 = vld1q_u8(p1.add(i));
-                let v2 = vld1q_u8(p2.add(i));
-                let v3 = vld1q_u8(p3.add(i));
-                let v4 = vld1q_u8(p4.add(i));
-
+            #[inline(always)]
+            unsafe fn five_tap_16(
+                v0: uint8x16_t,
+                v1: uint8x16_t,
+                v2: uint8x16_t,
+                v3: uint8x16_t,
+                v4: uint8x16_t,
+            ) -> uint8x16_t {
+                let s2_lo = vmovl_u8(vget_low_u8(v2));
+                let s2_hi = vmovl_u8(vget_high_u8(v2));
                 let lo = vaddq_u16(
                     vaddq_u16(
                         vaddl_u8(vget_low_u8(v0), vget_low_u8(v4)),
-                        vshlq_n_u16::<2>(vaddl_u8(vget_low_u8(v1), vget_low_u8(v3))),
+                        vshlq_n_u16::<2>(vaddq_u16(
+                            vaddl_u8(vget_low_u8(v1), vget_low_u8(v3)),
+                            s2_lo,
+                        )),
                     ),
-                    vmulq_u16(vmovl_u8(vget_low_u8(v2)), v6),
+                    vshlq_n_u16::<1>(s2_lo),
                 );
                 let hi = vaddq_u16(
                     vaddq_u16(
                         vaddl_u8(vget_high_u8(v0), vget_high_u8(v4)),
-                        vshlq_n_u16::<2>(vaddl_u8(vget_high_u8(v1), vget_high_u8(v3))),
+                        vshlq_n_u16::<2>(vaddq_u16(
+                            vaddl_u8(vget_high_u8(v1), vget_high_u8(v3)),
+                            s2_hi,
+                        )),
                     ),
-                    vmulq_u16(vmovl_u8(vget_high_u8(v2)), v6),
+                    vshlq_n_u16::<1>(s2_hi),
                 );
-                let out = vcombine_u8(vrshrn_n_u16::<4>(lo), vrshrn_n_u16::<4>(hi));
+                vcombine_u8(vrshrn_n_u16::<4>(lo), vrshrn_n_u16::<4>(hi))
+            }
+
+            while i + 32 <= n {
+                let a0 = vld1q_u8(p0.add(i));
+                let b0 = vld1q_u8(p1.add(i));
+                let c0 = vld1q_u8(p2.add(i));
+                let d0 = vld1q_u8(p3.add(i));
+                let e0 = vld1q_u8(p4.add(i));
+
+                let a1 = vld1q_u8(p0.add(i + 16));
+                let b1 = vld1q_u8(p1.add(i + 16));
+                let c1 = vld1q_u8(p2.add(i + 16));
+                let d1 = vld1q_u8(p3.add(i + 16));
+                let e1 = vld1q_u8(p4.add(i + 16));
+
+                let out0 = five_tap_16(a0, b0, c0, d0, e0);
+                let out1 = five_tap_16(a1, b1, c1, d1, e1);
+                vst1q_u8(dp.add(i), out0);
+                vst1q_u8(dp.add(i + 16), out1);
+                i += 32;
+            }
+
+            if i + 16 <= n {
+                let out = five_tap_16(
+                    vld1q_u8(p0.add(i)),
+                    vld1q_u8(p1.add(i)),
+                    vld1q_u8(p2.add(i)),
+                    vld1q_u8(p3.add(i)),
+                    vld1q_u8(p4.add(i)),
+                );
                 vst1q_u8(dp.add(i), out);
                 i += 16;
             }

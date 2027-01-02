@@ -213,6 +213,12 @@ fn simd_parity_gaussian_box_and_sobel_exact_against_scalar_reference() {
         for &(rows, cols) in &[
             (1, 1),
             (1, 19),
+            (2, 33),
+            (3, 31),
+            (4, 32),
+            (5, 63),
+            (6, 64),
+            (7, 65),
             (13, 1),
             (13, 2),
             (13, 3),
@@ -341,6 +347,49 @@ fn simd_parity_gaussian_box_and_sobel_exact_against_scalar_reference() {
             0,
             "sobel parity mismatch at cols={cols}"
         );
+    }
+
+    // 4. Ultra-wide gaussian_blur ScratchBuf fallback (`row_bytes = 3000 * 3 = 9000 > 8192`)
+    let wide_bgr = make_strided_pattern(7, 3000, 3, 11);
+    for (kernel, weights, bias, shift) in [
+        (BlurKernel::Size3, &[1u32, 2, 1][..], 2u32, 2u32),
+        (BlurKernel::Size5, &[1u32, 4, 6, 4, 1][..], 8u32, 4u32),
+    ] {
+        let rad = (weights.len() / 2) as i32;
+        gaussian_blur_into(&wide_bgr, &mut dst, kernel, &mut scratch).unwrap();
+        // Verify border + interior sample columns across all rows against exact 2-pass scalar ref
+        let mut tmp_rows = vec![vec![0u8; 3000 * 3]; wide_bgr.rows as usize];
+        for r in 0..wide_bgr.rows {
+            let srow = wide_bgr.row_bytes(r);
+            let trow = &mut tmp_rows[r as usize];
+            for c in 0..wide_bgr.cols {
+                for k in 0..3usize {
+                    let mut acc = 0u32;
+                    for (wi, &w) in weights.iter().enumerate() {
+                        let sc = (c + wi as i32 - rad).clamp(0, wide_bgr.cols - 1) as usize;
+                        acc += w * u32::from(srow[sc * 3 + k]);
+                    }
+                    trow[(c as usize) * 3 + k] = ((acc + bias) >> shift) as u8;
+                }
+            }
+        }
+        for r in 0..wide_bgr.rows {
+            let drow = dst.row_bytes(r);
+            for c in [0usize, 1, 2, 31, 32, 33, 64, 1500, 2997, 2998, 2999] {
+                for k in 0..3usize {
+                    let mut acc = 0u32;
+                    for (wi, &w) in weights.iter().enumerate() {
+                        let sr = (r + wi as i32 - rad).clamp(0, wide_bgr.rows - 1) as usize;
+                        acc += w * u32::from(tmp_rows[sr][c * 3 + k]);
+                    }
+                    assert_eq!(
+                        drow[c * 3 + k],
+                        ((acc + bias) >> shift) as u8,
+                        "wide gaussian {kernel:?} mismatch at ({r},{c},{k})"
+                    );
+                }
+            }
+        }
     }
 }
 
