@@ -238,7 +238,86 @@ fn gaussian_horiz_5_row<const CH: usize>(src_row: &[u8], tmp_row: &mut [u8], col
     );
 }
 
-/// Fused single-pass 3×3 Gaussian blur using a 3-row L1 stack ring buffer (`row_bytes <= 8192`).
+/// Fused single-pass 3×3 Gaussian blur using a tiered 3-row L1 stack sliding-window ring buffer.
+fn gaussian_fused_3_with_cap<const CH: usize, const RING_CAP: usize>(
+    src: &Mat,
+    dst: &mut [u8],
+    rows: usize,
+    cols: usize,
+    row_bytes: usize,
+) {
+    let last_r = rows - 1;
+    for_each_uniform_row_stripe_mut(dst, rows, cols, row_bytes, |r_start, chunk| {
+        let mut ring = [[0u8; RING_CAP]; 3];
+        let mut rows_iter = chunk.chunks_exact_mut(row_bytes);
+        let Some(first_dst) = rows_iter.next() else {
+            return;
+        };
+
+        let init_sr = [
+            r_start.saturating_sub(1),
+            r_start,
+            (r_start + 1).min(last_r),
+        ];
+        let mut last_loaded = usize::MAX;
+        for (slot, &sr) in init_sr.iter().enumerate() {
+            if sr == last_loaded && slot > 0 {
+                let prev_slot = slot - 1;
+                let (left, right) = ring.split_at_mut(slot);
+                right[0][..row_bytes].copy_from_slice(&left[prev_slot][..row_bytes]);
+            } else {
+                gaussian_horiz_3_row::<CH>(
+                    src.row_bytes(sr as i32),
+                    &mut ring[slot][..row_bytes],
+                    cols,
+                );
+                last_loaded = sr;
+            }
+        }
+
+        let mut idx = [0usize, 1, 2];
+        crate::simd::gaussian_3tap_row(
+            &ring[idx[0]][..row_bytes],
+            &ring[idx[1]][..row_bytes],
+            &ring[idx[2]][..row_bytes],
+            first_dst,
+        );
+
+        for (step, dst_row) in rows_iter.enumerate() {
+            let sr_next = (r_start + step + 2).min(last_r);
+            let s_new = idx[0];
+            let s_prev = idx[2];
+
+            if sr_next == last_loaded {
+                let (lo, hi) = if s_new < s_prev {
+                    let (a, b) = ring.split_at_mut(s_prev);
+                    (&mut a[s_new][..row_bytes], &b[0][..row_bytes])
+                } else {
+                    let (a, b) = ring.split_at_mut(s_new);
+                    (&mut b[0][..row_bytes], &a[s_prev][..row_bytes])
+                };
+                lo.copy_from_slice(hi);
+            } else {
+                gaussian_horiz_3_row::<CH>(
+                    src.row_bytes(sr_next as i32),
+                    &mut ring[s_new][..row_bytes],
+                    cols,
+                );
+                last_loaded = sr_next;
+            }
+
+            idx = [idx[1], idx[2], s_new];
+            crate::simd::gaussian_3tap_row(
+                &ring[idx[0]][..row_bytes],
+                &ring[idx[1]][..row_bytes],
+                &ring[idx[2]][..row_bytes],
+                dst_row,
+            );
+        }
+    });
+}
+
+/// Fused single-pass 3×3 Gaussian blur dispatching the smallest stack ring tier covering `row_bytes`.
 fn gaussian_fused_3<const CH: usize>(
     src: &Mat,
     dst: &mut [u8],
@@ -246,44 +325,19 @@ fn gaussian_fused_3<const CH: usize>(
     cols: usize,
     row_bytes: usize,
 ) {
-    let last_r = rows - 1;
-    for_each_uniform_row_stripe_mut(dst, rows, cols, row_bytes, |r_start, chunk| {
-        // 3-row stack ring buffer (`<= 24 KiB`) indexed by `sr % 3`. Because `r_next - r_prev <= 2`,
-        // distinct source rows required for any output row never collide modulo 3.
-        let mut ring = [0u8; 3 * GAUSS_RING_MAX_ROW_BYTES];
-        let mut cached_sr = [usize::MAX; 3];
-
-        for (local_r, dst_row) in chunk.chunks_exact_mut(row_bytes).enumerate() {
-            let r = r_start + local_r;
-            let r0 = r.saturating_sub(1);
-            let r2 = (r + 1).min(last_r);
-            for sr in [r0, r, r2] {
-                let slot = sr % 3;
-                if cached_sr[slot] != sr {
-                    let start = slot * row_bytes;
-                    gaussian_horiz_3_row::<CH>(
-                        src.row_bytes(sr as i32),
-                        &mut ring[start..start + row_bytes],
-                        cols,
-                    );
-                    cached_sr[slot] = sr;
-                }
-            }
-            let s0 = r0 % 3 * row_bytes;
-            let s1 = r % 3 * row_bytes;
-            let s2 = r2 % 3 * row_bytes;
-            crate::simd::gaussian_3tap_row(
-                &ring[s0..s0 + row_bytes],
-                &ring[s1..s1 + row_bytes],
-                &ring[s2..s2 + row_bytes],
-                dst_row,
-            );
-        }
-    });
+    if row_bytes <= 1024 {
+        gaussian_fused_3_with_cap::<CH, 1024>(src, dst, rows, cols, row_bytes);
+    } else if row_bytes <= 2048 {
+        gaussian_fused_3_with_cap::<CH, 2048>(src, dst, rows, cols, row_bytes);
+    } else if row_bytes <= 4096 {
+        gaussian_fused_3_with_cap::<CH, 4096>(src, dst, rows, cols, row_bytes);
+    } else {
+        gaussian_fused_3_with_cap::<CH, GAUSS_RING_MAX_ROW_BYTES>(src, dst, rows, cols, row_bytes);
+    }
 }
 
-/// Fused single-pass 5×5 Gaussian blur using a 5-row L1 stack ring buffer (`row_bytes <= 8192`).
-fn gaussian_fused_5<const CH: usize>(
+/// Fused single-pass 5×5 Gaussian blur using a tiered 5-row L1 stack sliding-window ring buffer.
+fn gaussian_fused_5_with_cap<const CH: usize, const RING_CAP: usize>(
     src: &Mat,
     dst: &mut [u8],
     rows: usize,
@@ -292,47 +346,98 @@ fn gaussian_fused_5<const CH: usize>(
 ) {
     let last_r = rows - 1;
     for_each_uniform_row_stripe_mut(dst, rows, cols, row_bytes, |r_start, chunk| {
-        // 5-row stack ring buffer (`<= 40 KiB`) indexed by `sr % 5`. Because `r4 - r0 <= 4`,
-        // distinct source rows required for any output row never collide modulo 5.
-        let mut ring = [0u8; 5 * GAUSS_RING_MAX_ROW_BYTES];
-        let mut cached_sr = [usize::MAX; 5];
+        let mut ring = [[0u8; RING_CAP]; 5];
+        let mut rows_iter = chunk.chunks_exact_mut(row_bytes);
+        let Some(first_dst) = rows_iter.next() else {
+            return;
+        };
 
-        for (local_r, dst_row) in chunk.chunks_exact_mut(row_bytes).enumerate() {
-            let r = r_start + local_r;
-            let r_idx = [
-                r.saturating_sub(2),
-                r.saturating_sub(1),
-                r,
-                (r + 1).min(last_r),
-                (r + 2).min(last_r),
-            ];
-            for &sr in &r_idx {
-                let slot = sr % 5;
-                if cached_sr[slot] != sr {
-                    let start = slot * row_bytes;
-                    gaussian_horiz_5_row::<CH>(
-                        src.row_bytes(sr as i32),
-                        &mut ring[start..start + row_bytes],
-                        cols,
-                    );
-                    cached_sr[slot] = sr;
-                }
+        let init_sr = [
+            r_start.saturating_sub(2),
+            r_start.saturating_sub(1),
+            r_start,
+            (r_start + 1).min(last_r),
+            (r_start + 2).min(last_r),
+        ];
+        let mut last_loaded = usize::MAX;
+        for (slot, &sr) in init_sr.iter().enumerate() {
+            if sr == last_loaded && slot > 0 {
+                let prev_slot = slot - 1;
+                let (left, right) = ring.split_at_mut(slot);
+                right[0][..row_bytes].copy_from_slice(&left[prev_slot][..row_bytes]);
+            } else {
+                gaussian_horiz_5_row::<CH>(
+                    src.row_bytes(sr as i32),
+                    &mut ring[slot][..row_bytes],
+                    cols,
+                );
+                last_loaded = sr;
             }
-            let s0 = r_idx[0] % 5 * row_bytes;
-            let s1 = r_idx[1] % 5 * row_bytes;
-            let s2 = r_idx[2] % 5 * row_bytes;
-            let s3 = r_idx[3] % 5 * row_bytes;
-            let s4 = r_idx[4] % 5 * row_bytes;
+        }
+
+        let mut idx = [0usize, 1, 2, 3, 4];
+        crate::simd::gaussian_5tap_row(
+            &ring[idx[0]][..row_bytes],
+            &ring[idx[1]][..row_bytes],
+            &ring[idx[2]][..row_bytes],
+            &ring[idx[3]][..row_bytes],
+            &ring[idx[4]][..row_bytes],
+            first_dst,
+        );
+
+        for (step, dst_row) in rows_iter.enumerate() {
+            let sr_next = (r_start + step + 3).min(last_r);
+            let s_new = idx[0];
+            let s_prev = idx[4];
+
+            if sr_next == last_loaded {
+                let (lo, hi) = if s_new < s_prev {
+                    let (a, b) = ring.split_at_mut(s_prev);
+                    (&mut a[s_new][..row_bytes], &b[0][..row_bytes])
+                } else {
+                    let (a, b) = ring.split_at_mut(s_new);
+                    (&mut b[0][..row_bytes], &a[s_prev][..row_bytes])
+                };
+                lo.copy_from_slice(hi);
+            } else {
+                gaussian_horiz_5_row::<CH>(
+                    src.row_bytes(sr_next as i32),
+                    &mut ring[s_new][..row_bytes],
+                    cols,
+                );
+                last_loaded = sr_next;
+            }
+
+            idx = [idx[1], idx[2], idx[3], idx[4], s_new];
             crate::simd::gaussian_5tap_row(
-                &ring[s0..s0 + row_bytes],
-                &ring[s1..s1 + row_bytes],
-                &ring[s2..s2 + row_bytes],
-                &ring[s3..s3 + row_bytes],
-                &ring[s4..s4 + row_bytes],
+                &ring[idx[0]][..row_bytes],
+                &ring[idx[1]][..row_bytes],
+                &ring[idx[2]][..row_bytes],
+                &ring[idx[3]][..row_bytes],
+                &ring[idx[4]][..row_bytes],
                 dst_row,
             );
         }
     });
+}
+
+/// Fused single-pass 5×5 Gaussian blur dispatching the smallest stack ring tier covering `row_bytes`.
+fn gaussian_fused_5<const CH: usize>(
+    src: &Mat,
+    dst: &mut [u8],
+    rows: usize,
+    cols: usize,
+    row_bytes: usize,
+) {
+    if row_bytes <= 1024 {
+        gaussian_fused_5_with_cap::<CH, 1024>(src, dst, rows, cols, row_bytes);
+    } else if row_bytes <= 2048 {
+        gaussian_fused_5_with_cap::<CH, 2048>(src, dst, rows, cols, row_bytes);
+    } else if row_bytes <= 4096 {
+        gaussian_fused_5_with_cap::<CH, 4096>(src, dst, rows, cols, row_bytes);
+    } else {
+        gaussian_fused_5_with_cap::<CH, GAUSS_RING_MAX_ROW_BYTES>(src, dst, rows, cols, row_bytes);
+    }
 }
 
 /// Horizontal `[1, 2, 1] / 4` Gaussian pass for ultra-wide fallback (`row_bytes > 8192`).

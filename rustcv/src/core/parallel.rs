@@ -604,18 +604,21 @@ enum DispatchPlan {
     BoundedPool(ParallelConfig, Arc<rayon::ThreadPool>),
 }
 
-/// Resolves the parallel dispatch plan for `(active_rows, cols)` using the lock-free TLS and
-/// global seqlock fast paths.
-///
-/// The global `RwLock` is only touched on the slow path where a non-worker caller thread needs
-/// to clone the bounded global `Arc<rayon::ThreadPool>` (`num_threads >= 2`).
 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
 #[inline]
-fn resolve_parallel_dispatch(active_rows: usize, cols: usize) -> DispatchPlan {
+fn resolve_parallel_dispatch_with_work(active_rows: usize, work_pixels: usize) -> DispatchPlan {
+    let should_run = |cfg: ParallelConfig| -> bool {
+        if !parallel_enabled() || cfg.num_threads == 1 {
+            return false;
+        }
+        let min_chunk = cfg.min_rows_per_chunk.max(1);
+        active_rows >= min_chunk.saturating_mul(2) && work_pixels >= cfg.min_pixels
+    };
+
     let scoped = SCOPED_CONFIG.with(Cell::get);
     let worker = WORKER_CONFIG.with(Cell::get);
     if let Some(cfg) = scoped.or(worker) {
-        if !cfg.should_parallelize(active_rows, cols) {
+        if !should_run(cfg) {
             return DispatchPlan::Sequential;
         }
         if IN_RUSTCV_POOL.with(Cell::get) || cfg.num_threads == 0 {
@@ -629,7 +632,7 @@ fn resolve_parallel_dispatch(active_rows: usize, cols: usize) -> DispatchPlan {
     // below-threshold frames, single-threaded mode (`num_threads == 1`), `num_threads == 0`
     // auto mode, and threads already executing inside a `rustcv` worker pool.
     let cfg = load_global_config_lock_free();
-    if !cfg.should_parallelize(active_rows, cols) {
+    if !should_run(cfg) {
         return DispatchPlan::Sequential;
     }
     if IN_RUSTCV_POOL.with(Cell::get) || cfg.num_threads == 0 {
@@ -642,7 +645,7 @@ fn resolve_parallel_dispatch(active_rows: usize, cols: usize) -> DispatchPlan {
         .read()
         .unwrap_or_else(|e| e.into_inner());
     let locked_cfg = guard.config;
-    if !locked_cfg.should_parallelize(active_rows, cols) {
+    if !should_run(locked_cfg) {
         return DispatchPlan::Sequential;
     }
     if locked_cfg.num_threads == 0 {
@@ -652,6 +655,17 @@ fn resolve_parallel_dispatch(active_rows: usize, cols: usize) -> DispatchPlan {
         Some(pool) => DispatchPlan::BoundedPool(locked_cfg, pool),
         None => DispatchPlan::Sequential,
     }
+}
+
+/// Resolves the parallel dispatch plan for `(active_rows, cols)` using the lock-free TLS and
+/// global seqlock fast paths.
+///
+/// The global `RwLock` is only touched on the slow path where a non-worker caller thread needs
+/// to clone the bounded global `Arc<rayon::ThreadPool>` (`num_threads >= 2`).
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+#[inline]
+fn resolve_parallel_dispatch(active_rows: usize, cols: usize) -> DispatchPlan {
+    resolve_parallel_dispatch_with_work(active_rows, active_rows.saturating_mul(cols))
 }
 
 /// Resolves the parallel dispatch plan for a tile-grid workload `(num_tiles, total_work_pixels)`
@@ -710,6 +724,7 @@ fn for_each_row_chunk_mut_impl<F>(
     dst: &mut [u8],
     rows: usize,
     cols: usize,
+    work_pixels: usize,
     row_stride: usize,
     uniform: bool,
     row_fn: F,
@@ -750,7 +765,8 @@ fn for_each_row_chunk_mut_impl<F>(
             }
         };
 
-        match resolve_parallel_dispatch(active_rows, cols) {
+        let _ = cols;
+        match resolve_parallel_dispatch_with_work(active_rows, work_pixels) {
             DispatchPlan::Sequential => {}
             DispatchPlan::CurrentPool(cfg) => {
                 dispatch(cfg, active);
@@ -763,7 +779,7 @@ fn for_each_row_chunk_mut_impl<F>(
         }
     }
 
-    let _ = (cols, uniform);
+    let _ = (cols, work_pixels, uniform);
     row_fn(0, active);
 }
 
@@ -782,7 +798,15 @@ pub(crate) fn for_each_row_chunk_mut<F>(
 ) where
     F: Fn(usize, &mut [u8]) + Sync,
 {
-    for_each_row_chunk_mut_impl(dst, rows, cols, row_stride, false, row_fn);
+    for_each_row_chunk_mut_impl(
+        dst,
+        rows,
+        cols,
+        rows.saturating_mul(cols),
+        row_stride,
+        false,
+        row_fn,
+    );
 }
 
 /// Executes `row_fn(row_start, chunk_bytes)` across disjoint coarse uniform row stripes
@@ -803,7 +827,32 @@ pub(crate) fn for_each_uniform_row_stripe_mut<F>(
 ) where
     F: Fn(usize, &mut [u8]) + Sync,
 {
-    for_each_row_chunk_mut_impl(dst, rows, cols, row_stride, true, row_fn);
+    for_each_row_chunk_mut_impl(
+        dst,
+        rows,
+        cols,
+        rows.saturating_mul(cols),
+        row_stride,
+        true,
+        row_fn,
+    );
+}
+
+/// Executes `row_fn(row_start, chunk_bytes)` across disjoint coarse uniform row stripes, gating
+/// parallel activation on an explicit `work_pixels` estimate (used by 2× downsampling kernels
+/// like `pyr_down_into`, where source pixel work is 4× `dst_rows * dst_cols`).
+#[inline]
+pub(crate) fn for_each_uniform_row_stripe_with_work_mut<F>(
+    dst: &mut [u8],
+    rows: usize,
+    cols: usize,
+    work_pixels: usize,
+    row_stride: usize,
+    row_fn: F,
+) where
+    F: Fn(usize, &mut [u8]) + Sync,
+{
+    for_each_row_chunk_mut_impl(dst, rows, cols, work_pixels, row_stride, true, row_fn);
 }
 
 /// Executes `range_fn(row_start, row_end)` across disjoint coarse uniform row ranges covering
@@ -1613,5 +1662,64 @@ mod tests {
         for_each_tile_chunk_mut(&mut empty_a, 0, 256, 65_536, |_, _| {
             panic!("must not execute")
         });
+    }
+
+    #[test]
+    fn uniform_row_stripe_with_work_gates_on_work_pixels() {
+        let rows = 64usize;
+        let cols = 40usize; // rows * cols = 2560 < min_pixels (10_000)
+        let mut buf = vec![0u8; rows * cols];
+
+        let pool = ParallelPool::new(
+            ParallelConfig::new()
+                .with_num_threads(4)
+                .with_min_pixels(10_000)
+                .with_min_rows_per_chunk(8),
+        )
+        .unwrap();
+
+        let stripes_when_low = AtomicUsize::new(0);
+        pool.install(|| {
+            for_each_uniform_row_stripe_with_work_mut(
+                &mut buf,
+                rows,
+                cols,
+                rows * cols, // 2_560 < 10_000 -> sequential
+                cols,
+                |r_start, chunk| {
+                    stripes_when_low.fetch_add(1, Ordering::Relaxed);
+                    for (local_r, row) in chunk.chunks_exact_mut(cols).enumerate() {
+                        row.fill(((r_start + local_r) & 0xFF) as u8);
+                    }
+                },
+            );
+        });
+        assert_eq!(stripes_when_low.load(Ordering::Relaxed), 1);
+
+        let stripes_when_high = AtomicUsize::new(0);
+        buf.fill(0);
+        pool.install(|| {
+            for_each_uniform_row_stripe_with_work_mut(
+                &mut buf,
+                rows,
+                cols,
+                rows * cols * 4, // 10_240 >= 10_000 -> parallel (4 stripes)
+                cols,
+                |r_start, chunk| {
+                    stripes_when_high.fetch_add(1, Ordering::Relaxed);
+                    for (local_r, row) in chunk.chunks_exact_mut(cols).enumerate() {
+                        row.fill(((r_start + local_r) & 0xFF) as u8);
+                    }
+                },
+            );
+        });
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+        assert_eq!(stripes_when_high.load(Ordering::Relaxed), 4);
+        #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
+        assert_eq!(stripes_when_high.load(Ordering::Relaxed), 1);
+
+        for r in 0..rows {
+            assert!(buf[r * cols..(r + 1) * cols].iter().all(|&b| b == r as u8));
+        }
     }
 }

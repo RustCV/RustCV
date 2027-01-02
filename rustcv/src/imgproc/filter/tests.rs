@@ -839,3 +839,65 @@ fn clahe_q12_matches_f64_reference_across_grids_and_wide_rows() {
         "CLAHE wide 2100px row exceeded 1 LSB"
     );
 }
+
+#[test]
+fn gaussian_blur_tiered_ring_boundaries_and_sliding_window_exact() {
+    let mut dst = Mat::empty();
+    let mut scratch = ScratchBuf::new();
+
+    // Cover every ring-buffer tier boundary (1024, 2048, 4096, 8192) and tiny heights (1..=7)
+    // for both Size3 and Size5 against exact two-pass integer binomial reference.
+    for &(rows, cols) in &[
+        (1, 1024),
+        (2, 1025),
+        (3, 2048),
+        (4, 2049),
+        (5, 4096),
+        (6, 4097),
+        (7, 8192),
+        (5, 8193),
+    ] {
+        let src = make_strided_u8(rows, cols, 1, 7);
+        for (kernel, weights, bias, shift) in [
+            (BlurKernel::Size3, &[1u32, 2, 1][..], 2u32, 2u32),
+            (BlurKernel::Size5, &[1u32, 4, 6, 4, 1][..], 8u32, 4u32),
+        ] {
+            let rad = (weights.len() / 2) as i32;
+            gaussian_blur_into(&src, &mut dst, kernel, &mut scratch).unwrap();
+            let mut tmp = vec![vec![0u8; cols as usize]; rows as usize];
+            for r in 0..rows {
+                let srow = src.row_bytes(r);
+                for c in 0..cols {
+                    let mut acc = 0u32;
+                    for (wi, &w) in weights.iter().enumerate() {
+                        let sc = (c + wi as i32 - rad).clamp(0, cols - 1) as usize;
+                        acc += w * u32::from(srow[sc]);
+                    }
+                    tmp[r as usize][c as usize] = ((acc + bias) >> shift) as u8;
+                }
+            }
+            for r in 0..rows {
+                let drow = dst.row_bytes(r);
+                for c in [
+                    0usize,
+                    1,
+                    2,
+                    (cols as usize) / 2,
+                    cols as usize - 2,
+                    cols as usize - 1,
+                ] {
+                    let mut acc = 0u32;
+                    for (wi, &w) in weights.iter().enumerate() {
+                        let sr = (r + wi as i32 - rad).clamp(0, rows - 1) as usize;
+                        acc += w * u32::from(tmp[sr][c]);
+                    }
+                    assert_eq!(
+                        drow[c],
+                        ((acc + bias) >> shift) as u8,
+                        "gaussian {kernel:?} tier mismatch {rows}x{cols} at ({r},{c})"
+                    );
+                }
+            }
+        }
+    }
+}
