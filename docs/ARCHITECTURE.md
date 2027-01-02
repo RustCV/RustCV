@@ -118,7 +118,7 @@ All integer SIMD kernels in `rustcv::simd` and `rustcv_camera::simd` preserve **
 
 ## 5. Controllable Multi-Core Parallelism (`parallel` Feature)
 
-Real-time robotics and edge systems cannot allow an unbounded global vision thread pool to starve control loops or allocate heap memory mid-frame. RustCV solves this in `rustcv/src/core/parallel.rs` and `rustcv-camera/src/decode.rs`:
+Real-time robotics and edge systems cannot allow an unbounded global vision thread pool to starve control loops or allocate heap memory mid-frame. RustCV solves this in `rustcv/src/core/parallel.rs` and `rustcv-camera/src/decode/parallel.rs`:
 
 - **Single Shared Bounded Pool**: `rustcv` and `rustcv-camera` share **one** `Arc<rayon::ThreadPool>` managed behind a linearized `RwLock<GlobalParallelState>`. Calling `set_parallel_config(...)` atomically updates both `imgproc` and camera decoding with zero duplicate thread pools.
 - **Scoped Per-Pipeline Isolation**: `ParallelPool::new(cfg)?.install(|| { ... })` runs a closure inside an isolated bounded worker pool without mutating global configuration.

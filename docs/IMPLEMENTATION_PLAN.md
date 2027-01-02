@@ -1,6 +1,6 @@
 # RustCV Implementation Plan (`v0.3.0` – `v0.5.0`)
 
-This document details the engineering execution for **`v0.3.0`** (completed), **`v0.4.0`** (completed), and **`v0.5.0`** (planned) from [ROADMAP.md](./ROADMAP.md) and [PRODUCTION_STANDARDS.md](./PRODUCTION_STANDARDS.md).
+This document details the engineering execution for **`v0.3.0`** (completed), **`v0.4.0`** (completed), **`v0.5.0`** (completed), **`v0.5.1`** (completed), and post-`v0.5.1` maintainability/safety hardening from [ROADMAP.md](./ROADMAP.md) and [PRODUCTION_STANDARDS.md](./PRODUCTION_STANDARDS.md).
 
 ---
 
@@ -94,7 +94,7 @@ This document details the engineering execution for **`v0.3.0`** (completed), **
 
 ---
 
-## Release `v0.5.0` — Cross-Arch SIMD, Parallelism, RISC-V Support & AI/DLPack Bridge (Planned)
+## Release `v0.5.0` — Cross-Arch SIMD, Parallelism, RISC-V Support & AI/DLPack Bridge (Completed)
 
 > Focused 100% on maximizing pure-CPU throughput across **x86_64**, **ARM64 (`aarch64`)**, **RISC-V 64 (`riscv64gc`)**, and **WebAssembly (`wasm32`)**, controllable multi-core `rayon` parallelism, AI tensor layouts (`I16`/`F16`, `HWC`/`CHW`, 64-byte alignment, `MatPool`), single-pass fused preprocessing, zero-copy CPU **DLPack v1.0** & `ndarray` interop, reproducible benchmarks vs. OpenCV/`nokhwa`, and an OpenCV → RustCV migration cheat sheet.
 
@@ -179,7 +179,13 @@ This document details the engineering execution for **`v0.3.0`** (completed), **
   - Publish `v0.5.0` (`NEON` / `AVX2` / `Rayon`) vs. `v0.3.0` scalar vs. OpenCV / `nokhwa` reproducible benchmarks in [BENCHMARKS.md](./BENCHMARKS.md).
   - Add `docs/OPENCV_MIGRATION.md` + bilingual website guides (`rustcv.org`) and announce official **x86_64 + ARM64 + RISC-V 64 + WASM32** support.
 - [x] **Pre-Release Automated & Swarm Quality Gates**: Per-stage strictly read-only `/swarm` review across Stages 1–7 (`0 Critical / 0 High / 0 Medium`), `cargo-deny` audit, zero-bundled-binary-assets `.crate` & `< 60 KiB` `+simd128` WASM (`46,182 B`) gates, and `0` steady-state heap allocations (`tests/zero_alloc.rs` sequential & parallel).
-- [ ] **3-Platform Physical Hardware QA & User-Approved Release**: Run 3-platform `tools/qa` physical camera verification (Linux V4L2, macOS AVFoundation, Windows MSMF) and cut `v0.5.0` release only upon explicit user approval.
+- [x] **3-Platform Physical Hardware QA & User-Approved Release**: Completed 4-platform real-machine QA (`linux-x86_64`, `macos-aarch64`, `macos-x86_64`, `windows-x86_64`; see [`docs/test-reports/v0.5.0/SUMMARY.md`](./test-reports/v0.5.0/SUMMARY.md)) and released `v0.5.0`.
+
+## Release `v0.5.1` & Post-`v0.5.1` Hardening (Completed)
+- [x] **`v0.5.1` Patch Release (2026-12-31)**: Zero-allocation direct `YCbCr -> BGR` MJPEG decoding, cross-platform soundness hardening (Windows MSMF, macOS AVFoundation, Linux V4L2), atomic `imwrite`, JPEG/PNG decompression-bomb caps, DLPack broadcast caps, CLAHE tile cap, and release workflow security hardening (see [`CHANGELOG.md`](../CHANGELOG.md)).
+- [x] **Post-`v0.5.1` Fixes (`#155`–`#158`)**: V4L2 stream-error queue/cancellation recovery, scale-invariant affine inversion, standalone BGR converter stride checks, and preserving stopped state across resolution changes.
+- [x] **Modularization & ADR-0001**: Split `rustcv-camera/src/decode/`, `rustcv/src/imgproc/filter/`, `rustcv/src/core/mat/`, `rustcv/src/imgcodecs/`, and macOS AVFoundation `bridge*.m` translation units (100% SemVer-compatible); locked dual `Mat` boundary in [`docs/adr/0001-camera-mat-vs-core-mat-boundary.md`](./adr/0001-camera-mat-vs-core-mat-boundary.md).
+- [x] **Dynamic Safety Verification (Miri & `cargo-fuzz`)**: Added `not(miri)` scalar SIMD fallback routing, isolated 4-target `fuzz/` libFuzzer harness, and `.github/workflows/security-verify.yml` (verified by `ci_workflow_contract.rs`).
 
 ---
 

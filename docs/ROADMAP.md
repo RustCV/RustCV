@@ -58,7 +58,7 @@ RustCV/
 │   └── src/
 │       ├── hal/                   # CameraBackend, CameraControls, DeviceInfo, FrameSlot, StreamStats
 │       ├── backend/               # Built-in cfg/feature-gated: linux/, macos/, windows/, [v0.6: uvc/, android/, libcamera/]
-│       ├── decode.rs              # Stride & colorimetry-aware decoders (splits into decode/ with SIMD in v0.5)
+│       ├── decode/                # Stride & colorimetry-aware decoders (parallel, dht, mjpeg, yuv_rgb, tests)
 │       └── camera.rs              # Camera<B = PlatformBackend> + open_by_id / from_backend / permission_status
 │
 ├── rustcv/                        # OpenCV-style facade + pure-Rust CV operators (feature-gated)

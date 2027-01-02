@@ -2,6 +2,36 @@
 
 All notable changes to RustCV are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- **Linux V4L2 Queue & Cancellation Recovery ([#155](https://github.com/RustCV/RustCV/pull/155))**:
+  - Bounded buffer allocation and validated driver responses before mapping, preserved malformed frame indices for requeue, stopped the kernel queue on disconnect, and handled stale `eventfd` wakeups and long finite timeouts.
+- **Scale-Invariant Affine Inversion (Refs [#133](https://github.com/RustCV/RustCV/issues/133), [#156](https://github.com/RustCV/RustCV/pull/156))**:
+  - Made `warp_affine` matrix inversion scale invariant across extreme scales.
+- **Undersized Stride Validation in Standalone BGR Converters ([#157](https://github.com/RustCV/RustCV/pull/157))**:
+  - Rejected nonzero strides smaller than packed row width in standalone `yuyv_to_bgr_strided`, `nv12_to_bgr_strided`, and `bgra32_to_bgr_strided` converters without mutating destination buffers.
+- **Preserve Stopped State Across Resolution Changes ([#158](https://github.com/RustCV/RustCV/pull/158))**:
+  - Preserved stopped capture state across `set_resolution()` calls instead of spuriously restarting streams.
+- **Miri Scalar Fallback Routing**:
+  - Routed `cfg(miri)` builds to pure-Rust scalar fallback kernels in `rustcv::simd` and `rustcv_camera::simd` (updating `simd_backend()` unit assertions cleanly).
+
+### Changed & Architecture
+- **Modular Refactoring of Large Source Files (100% SemVer-Compatible with `v0.5.1`)**:
+  - Split `rustcv-camera/src/decode.rs` into `decode/{mod,parallel,dht,mjpeg,yuv_rgb,tests}.rs` (syncing `.github/workflows/macos-ci.yml` and `rustcv/tests/ci_workflow_contract.rs`).
+  - Split `rustcv/src/imgproc/filter.rs` into `filter/{mod,blur,edges,contrast,tests}.rs`.
+  - Split `rustcv/src/core/mat.rs` into `mat/{mod,types,scratch,view,tests}.rs`.
+  - Split `rustcv/src/imgcodecs/mod.rs` into `imgcodecs/{mod,decode,encode,tests}.rs`.
+  - Split `rustcv-camera/src/backend/macos/bridge.m` into `bridge_internal.h` + focused Objective-C translation units (`bridge.m`, `bridge_pixel.m`, `bridge_discovery.m`, `bridge_controls.m`), updating `build.rs`, `ci.yml`, and `camera_lifecycle_and_metadata.rs`.
+- **Dual `Mat` Boundary Contract ([ADR-0001](docs/adr/0001-camera-mat-vs-core-mat-boundary.md))**:
+  - Documented the Pre-1.0 contract scoping `rustcv_camera::Mat` to 8-bit `BGR24` capture decode buffers, `Frame<'_>`/`RawFrame<'_>`/`OwnedFrame` as the universal raw transport (`Y16`, `P010`, future `Z16`/RAW/encoded passthrough), and `rustcv::Mat` as the universal multi-type/multi-layout compute & tensor container.
+
+### Security & Verification
+- **Isolated `cargo-fuzz` Harness (`fuzz/`)**:
+  - Added 4 libFuzzer targets (`fuzz_mjpeg_dht_and_decode`, `fuzz_imgcodecs_imdecode`, `fuzz_dlpack_import`, `fuzz_imgproc_ops`) excluded from the root workspace so `libfuzzer-sys` never affects `Cargo.lock` or published crates.
+- **Dedicated Miri & Fuzz CI Workflow (`.github/workflows/security-verify.yml`)**:
+  - Added strict `paths`-whitelisted, weekly-scheduled CI running Miri (`-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check`) across core unsafe/memory modules and smoke-fuzzing all 4 libFuzzer targets (covered by `ci_workflow_contract.rs`).
+
 ## [0.5.1] - 2026-12-31
 
 Patch release focusing on cross-platform soundness, memory/resource-limit hardening, zero-allocation MJPEG decoding, and release workflow security. Fully SemVer-compatible with `v0.5.0`.
