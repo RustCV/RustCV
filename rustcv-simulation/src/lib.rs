@@ -135,6 +135,10 @@ impl SimulatedCamera {
     }
 
     /// Produce the next synthetic frame, or `None` if `max_frames` has been reached.
+    ///
+    /// For raw fixtures with odd YUYV widths, the final pixel contains only Y and U;
+    /// the stride remains `width * 2 + row_padding`. The camera backend and YUYV
+    /// decoder require even widths.
     pub fn next_frame(&mut self) -> Option<OwnedFrame> {
         if let Some(max) = self.max_frames {
             if self.sequence >= max {
@@ -231,20 +235,23 @@ impl SimulatedCamera {
                 (buf, stride)
             }
             PixelFormat::Yuyv => {
-                let stride = w * 2 + self.row_padding;
+                let row_bytes = w * 2;
+                let stride = row_bytes + self.row_padding;
                 let mut buf = vec![0xA5u8; stride * h];
                 for y in 0..h {
+                    let row = &mut buf[y * stride..y * stride + row_bytes];
                     for x in (0..w).step_by(2) {
                         let [b0, g0, r0] = self.pixel_bgr(x as u32, y as u32);
                         let [b1, g1, r1] = self.pixel_bgr((x + 1).min(w - 1) as u32, y as u32);
                         let (y0, u0, v0) = bgr_to_yuv_bt601(b0, g0, r0);
                         let (y1, u1, v1) = bgr_to_yuv_bt601(b1, g1, r1);
-                        let off = y * stride + x * 2;
-                        if off + 3 < buf.len() {
-                            buf[off] = y0;
-                            buf[off + 1] = ((u0 as u16 + u1 as u16) / 2) as u8;
-                            buf[off + 2] = y1;
-                            buf[off + 3] = ((v0 as u16 + v1 as u16) / 2) as u8;
+                        let off = x * 2;
+                        row[off] = y0;
+                        row[off + 1] = ((u0 as u16 + u1 as u16) / 2) as u8;
+                        // An odd-width row ends with a Y/U half-pair.
+                        if x + 1 < w {
+                            row[off + 2] = y1;
+                            row[off + 3] = ((v0 as u16 + v1 as u16) / 2) as u8;
                         }
                     }
                 }
