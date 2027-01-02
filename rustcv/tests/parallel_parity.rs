@@ -238,4 +238,13 @@ fn multi_thread_matches_single_thread_bit_exact_across_all_parallel_operators() 
             );
         }
     }
+
+    // 8. Verify uniform stripe sizing helper matches coarse ~num_threads partitioning.
+    let uniform_cfg = ParallelConfig::new()
+        .with_num_threads(4)
+        .with_min_pixels(1)
+        .with_min_rows_per_chunk(16);
+    assert_eq!(uniform_cfg.chunk_rows_uniform(1080), 270);
+    assert_eq!(uniform_cfg.chunk_rows_uniform(131), 33);
+    assert_eq!(uniform_cfg.chunk_rows_uniform(40), 16);
 }

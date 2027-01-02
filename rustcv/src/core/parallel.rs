@@ -18,6 +18,7 @@
 //! executes sequentially with zero overhead.
 
 use std::cell::Cell;
+use std::sync::atomic::{fence, AtomicUsize, Ordering};
 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
 use std::sync::Arc;
 #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
@@ -132,6 +133,45 @@ impl ParallelConfig {
             raw
         }
     }
+
+    /// Computes a coarse, uniform row stripe height for a workload with `total_rows` rows.
+    ///
+    /// Unlike [`Self::chunk_rows`], which targets `~2 * num_threads` stripes for dynamic load
+    /// balancing on variable-cost kernels (such as perspective warping), `chunk_rows_uniform`
+    /// partitions rows into `~num_threads` coarse stripes (respecting [`Self::min_rows_per_chunk`]).
+    /// This avoids excessive 2× work-stealing over-splitting on short (`< 100 µs`), uniform
+    /// memory-bound kernels such as color-space conversions and point-wise transforms.
+    ///
+    /// - When `total_rows == 0`, returns `1`.
+    /// - When `self.num_threads == 1`, returns `total_rows` (a single full-height stripe).
+    /// - When `self.num_threads >= 2`, divides `total_rows` across `self.num_threads` stripes
+    ///   (`div_ceil`), clamped to `[min_rows_per_chunk.max(1), total_rows]`.
+    /// - When `self.num_threads == 0` (auto), uses the active Rayon pool's thread count when
+    ///   compiled with `--features parallel` (non-`wasm32`), or `1` when sequential.
+    #[inline]
+    pub fn chunk_rows_uniform(self, total_rows: usize) -> usize {
+        if total_rows == 0 {
+            return 1;
+        }
+        if self.num_threads == 1 {
+            return total_rows;
+        }
+        let min_chunk = self.min_rows_per_chunk.max(1);
+        let target_chunks = if self.num_threads >= 2 {
+            self.num_threads
+        } else {
+            #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+            {
+                rayon::current_num_threads().max(1)
+            }
+            #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
+            {
+                1
+            }
+        };
+        let balanced = total_rows.div_ceil(target_chunks);
+        balanced.max(min_chunk).min(total_rows)
+    }
 }
 
 /// Returns `true` when `rustcv` is built with `--features parallel` on a multi-threaded target
@@ -197,6 +237,78 @@ struct GlobalParallelState {
     pool: Option<Arc<rayon::ThreadPool>>,
 }
 
+/// Lock-free seqlock mirror of the process-wide [`ParallelConfig`].
+///
+/// # Synchronization & Memory Ordering Protocol
+///
+/// Every writer holds [`global_state_lock`]'s exclusive write guard, guaranteeing strict
+/// single-writer mutual exclusion while updating these atomics:
+///
+/// 1. The writer advances `GLOBAL_CONFIG_SEQ` from even (`2k`) to odd (`2k + 1`) with
+///    `Ordering::Relaxed` and issues `fence(Ordering::Release)` before storing the three
+///    `AtomicUsize` fields (`Ordering::Relaxed`).
+/// 2. Once all three field stores complete, the writer publishes `2k + 2` with
+///    `Ordering::Release`.
+///
+/// Readers take an untorn snapshot without acquiring `GLOBAL_STATE`'s `RwLock`:
+///
+/// 1. Load `seq1 = GLOBAL_CONFIG_SEQ.load(Ordering::Acquire)` and spin while odd. This
+///    synchronizes-with the writer's final `Ordering::Release` store of `2k`, preventing
+///    stale pre-`2k` field values from being read.
+/// 2. Load `num_threads`, `min_pixels`, and `min_rows_per_chunk` with `Ordering::Relaxed`
+///    (all accesses are atomic, so concurrent writes are data-race-free under the Rust/C++11
+///    memory model and Miri).
+/// 3. Issue `fence(Ordering::Acquire)` and re-read `seq2 = GLOBAL_CONFIG_SEQ.load(Ordering::Relaxed)`.
+///    If any field load read a value written after a concurrent writer's `fence(Ordering::Release)`,
+///    that release fence synchronizes-with this acquire fence, guaranteeing `seq2` observes the
+///    odd (or later) sequence number and forces a retry.
+/// 4. When `seq1 == seq2`, the returned [`ParallelConfig`] is a consistent, untorn snapshot.
+static GLOBAL_CONFIG_SEQ: AtomicUsize = AtomicUsize::new(0);
+static GLOBAL_NUM_THREADS: AtomicUsize = AtomicUsize::new(0);
+static GLOBAL_MIN_PIXELS: AtomicUsize = AtomicUsize::new(DEFAULT_MIN_PARALLEL_PIXELS);
+static GLOBAL_MIN_ROWS_PER_CHUNK: AtomicUsize = AtomicUsize::new(DEFAULT_MIN_ROWS_PER_CHUNK);
+
+/// Publishes `config` to the lock-free global mirror.
+///
+/// Caller MUST hold `global_state_lock().write()` so at most one writer updates
+/// `GLOBAL_CONFIG_SEQ` at any time.
+#[inline]
+fn publish_global_config_lock_free(config: ParallelConfig) {
+    let seq = GLOBAL_CONFIG_SEQ.load(Ordering::Relaxed);
+    debug_assert_eq!(seq & 1, 0, "seqlock sequence must be even before write");
+    GLOBAL_CONFIG_SEQ.store(seq.wrapping_add(1), Ordering::Relaxed);
+    fence(Ordering::Release);
+    GLOBAL_NUM_THREADS.store(config.num_threads, Ordering::Relaxed);
+    GLOBAL_MIN_PIXELS.store(config.min_pixels, Ordering::Relaxed);
+    GLOBAL_MIN_ROWS_PER_CHUNK.store(config.min_rows_per_chunk, Ordering::Relaxed);
+    GLOBAL_CONFIG_SEQ.store(seq.wrapping_add(2), Ordering::Release);
+}
+
+/// Reads an untorn snapshot of the process-wide [`ParallelConfig`] without locking `GLOBAL_STATE`.
+#[inline]
+fn load_global_config_lock_free() -> ParallelConfig {
+    loop {
+        let seq1 = GLOBAL_CONFIG_SEQ.load(Ordering::Acquire);
+        if seq1 & 1 != 0 {
+            std::hint::spin_loop();
+            continue;
+        }
+        let num_threads = GLOBAL_NUM_THREADS.load(Ordering::Relaxed);
+        let min_pixels = GLOBAL_MIN_PIXELS.load(Ordering::Relaxed);
+        let min_rows_per_chunk = GLOBAL_MIN_ROWS_PER_CHUNK.load(Ordering::Relaxed);
+        fence(Ordering::Acquire);
+        let seq2 = GLOBAL_CONFIG_SEQ.load(Ordering::Relaxed);
+        if seq1 == seq2 {
+            return ParallelConfig {
+                num_threads,
+                min_pixels,
+                min_rows_per_chunk,
+            };
+        }
+        std::hint::spin_loop();
+    }
+}
+
 static GLOBAL_STATE: OnceLock<RwLock<GlobalParallelState>> = OnceLock::new();
 
 fn global_state_lock() -> &'static RwLock<GlobalParallelState> {
@@ -230,6 +342,7 @@ where
         .write()
         .unwrap_or_else(|e| e.into_inner());
     write.config = config;
+    publish_global_config_lock_free(config);
     Ok(())
 }
 
@@ -275,7 +388,8 @@ fn build_rayon_pool(
 }
 
 /// Returns the active [`ParallelConfig`] (respecting any enclosing [`ParallelPool::install`]
-/// scope or worker thread default, otherwise returning the process-wide configuration).
+/// scope or worker thread default, otherwise reading the process-wide configuration via the
+/// lock-free atomic mirror).
 #[inline]
 pub fn parallel_config() -> ParallelConfig {
     if let Some(scoped) = SCOPED_CONFIG.with(Cell::get) {
@@ -284,17 +398,88 @@ pub fn parallel_config() -> ParallelConfig {
     if let Some(worker) = WORKER_CONFIG.with(Cell::get) {
         return worker;
     }
-    global_state_lock()
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .config
+    load_global_config_lock_free()
+}
+
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+fn set_parallel_config_with_builder<F>(config: ParallelConfig, mut build_pool: F) -> Result<()>
+where
+    F: FnMut(usize) -> Result<Arc<rayon::ThreadPool>>,
+{
+    let lock = global_state_lock();
+    let mut built_pool: Option<Arc<rayon::ThreadPool>> = None;
+
+    let (old_pool, old_decode_pool) = loop {
+        if config.num_threads >= 2 && built_pool.is_none() {
+            let already_matches = {
+                let read = lock.read().unwrap_or_else(|e| e.into_inner());
+                read.pool.is_some() && read.config.num_threads == config.num_threads
+            };
+            if !already_matches {
+                // Construct any new pool outside the write lock so failures leave global
+                // state and the lock-free mirror completely untouched.
+                built_pool = Some(build_pool(config.num_threads)?);
+            }
+        }
+
+        let mut write = lock.write().unwrap_or_else(|e| e.into_inner());
+        if config.num_threads >= 2 {
+            if write.pool.is_some() && write.config.num_threads == config.num_threads {
+                write.config = config;
+                publish_global_config_lock_free(config);
+                #[cfg(feature = "camera")]
+                let old_dec = rustcv_camera::decode::sync_decode_parallel_pool(
+                    to_decode_parallel_config(config),
+                    write.pool.as_ref().map(Arc::clone),
+                );
+                #[cfg(not(feature = "camera"))]
+                let old_dec: Option<Arc<rayon::ThreadPool>> = None;
+                // Drop any speculatively built duplicate pool outside the write lock.
+                break (built_pool, old_dec);
+            }
+            if let Some(pool) = built_pool.take() {
+                #[cfg(feature = "camera")]
+                let old_dec = rustcv_camera::decode::sync_decode_parallel_pool(
+                    to_decode_parallel_config(config),
+                    Some(Arc::clone(&pool)),
+                );
+                #[cfg(not(feature = "camera"))]
+                let old_dec: Option<Arc<rayon::ThreadPool>> = None;
+                let replaced = write.pool.replace(pool);
+                write.config = config;
+                publish_global_config_lock_free(config);
+                break (replaced, old_dec);
+            }
+            // Another thread replaced/removed the matching pool between read and write lock;
+            // drop the write lock and construct the pool outside the lock.
+            drop(write);
+            continue;
+        }
+
+        let replaced = write.pool.take();
+        write.config = config;
+        publish_global_config_lock_free(config);
+        #[cfg(feature = "camera")]
+        let old_dec = rustcv_camera::decode::sync_decode_parallel_pool(
+            to_decode_parallel_config(config),
+            None,
+        );
+        #[cfg(not(feature = "camera"))]
+        let old_dec: Option<Arc<rayon::ThreadPool>> = None;
+        break (replaced, old_dec);
+    };
+
+    // Drop any replaced or unused pools strictly outside all locks.
+    drop(old_decode_pool);
+    drop(old_pool);
+    Ok(())
 }
 
 /// Updates the active process-wide [`ParallelConfig`], creating or releasing the bounded worker
 /// pool when `num_threads >= 2` and synchronizing `rustcv-camera` YUV decode parallelism.
 ///
-/// Strong exception safety: if OS thread pool creation fails, the previous configuration and
-/// worker pool remain active unchanged.
+/// Strong exception safety: if OS thread pool creation fails, the previous configuration,
+/// lock-free mirror, and worker pool remain active unchanged.
 ///
 /// # Errors
 ///
@@ -303,69 +488,7 @@ pub fn parallel_config() -> ParallelConfig {
 pub fn set_parallel_config(config: ParallelConfig) -> Result<()> {
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
     {
-        let lock = global_state_lock();
-        let mut built_pool: Option<Arc<rayon::ThreadPool>> = None;
-
-        let (old_pool, old_decode_pool) = loop {
-            if config.num_threads >= 2 && built_pool.is_none() {
-                let already_matches = {
-                    let read = lock.read().unwrap_or_else(|e| e.into_inner());
-                    read.pool.is_some() && read.config.num_threads == config.num_threads
-                };
-                if !already_matches {
-                    // Construct any new pool outside the write lock so failures leave global
-                    // state completely untouched.
-                    built_pool = Some(build_rayon_pool(config.num_threads, None)?);
-                }
-            }
-
-            let mut write = lock.write().unwrap_or_else(|e| e.into_inner());
-            if config.num_threads >= 2 {
-                if write.pool.is_some() && write.config.num_threads == config.num_threads {
-                    write.config = config;
-                    #[cfg(feature = "camera")]
-                    let old_dec = rustcv_camera::decode::sync_decode_parallel_pool(
-                        to_decode_parallel_config(config),
-                        write.pool.as_ref().map(Arc::clone),
-                    );
-                    #[cfg(not(feature = "camera"))]
-                    let old_dec: Option<Arc<rayon::ThreadPool>> = None;
-                    // Drop any speculatively built duplicate pool outside the write lock.
-                    break (built_pool, old_dec);
-                }
-                if let Some(pool) = built_pool.take() {
-                    #[cfg(feature = "camera")]
-                    let old_dec = rustcv_camera::decode::sync_decode_parallel_pool(
-                        to_decode_parallel_config(config),
-                        Some(Arc::clone(&pool)),
-                    );
-                    #[cfg(not(feature = "camera"))]
-                    let old_dec: Option<Arc<rayon::ThreadPool>> = None;
-                    let replaced = write.pool.replace(pool);
-                    write.config = config;
-                    break (replaced, old_dec);
-                }
-                // Another thread replaced/removed the matching pool between read and write lock;
-                // drop the write lock and construct the pool outside the lock.
-                drop(write);
-                continue;
-            }
-
-            let replaced = write.pool.take();
-            write.config = config;
-            #[cfg(feature = "camera")]
-            let old_dec = rustcv_camera::decode::sync_decode_parallel_pool(
-                to_decode_parallel_config(config),
-                None,
-            );
-            #[cfg(not(feature = "camera"))]
-            let old_dec: Option<Arc<rayon::ThreadPool>> = None;
-            break (replaced, old_dec);
-        };
-
-        // Drop any replaced or unused pools strictly outside all locks.
-        drop(old_decode_pool);
-        drop(old_pool);
+        set_parallel_config_with_builder(config, |n| build_rayon_pool(n, None))?;
     }
 
     #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
@@ -470,17 +593,74 @@ impl ParallelPool {
     }
 }
 
-/// Executes `row_fn(row_start, chunk_bytes)` across disjoint row stripes covering `rows` rows of
-/// `row_stride` bytes each inside `dst`.
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+enum DispatchPlan {
+    /// Execute sequentially on the caller thread.
+    Sequential,
+    /// Execute in parallel on the current pool (either an enclosing `rustcv` worker pool or
+    /// Rayon's default pool when `num_threads == 0`).
+    CurrentPool(ParallelConfig),
+    /// Execute in parallel inside the specified bounded `rustcv` worker pool.
+    BoundedPool(ParallelConfig, Arc<rayon::ThreadPool>),
+}
+
+/// Resolves the parallel dispatch plan for `(active_rows, cols)` using the lock-free TLS and
+/// global seqlock fast paths.
 ///
-/// Automatically falls back to zero-overhead sequential execution when the frame is below
-/// [`ParallelConfig::min_pixels`], `num_threads == 1`, or the `parallel` feature is disabled.
+/// The global `RwLock` is only touched on the slow path where a non-worker caller thread needs
+/// to clone the bounded global `Arc<rayon::ThreadPool>` (`num_threads >= 2`).
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
 #[inline]
-pub(crate) fn for_each_row_chunk_mut<F>(
+fn resolve_parallel_dispatch(active_rows: usize, cols: usize) -> DispatchPlan {
+    let scoped = SCOPED_CONFIG.with(Cell::get);
+    let worker = WORKER_CONFIG.with(Cell::get);
+    if let Some(cfg) = scoped.or(worker) {
+        if !cfg.should_parallelize(active_rows, cols) {
+            return DispatchPlan::Sequential;
+        }
+        if IN_RUSTCV_POOL.with(Cell::get) || cfg.num_threads == 0 {
+            return DispatchPlan::CurrentPool(cfg);
+        }
+        // Defensive fallback: never leak a `num_threads >= 2` override onto Rayon's global pool.
+        return DispatchPlan::Sequential;
+    }
+
+    // Lock-free fast path for global config: avoids `RwLock::read()` and `Arc::clone()` for
+    // below-threshold frames, single-threaded mode (`num_threads == 1`), `num_threads == 0`
+    // auto mode, and threads already executing inside a `rustcv` worker pool.
+    let cfg = load_global_config_lock_free();
+    if !cfg.should_parallelize(active_rows, cols) {
+        return DispatchPlan::Sequential;
+    }
+    if IN_RUSTCV_POOL.with(Cell::get) || cfg.num_threads == 0 {
+        return DispatchPlan::CurrentPool(cfg);
+    }
+
+    // Slow path: `num_threads >= 2` on a non-worker caller thread; snapshot `(config, pool)`
+    // atomically under the read lock so concurrent `set_parallel_config` calls cannot tear them.
+    let guard = global_state_lock()
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    let locked_cfg = guard.config;
+    if !locked_cfg.should_parallelize(active_rows, cols) {
+        return DispatchPlan::Sequential;
+    }
+    if locked_cfg.num_threads == 0 {
+        return DispatchPlan::CurrentPool(locked_cfg);
+    }
+    match guard.pool.as_ref().map(Arc::clone) {
+        Some(pool) => DispatchPlan::BoundedPool(locked_cfg, pool),
+        None => DispatchPlan::Sequential,
+    }
+}
+
+#[inline]
+fn for_each_row_chunk_mut_impl<F>(
     dst: &mut [u8],
     rows: usize,
     cols: usize,
     row_stride: usize,
+    uniform: bool,
     row_fn: F,
 ) where
     F: Fn(usize, &mut [u8]) + Sync,
@@ -499,63 +679,80 @@ pub(crate) fn for_each_row_chunk_mut<F>(
 
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
     {
-        // Snapshot the effective `(config, pool)` atomically so concurrent `set_parallel_config`
-        // updates can never tear fields or leak a `num_threads >= 2` call onto Rayon's global pool.
-        let scoped = SCOPED_CONFIG.with(Cell::get);
-        let worker = WORKER_CONFIG.with(Cell::get);
-        let (cfg, custom_pool) = if let Some(override_cfg) = scoped.or(worker) {
-            (override_cfg, None)
-        } else {
-            let guard = global_state_lock()
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
-            let pool = if guard.config.num_threads >= 2 {
-                guard.pool.as_ref().map(Arc::clone)
+        use rayon::prelude::*;
+
+        let dispatch = |cfg: ParallelConfig, slice: &mut [u8]| {
+            let chunk_rows = if uniform {
+                cfg.chunk_rows_uniform(active_rows).max(1)
             } else {
-                None
+                cfg.chunk_rows(active_rows).max(1)
             };
-            (guard.config, pool)
+            if let Some(chunk_bytes) = chunk_rows.checked_mul(row_stride) {
+                slice
+                    .par_chunks_mut(chunk_bytes)
+                    .enumerate()
+                    .for_each(|(chunk_idx, chunk)| {
+                        row_fn(chunk_idx * chunk_rows, chunk);
+                    });
+            } else {
+                row_fn(0, slice);
+            }
         };
 
-        if cfg.should_parallelize(active_rows, cols) {
-            let chunk_rows = cfg.chunk_rows(active_rows).max(1);
-            if let Some(chunk_bytes) = chunk_rows.checked_mul(row_stride) {
-                use rayon::prelude::*;
-
-                let run_par = |slice: &mut [u8]| {
-                    slice
-                        .par_chunks_mut(chunk_bytes)
-                        .enumerate()
-                        .for_each(|(chunk_idx, chunk)| {
-                            row_fn(chunk_idx * chunk_rows, chunk);
-                        });
-                };
-
-                // Stay inside an active `rustcv` worker pool instead of hopping across pools.
-                if IN_RUSTCV_POOL.with(Cell::get) {
-                    run_par(active);
-                    return;
-                }
-
-                if cfg.num_threads >= 2 {
-                    if let Some(pool) = custom_pool {
-                        pool.install(|| run_par(active));
-                        return;
-                    }
-                    // Defensive fallback: never leak onto Rayon's unbounded global pool.
-                    row_fn(0, active);
-                    return;
-                }
-
-                // `num_threads == 0`: dispatch via Rayon's default pool (or enclosing Rayon pool).
-                run_par(active);
+        match resolve_parallel_dispatch(active_rows, cols) {
+            DispatchPlan::Sequential => {}
+            DispatchPlan::CurrentPool(cfg) => {
+                dispatch(cfg, active);
+                return;
+            }
+            DispatchPlan::BoundedPool(cfg, pool) => {
+                pool.install(|| dispatch(cfg, active));
                 return;
             }
         }
     }
 
-    let _ = cols;
+    let _ = (cols, uniform);
     row_fn(0, active);
+}
+
+/// Executes `row_fn(row_start, chunk_bytes)` across disjoint row stripes covering `rows` rows of
+/// `row_stride` bytes each inside `dst`, using load-balanced (`~2 * num_threads`) chunking.
+///
+/// Automatically falls back to zero-overhead sequential execution when the frame is below
+/// [`ParallelConfig::min_pixels`], `num_threads == 1`, or the `parallel` feature is disabled.
+#[inline]
+pub(crate) fn for_each_row_chunk_mut<F>(
+    dst: &mut [u8],
+    rows: usize,
+    cols: usize,
+    row_stride: usize,
+    row_fn: F,
+) where
+    F: Fn(usize, &mut [u8]) + Sync,
+{
+    for_each_row_chunk_mut_impl(dst, rows, cols, row_stride, false, row_fn);
+}
+
+/// Executes `row_fn(row_start, chunk_bytes)` across disjoint coarse uniform row stripes
+/// (`~num_threads` stripes via [`ParallelConfig::chunk_rows_uniform`]) covering `rows` rows of
+/// `row_stride` bytes each inside `dst`.
+///
+/// Preferred over [`for_each_row_chunk_mut`] for short (`< 100 µs`), uniform memory-bound
+/// kernels (such as color-space conversions) to avoid 2× work-stealing overhead while preserving
+/// zero steady-state heap allocations and `0 LSB` parallel parity.
+#[inline]
+#[allow(dead_code)] // Consumed by Wave 1 Stage 1b+ memory-bound imgproc kernels.
+pub(crate) fn for_each_uniform_row_stripe_mut<F>(
+    dst: &mut [u8],
+    rows: usize,
+    cols: usize,
+    row_stride: usize,
+    row_fn: F,
+) where
+    F: Fn(usize, &mut [u8]) + Sync,
+{
+    for_each_row_chunk_mut_impl(dst, rows, cols, row_stride, true, row_fn);
 }
 
 /// Executes `row_fn(row_start, p0_chunk, p1_chunk, p2_chunk)` across disjoint row stripes
@@ -593,52 +790,31 @@ pub(crate) fn for_each_planar3_row_chunk_mut<F>(
 
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
     {
-        let scoped = SCOPED_CONFIG.with(Cell::get);
-        let worker = WORKER_CONFIG.with(Cell::get);
-        let (cfg, custom_pool) = if let Some(override_cfg) = scoped.or(worker) {
-            (override_cfg, None)
-        } else {
-            let guard = global_state_lock()
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
-            let pool = if guard.config.num_threads >= 2 {
-                guard.pool.as_ref().map(Arc::clone)
-            } else {
-                None
-            };
-            (guard.config, pool)
-        };
+        use rayon::prelude::*;
 
-        if cfg.should_parallelize(active_rows, cols) {
+        let dispatch = |cfg: ParallelConfig, s0: &mut [u8], s1: &mut [u8], s2: &mut [u8]| {
             let chunk_rows = cfg.chunk_rows(active_rows).max(1);
             if let Some(chunk_bytes) = chunk_rows.checked_mul(row_stride) {
-                use rayon::prelude::*;
+                s0.par_chunks_mut(chunk_bytes)
+                    .zip(s1.par_chunks_mut(chunk_bytes))
+                    .zip(s2.par_chunks_mut(chunk_bytes))
+                    .enumerate()
+                    .for_each(|(chunk_idx, ((c0, c1), c2))| {
+                        row_fn(chunk_idx * chunk_rows, c0, c1, c2);
+                    });
+            } else {
+                row_fn(0, s0, s1, s2);
+            }
+        };
 
-                let run_par = |s0: &mut [u8], s1: &mut [u8], s2: &mut [u8]| {
-                    s0.par_chunks_mut(chunk_bytes)
-                        .zip(s1.par_chunks_mut(chunk_bytes))
-                        .zip(s2.par_chunks_mut(chunk_bytes))
-                        .enumerate()
-                        .for_each(|(chunk_idx, ((c0, c1), c2))| {
-                            row_fn(chunk_idx * chunk_rows, c0, c1, c2);
-                        });
-                };
-
-                if IN_RUSTCV_POOL.with(Cell::get) {
-                    run_par(a0, a1, a2);
-                    return;
-                }
-
-                if cfg.num_threads >= 2 {
-                    if let Some(pool) = custom_pool {
-                        pool.install(|| run_par(a0, a1, a2));
-                        return;
-                    }
-                    row_fn(0, a0, a1, a2);
-                    return;
-                }
-
-                run_par(a0, a1, a2);
+        match resolve_parallel_dispatch(active_rows, cols) {
+            DispatchPlan::Sequential => {}
+            DispatchPlan::CurrentPool(cfg) => {
+                dispatch(cfg, a0, a1, a2);
+                return;
+            }
+            DispatchPlan::BoundedPool(cfg, pool) => {
+                pool.install(|| dispatch(cfg, a0, a1, a2));
                 return;
             }
         }
@@ -934,5 +1110,177 @@ mod tests {
 
         set_parallel_config(ParallelConfig::default()).unwrap();
         assert_eq!(parallel_config(), ParallelConfig::default());
+    }
+
+    #[test]
+    fn lock_free_global_mirror_tracks_updates_rollbacks_and_scoped_overrides() {
+        let _test_lock = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = GlobalConfigRestore(parallel_config());
+
+        for &(threads, min_px, min_rows) in &[
+            (0usize, DEFAULT_MIN_PARALLEL_PIXELS, 16usize),
+            (1, 1024, 8),
+            (2, 65_536, 12),
+            (4, 131_072, 24),
+            (0, 4096, 4),
+        ] {
+            let cfg = ParallelConfig::new()
+                .with_num_threads(threads)
+                .with_min_pixels(min_px)
+                .with_min_rows_per_chunk(min_rows);
+            set_parallel_config(cfg).unwrap();
+            assert_eq!(parallel_config(), cfg);
+            assert_eq!(
+                load_global_config_lock_free(),
+                cfg,
+                "lock-free mirror diverged after set_parallel_config({cfg:?})"
+            );
+        }
+
+        // Scoped `ParallelPool::install` overrides `parallel_config()` on the current thread
+        // without mutating the lock-free process-wide mirror.
+        let global_cfg = ParallelConfig::new()
+            .with_num_threads(2)
+            .with_min_pixels(8192)
+            .with_min_rows_per_chunk(10);
+        set_parallel_config(global_cfg).unwrap();
+        let scoped_cfg = ParallelConfig::new()
+            .with_num_threads(4)
+            .with_min_pixels(1)
+            .with_min_rows_per_chunk(6);
+        let pool = ParallelPool::new(scoped_cfg).unwrap();
+        pool.install(|| {
+            assert_eq!(parallel_config(), scoped_cfg);
+            assert_eq!(load_global_config_lock_free(), global_cfg);
+        });
+        assert_eq!(parallel_config(), global_cfg);
+        assert_eq!(load_global_config_lock_free(), global_cfg);
+
+        // Error rollback: a failing config update leaves both `parallel_config()` and the
+        // lock-free mirror untouched.
+        let failing_cfg = ParallelConfig::new()
+            .with_num_threads(3)
+            .with_min_pixels(999)
+            .with_min_rows_per_chunk(3);
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+        let err = set_parallel_config_with_builder(failing_cfg, |_| {
+            Err(RustCvError::Io(std::io::Error::other(
+                "simulated pool build failure",
+            )))
+        })
+        .expect_err("expected failing builder to propagate error");
+        #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
+        let err = set_parallel_config_non_parallel_with(failing_cfg, |_| {
+            Err(crate::error::RustCvError::Io(std::io::Error::other(
+                "simulated decode sync failure",
+            )))
+        })
+        .expect_err("expected failing sync_decode to propagate error");
+        assert!(matches!(err, crate::error::RustCvError::Io(_)));
+        assert_eq!(parallel_config(), global_cfg);
+        assert_eq!(load_global_config_lock_free(), global_cfg);
+    }
+
+    #[test]
+    fn uniform_stripe_chunking_avoids_over_splitting_and_covers_all_rows() {
+        let _test_lock = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = GlobalConfigRestore(parallel_config());
+
+        let cfg4 = ParallelConfig::new()
+            .with_num_threads(4)
+            .with_min_pixels(1)
+            .with_min_rows_per_chunk(16);
+
+        // 1080 rows across 4 threads: uniform produces 270-row stripes (4 stripes),
+        // avoiding `chunk_rows`'s 2x over-split (135-row stripes, 8 stripes).
+        assert_eq!(cfg4.chunk_rows(1080), 135);
+        assert_eq!(cfg4.chunk_rows_uniform(1080), 270);
+
+        // Respects `min_rows_per_chunk` when `total_rows / num_threads < min_rows_per_chunk`.
+        assert_eq!(cfg4.chunk_rows_uniform(48), 16);
+        assert_eq!(cfg4.chunk_rows_uniform(10), 10);
+        assert_eq!(cfg4.chunk_rows_uniform(0), 1);
+
+        // Single-threaded returns a single full-height stripe.
+        let cfg1 = cfg4.with_num_threads(1);
+        assert_eq!(cfg1.chunk_rows_uniform(1080), 1080);
+
+        // Zero `min_rows_per_chunk` clamps to 1 without dividing by zero.
+        let cfg_zero_min = cfg4.with_min_rows_per_chunk(0);
+        assert_eq!(cfg_zero_min.chunk_rows_uniform(3), 1);
+
+        // Verify `for_each_uniform_row_stripe_mut` partitions into ~num_threads coarse stripes
+        // and covers every row exactly once on odd dimensions.
+        let pool4 = ParallelPool::new(cfg4).unwrap();
+        let rows = 131usize;
+        let stride = 19usize;
+        let mut buf = vec![0u8; rows * stride];
+        let stripe_count = std::sync::atomic::AtomicUsize::new(0);
+        pool4.install(|| {
+            for_each_uniform_row_stripe_mut(&mut buf, rows, stride, stride, |r_start, chunk| {
+                stripe_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                for (local_r, row) in chunk.chunks_exact_mut(stride).enumerate() {
+                    let r = r_start + local_r;
+                    for (c, b) in row.iter_mut().enumerate() {
+                        *b = ((r * 11 + c * 5) & 0xFF) as u8;
+                    }
+                }
+            });
+        });
+        for r in 0..rows {
+            for c in 0..stride {
+                assert_eq!(buf[r * stride + c], ((r * 11 + c * 5) & 0xFF) as u8);
+            }
+        }
+        let observed_stripes = stripe_count.load(std::sync::atomic::Ordering::Relaxed);
+        if parallel_enabled() {
+            // 131 rows / 4 threads => chunk_rows_uniform = 33 => 4 stripes (33, 33, 33, 32).
+            assert_eq!(observed_stripes, 4);
+        } else {
+            assert_eq!(observed_stripes, 1);
+        }
+
+        // Edge cases: 0 rows / 0 stride must not invoke callback.
+        let mut empty = Vec::new();
+        for_each_uniform_row_stripe_mut(&mut empty, 0, 16, 16, |_, _| panic!("must not execute"));
+        for_each_uniform_row_stripe_mut(&mut empty, 16, 16, 0, |_, _| panic!("must not execute"));
+    }
+
+    #[test]
+    fn lock_free_mirror_never_exposes_torn_snapshots_under_concurrent_updates() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        let _test_lock = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = GlobalConfigRestore(parallel_config());
+
+        let cfg_a = ParallelConfig::new()
+            .with_num_threads(0)
+            .with_min_pixels(11_111)
+            .with_min_rows_per_chunk(7);
+        let cfg_b = ParallelConfig::new()
+            .with_num_threads(1)
+            .with_min_pixels(22_222)
+            .with_min_rows_per_chunk(19);
+        set_parallel_config(cfg_a).unwrap();
+
+        let done = Arc::new(AtomicBool::new(false));
+        let done_reader = Arc::clone(&done);
+        let reader = std::thread::spawn(move || {
+            while !done_reader.load(Ordering::Acquire) {
+                let snap = load_global_config_lock_free();
+                assert!(
+                    snap == cfg_a || snap == cfg_b,
+                    "observed torn lock-free snapshot: {snap:?}"
+                );
+            }
+        });
+
+        for i in 0..64 {
+            let next = if i % 2 == 0 { cfg_b } else { cfg_a };
+            set_parallel_config(next).unwrap();
+        }
+        done.store(true, Ordering::Release);
+        reader.join().expect("reader thread panicked");
     }
 }

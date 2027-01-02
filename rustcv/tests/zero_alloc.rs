@@ -352,6 +352,10 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
             Scalar::all(255),
         );
 
+        // Verify `parallel_config()` lock-free fast path & `chunk_rows_uniform` allocate 0 bytes.
+        let active_cfg = rustcv::core::parallel::parallel_config();
+        std::hint::black_box(active_cfg.with_num_threads(4).chunk_rows_uniform(1080));
+
         // Verify `ensure_size` switching element types and layouts within capacity also allocates 0 bytes
         dst.ensure_size(64, 96, 1, ElementType::F32).unwrap();
         dst.ensure_size(64, 96, 1, ElementType::U16).unwrap();
