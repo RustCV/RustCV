@@ -15,6 +15,8 @@ readme = "README.md"
 [features]
 default = []
 turbojpeg = ["rustcv-camera/turbojpeg"]
+uvc = ["rustcv-camera/uvc"]
+libcamera = ["rustcv-camera/libcamera"]
 
 [dependencies]
 rustcv-camera = { version = "0.5.1", path = "../rustcv-camera" }

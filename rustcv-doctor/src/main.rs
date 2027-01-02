@@ -1,8 +1,8 @@
 //! `rustcv-doctor` — One-command hardware diagnostic CLI for RustCV cameras.
 //!
-//! Prints host platform metadata, OS camera permission status, USB bus topology, native
-//! capture modes, hardware control availability, and executes a configurable real-time
-//! capture jitter and frame-drop soak probe.
+//! Prints host platform metadata, OS camera permission status, active and compiled capture
+//! backends, USB bus topology, native capture modes, hardware control availability, and
+//! executes a configurable real-time capture jitter and frame-drop soak probe.
 
 #![warn(missing_docs)]
 
@@ -10,14 +10,98 @@ use std::num::NonZeroU32;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use rustcv_camera::{Camera, CameraConfig, CameraError, Mat, PermissionStatus};
+use rustcv_camera::{
+    Camera, CameraBackend, CameraConfig, CameraError, DeviceInfo, Mat, PermissionStatus,
+    PlatformBackend,
+};
 
 /// Maximum allowed capture soak duration in seconds (1 hour).
 const MAX_DURATION_SECS: u64 = 3600;
 
+/// Capture backend selection (`--backend native|uvc|libcamera`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum BackendChoice {
+    /// Native OS camera backend (`PlatformBackend`).
+    #[default]
+    Native,
+    /// Pure-Rust userspace UVC 1.1/1.5 backend (`--features uvc`).
+    Uvc,
+    /// Experimental Linux `libcamera` HAL backend (`--features libcamera`).
+    Libcamera,
+}
+
+impl BackendChoice {
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw.to_ascii_lowercase().as_str() {
+            "native" => Ok(Self::Native),
+            "uvc" => Ok(Self::Uvc),
+            "libcamera" => Ok(Self::Libcamera),
+            other => Err(format!(
+                "invalid --backend '{other}' (expected one of: native, uvc, libcamera)"
+            )),
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::Uvc => "uvc",
+            Self::Libcamera => "libcamera",
+        }
+    }
+
+    const fn is_compiled_in(self) -> bool {
+        match self {
+            Self::Native => true,
+            Self::Uvc => cfg!(all(feature = "uvc", not(target_arch = "wasm32"))),
+            Self::Libcamera => cfg!(all(target_os = "linux", feature = "libcamera")),
+        }
+    }
+
+    const fn compile_hint(self) -> Option<&'static str> {
+        if self.is_compiled_in() {
+            return None;
+        }
+        match self {
+            Self::Native => None,
+            Self::Uvc => Some(
+                "UVC userspace backend is not enabled in this build. Rebuild with: \
+                 cargo run -p rustcv-doctor --features uvc -- --backend uvc",
+            ),
+            Self::Libcamera => {
+                if cfg!(target_os = "linux") {
+                    Some(
+                        "Linux libcamera backend is not enabled in this build. Rebuild with: \
+                         cargo run -p rustcv-doctor --features libcamera -- --backend libcamera",
+                    )
+                } else {
+                    Some(
+                        "libcamera backend is only supported on Linux (rebuild on Linux with \
+                         --features libcamera).",
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// Return the list of capture backend names compiled into this binary.
+fn compiled_backends() -> Vec<&'static str> {
+    let mut list = vec!["native"];
+    if BackendChoice::Uvc.is_compiled_in() {
+        list.push("uvc");
+    }
+    if BackendChoice::Libcamera.is_compiled_in() {
+        list.push("libcamera");
+    }
+    list
+}
+
 /// Parsed command-line options for `rustcv-doctor`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CliArgs {
+    /// Capture backend to probe.
+    backend: BackendChoice,
     /// Device index or stable platform ID (`None` = auto-pick first discovered camera).
     device: Option<String>,
     /// Requested capture width.
@@ -39,6 +123,7 @@ struct CliArgs {
 impl Default for CliArgs {
     fn default() -> Self {
         Self {
+            backend: BackendChoice::Native,
             device: None,
             width: 640,
             height: 480,
@@ -67,6 +152,12 @@ where
             }
             "--no-capture" => args.no_capture = true,
             "--max-fps" => args.max_fps = true,
+            "--backend" => {
+                let val = it.next().ok_or_else(|| {
+                    "--backend requires one of: native, uvc, libcamera".to_string()
+                })?;
+                args.backend = BackendChoice::parse(val.as_ref())?;
+            }
             "--device" => {
                 let val = it
                     .next()
@@ -133,6 +224,7 @@ fn print_help() {
          USAGE:\n\
            rustcv-doctor [OPTIONS]\n\n\
          OPTIONS:\n\
+           --backend <NAME>      Capture backend: native|uvc|libcamera (default: native)\n\
            --device <ID|INDEX>   Camera index or stable platform ID (default: first device)\n\
            --width <PX>          Requested width in pixels (default: 640)\n\
            --height <PX>         Requested height in pixels (default: 480)\n\
@@ -175,7 +267,7 @@ fn compute_jitter(samples_ms: &[f64]) -> Option<JitterSummary> {
     })
 }
 
-fn backend_name() -> &'static str {
+fn native_backend_name() -> &'static str {
     #[cfg(target_os = "linux")]
     {
         "Linux V4L2 (direct ioctl + mmap)"
@@ -188,10 +280,90 @@ fn backend_name() -> &'static str {
     {
         "Windows Media Foundation (MSMF)"
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "android")]
+    {
+        "Android Camera2 NDK (libcamera2ndk + libmediandk)"
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "android"
+    )))]
     {
         "Unsupported OS"
     }
+}
+
+fn active_backend_description(choice: BackendChoice) -> &'static str {
+    match choice {
+        BackendChoice::Native => native_backend_name(),
+        BackendChoice::Uvc => "Userspace UVC 1.1/1.5 (nusb)",
+        BackendChoice::Libcamera => "Linux libcamera HAL (experimental)",
+    }
+}
+
+fn list_devices_for_backend(choice: BackendChoice) -> Result<Vec<DeviceInfo>, String> {
+    if let Some(hint) = choice.compile_hint() {
+        return Err(hint.to_string());
+    }
+    match choice {
+        BackendChoice::Native => Camera::list_devices().map_err(|e| e.to_string()),
+        BackendChoice::Uvc => {
+            #[cfg(all(feature = "uvc", not(target_arch = "wasm32")))]
+            {
+                rustcv_camera::UvcBackend::list_devices().map_err(|e| e.to_string())
+            }
+            #[cfg(not(all(feature = "uvc", not(target_arch = "wasm32"))))]
+            {
+                unreachable!("guarded by compile_hint")
+            }
+        }
+        BackendChoice::Libcamera => {
+            #[cfg(all(target_os = "linux", feature = "libcamera"))]
+            {
+                rustcv_camera::LibcameraBackend::list_devices().map_err(|e| e.to_string())
+            }
+            #[cfg(not(all(target_os = "linux", feature = "libcamera")))]
+            {
+                unreachable!("guarded by compile_hint")
+            }
+        }
+    }
+}
+
+fn open_camera_for_backend(
+    choice: BackendChoice,
+    target_id: &str,
+    cfg: CameraConfig,
+) -> Result<Camera<Box<dyn CameraBackend>>, String> {
+    if let Some(hint) = choice.compile_hint() {
+        return Err(hint.to_string());
+    }
+    let backend: Box<dyn CameraBackend> = match choice {
+        BackendChoice::Native => Box::new(PlatformBackend::new()),
+        BackendChoice::Uvc => {
+            #[cfg(all(feature = "uvc", not(target_arch = "wasm32")))]
+            {
+                Box::new(rustcv_camera::UvcBackend::new())
+            }
+            #[cfg(not(all(feature = "uvc", not(target_arch = "wasm32"))))]
+            {
+                unreachable!("guarded by compile_hint")
+            }
+        }
+        BackendChoice::Libcamera => {
+            #[cfg(all(target_os = "linux", feature = "libcamera"))]
+            {
+                Box::new(rustcv_camera::LibcameraBackend::new())
+            }
+            #[cfg(not(all(target_os = "linux", feature = "libcamera")))]
+            {
+                unreachable!("guarded by compile_hint")
+            }
+        }
+    };
+    Camera::from_backend(backend, target_id, cfg).map_err(|e| e.to_string())
 }
 
 fn main() -> ExitCode {
@@ -208,6 +380,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    let compiled = compiled_backends();
     println!("============================================================");
     println!("  RustCV Doctor v{}", env!("CARGO_PKG_VERSION"));
     println!("============================================================");
@@ -216,7 +389,12 @@ fn main() -> ExitCode {
         std::env::consts::OS,
         std::env::consts::ARCH
     );
-    println!("Capture Backend:   {}", backend_name());
+    println!(
+        "Active Backend:    {} — {}",
+        args.backend.as_str(),
+        active_backend_description(args.backend)
+    );
+    println!("Compiled Backends: {}", compiled.join(", "));
     println!("SIMD Backend:      {}", rustcv_camera::simd_backend());
     println!(
         "MJPEG Decoder:     {}",
@@ -230,7 +408,12 @@ fn main() -> ExitCode {
     println!("Permission Status: {perm:?}");
     println!();
 
-    let devices = match Camera::list_devices() {
+    if let Some(hint) = args.backend.compile_hint() {
+        eprintln!("error: {hint}");
+        return ExitCode::FAILURE;
+    }
+
+    let devices = match list_devices_for_backend(args.backend) {
         Ok(list) => list,
         Err(e) => {
             eprintln!("Device enumeration failed: {e}");
@@ -241,7 +424,7 @@ fn main() -> ExitCode {
     if devices.is_empty() {
         println!("Detected Cameras:  0");
         if args.device.is_none() {
-            if perm == PermissionStatus::Denied {
+            if args.backend == BackendChoice::Native && perm == PermissionStatus::Denied {
                 eprintln!(
                     "Camera permission is denied. Grant OS camera access (or add user to 'video' group on Linux)."
                 );
@@ -290,11 +473,13 @@ fn main() -> ExitCode {
     }
 
     println!(
-        "--- Live Capture Probe ({}s) on '{}' ---",
-        args.duration_secs, target_id
+        "--- Live Capture Probe ({}s, backend={}) on '{}' ---",
+        args.duration_secs,
+        args.backend.as_str(),
+        target_id
     );
 
-    let mut cam = match Camera::open_by_id(&target_id, cfg) {
+    let mut cam = match open_camera_for_backend(args.backend, &target_id, cfg) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("Failed to open camera '{target_id}': {e}");
@@ -387,6 +572,8 @@ mod tests {
 
         let parsed = parse_args([
             "rustcv-doctor",
+            "--backend",
+            "uvc",
             "--device",
             "/dev/video2",
             "--width",
@@ -399,6 +586,7 @@ mod tests {
             "--no-capture",
         ])
         .unwrap();
+        assert_eq!(parsed.backend, BackendChoice::Uvc);
         assert_eq!(parsed.device.as_deref(), Some("/dev/video2"));
         assert_eq!((parsed.width, parsed.height), (1280, 720));
         assert!(parsed.max_fps);
@@ -418,5 +606,77 @@ mod tests {
         assert!((j.avg_ms - 50.5).abs() < 1e-6);
         assert_eq!(j.p95_ms, 95.0);
         assert_eq!(j.p99_ms, 99.0);
+    }
+
+    #[test]
+    fn backend_flag_parses_valid_values_and_rejects_invalid() {
+        assert_eq!(
+            parse_args(["rustcv-doctor"]).unwrap().backend,
+            BackendChoice::Native
+        );
+        assert_eq!(
+            parse_args(["rustcv-doctor", "--backend", "native"])
+                .unwrap()
+                .backend,
+            BackendChoice::Native
+        );
+        assert_eq!(
+            parse_args(["rustcv-doctor", "--backend", "uvc"])
+                .unwrap()
+                .backend,
+            BackendChoice::Uvc
+        );
+        assert_eq!(
+            parse_args(["rustcv-doctor", "--backend", "UVC"])
+                .unwrap()
+                .backend,
+            BackendChoice::Uvc
+        );
+        assert_eq!(
+            parse_args(["rustcv-doctor", "--backend", "libcamera"])
+                .unwrap()
+                .backend,
+            BackendChoice::Libcamera
+        );
+
+        assert!(parse_args(["rustcv-doctor", "--backend"]).is_err());
+        assert!(parse_args(["rustcv-doctor", "--backend", "gstreamer"]).is_err());
+    }
+
+    #[test]
+    fn backend_capability_reporting_and_compile_hints_match_features() {
+        let compiled = compiled_backends();
+        assert!(compiled.contains(&"native"));
+        assert!(BackendChoice::Native.is_compiled_in());
+        assert!(BackendChoice::Native.compile_hint().is_none());
+
+        if cfg!(all(feature = "uvc", not(target_arch = "wasm32"))) {
+            assert!(compiled.contains(&"uvc"));
+            assert!(BackendChoice::Uvc.is_compiled_in());
+            assert!(BackendChoice::Uvc.compile_hint().is_none());
+        } else {
+            assert!(!compiled.contains(&"uvc"));
+            assert!(!BackendChoice::Uvc.is_compiled_in());
+            let hint = BackendChoice::Uvc
+                .compile_hint()
+                .expect("uvc compile hint when disabled");
+            assert!(hint.contains("--features uvc"), "unexpected hint: {hint}");
+        }
+
+        if cfg!(all(target_os = "linux", feature = "libcamera")) {
+            assert!(compiled.contains(&"libcamera"));
+            assert!(BackendChoice::Libcamera.is_compiled_in());
+            assert!(BackendChoice::Libcamera.compile_hint().is_none());
+        } else {
+            assert!(!compiled.contains(&"libcamera"));
+            assert!(!BackendChoice::Libcamera.is_compiled_in());
+            let hint = BackendChoice::Libcamera
+                .compile_hint()
+                .expect("libcamera compile hint when disabled");
+            assert!(
+                hint.contains("--features libcamera"),
+                "unexpected hint: {hint}"
+            );
+        }
     }
 }
