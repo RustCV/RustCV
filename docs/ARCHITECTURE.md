@@ -1,6 +1,6 @@
 # RustCV Architecture & Engineering Design
 
-This document describes the internal architecture, memory invariants, fixed-point SIMD arithmetic, parallel execution model, and AI/VLA zero-copy interoperability of **RustCV** (`v0.5.0` architecture baseline).
+This document describes the internal architecture, memory invariants, fixed-point SIMD arithmetic, parallel execution model, pure-Rust video containers, multi-backend camera HAL, and AI/VLA zero-copy interoperability of **RustCV** (`v0.6.0` architecture baseline).
 
 ---
 
@@ -25,8 +25,11 @@ flowchart TD
 
 ### Feature Isolation Principles
 - **`default = ["camera", "highgui", "imgcodecs"]`**: Out-of-the-box OpenCV ergonomics for desktop applications.
-- **`--no-default-features`**: Compiles `core` (`Mat`, `AlignedBuf`, `MatPool`, `F16`, CPU **DLPack v1.0**, `ScratchBuf`) and all `18+` `imgproc` operators with **only `thiserror`** — zero GUI, codec, camera, or async runtime dependencies, enabling compact `wasm32-unknown-unknown` builds (`~45.1 KiB` `+simd128` live demo on `rustcv.org`).
+- **`--no-default-features`**: Compiles `core` (`Mat`, `AlignedBuf`, `MatPool`, `F16`, CPU **DLPack v1.0**, `ScratchBuf`) and all `25+` `imgproc` operators (including `morphology`, `binary`, `contours`, `match_template`, and `calib`) with **only `thiserror`** — zero GUI, codec, camera, or async runtime dependencies, enabling compact `wasm32-unknown-unknown` builds (`~47.6 KiB` `+simd128` live demo on `rustcv.org`).
 - **Additive Opt-In Features**:
+  - `video-io`: enables pure-Rust video file reading/writing (`VideoCapture::from_file`, `VideoWriter`, RIFF/AVI, ISO BMFF/MP4, image sequences, and zero-decode `EncodedPacket` passthrough; enables `camera` + `imgcodecs`).
+  - `uvc`: enables the pure-Rust userspace USB Video Class 1.1/1.5 backend (`UvcBackend` via `nusb`, forwarded to `rustcv-camera/uvc`).
+  - `libcamera`: enables the experimental Linux `libcamera` HAL backend (`LibcameraBackend`, zero extra Rust crates, forwarded to `rustcv-camera/libcamera`).
   - `parallel`: enables `dep:rayon` and forwards `rustcv-camera?/parallel` so image processing and camera decoding share a single bounded thread pool.
   - `ndarray`: enables zero-copy 3D/4D `ndarray::ArrayView` / `ArrayViewMut` interop.
   - `ttf-font`: enables user-supplied TrueType/OpenType rendering via `ab_glyph` (the default `put_text` uses a zero-payload 95-char printable ASCII 5×7 bitmap renderer).
@@ -78,7 +81,16 @@ flowchart LR
     DEC --> OUT
 ```
 
-- **Zero-Cost Static by Default, Dynamic When Needed**: `Camera<B: CameraBackend = PlatformBackend>` monomorphizes directly to the native OS backend (`V4l2Backend`, `AvfBackend`, `MsmfBackend`) with zero vtable overhead, while `impl CameraBackend for Box<dyn CameraBackend>` enables runtime polymorphism (`VideoCapture::from_backend(...)`, `SimulatedCamera`, vendor GigE/GMSL2/RGB-D plugins).
+- **Zero-Cost Static by Default, Dynamic When Needed**: `Camera<B: CameraBackend = PlatformBackend>` monomorphizes directly to the native OS backend (`V4l2Backend`, `AvfBackend`, `MsmfBackend`, or `AndroidNdkBackend`) with zero vtable overhead, while `impl CameraBackend for Box<dyn CameraBackend>` enables runtime polymorphism (`VideoCapture::from_backend(...)`, `UvcBackend`, `LibcameraBackend`, `SimulatedCamera`, vendor GigE/GMSL2/RGB-D plugins).
+- **Non-V4L2 Capture Backends & `rustcv-doctor --backend`**:
+  - **Userspace UVC (`backend/uvc/`, `feature = "uvc"`)**: Pure-Rust USB VideoControl/VideoStreaming descriptor parser (`VC_HEADER`, `ITT_CAMERA`, `VC_PROCESSING_UNIT`, `VS_FORMAT_UNCOMPRESSED` YUY2/NV12/Y16, `VS_FORMAT_MJPEG`), UVC 1.0/1.1/1.5 `ProbeCommitControl` (26/34/48 B) wire codec, and bounded `UvcPayloadAssembler` (`FID`/`EOF`/`PTS`/`SCR`/`ERR` + `FrameDecodeLimits`) paired with `nusb` transport and `UvcControls`.
+  - **Android Camera2 NDK (`backend/android/`, `target_os = "android"`)**: Zero-bindgen `extern "C"` bindings over `libcamera2ndk` + `libmediandk` (API >= 24) and a pure-Rust `pack_yuv420_888_to_nv12` packer (planar/semi-planar/arbitrary pixel strides, row padding, odd dimensions, steady-state buffer reuse).
+  - **Experimental Linux `libcamera` (`backend/libcamera/`, `feature = "libcamera"`)**: Zero-extra-crate C++17 bridge (`bridge.h`/`bridge.cpp`, page-aligned DMABUF `mmap`, `ExposureTime`/`AnalogueGain` -> `FrameMetadata`) with pure-Rust DRM FourCC/colorimetry/bounds validation (`format.rs`) for modern ISP/MIPI CSI-2 pipelines.
+  - **`rustcv-doctor --backend native|uvc|libcamera`**: Reports active and compiled backends and routes discovery + live jitter/drop soak probing across backends.
+- **Pure-Rust `video-io` Container Layer (`rustcv/src/videoio/container/`, `feature = "video-io"`)**:
+  - Zero-C/FFmpeg in-memory & file RIFF/AVI (`AviDemuxer`/`AviMuxer`), ISO BMFF/MP4 (`Mp4Demuxer`/`Mp4Muxer`), and numbered image-sequence (`frame_%04d.png`) readers/writers powering `VideoCapture::from_file` and `VideoWriter`, enforcing `VideoDecodeLimits` and supporting zero-decode `EncodedPacket` (`Mjpeg`, `H264`, `H265`) passthrough alongside direct `PixelFormat::Y16` -> `ElementType::U16` decoding.
+- **Core `imgproc` Expansion (`rustcv/src/imgproc/`)**:
+  - Added `morphology.rs` (separable SIMD `erode`/`dilate`/`morphology_ex`), `binary.rs` (Union-Find `connected_components_with_stats`, exact Felzenszwalb-Huttenlocher L2 / L1 / Chebyshev `distance_transform`), `contours.rs` (Suzuki-Abe hierarchical `find_contours` + geometry metrics), `match_template.rs` (summed-area-table `match_template` + `min_max_loc`), and `calib.rs` (SplitMix64 RANSAC `find_homography` + Brown-Conrady `init_undistort_rectify_map`/`undistort`), plus 16-bit `ElementType::U16` PNG read/write in `imgcodecs`.
 - **Compile-Time Zero-Copy Safety**: `Camera::next_frame(&mut self) -> Result<Frame<'_>>` ties the borrowed frame slice directly to `&mut self`, preventing driver ring-buffer reuse (e.g., V4L2 `VIDIOC_QBUF`) while user code holds the slice.
 - **Dual `Mat` Boundary ([ADR-0001](./adr/0001-camera-mat-vs-core-mat-boundary.md))**: `rustcv_camera::Mat` is intentionally scoped to 8-bit `BGR24` decoded capture buffers (with zero-copy `Vec<u8>` handoff to `rustcv::Mat`). High-bit-depth and raw streams (`Y16`, `P010`, future `Z16`/Bayer/encoded passthrough) travel via `Frame<'_>` / `RawFrame<'_>` and decode directly into `rustcv::Mat`.
 - **Deterministic Cancellation & Atomic Rollback**: `FrameSlot` (Always-Latest ring slot) + `CancelHandle` (plus Linux `eventfd` / macOS `pthread_cond_timedwait`) unblock waiting reads cleanly on timeout, USB disconnect, or shutdown. `set_resolution()` rolls back atomically to the previous working configuration if hardware rejects a hot-reload.
@@ -95,7 +107,7 @@ Both `rustcv` and `rustcv-camera` expose `simd_backend() -> &'static str`:
 | :--- | :--- | :---: | :--- |
 | **`x86_64`** | Runtime `is_x86_feature_detected!("avx2")` + `#[target_feature(enable = "avx2")]` | `"avx2"` / `"scalar"` | Safe on pre-AVX2 CPUs without `-C target-cpu=native` |
 | **`aarch64`** | Compile-time baseline `target_feature = "neon"` | `"neon"` | Always available on ARM64 (Apple Silicon, RK3588, Jetson) |
-| **`wasm32`** | Compile-time `target_feature = "simd128"` | `"wasm-simd128"` / `"scalar"` | Enabled via `-C target-feature=+simd128` (`45.1 KiB` demo) |
+| **`wasm32`** | Compile-time `target_feature = "simd128"` | `"wasm-simd128"` / `"scalar"` | Enabled via `-C target-feature=+simd128` (`~47.6 KiB` demo) |
 | **`riscv64gc`** | Branchless fixed-width `slice::as_chunks` scalar loops | `"scalar"` (`"rvv"` reserved) | Auto-vectorizable under LLVM `-C target-feature=+v` while preserving `MSRV 1.88`; runtime-verified on `qemu-riscv64` in CI |
 
 ### 4.2 Fixed-Point Arithmetic & 0-LSB Bit-Exact Parity
@@ -172,5 +184,7 @@ Under `features = ["ndarray"]`, `MatElement` (`u8`, `u16`, `i16`, `F16`, `f32`) 
   - Real Linux kernel V4L2 `vivid` driver integration testing (`rustcv-camera/tests/vivid_v4l2.rs`).
   - ARM64 Linux (`aarch64-unknown-linux-gnu`) cross-compile verification.
   - **RISC-V 64 (`riscv64gc-unknown-linux-gnu`)** cross-compile + real **`qemu-riscv64`** runtime test execution.
+  - **Android (`aarch64-linux-android`)** Camera2 NDK cross-compile & Rustdoc verification.
+  - **Dynamic Safety (`.github/workflows/security-verify.yml`)**: Miri (`-Zmiri-strict-provenance`) across `core`, Wave 2 `imgproc`, `videoio::container`, and pure-Rust `uvc`/`android::yuv`/`libcamera::format` modules, plus 6 ASAN libFuzzer targets (`fuzz_mjpeg_dht_and_decode`, `fuzz_imgcodecs_imdecode`, `fuzz_dlpack_import`, `fuzz_imgproc_ops`, `fuzz_video_container_demux`, `fuzz_uvc_descriptor_and_payload`).
   - WebAssembly (`wasm32-unknown-unknown` scalar & `+simd128`) check + `< 60 KiB` bundle gate.
   - Guided 3-platform physical hardware QA harness (`tools/qa` + `scripts/qa-{linux,macos,windows}.*`).

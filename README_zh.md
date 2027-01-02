@@ -44,19 +44,23 @@
   - **色彩、变换、金字塔与直方图**：`cvt_color`（7 种转换）、`flip`、`rotate`、高斯金字塔（`pyr_down`/`pyr_up`）以及直方图与均衡化（`calc_hist`/`calc_hist_view`/`equalize_hist`）。
   - **缩放与几何映射**：`resize`（`Nearest`/`Bilinear`）、YOLO/VLA `letterbox`（含 `LetterboxInfo` 检测框坐标反映射）、`get_rotation_matrix_2d`、`warp_affine`、`warp_perspective` 与 `F32` 查表 `remap`。
   - **滤波、边缘与对比度**：可分离 `gaussian_blur`（`3×3`/`5×5`）、`box_blur`、`sharpen`、`sobel`、完整四阶段 `canny`、`threshold`（`Binary`/`Mean`/`Otsu`）、`clahe` 与 `apply_color_map`（`Jet`/`Inferno`）。
+  - **形态学、轮廓、模板匹配与标定**：可分离 SIMD `erode`/`dilate`/`morphology_ex`、`connected_components_with_stats`、精确 `distance_transform`（`L1`/`L2`/`C`）、Suzuki-Abe `find_contours` 及几何指标、`match_template` + `min_max_loc`、RANSAC `find_homography` 与 Brown-Conrady `undistort`。
   - **2D 绘图原语**：`rectangle`、`line`、`circle`、`polylines`（空心与实心填充）、内置零负担 95 字符 5×7 点阵 `put_text`，并支持可选 `ttf-font` 加载自定义 TrueType/中文字体。
 - 🤖 **AI / VLA 零拷贝推理桥接**：
   - **单遍融合预处理**：`blob_from_image_into`（内置 `BlobConfig::{yolov8, imagenet, vla_clip}` 预设）单次遍历融合 `Letterbox/Resize + BGR→RGB + (px * scale - mean) / std + HWC→CHW`（支持 `F32`/`F16`），Apple M4 上 720p→640×640 YOLOv8 仅 ~326 µs（~3,067 FPS）。
   - **零依赖 CPU DLPack v1.0 与 `ndarray`**：纯 Rust `#[repr(C)]` `DLTensor` / `DLManagedTensor` / `DLManagedTensorVersioned`（`kDLCPU = 1`）零拷贝导出与校验导入，外加可选 `features = ["ndarray"]` 步长感知 3D/4D 零拷贝视图（`as_array_view3`/`as_array_view4`）。
-- 🖼️ **生产级加固 `imgcodecs` 与 `highgui`**：
-  - 文件与内存编解码 `imread`/`imwrite`/`imdecode`/`imencode`（PNG/JPEG/BMP、1/3/4 通道 Stride 支持），自动应用 **EXIF 旋转方向（`1`–`8`）**，内置 `ImageDecodeLimits` 防解压炸弹。
+- 🖼️ **生产级加固 `imgcodecs`、纯 Rust `video-io` 与 `highgui`**：
+  - 文件与内存编解码 `imread`/`imwrite`/`imdecode`/`imencode`（8-bit PNG/JPEG/BMP 与 16-bit `U16` PNG、1/3/4 通道 Stride 支持），自动应用 **EXIF 旋转方向（`1`–`8`）**，内置 `ImageDecodeLimits` 防解压炸弹。
+  - 可选 `video-io` 特性：纯 Rust `VideoCapture::from_file`、`VideoWriter`、AVI/MP4/图像序列容器与零解码 `EncodedPacket`（`Mjpeg`/`H264`/`H265`）透传（零 C/FFmpeg 依赖）。
   - 跨平台 `minifb 0.28` 预览窗口，支持窗口关闭检测（`is_window_open`）、步长渲染与完整键盘映射。
 - 🎥 **可插拔相机 HAL（`CameraBackend`）与生产级加固驱动**：
   - 公开零开销 `CameraBackend` trait（`Camera<B = PlatformBackend>` + `Box<dyn CameraBackend>`）、`Camera::list_devices()`（含 USB `bus_info` 拓扑）与 `open_by_id()`、权限预检 `permission_status()`、`timeout()` + 跨线程 `CancelHandle`、同步硬件控制 `CameraControls`（曝光/增益/对焦/白平衡）、双时间戳与 `StreamStats`、热切分辨率失败自动回滚、色彩空间感知解码 + MJPEG 缺失 DHT 自动修复，以及一键体检工具 **`rustcv-doctor`**。
-  - **Linux（`x86_64` / `aarch64` / `riscv64gc`）**：直接 `V4L2` `ioctl` + `mmap` + `poll`/`eventfd` 取消唤醒（无 `libv4l` C 依赖）、`max_fps()`、防低光降帧与 V4L2 硬件控制。
+  - **Linux（`x86_64` / `aarch64` / `riscv64gc`）**：直接 `V4L2` `ioctl` + `mmap` + `poll`/`eventfd` 取消唤醒（无 `libv4l` C 依赖）、`max_fps()`、防低光降帧与 V4L2 硬件控制，以及可选实验性 `libcamera` HAL 后端（`--features libcamera`）。
   - **macOS（`aarch64` / `x86_64`）**：原生 `AVFoundation` ObjC 桥接（`AVCaptureDeviceDiscoverySession`、`pthread_cond_timedwait`、精选 `activeFormat` 与 UVC 离散帧率协商、`vImage` 回退）。
   - **Windows（`x86_64`）**：原生同步 `MediaFoundation`（MSMF），支持 `FrameSlot` 超时/拔线断连唤醒、负步长 2D 拷贝与 `IAMCameraControl`/`IAMVideoProcAmp` 控制。
-  - **WebAssembly（`wasm32`）**：核心 `Mat` + `imgproc` 关闭默认特性后编译为 ~45.1 KiB `+simd128` WASM（[在线体验](https://rustcv.org/zh/)）。
+  - **Android（`aarch64` / `armv7` / `x86_64`）**：原生 Camera2 NDK 后端（`libcamera2ndk` + `libmediandk`，API >= 24）与纯 Rust `YUV_420_888 → NV12` 打包器。
+  - **用户态 UVC（`--features uvc`）**：基于 `nusb` 的跨平台纯 Rust USB Video Class 1.1/1.5 后端（`UvcBackend`）。
+  - **WebAssembly（`wasm32`）**：核心 `Mat` + `imgproc` 关闭默认特性后编译为 `< 50 KiB` `+simd128` WASM（[在线体验](https://rustcv.org/zh/)）。
 
 ## 🖥️ 平台与架构支持 (Platform & Architecture Support)
 
@@ -65,7 +69,7 @@
 | **Linux**（`x86_64`、`aarch64`、`riscv64gc`） | **V4L2** + **AVX2 / NEON / RISC-V 标量** | 🟢 稳定支持 | 直接 `ioctl` + `mmap` 零拷贝采集，SIMD YUYV/NV12/MJPEG 解码，硬件控制，RISC-V 64 QEMU CI 实测。 |
 | **macOS**（`aarch64`、`x86_64`） | **AVFoundation** + **NEON / AVX2** | 🟢 稳定支持 | 薄 ObjC 桥接，原生 `activeFormat` 与 UVC 离散帧率协商，`max_fps()`，动态热重载。 |
 | **Windows**（`x86_64`） | **MSMF** + **AVX2** | 🟢 稳定支持 | 纯同步 Media Foundation（`YUYV`/`NV12`/`BGRA32`/`MJPEG`），2D Stride 拷贝，`max_fps()`，动态热重载。 |
-| **Web**（`wasm32-unknown-unknown`） | **WASM (`+simd128`)** | 🟢 已支持 | 纯 Rust `Mat`、`imgproc`、融合 `blob` 及可选 `imgcodecs`/`ndarray`（官网 ~45.1 KiB [在线体验](https://rustcv.org/zh/)）。 |
+| **Web**（`wasm32-unknown-unknown`） | **WASM (`+simd128`)** | 🟢 已支持 | 纯 Rust `Mat`、`imgproc`、融合 `blob` 及可选 `imgcodecs`/`ndarray`（官网 ~47.6 KiB [在线体验](https://rustcv.org/zh/)）。 |
 
 ## 📦 安装与特性裁剪 (Installation & Features)
 
@@ -92,7 +96,10 @@ rustcv = "0.5"
 | :--- | :---: | :--- |
 | `camera` | 是 | 跨平台同步零拷贝采集（`videoio` 与 `rustcv-camera` 类型重导出）。 |
 | `highgui` | 是 | 跨平台桌面预览窗口（`minifb 0.28`）。 |
-| `imgcodecs` | 是 | PNG/JPEG/BMP 文件与内存编解码（`image 0.25`），含 EXIF 自动校正与安全限制。 |
+| `imgcodecs` | 是 | PNG/JPEG/BMP 文件与内存编解码（`image 0.25`，含 16-bit PNG `U16`），含 EXIF 自动校正与安全限制。 |
+| `video-io` | 否 | 纯 Rust 视频容器读写（`VideoCapture::from_file`、`VideoWriter`、AVI/MP4/图像序列、`EncodedPacket` 透传；自动启用 `camera` + `imgcodecs`）。 |
+| `uvc` | 否 | 纯 Rust 用户态 UVC 1.1/1.5 相机后端（基于 `nusb` 的 `UvcBackend`；自动启用 `camera`）。 |
+| `libcamera` | 否 | 实验性 Linux `libcamera` HAL 后端（面向 ISP/MIPI CSI-2 相机的 `LibcameraBackend`；自动启用 `camera`）。 |
 | `ttf-font` | 否 | 可选 TrueType 字体加载（`Font::from_file` / `Font::from_bytes` + `put_text_with_font`）。 |
 | `parallel` | 否 | 可选受控多核 Rayon 并行加速（`ParallelConfig` / `ParallelPool`），`imgproc` 与相机解码共享线程池。 |
 | `ndarray` | 否 | 可选零拷贝 `ndarray` 3D/4D 视图（`as_array_view3`、`as_array_view4`、可变及 ROI 视图）。 |
@@ -202,7 +209,7 @@ while let Ok(frame) = cam.next_frame() {
 
 ## 🧪 逐功能可运行示例、测试与基准
 
-每个核心模块均配有独立可运行 Example（`rustcv` 中 16 个示例有 **15 个完全无硬件安全运行**，外加 `rustcv-camera` 的 `colorimetry_and_limits_demo`，并全部在 CI 中自动冒烟验证）：
+每个核心模块均配有独立可运行 Example（`rustcv` 中 19 个示例有 **18 个完全无硬件安全运行**，外加 `rustcv-camera` 的 `colorimetry_and_limits_demo`，并全部在 CI 中自动冒烟验证）：
 
 | 示例名称 | 运行命令 | 核心演示内容 |
 | :--- | :--- | :--- |
@@ -216,6 +223,9 @@ while let Ok(frame) = cam.next_frame() {
 | **`resize_letterbox_demo`** | `cargo run --example resize_letterbox_demo -p rustcv` | `resize_into`（Nearest/Bilinear）+ YOLO/VLA `letterbox_into` 坐标反映射 |
 | **`warp_remap_demo`** | `cargo run --example warp_remap_demo -p rustcv` | `warp_affine_into`、`warp_perspective_into`、桶形畸变 LUT `remap_into` |
 | **`filter_edges_demo`** | `cargo run --example filter_edges_demo -p rustcv` | `gaussian_blur`、`box_blur`、`sharpen`、`sobel`、`canny`、`threshold`（Otsu）、`clahe`、伪彩 |
+| **`morphology_contours_demo`** | `cargo run --example morphology_contours_demo -p rustcv` | `morphology_ex`、`connected_components_with_stats`、L2 `distance_transform`、Suzuki-Abe `find_contours` |
+| **`homography_undistort_demo`** | `cargo run --example homography_undistort_demo -p rustcv` | RANSAC `find_homography`、Brown-Conrady `undistort_into`、`match_template_into` + `min_max_loc` |
+| **`video_io_demo`** | `cargo run --features video-io --example video_io_demo -p rustcv` | 纯 Rust AVI/MP4/图像序列 `VideoWriter` 与 `VideoCapture::from_file`、H.264 `EncodedPacket` 透传 |
 | **`simulation_demo`** | `cargo run --example simulation_demo -p rustcv` | 无硬件 `SimulatedCamera`（`CameraBackend`）→ `VideoCapture` 端到端采集与保存 |
 | **`custom_backend_demo`** | `cargo run --example custom_backend_demo -p rustcv` | 可插拔 `CameraBackend` HAL、`FrameSlot` 与异构 `Vec<Camera<Box<dyn CameraBackend>>>` |
 | **`cancel_timeout_rollback_demo`** | `cargo run --example cancel_timeout_rollback_demo -p rustcv` | `timeout()`、跨线程 `CancelHandle`、`StreamStats` 与热切分辨率原子回滚 |

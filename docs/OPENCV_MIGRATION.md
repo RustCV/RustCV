@@ -32,6 +32,10 @@ This cheat sheet maps common C++ (`cv::`) and Python (`cv2`) OpenCV workflows to
 | Hot-reload resolution | `cap.set_resolution(1920, 1080)?` | Atomic rollback to previous working mode if hardware rejects the switch. |
 | Hardware exposure / gain / focus / WB | `cap.controls()` (`CameraControls` trait) | Synchronous V4L2 / AVFoundation / MSMF controls. |
 | Zero-copy raw YUYV/NV12/MJPEG buffer | `Camera::open(0)?` -> `cam.next_frame()?` | Direct zero-copy `Frame<'_>` with dual sensor/host timestamps & `CancelHandle`. |
+| 16-bit thermal / depth `Y16` frame | `frame.decode_into_u16_mat_with_limits(&mut u16_mat, limits)?` | Direct `PixelFormat::Y16` decode into `ElementType::U16` single-channel `Mat` (or `decode_into_u16_mat(&mut u16_mat)?`). |
+| `cv::VideoCapture("clip.mp4")` / image sequence | `VideoCapture::from_file("clip.mp4")?` (feature `video-io`) | Pure-Rust AVI / MP4 / `frame_%04d.png` reader with `seek_frame` & `seek_timestamp_us` (zero FFmpeg). |
+| `cv::VideoWriter("out.mp4", ...)` | `VideoWriter::new("out.mp4", VideoCodec::Mjpeg, fps, w, h)?` (feature `video-io`) | Pure-Rust AVI (`RawBgr24`/`Mjpeg`) & MP4 (`Mjpeg`/`H264`/`H265` passthrough) writer + zero-decode `EncodedPacket`. |
+| Userspace UVC / Android / Linux `libcamera` | `UvcBackend` (`uvc`), `LibcameraBackend` (`libcamera`), Android `PlatformBackend` | Android uses `PlatformBackend` automatically via `Camera::open` / `VideoCapture::new`; `UvcBackend` & `LibcameraBackend` plug into `Camera::from_backend(...)` / `VideoCapture::from_backend(...)` or `rustcv-doctor --backend`. |
 | Mock / CI hardware-free camera | `VideoCapture::from_backend(SimulatedCamera::new(...), "sim0", cfg)?` | Plugs any custom `CameraBackend` HAL (GMSL2, GigE, RealSense, ROS2) seamlessly. |
 
 ---
@@ -60,6 +64,14 @@ Every allocating function has a zero-allocation `*_into` counterpart (`&mut Mat`
 | `cv::applyColorMap(gray, dst, COLORMAP_JET)` | `apply_color_map(&gray, ColorMap::{Jet, Inferno})?` | `apply_color_map_into(&gray, &mut dst, map)?` |
 | `cv::pyrDown` / `cv::pyrUp` | `pyr_down(&src)?` / `pyr_up(&src)?` | `pyr_down_into(&src, &mut dst, &mut scratch)?` / `pyr_up_into(...)` |
 | `cv::calcHist` / `cv::equalizeHist` | `calc_hist(&gray)?` / `equalize_hist(&gray)?` | `calc_hist_into(&gray, &mut hist)?` / `equalize_hist_into(&gray, &mut dst)?` |
+| `cv::getStructuringElement` + `erode` / `dilate` | `get_structuring_element(MorphShape::Rect, 3, 3)?` + `erode`/`dilate` | `erode_into(&src, &mut dst, &k, iters, &mut scratch)?` / `dilate_into(...)` |
+| `cv::morphologyEx` (`OPEN`/`CLOSE`/`GRADIENT`/`TOPHAT`/`BLACKHAT`) | `morphology_ex(&src, MorphOp::Open, &k, 1)?` | `morphology_ex_into(&src, &mut dst, op, &k, 1, &mut scratch)?` |
+| `cv::connectedComponentsWithStats` | `connected_components_with_stats(&mask, Connectivity::Eight)?` | `connected_components_with_stats_into(&mask, conn, &mut labels, &mut stats, &mut scratch)?` |
+| `cv::distanceTransform` (`DIST_L1`/`DIST_L2`/`DIST_C`) | `distance_transform(&mask, DistanceType::L2)?` | `distance_transform_into(&mask, &mut dist, dist_type, &mut scratch)?` |
+| `cv::findContours` + `contourArea` / `arcLength` / `boundingRect` / `convexHull` / `approxPolyDP` / `drawContours` | `find_contours(&mask, RetrievalMode::Tree, ContourApprox::Simple)?` + geometry helpers | `find_contours_into(&mask, mode, approx, &mut contours, &mut hierarchy, &mut scratch)?` |
+| `cv::matchTemplate` + `cv::minMaxLoc` | `match_template(&img, &tmpl, TemplateMatchMethod::CCoeffNormed)?` + `min_max_loc(&scores)?` | `match_template_into(&img, &tmpl, &mut scores, method, &mut scratch)?` |
+| `cv::findHomography` (RANSAC) | `find_homography(&src_pts, &dst_pts, Some(HomographyConfig::default()))?` | Deterministic SplitMix64 RANSAC + DLT refit -> `HomographyResult` (`warp_perspective_into`). |
+| `cv::initUndistortRectifyMap` / `cv::undistort` | `init_undistort_rectify_map(...)` / `undistort(&src, k, dist, ...)?` | `init_undistort_rectify_map_into(...)` / `undistort_into(..., &mut map_x, &mut map_y)?` |
 | `cv::rectangle` / `line` / `circle` / `polylines` / `putText` | `rectangle`, `line`, `circle`, `polylines`, `put_text` | Mutate `&mut Mat` in place (0 allocs; `ttf-font` feature adds `put_text_with_font`). |
 
 ---
@@ -92,7 +104,8 @@ Every allocating function has a zero-allocation `*_into` counterpart (`&mut Mat`
 | :--- | :--- | :--- |
 | `cv::imread(path, IMREAD_COLOR)` | `imgcodecs::imread(path)?` / `imgcodecs::imread_with_mode(path, ImreadMode::Color)?` | Auto-applies EXIF Orientation (`1`–`8`) & decompression-bomb `ImageDecodeLimits`. |
 | `cv::imdecode(buf, mode)` / `cv::imencode(".jpg", mat, ...)` | `imgcodecs::imdecode(bytes, mode)?` / `imgcodecs::imencode(ImageFormat::Jpeg, &mat)?` | Pure-Rust PNG/JPEG/BMP, works natively and on `wasm32`. |
-| `cv::imwrite(path, mat)` | `imgcodecs::imwrite(path, &mat)?` | Stride-aware 1/3/4-channel encoding. |
+| `cv::imwrite(path, mat)` | `imgcodecs::imwrite(path, &mat)?` | Atomic write; supports 8-bit 1/3/4ch (`U8`) and 16-bit PNG (`ElementType::U16`, 1/3/4ch). |
+| `cv::imread(path, IMREAD_UNCHANGED)` (16-bit depth/thermal PNG) | `imgcodecs::imread_with_mode(path, ImreadMode::Unchanged)?` | Preserves 16-bit PNG samples natively as `ElementType::U16` `Mat` (enforcing `ImageDecodeLimits`). |
 | `cv::imshow("win", mat)` + `cv::waitKey(1)` | `highgui::imshow("win", &mat)?` + `highgui::wait_key(1)?` | Blocking `wait_key(0)` matches OpenCV; `is_window_open("win")?` detects close button cleanly. |
 
 ---

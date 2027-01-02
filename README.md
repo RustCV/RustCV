@@ -44,19 +44,23 @@ It provides a unified Facade layer, allowing you to enjoy Rust's memory safety, 
   - **Color, Transforms & Pyramids**: `cvt_color` (7 modes), `flip`, `rotate`, Gaussian pyramids (`pyr_down`, `pyr_up`), and histograms (`calc_hist`, `calc_hist_view`, `equalize_hist`).
   - **Resize & Geometry**: `resize` (`Nearest`/`Bilinear`), YOLO/VLA `letterbox` (with `LetterboxInfo` inverse box/point mapping), `get_rotation_matrix_2d`, `warp_affine`, `warp_perspective`, and `F32` lookup-table `remap`.
   - **Filtering, Edges & Contrast**: Separable `gaussian_blur` (`3×3`/`5×5`), `box_blur`, `sharpen`, `sobel`, 4-stage `canny`, `threshold` (`Binary`/`Mean`/`Otsu`), `clahe`, and `apply_color_map` (`Jet`/`Inferno`).
+  - **Morphology, Contours, Matching & Calibration**: Separable SIMD `erode`/`dilate`/`morphology_ex`, `connected_components_with_stats`, exact `distance_transform` (`L1`/`L2`/`C`), Suzuki-Abe `find_contours` + geometry metrics, `match_template` + `min_max_loc`, RANSAC `find_homography`, and Brown-Conrady `undistort`.
   - **2D Drawing**: `rectangle`, `line`, `circle`, `polylines` (filled & stroked), built-in 95-char 5×7 ASCII `put_text`, plus optional `ttf-font` (`Font::from_file` / `put_text_with_font`).
 - **🤖 AI / VLA Zero-Copy Inference Bridge**:
   - **Single-Pass Fused Preprocessing**: `blob_from_image_into` (`BlobConfig::{yolov8, imagenet, vla_clip}`) fuses `Letterbox/Resize + BGR→RGB + (px * scale - mean) / std + HWC→CHW` (`F32`/`F16`) in one cache-resident pass (~326 µs / 3,067 FPS for 720p→640×640 YOLOv8 on Apple M4).
   - **Zero-Dependency CPU DLPack v1.0 & `ndarray`**: Standard `#[repr(C)]` `DLTensor` / `DLManagedTensor` / `DLManagedTensorVersioned` (`kDLCPU = 1`) zero-copy export & validated import, plus optional `features = ["ndarray"]` strided 3D/4D views (`as_array_view3`, `as_array_view4`).
-- **🖼️ Hardened `imgcodecs` & `highgui`**:
-  - File & in-memory `imread`/`imwrite`/`imdecode`/`imencode` (PNG/JPEG/BMP, 1/3/4ch strided), automatic **EXIF Orientation (`1`–`8`)**, and `ImageDecodeLimits` decompression-bomb defense.
+- **🖼️ Hardened `imgcodecs`, Pure-Rust `video-io` & `highgui`**:
+  - File & in-memory `imread`/`imwrite`/`imdecode`/`imencode` (8-bit PNG/JPEG/BMP + 16-bit `U16` PNG, 1/3/4ch strided), automatic **EXIF Orientation (`1`–`8`)**, and `ImageDecodeLimits` decompression-bomb defense.
+  - Opt-in `video-io` feature: pure-Rust `VideoCapture::from_file`, `VideoWriter`, AVI/MP4/image-sequence containers, and zero-decode `EncodedPacket` (`Mjpeg`/`H264`/`H265`) passthrough (zero C/FFmpeg dependency).
   - Cross-platform `minifb 0.28` preview windows with close detection (`is_window_open`), stride support, and expanded keyboard mapping.
 - **🎥 Pluggable Camera HAL (`CameraBackend`) & Hardened Native Drivers**:
   - Public `CameraBackend` trait (`Camera<B = PlatformBackend>` + `Box<dyn CameraBackend>`), `Camera::list_devices()` with USB `bus_info` topology & `open_by_id()`, pre-flight `permission_status()`, `timeout()` + cross-thread `CancelHandle`, synchronous `CameraControls` (exposure/gain/focus/WB), dual timestamps + `StreamStats`, atomic `set_resolution` rollback, colorimetry-aware decoders, automatic MJPEG missing-DHT repair, and the **`rustcv-doctor`** diagnostic CLI.
-  - **Linux (`x86_64` / `aarch64` / `riscv64gc`)**: Direct `V4L2` `ioctl` + `mmap` + `poll`/`eventfd` cancellation (no `libv4l` C dependency), `max_fps()`, low-light FPS lock, V4L2 `CameraControls`.
+  - **Linux (`x86_64` / `aarch64` / `riscv64gc`)**: Direct `V4L2` `ioctl` + `mmap` + `poll`/`eventfd` cancellation (no `libv4l` C dependency), `max_fps()`, low-light FPS lock, V4L2 `CameraControls`, plus optional experimental `libcamera` HAL backend (`--features libcamera`).
   - **macOS (`aarch64` / `x86_64`)**: Native `AVFoundation` Objective-C bridge (`AVCaptureDeviceDiscoverySession`, `pthread_cond_timedwait`, `activeFormat` + UVC discrete FPS negotiation, Accelerate `vImage` fallback).
   - **Windows (`x86_64`)**: Native synchronous `MediaFoundation` (MSMF) with `FrameSlot` timeout/disconnect safety, negative-pitch 2D stride copy, and `IAMCameraControl`/`IAMVideoProcAmp` controls.
-  - **WebAssembly (`wasm32`)**: Core `Mat` + `imgproc` compile with `default-features = false` to ~45.1 KiB `+simd128` WASM ([Live Demo](https://rustcv.org)).
+  - **Android (`aarch64` / `armv7` / `x86_64`)**: Native Camera2 NDK backend (`libcamera2ndk` + `libmediandk`, API >= 24) with pure-Rust `YUV_420_888 → NV12` packing.
+  - **Userspace UVC (`--features uvc`)**: Pure-Rust USB Video Class 1.1/1.5 backend (`UvcBackend` via `nusb`) across Linux, macOS, and Windows.
+  - **WebAssembly (`wasm32`)**: Core `Mat` + `imgproc` compile with `default-features = false` to `< 50 KiB` `+simd128` WASM ([Live Demo](https://rustcv.org)).
 
 ## 🖥️ Platform & Architecture Support
 
@@ -65,7 +69,7 @@ It provides a unified Facade layer, allowing you to enjoy Rust's memory safety, 
 | **Linux** (`x86_64`, `aarch64`, `riscv64gc`) | **V4L2** + **AVX2 / NEON / RISC-V scalar** | 🟢 Stable Support | Direct `ioctl` + `mmap` zero-copy capture, SIMD YUYV/NV12/MJPEG decode, `CameraControls`, RISC-V 64 QEMU-verified CI. |
 | **macOS** (`aarch64`, `x86_64`) | **AVFoundation** + **NEON / AVX2** | 🟢 Stable Support | Thin ObjC bridge, native `activeFormat` & UVC discrete FPS negotiation, `max_fps()`, dynamic hot-reload. |
 | **Windows** (`x86_64`) | **MSMF** + **AVX2** | 🟢 Stable Support | Pure synchronous Media Foundation (`YUYV`/`NV12`/`BGRA32`/`MJPEG`), 2D stride copy, `max_fps()`, dynamic hot-reload. |
-| **Web** (`wasm32-unknown-unknown`) | **WASM (`+simd128`)** | 🟢 Supported | Pure-Rust `Mat`, `imgproc`, fused `blob`, and optional `imgcodecs`/`ndarray` (~45.1 KiB live demo at [rustcv.org](https://rustcv.org)). |
+| **Web** (`wasm32-unknown-unknown`) | **WASM (`+simd128`)** | 🟢 Supported | Pure-Rust `Mat`, `imgproc`, fused `blob`, and optional `imgcodecs`/`ndarray` (`~47.6 KiB` live demo at [rustcv.org](https://rustcv.org)). |
 
 ## 📦 Installation & Feature Flags
 
@@ -92,7 +96,10 @@ rustcv = "0.5"
 | :--- | :---: | :--- |
 | `camera` | Yes | Synchronous zero-copy capture (`videoio` + re-exported `rustcv-camera` types). |
 | `highgui` | Yes | Cross-platform desktop preview windows (`minifb 0.28`). |
-| `imgcodecs` | Yes | PNG/JPEG/BMP file & memory codecs (`image 0.25`) with EXIF orientation & decode limits. |
+| `imgcodecs` | Yes | PNG/JPEG/BMP file & memory codecs (`image 0.25`, incl. 16-bit PNG `U16`) with EXIF orientation & decode limits. |
+| `video-io` | No | Pure-Rust video container reading/writing (`VideoCapture::from_file`, `VideoWriter`, AVI/MP4/image-sequence, `EncodedPacket` passthrough; enables `camera` + `imgcodecs`). |
+| `uvc` | No | Pure-Rust userspace UVC 1.1/1.5 camera backend (`UvcBackend` via `nusb`; enables `camera`). |
+| `libcamera` | No | Experimental Linux `libcamera` HAL backend (`LibcameraBackend` for ISP/MIPI CSI-2 cameras; enables `camera`). |
 | `ttf-font` | No | Optional TrueType font loading (`Font::from_file` / `Font::from_bytes` + `put_text_with_font`). |
 | `parallel` | No | Optional controllable multi-core Rayon acceleration (`ParallelConfig` / `ParallelPool`) shared across `imgproc` & camera decode. |
 | `ndarray` | No | Optional zero-copy `ndarray` 3D/4D views (`as_array_view3`, `as_array_view4`, mutable & ROI views). |
@@ -203,7 +210,7 @@ while let Ok(frame) = cam.next_frame() {
 
 ## 🧪 Runnable Examples, Tests & Benchmarks
 
-Every core capability ships with a dedicated runnable example (15 of 16 in `rustcv` plus `colorimetry_and_limits_demo` in `rustcv-camera` are **100% hardware-free safe** and smoke-tested in CI):
+Every core capability ships with a dedicated runnable example (18 of 19 in `rustcv` plus `colorimetry_and_limits_demo` in `rustcv-camera` are **100% hardware-free safe** and smoke-tested in CI):
 
 | Example | Command | Focus |
 | :--- | :--- | :--- |
@@ -217,6 +224,9 @@ Every core capability ships with a dedicated runnable example (15 of 16 in `rust
 | **`resize_letterbox_demo`** | `cargo run --example resize_letterbox_demo -p rustcv` | `resize_into` (`Nearest`/`Bilinear`) + YOLO/VLA `letterbox_into` inverse box projection |
 | **`warp_remap_demo`** | `cargo run --example warp_remap_demo -p rustcv` | `warp_affine_into`, `warp_perspective_into`, radial lens distortion `remap_into` |
 | **`filter_edges_demo`** | `cargo run --example filter_edges_demo -p rustcv` | `gaussian_blur`, `box_blur`, `sharpen`, `sobel`, `canny`, `threshold` (Otsu), `clahe`, colormaps |
+| **`morphology_contours_demo`** | `cargo run --example morphology_contours_demo -p rustcv` | `morphology_ex`, `connected_components_with_stats`, L2 `distance_transform`, Suzuki-Abe `find_contours` |
+| **`homography_undistort_demo`** | `cargo run --example homography_undistort_demo -p rustcv` | RANSAC `find_homography`, Brown-Conrady `undistort_into`, `match_template_into` + `min_max_loc` |
+| **`video_io_demo`** | `cargo run --features video-io --example video_io_demo -p rustcv` | Pure-Rust AVI/MP4/sequence `VideoWriter` & `VideoCapture::from_file` + H.264 `EncodedPacket` passthrough |
 | **`simulation_demo`** | `cargo run --example simulation_demo -p rustcv` | Hardware-free `SimulatedCamera` (`CameraBackend`) → `VideoCapture` end-to-end capture & save |
 | **`custom_backend_demo`** | `cargo run --example custom_backend_demo -p rustcv` | Pluggable `CameraBackend` HAL, `FrameSlot`, and heterogeneous `Vec<Camera<Box<dyn CameraBackend>>>` |
 | **`cancel_timeout_rollback_demo`** | `cargo run --example cancel_timeout_rollback_demo -p rustcv` | `timeout()`, cross-thread `CancelHandle`, `StreamStats`, and atomic `set_resolution` rollback |

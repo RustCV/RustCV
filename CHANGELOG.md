@@ -4,6 +4,23 @@ All notable changes to RustCV are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Core `imgproc` Expansion & 16-Bit PNG (`rustcv::imgproc`, `rustcv::imgcodecs`)**:
+  - **Morphology (`imgproc::morphology`)**: Added `get_structuring_element` (`Rect`, `Cross`, `Ellipse`), `erode`/`erode_into`, `dilate`/`dilate_into`, and `morphology_ex`/`morphology_ex_into` (`Open`, `Close`, `Gradient`, `TopHat`, `BlackHat`) with separable SIMD fast paths and 0 steady-state heap allocations.
+  - **Binary Analysis (`imgproc::binary`)**: Added 4/8-connected `connected_components` / `connected_components_with_stats_into` (bounding boxes, areas, centroids) and exact linear-time `distance_transform` / `distance_transform_into` (`L1`, Felzenszwalb-Huttenlocher `L2`, `C`).
+  - **Contours & Shape Geometry (`imgproc::contours`)**: Added Suzuki-Abe topological `find_contours` / `find_contours_into` (`External`, `List`, `CComp`, `Tree`; `None`/`Simple`) plus `contour_area`, `contour_area_signed`, `arc_length`, `bounding_rect`, `convex_hull`, `approx_poly_dp`, and `draw_contours`.
+  - **Template Matching & Calibration (`imgproc::match_template`, `imgproc::calib`)**: Added summed-area-table `match_template` / `match_template_into` (all 6 OpenCV methods) + `min_max_loc`, deterministic SplitMix64 RANSAC `find_homography`, and Brown-Conrady `init_undistort_rectify_map_into` / `undistort_into`.
+  - **16-Bit PNG (`imgcodecs`)**: Added native `ElementType::U16` PNG read (`ImreadMode::Unchanged`) and atomic write (`imwrite`/`imencode`) enforcing `ImageDecodeLimits`.
+- **Pure-Rust `video-io` Containers, `EncodedPacket` Passthrough & `Y16` Direct Decode (`rustcv::videoio`, `rustcv-camera`)**:
+  - Added opt-in `video-io` feature with pure-Rust RIFF/AVI (`AviDemuxer`/`AviMuxer`), ISO BMFF/MP4 (`Mp4Demuxer`/`Mp4Muxer`), and numbered image-sequence readers/writers powering `VideoCapture::from_file` (with `seek_frame`, `seek_timestamp_us`, `VideoDecodeLimits`) and `VideoWriter`, plus zero-decode `EncodedPacket` / `OwnedEncodedPacket` passthrough (`Mjpeg`, `H264`, `H265`).
+  - Added `fcc::{H264, HEVC, H265}`, `PixelFormat::is_compressed()`, and direct `PixelFormat::Y16` decoding into `ElementType::U16` `Mat` (`FrameDecodeExt::decode_into_u16_mat{,_with_limits}`).
+  - Added 3 hardware-free examples (`morphology_contours_demo`, `homography_undistort_demo`, `video_io_demo`) smoke-tested in CI.
+- **Non-V4L2 Capture Backends & `rustcv-doctor --backend` (`rustcv-camera`, `rustcv-doctor`)**:
+  - **Pure-Rust Userspace UVC Backend (`feature = "uvc"`)**: Added `UvcBackend` via `nusb` with pure-Rust UVC 1.1/1.5 VC/VS descriptor parser (`YUY2`/`NV12`/`Y16`/`MJPEG`), 26/34/48-byte `ProbeCommitControl` codec, bounded `UvcPayloadAssembler` (`FID`/`EOF`/`PTS`/`SCR`/`ERR`), `UvcControls` (`CameraControls`), and `FrameSlot` + `CancelHandle`.
+  - **Android Camera2 NDK Backend (`target_os = "android"`)**: Added zero-bindgen `AndroidNdkBackend` (`libcamera2ndk` + `libmediandk`, API >= 24) wired as `PlatformBackend` on Android, plus pure-Rust 0-`unsafe` `pack_yuv420_888_to_nv12` (planar/semi-planar/arbitrary strides, odd dimensions, steady-state capacity reuse).
+  - **Experimental Linux `libcamera` HAL Backend (`feature = "libcamera"`)**: Added zero-extra-crate `LibcameraBackend` with pure-Rust DRM FourCC/colorimetry/metadata/bounds validation (`format.rs`) and page-aligned DMABUF C++17 bridge (`bridge.h`/`bridge.cpp`).
+  - **`rustcv-doctor --backend`**: Added `--backend native|uvc|libcamera` selection, compiled backend capability summary, and actionable rebuild hints (`--features uvc` / `--features libcamera`).
+
 ### Performance (`rustcv::core::parallel`, `rustcv::simd`, `rustcv::imgproc`)
 - **Lock-Free Parallel Dispatch & Coarse Uniform Row Stripes (`core::parallel`)**:
   - Added a lock-free seqlock global configuration mirror (`GLOBAL_CONFIG_SEQ`, `GLOBAL_NUM_THREADS`, `GLOBAL_MIN_PIXELS`, `GLOBAL_MIN_ROWS_PER_CHUNK`) eliminating `RwLock` contention on hot `parallel_config()` / dispatch paths, plus coarse uniform stripe helpers (`chunk_rows_uniform`, `for_each_uniform_row_stripe_mut`, `for_each_uniform_row_range`, `for_each_uniform_row_stripe_pair_mut`, `for_each_tile_chunk_mut`) with 0 steady-state heap allocations.
@@ -46,9 +63,9 @@ All notable changes to RustCV are documented in this file.
 
 ### Security & Verification
 - **Isolated `cargo-fuzz` Harness (`fuzz/`)**:
-  - Added 4 libFuzzer targets (`fuzz_mjpeg_dht_and_decode`, `fuzz_imgcodecs_imdecode`, `fuzz_dlpack_import`, `fuzz_imgproc_ops`) excluded from the root workspace so `libfuzzer-sys` never affects `Cargo.lock` or published crates.
+  - Added 6 libFuzzer targets (`fuzz_mjpeg_dht_and_decode`, `fuzz_imgcodecs_imdecode`, `fuzz_dlpack_import`, `fuzz_imgproc_ops`, `fuzz_video_container_demux`, `fuzz_uvc_descriptor_and_payload`) excluded from the root workspace so `libfuzzer-sys` never affects `Cargo.lock` or published crates.
 - **Dedicated Miri & Fuzz CI Workflow (`.github/workflows/security-verify.yml`)**:
-  - Added strict `paths`-whitelisted, weekly-scheduled CI running Miri (`-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check`) across core unsafe/memory modules and smoke-fuzzing all 4 libFuzzer targets (covered by `ci_workflow_contract.rs`).
+  - Added strict `paths`-whitelisted, weekly-scheduled CI running Miri (`-Zmiri-strict-provenance`) across `core`, Wave 2 `imgproc`, `videoio::container`, and pure-Rust `rustcv-camera` (`hal`, `decode`, `uvc`, `android::yuv`, `libcamera::format`) modules, and smoke-fuzzing all 6 libFuzzer targets (covered by `ci_workflow_contract.rs`).
 
 ## [0.5.1] - 2026-12-31
 

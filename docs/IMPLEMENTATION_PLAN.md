@@ -194,28 +194,28 @@ This document details the engineering execution for **`v0.3.0`** (completed), **
 > Re-anchors RustCV cleanly as a high-performance pure-Rust computer vision framework while preserving `CameraBackend` HAL / `DLPack` / `F16` / `CHW` interoperability. Dataset & robotics middleware bridges (MCAP, LeRobot, ROS 2, Zenoh, Dora-rs) are scoped cleanly as independent external crates implementing `CameraBackend`.
 
 ### Wave 0: Roadmap & Planning Realignment
-- [ ] Realign [ROADMAP.md](./ROADMAP.md), [IMPLEMENTATION_PLAN.md](./IMPLEMENTATION_PLAN.md), and [PRODUCTION_STANDARDS.md](./PRODUCTION_STANDARDS.md) to the pure-vision `v0.6.0` scope (SIMD/L1-cache/parallel OpenCV `5.1.0` overtake, core `imgproc` expansion, pure-Rust `video-io`, non-V4L2 backends, and external ecosystem boundary for dataset/middleware bridges).
+- [x] Realign [ROADMAP.md](./ROADMAP.md), [IMPLEMENTATION_PLAN.md](./IMPLEMENTATION_PLAN.md), and [PRODUCTION_STANDARDS.md](./PRODUCTION_STANDARDS.md) to the pure-vision `v0.6.0` scope (SIMD/L1-cache/parallel OpenCV `5.1.0` overtake, core `imgproc` expansion, pure-Rust `video-io`, non-V4L2 backends, and external ecosystem boundary for dataset/middleware bridges).
 
 ### Wave 1: OpenCV `5.1.0` Performance Overtake (SIMD / L1-Cache / Parallel)
-- [ ] **Stage 1a — Parallel Runtime Lock-Free Fast Path & Uniform Stripe Tuning (`rustcv/src/core/parallel.rs`)**: Lock-free global `num_threads`/`min_pixels` mirror synchronized with `set_parallel_config` and `ParallelPool::install`, plus coarse uniform row-stripe chunking (`chunk_rows_uniform` / `for_each_uniform_row_stripe_mut`) eliminating over-splitting on `< 100 µs` memory-bound kernels with `0` steady-state allocations and `0 LSB` parity.
-- [ ] **Stage 1b — `cvt_color` LUT + SIMD (`BGR -> HSV`) & 2× Unrolled `BGR -> Gray` (`rustcv/src/simd/`, `rustcv/src/imgproc/color.rs`)**: Division-free `.rodata` reciprocal LUT `bgr_to_hsv_row` across scalar, ARM64 NEON, x86_64 AVX2, and WASM SIMD128 (0-LSB bit-exact over all RGB/delta/max combinations) and 32 px/iter unrolled `bgr_to_gray_row`.
-- [ ] **Stage 1c — Pyramids, Resize, Fused Blob & Warp/Remap SIMD + L1-Cache Tiling**: Full SIMD/cache/parallel acceleration for `pyr_down`/`pyr_up`, `resize_into`/`blob_from_image_into`, and `warp_affine`/`warp_perspective`.
-- [ ] **Stage 1d — Filtering, Histograms, CLAHE & Canny Optimization**: L1-cache-blocked / SIMD-accelerated `gaussian_blur`, 4-way unrolled bank-conflict-free `calc_hist`/`equalize_hist`, fused `clahe`, and optimized `canny` pipeline.
+- [x] **Stage 1a — Parallel Runtime Lock-Free Fast Path & Uniform Stripe Tuning (`rustcv/src/core/parallel.rs`)**: Lock-free global `num_threads`/`min_pixels` mirror synchronized with `set_parallel_config` and `ParallelPool::install`, plus coarse uniform row-stripe chunking (`chunk_rows_uniform` / `for_each_uniform_row_stripe_mut`) eliminating over-splitting on `< 100 µs` memory-bound kernels with `0` steady-state allocations and `0 LSB` parity.
+- [x] **Stage 1b — `cvt_color` LUT + SIMD (`BGR -> HSV`) & 2× Unrolled `BGR -> Gray` (`rustcv/src/simd/`, `rustcv/src/imgproc/color.rs`)**: Division-free `.rodata` reciprocal LUT `bgr_to_hsv_row` across scalar, ARM64 NEON, x86_64 AVX2, and WASM SIMD128 (0-LSB bit-exact over all RGB/delta/max combinations) and 32 px/iter unrolled `bgr_to_gray_row`.
+- [x] **Stage 1c — Pyramids, Resize, Fused Blob & Warp/Remap SIMD + L1-Cache Tiling**: Full SIMD/cache/parallel acceleration for `pyr_down`/`pyr_up`, `resize_into`/`blob_from_image_into`, and `warp_affine`/`warp_perspective`.
+- [x] **Stage 1d — Filtering, Histograms, CLAHE & Canny Optimization**: L1-cache-blocked / SIMD-accelerated `gaussian_blur`, 4-way unrolled bank-conflict-free `calc_hist`/`equalize_hist`, fused `clahe`, and optimized `canny` pipeline.
 
 ### Wave 2: Core `imgproc` Expansion & 16-bit PNG (`imgcodecs`)
-- [ ] **Morphology (`rustcv/src/imgproc/morphology.rs`)**: Structuring elements (`Rect`, `Cross`, `Ellipse`), `erode`/`erode_into`, `dilate`/`dilate_into`, and `morphology_ex`/`morphology_ex_into` (`Open`, `Close`, `Gradient`, `TopHat`, `BlackHat`) with `ScratchBuf` zero-alloc guarantee and SIMD separable fast paths.
-- [ ] **Binary Analysis & Shape Metrics (`rustcv/src/imgproc/`)**: `connected_components_with_stats`, `find_contours` + geometry metrics (`contour_area`, `arc_length`, `bounding_rect`, `convex_hull`, `approx_poly_dp`), and Euclidean/Manhattan `distance_transform`.
-- [ ] **Matching, Projective Geometry & Lens Undistortion (`rustcv/src/imgproc/`)**: `match_template` (`SqDiff`, `SqDiffNormed`, `CCorr`, `CCorrNormed`, `CCoeff`, `CCoeffNormed`), RANSAC `find_homography`, and `init_undistort_rectify_map` / `undistort` (building on `remap_into`).
-- [ ] **16-bit PNG (`rustcv/src/imgcodecs/`)**: Native `ElementType::U16` PNG read/write (`imread`/`imwrite`/`imdecode`/`imencode`) enforcing `ImageDecodeLimits` and decompression-bomb bounds.
+- [x] **Morphology (`rustcv/src/imgproc/morphology.rs`)**: Structuring elements (`Rect`, `Cross`, `Ellipse`), `erode`/`erode_into`, `dilate`/`dilate_into`, and `morphology_ex`/`morphology_ex_into` (`Open`, `Close`, `Gradient`, `TopHat`, `BlackHat`) with `ScratchBuf` zero-alloc guarantee and SIMD separable fast paths.
+- [x] **Binary Analysis & Shape Metrics (`rustcv/src/imgproc/`)**: `connected_components_with_stats`, `find_contours` + geometry metrics (`contour_area`, `arc_length`, `bounding_rect`, `convex_hull`, `approx_poly_dp`), and Euclidean/Manhattan `distance_transform`.
+- [x] **Matching, Projective Geometry & Lens Undistortion (`rustcv/src/imgproc/`)**: `match_template` (`SqDiff`, `SqDiffNormed`, `CCorr`, `CCorrNormed`, `CCoeff`, `CCoeffNormed`), RANSAC `find_homography`, and `init_undistort_rectify_map` / `undistort` (building on `remap_into`).
+- [x] **16-bit PNG (`rustcv/src/imgcodecs/`)**: Native `ElementType::U16` PNG read/write (`imread`/`imwrite`/`imdecode`/`imencode`) enforcing `ImageDecodeLimits` and decompression-bomb bounds.
 
 ### Wave 3: Pure-Rust `video-io` & `Y16` Direct Decode
-- [ ] **Pure-Rust `video-io` (`rustcv/src/videoio/`, feature-gated `video-io`)**: `VideoCapture::from_file` and `VideoWriter` (pure-Rust container/codec support, zero C/FFmpeg dependency), plus zero-decode `EncodedPacket` passthrough for recording/streaming.
-- [ ] **16-bit `Y16` Direct Decode (`rustcv-camera/src/decode/`)**: Direct `PixelFormat::Y16` decoding into `ElementType::U16` buffers with strict stride/bounds checks and `FrameDecodeLimits` enforcement.
+- [x] **Pure-Rust `video-io` (`rustcv/src/videoio/`, feature-gated `video-io`)**: `VideoCapture::from_file` and `VideoWriter` (pure-Rust AVI/MP4/image-sequence containers, zero C/FFmpeg dependency), plus zero-decode `EncodedPacket` passthrough for recording/streaming.
+- [x] **16-bit `Y16` Direct Decode (`rustcv-camera/src/decode/`)**: Direct `PixelFormat::Y16` decoding into `ElementType::U16` buffers with strict stride/bounds checks and `FrameDecodeLimits` enforcement, plus `H264`/`HEVC`/`H265` FourCC helpers.
 
 ### Wave 4: Non-V4L2 Capture Backends & Diagnostics
-- [ ] **Pure-Rust `uvc` Backend (`rustcv-camera/src/backend/uvc/`, `nusb`)**: Userspace USB Video Class discovery, descriptor parsing, streaming, and `CameraControls` via `nusb`.
-- [ ] **Android Camera2 NDK Backend (`rustcv-camera/src/backend/android/`)**: `CameraBackend` implementation over Android Camera2 NDK (`ACameraManager` / `AImageReader`) gated cleanly behind `target_os = "android"`.
-- [ ] **Experimental Linux `libcamera` Backend & `rustcv-doctor --backend`**: Feature-gated Linux `libcamera` HAL backend for modern ISP pipelines (Raspberry Pi 5, Intel IPU6, ARM64 SoCs) and `--backend` selection/probing in `rustcv-doctor`.
+- [x] **Pure-Rust `uvc` Backend (`rustcv-camera/src/backend/uvc/`, `nusb`)**: Userspace USB Video Class 1.1/1.5 discovery, descriptor & Probe/Commit parsing, bounded payload reassembly (`UvcPayloadAssembler`), streaming, `CameraControls` via `nusb`, and `fuzz_uvc_descriptor_and_payload` ASAN target.
+- [x] **Android Camera2 NDK Backend (`rustcv-camera/src/backend/android/`)**: `CameraBackend` implementation over Android Camera2 NDK (`ACameraManager` / `AImageReader`) + pure-Rust `pack_yuv420_888_to_nv12` gated cleanly behind `target_os = "android"`.
+- [x] **Experimental Linux `libcamera` Backend & `rustcv-doctor --backend`**: Feature-gated Linux `libcamera` HAL backend (zero extra Rust crates, page-aligned DMABUF C++17 bridge, pure-Rust DRM FourCC/colorimetry/metadata validation) and `--backend native|uvc|libcamera` selection/capability reporting in `rustcv-doctor`.
 
 ### `v0.6.0` Verification, Fuzz, Miri & Benchmark Gates
 - **Correctness & Zero-Alloc Gates**: `0 LSB` SIMD parity (`tests/simd_parity.rs`), `0 LSB` parallel parity (`tests/parallel_parity.rs`), Golden Reference accuracy (`tests/golden_imgproc.rs`), and `0` steady-state heap allocations across all `*_into` operators (`tests/zero_alloc.rs`, sequential and `--features parallel`).
@@ -232,11 +232,13 @@ cargo fmt --all -- --check
 cargo check --workspace --all-targets
 cargo clippy --workspace --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
-RUSTDOCFLAGS="-D warnings" cargo doc -p rustcv --no-deps --features camera,highgui,imgcodecs,ttf-font,parallel,ndarray
+RUSTDOCFLAGS="-D warnings" cargo doc -p rustcv --no-deps --features camera,highgui,imgcodecs,ttf-font,parallel,ndarray,video-io,uvc
 cargo test --workspace
 cargo test --doc --workspace
 cargo test -p rustcv --no-default-features
-cargo test -p rustcv --no-default-features --features parallel,ndarray
+cargo test -p rustcv --features parallel,ndarray,video-io
+cargo test -p rustcv-camera --features uvc
+cargo test -p rustcv-doctor --features uvc
 cargo check -p rustcv --no-default-features --features camera
 cargo check -p rustcv --target wasm32-unknown-unknown --no-default-features
 cargo check --manifest-path website/wasm/Cargo.toml --target wasm32-unknown-unknown
