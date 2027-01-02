@@ -63,6 +63,8 @@ pub use core::pool::{AlignedMatPool, MatPool, PooledAlignedMat, PooledMat};
 pub use core::simd_backend;
 pub use core::types::{Point, Rect, Scalar};
 pub use error::{Result, RustCvError};
+#[cfg(all(target_os = "linux", feature = "libcamera"))]
+pub use rustcv_camera::LibcameraBackend;
 #[cfg(all(feature = "uvc", not(target_arch = "wasm32")))]
 pub use rustcv_camera::UvcBackend;
 #[cfg(all(feature = "camera", not(target_arch = "wasm32")))]

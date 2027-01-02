@@ -46,6 +46,8 @@ mod videocapture;
 
 // ─── Public re-exports ──────────────────────────────────────────────────────
 
+#[cfg(all(target_os = "linux", feature = "libcamera"))]
+pub use backend::libcamera::LibcameraBackend;
 #[cfg(all(feature = "uvc", not(target_arch = "wasm32")))]
 pub use backend::uvc::UvcBackend;
 pub use backend::PlatformBackend;

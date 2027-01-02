@@ -18,6 +18,7 @@ turbojpeg = ["dep:turbojpeg"]
 tracing = ["dep:tracing"]
 parallel = ["dep:rayon"]
 uvc = ["dep:nusb"]
+libcamera = []
 
 [dependencies]
 thiserror = "2"

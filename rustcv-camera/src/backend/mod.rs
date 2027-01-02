@@ -37,6 +37,9 @@ mod unsupported;
 #[cfg(any(feature = "uvc", test))]
 pub mod uvc;
 
+#[cfg(any(all(target_os = "linux", feature = "libcamera"), test))]
+pub mod libcamera;
+
 #[cfg(any(target_os = "linux", target_os = "windows", test))]
 mod control_helpers;
 
