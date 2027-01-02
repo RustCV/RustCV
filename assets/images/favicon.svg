@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <title>RustCV Optical Field-of-View Adaptive Favicon</title>
+  <style>
+    .rust { fill: #FF5A1F; }
+    .cyan { fill: #38BDF8; }
+    .arc { fill: #F8FAFC; }
+    @media (prefers-color-scheme: light) {
+      .cyan { fill: #0284C7; }
+      .arc { fill: #0F172A; }
+    }
+  </style>
+  <path class="arc" d="M 74.60 103.88 A 44 44 0 1 1 74.60 24.12 L 66.57 41.34 A 25 25 0 1 0 66.57 86.66 Z"/>
+  <path class="rust" d="M 54 60 L 92 26 L 116 26 L 78 60 Z"/>
+  <path class="cyan" d="M 54 68 L 78 68 L 116 102 L 92 102 Z"/>
+</svg>

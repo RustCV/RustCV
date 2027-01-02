@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 96" width="320" height="96" fill="none" role="img" aria-label="RustCV (dark)">
+  <title>RustCV Horizontal Lockup (dark)</title>
+  <defs>
+    <linearGradient id="rcv-hl-r-dark" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FF7A3D"/>
+      <stop offset="100%" stop-color="#EA4A12"/>
+    </linearGradient>
+    <linearGradient id="rcv-hl-c-dark" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#0284C7"/>
+    </linearGradient>
+  </defs>
+  <g transform="translate(21 8) scale(0.625)">
+    <path d="M 74.60 103.88 A 44 44 0 1 1 74.60 24.12 L 66.57 41.34 A 25 25 0 1 0 66.57 86.66 Z" fill="#F8FAFC"/>
+    <path d="M 54 60 L 92 26 L 116 26 L 78 60 Z" fill="url(#rcv-hl-r-dark)"/>
+    <path d="M 54 68 L 78 68 L 116 102 L 92 102 Z" fill="url(#rcv-hl-c-dark)"/>
+  </g>
+  <text x="112" y="66.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', system-ui, sans-serif" font-size="52" letter-spacing="-1.6"><tspan font-weight="700" fill="#F8FAFC">Rust</tspan><tspan font-weight="500" fill="#38BDF8">CV</tspan></text>
+</svg>
