@@ -1,0 +1,107 @@
+name: Security Verification (Miri & Fuzz)
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rustcv/Cargo.toml"
+      - "rustcv/src/core/**"
+      - "rustcv/src/imgproc/**"
+      - "rustcv/src/imgcodecs/**"
+      - "rustcv/src/simd/**"
+      - "rustcv-camera/Cargo.toml"
+      - "rustcv-camera/src/decode/**"
+      - "rustcv-camera/src/hal/**"
+      - "rustcv-camera/src/mat.rs"
+      - "rustcv-camera/src/negotiate.rs"
+      - "rustcv-camera/src/simd/**"
+      - "fuzz/**"
+      - ".github/workflows/security-verify.yml"
+  pull_request:
+    branches: ["main"]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rustcv/Cargo.toml"
+      - "rustcv/src/core/**"
+      - "rustcv/src/imgproc/**"
+      - "rustcv/src/imgcodecs/**"
+      - "rustcv/src/simd/**"
+      - "rustcv-camera/Cargo.toml"
+      - "rustcv-camera/src/decode/**"
+      - "rustcv-camera/src/hal/**"
+      - "rustcv-camera/src/mat.rs"
+      - "rustcv-camera/src/negotiate.rs"
+      - "rustcv-camera/src/simd/**"
+      - "fuzz/**"
+      - ".github/workflows/security-verify.yml"
+  schedule:
+    # Weekly Miri & Fuzz smoke check (Mondays 04:00 UTC)
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: security-verify-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  miri:
+    name: Miri Strict Provenance & Alignment
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      MIRIFLAGS: "-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check"
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Rust nightly with Miri
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Miri on Core Unsafe & Memory Modules (rustcv)
+        shell: bash
+        run: |
+          cargo +nightly miri test -p rustcv --no-default-features --features ndarray --lib -- core::aligned core::dlpack core::f16 core::mat core::ndarray_interop core::pool
+          cargo +nightly miri test -p rustcv --no-default-features --features ndarray --test aligned_mat_safety --test mat_stride_safety
+
+      - name: Run Miri on Pure-Rust Camera Modules (rustcv-camera)
+        shell: bash
+        run: |
+          MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check -Zmiri-disable-isolation" cargo +nightly miri test -p rustcv-camera --lib -- hal::frame_slot negotiate mat decode::tests::mjpeg_missing_dht decode::tests::ensure_mjpeg_huffman_tables decode::tests::has_eoi_after_sos decode::tests::scratch_stage_guard decode::tests::turbojpeg_working_set decode::tests::yuyv_to_bgr_basic decode::tests::nv12_to_bgr_white_and_black_with_stride decode::tests::bgra32_to_bgr_with_stride
+
+  fuzz-smoke:
+    name: Cargo-Fuzz Compile & Smoke Run
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Rust nightly
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Install cargo-fuzz
+        shell: bash
+        run: |
+          cargo install --locked cargo-fuzz
+
+      - name: Build and Smoke-Fuzz All Targets
+        shell: bash
+        run: |
+          cargo +nightly fuzz build
+          cargo +nightly fuzz run fuzz_mjpeg_dht_and_decode -- -max_total_time=15 -rss_limit_mb=2048
+          cargo +nightly fuzz run fuzz_imgcodecs_imdecode -- -max_total_time=15 -rss_limit_mb=2048
+          cargo +nightly fuzz run fuzz_dlpack_import -- -max_total_time=15 -rss_limit_mb=2048
+          cargo +nightly fuzz run fuzz_imgproc_ops -- -max_total_time=15 -rss_limit_mb=2048

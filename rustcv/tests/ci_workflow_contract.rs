@@ -1037,6 +1037,53 @@ fn validate_macos_ci(wf: &Workflow) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_security_verify_ci(wf: &Workflow) -> Result<(), String> {
+    if wf.push_paths.is_empty() || wf.pull_request_paths.is_empty() {
+        return Err(
+            "`security-verify.yml` must define both `on.push.paths` and `on.pull_request.paths`"
+                .to_string(),
+        );
+    }
+
+    let push_set: BTreeSet<&str> = wf.push_paths.iter().map(String::as_str).collect();
+    let pr_set: BTreeSet<&str> = wf.pull_request_paths.iter().map(String::as_str).collect();
+    if push_set != pr_set || wf.push_paths.len() != wf.pull_request_paths.len() {
+        return Err(format!(
+            "`security-verify.yml` paths are out of sync: push={:?}, pull_request={:?}",
+            wf.push_paths, wf.pull_request_paths
+        ));
+    }
+
+    for required in [
+        "rustcv/src/core/**",
+        "rustcv/src/imgproc/**",
+        "rustcv/src/imgcodecs/**",
+        "rustcv-camera/src/decode/**",
+        "fuzz/**",
+    ] {
+        if !push_set.contains(required) {
+            return Err(format!(
+                "`security-verify.yml` missing trigger path `{required}`"
+            ));
+        }
+    }
+
+    for job_id in ["miri", "fuzz-smoke"] {
+        let job = wf
+            .jobs
+            .iter()
+            .find(|j| j.id == job_id)
+            .ok_or_else(|| format!("`security-verify.yml` missing `{job_id}` job"))?;
+        if job.continue_on_error {
+            return Err(format!(
+                "`security-verify.yml` job `{job_id}` must not set `continue-on-error: true`"
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Live Repository Workflow Contract Tests
 // ---------------------------------------------------------------------------
@@ -1047,13 +1094,24 @@ fn workflows_structural_sanity() {
         return;
     };
 
-    for file in ["ci.yml", "macos-ci.yml"] {
+    for file in ["ci.yml", "macos-ci.yml", "security-verify.yml"] {
         let path = dir.join(file);
         let content = fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
         parse_workflow(&content)
             .unwrap_or_else(|e| panic!("structural validation failed for {file}: {e}"));
     }
+}
+
+#[test]
+fn security_verify_ci_paths_and_jobs_are_valid() {
+    let Some(dir) = workflows_dir() else {
+        return;
+    };
+    let content =
+        fs::read_to_string(dir.join("security-verify.yml")).expect("read security-verify.yml");
+    let wf = parse_workflow(&content).expect("parse security-verify.yml");
+    validate_security_verify_ci(&wf).expect("security-verify.yml contract");
 }
 
 #[test]
