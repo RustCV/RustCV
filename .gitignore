@@ -11,5 +11,8 @@ tools/bench-opencv/rustcv-runner/target
 tools/bench-opencv/rustcv-runner/Cargo.lock
 tools/bench-opencv/build
 tools/bench-opencv/results
+fuzz/target
+fuzz/artifacts
+fuzz/corpus
 __pycache__/
 *.pyc

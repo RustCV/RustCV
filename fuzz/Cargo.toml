@@ -1,0 +1,43 @@
+[package]
+name = "rustcv-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+rustcv = { path = "../rustcv", default-features = false, features = ["imgcodecs", "ndarray"] }
+rustcv-camera = { path = "../rustcv-camera" }
+
+[[bin]]
+name = "fuzz_mjpeg_dht_and_decode"
+path = "fuzz_targets/fuzz_mjpeg_dht_and_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_imgcodecs_imdecode"
+path = "fuzz_targets/fuzz_imgcodecs_imdecode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_dlpack_import"
+path = "fuzz_targets/fuzz_dlpack_import.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_imgproc_ops"
+path = "fuzz_targets/fuzz_imgproc_ops.rs"
+test = false
+doc = false
+bench = false
