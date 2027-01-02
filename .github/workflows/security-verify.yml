@@ -78,7 +78,7 @@ jobs:
       - name: Run Miri on Pure-Rust Camera Modules (rustcv-camera)
         shell: bash
         run: |
-          MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check -Zmiri-disable-isolation" cargo +nightly miri test -p rustcv-camera --lib -- hal::frame_slot negotiate mat decode::tests::mjpeg_missing_dht decode::tests::ensure_mjpeg_huffman_tables decode::tests::has_eoi_after_sos decode::tests::scratch_stage_guard decode::tests::turbojpeg_working_set decode::tests::yuyv_to_bgr_basic decode::tests::nv12_to_bgr_white_and_black_with_stride decode::tests::bgra32_to_bgr_with_stride
+          MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check -Zmiri-disable-isolation" cargo +nightly miri test -p rustcv-camera --lib -- hal::frame_slot::tests:: negotiate::tests:: mat::tests:: decode::tests::mjpeg_missing_dht decode::tests::ensure_mjpeg_huffman_tables decode::tests::has_eoi_after_sos decode::tests::scratch_stage_guard decode::tests::turbojpeg_working_set decode::tests::yuyv_to_bgr_basic decode::tests::nv12_to_bgr_white_and_black_with_stride decode::tests::bgra32_to_bgr_with_stride
 
   fuzz-smoke:
     name: Cargo-Fuzz Compile & Smoke Run
