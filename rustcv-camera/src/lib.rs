@@ -31,7 +31,7 @@
 
 // ─── Modules ────────────────────────────────────────────────────────────────
 
-mod backend;
+pub mod backend;
 mod camera;
 mod config;
 pub mod decode;
@@ -46,6 +46,8 @@ mod videocapture;
 
 // ─── Public re-exports ──────────────────────────────────────────────────────
 
+#[cfg(all(feature = "uvc", not(target_arch = "wasm32")))]
+pub use backend::uvc::UvcBackend;
 pub use backend::PlatformBackend;
 pub use camera::Camera;
 pub use config::{CameraConfig, FrameDecodeLimits, ResolvedConfig};

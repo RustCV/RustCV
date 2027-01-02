@@ -26,6 +26,9 @@ mod windows;
 ))]
 mod unsupported;
 
+#[cfg(any(feature = "uvc", test))]
+pub mod uvc;
+
 #[cfg(any(target_os = "linux", target_os = "windows", test))]
 mod control_helpers;
 

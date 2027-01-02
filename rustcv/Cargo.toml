@@ -24,7 +24,7 @@ readme = "../README.md"
 exclude = ["tests/**", "benches/**", "examples/**"]
 
 [package.metadata.docs.rs]
-features = ["ttf-font", "parallel", "ndarray", "video-io"]
+features = ["ttf-font", "parallel", "ndarray", "video-io", "uvc"]
 
 [features]
 default = ["camera", "highgui", "imgcodecs"]
@@ -37,6 +37,7 @@ turbojpeg = ["camera", "rustcv-camera/turbojpeg"]
 tracing = ["camera", "rustcv-camera/tracing"]
 parallel = ["dep:rayon", "rustcv-camera?/parallel"]
 ndarray = ["dep:ndarray"]
+uvc = ["camera", "rustcv-camera/uvc"]
 
 [dependencies]
 thiserror = "2"
