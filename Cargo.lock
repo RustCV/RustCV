@@ -1055,7 +1055,7 @@ checksum = "08d43f7aa6b08d49f382cde6a7982047c3426db949b1424bc4b7ec9ae12c6ce2"
 
 [[package]]
 name = "rustcv"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "ab_glyph",
  "criterion",
@@ -1070,7 +1070,7 @@ dependencies = [
 
 [[package]]
 name = "rustcv-camera"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "cc",
  "criterion",
@@ -1089,14 +1089,14 @@ dependencies = [
 
 [[package]]
 name = "rustcv-doctor"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "rustcv-camera",
 ]
 
 [[package]]
 name = "rustcv-simulation"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "rustcv-camera",
 ]

@@ -4,6 +4,8 @@ All notable changes to RustCV are documented in this file.
 
 ## [Unreleased]
 
+## [0.6.0] - 2027-01-02
+
 ### Added
 - **Core `imgproc` Expansion & 16-Bit PNG (`rustcv::imgproc`, `rustcv::imgcodecs`)**:
   - **Morphology (`imgproc::morphology`)**: Added `get_structuring_element` (`Rect`, `Cross`, `Ellipse`), `erode`/`erode_into`, `dilate`/`dilate_into`, and `morphology_ex`/`morphology_ex_into` (`Open`, `Close`, `Gradient`, `TopHat`, `BlackHat`) with separable SIMD fast paths and 0 steady-state heap allocations.
@@ -39,7 +41,7 @@ All notable changes to RustCV are documented in this file.
 - **Parallelized `clahe_into` & `canny_into` Interior Stages**:
   - Parallelized CLAHE tile histogram/CDF generation across all `eff_tx * eff_ty` tiles (4-bank histograms) and bilinear interpolation via run-length grouped Q12 `u32` LUT spans (`5.23×–6.21×` faster vs `v0.5.0` Peak / `5.37×–6.42×` vs `v0.3.0`), and parallelized Canny Stages 2 (Sobel/orientation), 3 (NMS + `u64` zero-skip deterministic seed collection), and 4 (binarization; `1.86×` faster vs `v0.5.0` Peak / `1.99×` vs `v0.3.0` at 720p) with `0 LSB` parallel parity and 0 steady-state heap allocations.
 - **Updated Benchmarks ([`docs/BENCHMARKS.md`](docs/BENCHMARKS.md))**:
-  - Recorded fresh Apple M4 dual-track OpenCV `5.1.0` (`oneTBB + KleidiCV 26.09` C++ + Python `cv2 5.1.0`) results showing a **`22 / 22` 10T clean sweep** on both Track 1 (`21/22` ≥ `1.05×`, `pyr_down` `720p` `1.03×` parity) and Track 2 (`1.17×–14.11×`), plus **`16 / 22` Track 1 1T wins**. Verified WASM `+simd128` bundle at **48,747 B (~47.6 KiB < 60 KiB)** and `fuzz_imgproc_ops` (`197,641` runs / 16 s, 0 crashes).
+  - Recorded fresh Apple M4 dual-track OpenCV `5.1.0` (`oneTBB + KleidiCV 26.09` C++ + Python `cv2 5.1.0`) results showing a **`22 / 22` 10T clean sweep** on both Track 1 (`21/22` ≥ `1.05×`, `pyr_down` `720p` `1.03×` parity) and Track 2 (`1.17×–14.11×`), plus **`16 / 22` Track 1 1T wins**. Verified WASM `+simd128` bundle passes the `< 60 KiB` CI gate and `fuzz_imgproc_ops` (`197,641` runs / 16 s, 0 crashes).
 
 ### Fixed
 - **Linux V4L2 Queue & Cancellation Recovery ([#155](https://github.com/RustCV/RustCV/pull/155))**:
@@ -54,6 +56,12 @@ All notable changes to RustCV are documented in this file.
   - Retained higher-alignment buffer upgrades in full `AlignedMatPool` instances instead of repeatedly re-allocating on `F32`/`SIMD_ALIGN` checkouts.
 - **Odd-Width `YUYV` Row Bounds in Simulation ([#169](https://github.com/RustCV/RustCV/pull/169))**:
   - Bounded odd-width `YUYV` frame generation in `rustcv-simulation` strictly within each row stride.
+- **Composite Multi-Stream & Bulk UVC Hardware Fixes (`rustcv-camera`)**:
+  - Grouped composite UVC `VideoControl` / `VideoStreaming` interfaces via `VC_HEADER.baInterfaceNr` (fixing cross-talk on multi-node devices such as Orbbec Gemini 335).
+  - Added `push_bulk_transfer` multi-transfer Bulk payload continuation, deferred `EOF`, ZLP termination, coalesced `dwMaxPayloadTransferSize` splitting, corrupt-header resync, and `max_output_bytes` enforcement.
+  - Added bounded `drain_cancelled_queue`, `clear_halt()` on idle Bulk teardown, and automatic `VS_COMMIT SET_CUR` re-transmission after `clear_halt()` recovery during `Stall`/`Fault` and hot-reload.
+- **`camera_demo` Backend Selection & Hardening (`rustcv`)**:
+  - Added `--backend native|uvc|libcamera`, `--device <INDEX|ID>`, `--width`, `--height`, and `--help` flags, plus a `3s` capture timeout and `500ms` spacebar reload debounce.
 - **Miri Scalar Fallback Routing**:
   - Routed `cfg(miri)` builds to pure-Rust scalar fallback kernels in `rustcv::simd` and `rustcv_camera::simd` (updating `simd_backend()` unit assertions cleanly).
 
@@ -68,8 +76,10 @@ All notable changes to RustCV are documented in this file.
   - Documented the Pre-1.0 contract scoping `rustcv_camera::Mat` to 8-bit `BGR24` capture decode buffers, `Frame<'_>`/`RawFrame<'_>`/`OwnedFrame` as the universal raw transport (`Y16`, `P010`, future `Z16`/RAW/encoded passthrough), and `rustcv::Mat` as the universal multi-type/multi-layout compute & tensor container.
 
 ### Security & Verification
-- **Isolated `cargo-fuzz` Harness (`fuzz/`)**:
-  - Added 6 libFuzzer targets (`fuzz_mjpeg_dht_and_decode`, `fuzz_imgcodecs_imdecode`, `fuzz_dlpack_import`, `fuzz_imgproc_ops`, `fuzz_video_container_demux`, `fuzz_uvc_descriptor_and_payload`) excluded from the root workspace so `libfuzzer-sys` never affects `Cargo.lock` or published crates.
+- **Isolated `cargo-fuzz` Harness (`tools/fuzz/`)**:
+  - Added 6 libFuzzer targets (`fuzz_mjpeg_dht_and_decode`, `fuzz_imgcodecs_imdecode`, `fuzz_dlpack_import`, `fuzz_imgproc_ops`, `fuzz_video_container_demux`, `fuzz_uvc_descriptor_and_payload`) under `tools/fuzz/`, excluded from the root workspace so `libfuzzer-sys` never affects `Cargo.lock` or published crates.
+- **VI v2.0 SVG Brand Identity & Product-Grade Documentation**:
+  - Added adaptive dark/light Optical Field-of-View C·V SVG assets (`assets/images/*.svg`), updated all 5 READMEs to adaptive `<picture>` SVGs with plain-language product docs, and upgraded `rustcv.org` with adaptive `favicon.svg` and hover-triggered FOV ray-surge inline SVGs.
 - **Dedicated Miri & Fuzz CI Workflow (`.github/workflows/security-verify.yml`)**:
   - Added strict `paths`-whitelisted, weekly-scheduled CI running Miri (`-Zmiri-strict-provenance`) across `core`, Wave 2 `imgproc`, `videoio::container`, and pure-Rust `rustcv-camera` (`hal`, `decode`, `uvc`, `android::yuv`, `libcamera::format`) modules, and smoke-fuzzing all 6 libFuzzer targets (covered by `ci_workflow_contract.rs`).
 

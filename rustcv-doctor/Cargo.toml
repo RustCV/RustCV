@@ -19,4 +19,4 @@ uvc = ["rustcv-camera/uvc"]
 libcamera = ["rustcv-camera/libcamera"]
 
 [dependencies]
-rustcv-camera = { version = "0.5.1", path = "../rustcv-camera" }
+rustcv-camera = { version = "0.6.0", path = "../rustcv-camera" }

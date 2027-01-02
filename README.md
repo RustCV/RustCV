@@ -47,16 +47,16 @@ Requires **Rust 1.88+**. Add `rustcv` to your `Cargo.toml`:
 ```toml
 [dependencies]
 # Default desktop setup (camera + desktop window preview + image codecs)
-rustcv = "0.5"
+rustcv = "0.6"
 
 # Multi-core CPU acceleration + ndarray views + video files + userspace USB/UVC
-# rustcv = { version = "0.5", features = ["parallel", "ndarray", "video-io", "uvc"] }
+# rustcv = { version = "0.6", features = ["parallel", "ndarray", "video-io", "uvc"] }
 
 # Minimal headless camera capture (no GUI window, no image codecs)
-# rustcv = { version = "0.5", default-features = false, features = ["camera"] }
+# rustcv = { version = "0.6", default-features = false, features = ["camera"] }
 
 # WebAssembly / core image processing only
-# rustcv = { version = "0.5", default-features = false }
+# rustcv = { version = "0.6", default-features = false }
 ```
 
 For Python, install the official bindings with `pip install rustcv` (see [`RustCV/rustcv-python`](https://github.com/RustCV/rustcv-python)).

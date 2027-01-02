@@ -18,8 +18,8 @@
 
 ```toml
 [dependencies]
-rustcv = "0.5"
-rustcv-simulation = "0.5"
+rustcv = "0.6"
+rustcv-simulation = "0.6"
 ```
 
 ## Usage

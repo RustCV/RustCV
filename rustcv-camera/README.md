@@ -26,10 +26,10 @@
 ```toml
 [dependencies]
 # Default: native OS backend with pure-Rust MJPEG and SIMD YUV decoding
-rustcv-camera = "0.5"
+rustcv-camera = "0.6"
 
 # Optional features: userspace USB/UVC, Linux libcamera, parallel decode, turbojpeg, tracing
-# rustcv-camera = { version = "0.5", features = ["uvc", "parallel", "turbojpeg", "tracing"] }
+# rustcv-camera = { version = "0.6", features = ["uvc", "parallel", "turbojpeg", "tracing"] }
 ```
 
 ## Usage

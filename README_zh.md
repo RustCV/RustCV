@@ -47,16 +47,16 @@
 ```toml
 [dependencies]
 # 默认桌面配置（摄像头采集 + 预览窗口 + 图像编解码）
-rustcv = "0.5"
+rustcv = "0.6"
 
 # 多核并行加速 + ndarray 视图 + 视频文件读写 + 用户态 USB/UVC
-# rustcv = { version = "0.5", features = ["parallel", "ndarray", "video-io", "uvc"] }
+# rustcv = { version = "0.6", features = ["parallel", "ndarray", "video-io", "uvc"] }
 
 # 精简无头采集（不含 GUI 窗口和图像编解码）
-# rustcv = { version = "0.5", default-features = false, features = ["camera"] }
+# rustcv = { version = "0.6", default-features = false, features = ["camera"] }
 
 # WebAssembly / 仅核心图像处理
-# rustcv = { version = "0.5", default-features = false }
+# rustcv = { version = "0.6", default-features = false }
 ```
 
 Python 用户可通过 `pip install rustcv` 安装官方绑定（详见 [`RustCV/rustcv-python`](https://github.com/RustCV/rustcv-python)）。
