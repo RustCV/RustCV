@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="https://github.com/user-attachments/assets/10978942-9b9f-4453-bf1c-de31a27641ec" alt="RustCV Mark" width="72" height="72" />
+  <img src="https://github.com/user-attachments/assets/90bd8694-4b75-4568-97a1-27cbd61b7adb" alt="RustCV Mark" width="72" height="72" />
 
   # `rustcv-simulation`
 

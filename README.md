@@ -1,6 +1,6 @@
 <div align="center">
   <br />
-  <img src="https://github.com/user-attachments/assets/867eaf69-4fad-4632-9027-6d3af1384dd4" alt="RustCV" width="420" />
+  <img src="https://github.com/user-attachments/assets/a999b73c-3dea-403d-a570-9a983ed920a4" alt="RustCV" width="420" />
   <br />
   <br />
 
@@ -227,7 +227,7 @@ Dual-licensed under either [Apache License, Version 2.0](https://github.com/Rust
 ---
 
 <div align="center">
-  <img src="https://github.com/user-attachments/assets/10978942-9b9f-4453-bf1c-de31a27641ec" alt="RustCV Mark" width="36" height="36" />
+  <img src="https://github.com/user-attachments/assets/90bd8694-4b75-4568-97a1-27cbd61b7adb" alt="RustCV Mark" width="36" height="36" />
   <br />
   <a href="https://rustcv.org">rustcv.org</a>
 </div>
