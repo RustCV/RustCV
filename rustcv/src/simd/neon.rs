@@ -717,37 +717,36 @@ pub(crate) fn gaussian_3tap_row_neon(s0: &[u8], s1: &[u8], s2: &[u8], dst: &mut 
     }
 }
 
-/// NEON 5-tap binomial `[1, 4, 6, 4, 1] / 16` pure shift-add kernel (`0 LSB` exact).
+/// NEON 5-tap binomial `[1, 4, 6, 4, 1] / 16` multiply-accumulate kernel (`0 LSB` exact).
+///
+/// Uses `vaddl_u8` + `3 × vmlal_u8` (8 instructions total, executing 4-wide on Apple Silicon)
+/// instead of wider shift-add sequences. Max sum `16 * 255 = 4_080 << u16::MAX`, and
+/// `vrshrn_n_u16::<4>` computes exact `(sum + 8) >> 4`.
 #[inline(always)]
-unsafe fn five_tap_16_shift_add(
+unsafe fn five_tap_16_umlal(
     v0: uint8x16_t,
     v1: uint8x16_t,
     v2: uint8x16_t,
     v3: uint8x16_t,
     v4: uint8x16_t,
+    v4_q: uint8x16_t,
+    v6_q: uint8x16_t,
 ) -> uint8x16_t {
-    // `(v0 + v4) + 4*(v1 + v3 + v2) + 2*v2`, max `16 * 255 = 4_080 << u16::MAX`.
-    let lo04 = vaddl_u8(vget_low_u8(v0), vget_low_u8(v4));
-    let lo13 = vaddl_u8(vget_low_u8(v1), vget_low_u8(v3));
-    let lo2 = vmovl_u8(vget_low_u8(v2));
-    let lo = vaddq_u16(
-        vaddq_u16(lo04, vshlq_n_u16::<2>(vaddq_u16(lo13, lo2))),
-        vshlq_n_u16::<1>(lo2),
-    );
+    let mut lo = vaddl_u8(vget_low_u8(v0), vget_low_u8(v4));
+    lo = vmlal_u8(lo, vget_low_u8(v1), vget_low_u8(v4_q));
+    lo = vmlal_u8(lo, vget_low_u8(v3), vget_low_u8(v4_q));
+    lo = vmlal_u8(lo, vget_low_u8(v2), vget_low_u8(v6_q));
 
-    let hi04 = vaddl_high_u8(v0, v4);
-    let hi13 = vaddl_high_u8(v1, v3);
-    let hi2 = vmovl_high_u8(v2);
-    let hi = vaddq_u16(
-        vaddq_u16(hi04, vshlq_n_u16::<2>(vaddq_u16(hi13, hi2))),
-        vshlq_n_u16::<1>(hi2),
-    );
+    let mut hi = vaddl_high_u8(v0, v4);
+    hi = vmlal_high_u8(hi, v1, v4_q);
+    hi = vmlal_high_u8(hi, v3, v4_q);
+    hi = vmlal_high_u8(hi, v2, v6_q);
 
     vrshrn_high_n_u16::<4>(vrshrn_n_u16::<4>(lo), hi)
 }
 
 /// NEON 5-tap binomial `[1, 4, 6, 4, 1] / 16` kernel, 2× unrolled (32 bytes / iter) using
-/// multiply-free shift-add `(v0 + v4) + 4*(v1 + v3 + v2) + 2*v2` + `vrshrn_n_u16::<4>`.
+/// `vaddl_u8` + `vmlal_u8` + `vrshrn_n_u16::<4>`.
 pub(crate) fn gaussian_5tap_row_neon(
     s0: &[u8],
     s1: &[u8],
@@ -779,34 +778,42 @@ pub(crate) fn gaussian_5tap_row_neon(
         // - Max weighted sum `16 * 255 = 4_080 << u16::MAX`, and `vrshrn_n_u16::<4>` computes
         //   exact `(sum + 8) >> 4` without overflow.
         unsafe {
+            let v4_q = vdupq_n_u8(4);
+            let v6_q = vdupq_n_u8(6);
             while i + 32 <= n {
-                let out0 = five_tap_16_shift_add(
+                let out0 = five_tap_16_umlal(
                     vld1q_u8(p0.add(i)),
                     vld1q_u8(p1.add(i)),
                     vld1q_u8(p2.add(i)),
                     vld1q_u8(p3.add(i)),
                     vld1q_u8(p4.add(i)),
+                    v4_q,
+                    v6_q,
                 );
                 vst1q_u8(dp.add(i), out0);
 
-                let out1 = five_tap_16_shift_add(
+                let out1 = five_tap_16_umlal(
                     vld1q_u8(p0.add(i + 16)),
                     vld1q_u8(p1.add(i + 16)),
                     vld1q_u8(p2.add(i + 16)),
                     vld1q_u8(p3.add(i + 16)),
                     vld1q_u8(p4.add(i + 16)),
+                    v4_q,
+                    v6_q,
                 );
                 vst1q_u8(dp.add(i + 16), out1);
                 i += 32;
             }
 
             if i + 16 <= n {
-                let out = five_tap_16_shift_add(
+                let out = five_tap_16_umlal(
                     vld1q_u8(p0.add(i)),
                     vld1q_u8(p1.add(i)),
                     vld1q_u8(p2.add(i)),
                     vld1q_u8(p3.add(i)),
                     vld1q_u8(p4.add(i)),
+                    v4_q,
+                    v6_q,
                 );
                 vst1q_u8(dp.add(i), out);
                 i += 16;
@@ -822,197 +829,6 @@ pub(crate) fn gaussian_5tap_row_neon(
             &s3[i..n],
             &s4[i..n],
             &mut dst[i..n],
-        );
-    }
-}
-
-/// NEON rolling-load horizontal 5-tap `[1, 4, 6, 4, 1] / 16` interior kernel (1-channel).
-///
-/// Uses sequential `vld1q_u8` + in-register `vextq_u8` extraction (2 loads per 32 output bytes
-/// instead of 10 overlapping loads) with multiply-free shift-add (`0 LSB` bit-exact).
-pub(crate) fn gaussian_horiz_5tap_ch1_neon(src_row: &[u8], dst_interior: &mut [u8]) {
-    let src_len = src_row.len();
-    let n = dst_interior.len().min(src_len.saturating_sub(4));
-    let mut i = 0usize;
-
-    if n >= 16 && src_len >= 32 {
-        let sp = src_row.as_ptr();
-        let dp = dst_interior.as_mut_ptr();
-        // SAFETY: `i + 32 <= n && i + 48 <= src_len` guards both 16-byte loads and stores in the
-        // 2× unrolled loop; `i + 16 <= n && i + 32 <= src_len` guards the 16-byte remainder.
-        unsafe {
-            let mut v0 = vld1q_u8(sp);
-            while i + 32 <= n && i + 48 <= src_len {
-                let v1 = vld1q_u8(sp.add(i + 16));
-                let v2 = vld1q_u8(sp.add(i + 32));
-                let out0 = five_tap_16_shift_add(
-                    v0,
-                    vextq_u8::<1>(v0, v1),
-                    vextq_u8::<2>(v0, v1),
-                    vextq_u8::<3>(v0, v1),
-                    vextq_u8::<4>(v0, v1),
-                );
-                let out1 = five_tap_16_shift_add(
-                    v1,
-                    vextq_u8::<1>(v1, v2),
-                    vextq_u8::<2>(v1, v2),
-                    vextq_u8::<3>(v1, v2),
-                    vextq_u8::<4>(v1, v2),
-                );
-                vst1q_u8(dp.add(i), out0);
-                vst1q_u8(dp.add(i + 16), out1);
-                v0 = v2;
-                i += 32;
-            }
-            if i + 16 <= n && i + 32 <= src_len {
-                let v1 = vld1q_u8(sp.add(i + 16));
-                let out = five_tap_16_shift_add(
-                    v0,
-                    vextq_u8::<1>(v0, v1),
-                    vextq_u8::<2>(v0, v1),
-                    vextq_u8::<3>(v0, v1),
-                    vextq_u8::<4>(v0, v1),
-                );
-                vst1q_u8(dp.add(i), out);
-                i += 16;
-            }
-        }
-    }
-
-    if i < n {
-        gaussian_5tap_row_scalar(
-            &src_row[i..n],
-            &src_row[i + 1..n + 1],
-            &src_row[i + 2..n + 2],
-            &src_row[i + 3..n + 3],
-            &src_row[i + 4..n + 4],
-            &mut dst_interior[i..n],
-        );
-    }
-}
-
-/// NEON rolling-load horizontal 5-tap `[1, 4, 6, 4, 1] / 16` interior kernel (3-channel).
-pub(crate) fn gaussian_horiz_5tap_ch3_neon(src_row: &[u8], dst_interior: &mut [u8]) {
-    let src_len = src_row.len();
-    let n = dst_interior.len().min(src_len.saturating_sub(12));
-    let mut i = 0usize;
-
-    if n >= 16 && src_len >= 32 {
-        let sp = src_row.as_ptr();
-        let dp = dst_interior.as_mut_ptr();
-        // SAFETY: `i + 32 <= n && i + 48 <= src_len` guards both 16-byte loads and stores in the
-        // 2× unrolled loop; `i + 16 <= n && i + 32 <= src_len` guards the 16-byte remainder.
-        // Max tap offset for `out1` is `i + 16 + 15 + 12 = i + 43 < i + 48 <= src_len`.
-        unsafe {
-            let mut v0 = vld1q_u8(sp);
-            while i + 32 <= n && i + 48 <= src_len {
-                let v1 = vld1q_u8(sp.add(i + 16));
-                let v2 = vld1q_u8(sp.add(i + 32));
-                let out0 = five_tap_16_shift_add(
-                    v0,
-                    vextq_u8::<3>(v0, v1),
-                    vextq_u8::<6>(v0, v1),
-                    vextq_u8::<9>(v0, v1),
-                    vextq_u8::<12>(v0, v1),
-                );
-                let out1 = five_tap_16_shift_add(
-                    v1,
-                    vextq_u8::<3>(v1, v2),
-                    vextq_u8::<6>(v1, v2),
-                    vextq_u8::<9>(v1, v2),
-                    vextq_u8::<12>(v1, v2),
-                );
-                vst1q_u8(dp.add(i), out0);
-                vst1q_u8(dp.add(i + 16), out1);
-                v0 = v2;
-                i += 32;
-            }
-            if i + 16 <= n && i + 32 <= src_len {
-                let v1 = vld1q_u8(sp.add(i + 16));
-                let out = five_tap_16_shift_add(
-                    v0,
-                    vextq_u8::<3>(v0, v1),
-                    vextq_u8::<6>(v0, v1),
-                    vextq_u8::<9>(v0, v1),
-                    vextq_u8::<12>(v0, v1),
-                );
-                vst1q_u8(dp.add(i), out);
-                i += 16;
-            }
-        }
-    }
-
-    if i < n {
-        gaussian_5tap_row_scalar(
-            &src_row[i..n],
-            &src_row[i + 3..n + 3],
-            &src_row[i + 6..n + 6],
-            &src_row[i + 9..n + 9],
-            &src_row[i + 12..n + 12],
-            &mut dst_interior[i..n],
-        );
-    }
-}
-
-/// NEON rolling-load horizontal 5-tap `[1, 4, 6, 4, 1] / 16` interior kernel (4-channel).
-pub(crate) fn gaussian_horiz_5tap_ch4_neon(src_row: &[u8], dst_interior: &mut [u8]) {
-    let src_len = src_row.len();
-    let n = dst_interior.len().min(src_len.saturating_sub(16));
-    let mut i = 0usize;
-
-    if n >= 16 && src_len >= 32 {
-        let sp = src_row.as_ptr();
-        let dp = dst_interior.as_mut_ptr();
-        // SAFETY: `i + 32 <= n && i + 48 <= src_len` guards both 16-byte loads and stores in the
-        // 2× unrolled loop; `i + 16 <= n && i + 32 <= src_len` guards the 16-byte remainder.
-        // Max tap offset for `out1` is `i + 16 + 15 + 16 = i + 47 < i + 48 <= src_len`.
-        unsafe {
-            let mut v0 = vld1q_u8(sp);
-            while i + 32 <= n && i + 48 <= src_len {
-                let v1 = vld1q_u8(sp.add(i + 16));
-                let v2 = vld1q_u8(sp.add(i + 32));
-                let out0 = five_tap_16_shift_add(
-                    v0,
-                    vextq_u8::<4>(v0, v1),
-                    vextq_u8::<8>(v0, v1),
-                    vextq_u8::<12>(v0, v1),
-                    v1,
-                );
-                let out1 = five_tap_16_shift_add(
-                    v1,
-                    vextq_u8::<4>(v1, v2),
-                    vextq_u8::<8>(v1, v2),
-                    vextq_u8::<12>(v1, v2),
-                    v2,
-                );
-                vst1q_u8(dp.add(i), out0);
-                vst1q_u8(dp.add(i + 16), out1);
-                v0 = v2;
-                i += 32;
-            }
-            if i + 16 <= n && i + 32 <= src_len {
-                let v1 = vld1q_u8(sp.add(i + 16));
-                let out = five_tap_16_shift_add(
-                    v0,
-                    vextq_u8::<4>(v0, v1),
-                    vextq_u8::<8>(v0, v1),
-                    vextq_u8::<12>(v0, v1),
-                    v1,
-                );
-                vst1q_u8(dp.add(i), out);
-                i += 16;
-            }
-        }
-    }
-
-    if i < n {
-        gaussian_5tap_row_scalar(
-            &src_row[i..n],
-            &src_row[i + 4..n + 4],
-            &src_row[i + 8..n + 8],
-            &src_row[i + 12..n + 12],
-            &src_row[i + 16..n + 16],
-            &mut dst_interior[i..n],
         );
     }
 }
@@ -1233,14 +1049,13 @@ unsafe fn neon_pyr_down_5tap_ch_q(a: uint8x16_t, b_q: uint8x16_t) -> uint16x8_t 
     let p1 = vget_low_u8(od);
     let p3 = vget_low_u8(vextq_u8::<1>(od, od));
 
-    // `(p0 + p4) + 4 * (p1 + p3 + p2) + 2 * p2` — zero multiplies, exact `u16 <= 4080`.
-    let s04 = vaddl_u8(p0, p4);
-    let s13 = vaddl_u8(p1, p3);
-    let s2 = vmovl_u8(p2);
-    vaddq_u16(
-        vaddq_u16(s04, vshlq_n_u16::<2>(vaddq_u16(s13, s2))),
-        vshlq_n_u16::<1>(s2),
-    )
+    // `(p0 + p4) + 4*p1 + 4*p3 + 6*p2` via `vaddl_u8` + `3×vmlal_u8` (exact `u16 <= 4_080`).
+    let v4 = vdup_n_u8(4);
+    let v6 = vdup_n_u8(6);
+    let mut acc = vaddl_u8(p0, p4);
+    acc = vmlal_u8(acc, p1, v4);
+    acc = vmlal_u8(acc, p3, v4);
+    vmlal_u8(acc, p2, v6)
 }
 
 #[inline(always)]
@@ -1477,6 +1292,8 @@ pub(crate) fn pyr_down_vert_u16_row_neon(
         // `u8`s in `dst`. Max sum `16 * 4080 = 65_280 <= u16::MAX`; `vrshrn_n_u16::<8>` computes
         // exact 17-bit `(sum + 128) >> 8` without overflow.
         unsafe {
+            let v4 = vdupq_n_u16(4);
+            let v6 = vdupq_n_u16(6);
             while i + 16 <= n {
                 let a0 = vld1q_u16(p0.add(i));
                 let b0 = vld1q_u16(p1.add(i));
@@ -1490,20 +1307,8 @@ pub(crate) fn pyr_down_vert_u16_row_neon(
                 let e1 = vld1q_u16(p3.add(i + 8));
                 let f1 = vld1q_u16(p4.add(i + 8));
 
-                let sum0 = vaddq_u16(
-                    vaddq_u16(
-                        vaddq_u16(a0, f0),
-                        vshlq_n_u16::<2>(vaddq_u16(vaddq_u16(b0, e0), c0)),
-                    ),
-                    vshlq_n_u16::<1>(c0),
-                );
-                let sum1 = vaddq_u16(
-                    vaddq_u16(
-                        vaddq_u16(a1, f1),
-                        vshlq_n_u16::<2>(vaddq_u16(vaddq_u16(b1, e1), c1)),
-                    ),
-                    vshlq_n_u16::<1>(c1),
-                );
+                let sum0 = vmlaq_u16(vmlaq_u16(vaddq_u16(a0, f0), vaddq_u16(b0, e0), v4), c0, v6);
+                let sum1 = vmlaq_u16(vmlaq_u16(vaddq_u16(a1, f1), vaddq_u16(b1, e1), v4), c1, v6);
 
                 let out = vcombine_u8(vrshrn_n_u16::<8>(sum0), vrshrn_n_u16::<8>(sum1));
                 vst1q_u8(dp.add(i), out);

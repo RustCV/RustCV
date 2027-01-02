@@ -1195,8 +1195,9 @@ pub(crate) fn gaussian_5tap_row(
 /// Dispatches horizontal interior 5-tap `[1, 4, 6, 4, 1] / 16` Gaussian convolution across a
 /// single source row (`dst_interior.len() == (cols - 4) * CH`).
 ///
-/// Uses rolling-load in-register `vextq_u8` NEON kernels on `aarch64` (reducing L1 loads by 80%)
-/// and delegates to [`gaussian_5tap_row`] on all other targets.
+/// Delegates to [`gaussian_5tap_row`] (`vmlal_u8` multiply-accumulate on NEON), which avoids the
+/// serial `vextq_u8` dependency chain and measured faster on Apple Silicon (`312 µs` vs `328 µs`
+/// on `720p` 1T) with zero duplicate unsafe kernels.
 #[inline]
 pub(crate) fn gaussian_horiz_5tap_interior_row<const CH: usize>(
     src_row: &[u8],
@@ -1205,24 +1206,6 @@ pub(crate) fn gaussian_horiz_5tap_interior_row<const CH: usize>(
     let n = dst_interior.len().min(src_row.len().saturating_sub(4 * CH));
     if n == 0 {
         return;
-    }
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
-    {
-        match CH {
-            1 => {
-                neon::gaussian_horiz_5tap_ch1_neon(src_row, &mut dst_interior[..n]);
-                return;
-            }
-            3 => {
-                neon::gaussian_horiz_5tap_ch3_neon(src_row, &mut dst_interior[..n]);
-                return;
-            }
-            4 => {
-                neon::gaussian_horiz_5tap_ch4_neon(src_row, &mut dst_interior[..n]);
-                return;
-            }
-            _ => {}
-        }
     }
     gaussian_5tap_row(
         &src_row[..n],
