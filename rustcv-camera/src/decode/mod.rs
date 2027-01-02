@@ -33,8 +33,6 @@ pub use parallel::{
     set_decode_parallel_config, set_worker_decode_config, DecodeParallelConfig,
     DEFAULT_DECODE_MIN_PARALLEL_PIXELS, DEFAULT_DECODE_MIN_ROWS_PER_CHUNK,
 };
-#[cfg(all(target_os = "macos", feature = "parallel", not(miri)))]
-pub use parallel::{enter_gcd_decode, restore_gcd_decode};
 pub use yuv_rgb::{
     bgra32_to_bgr, bgra32_to_bgr_strided, nv12_to_bgr, nv12_to_bgr_strided, rgb_to_bgr,
     yuyv_to_bgr, yuyv_to_bgr_strided,
