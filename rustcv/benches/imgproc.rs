@@ -19,7 +19,9 @@ use std::hint::black_box;
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use rustcv::imgproc::{
-    self, BlobConfig, BlurKernel, BorderMode, ColorConversionCode, Interpolation,
+    self, BlobConfig, BlurKernel, BorderMode, CameraIntrinsics, ColorConversionCode, Connectivity,
+    ContourApprox, DistanceType, DistortionCoeffs, Interpolation, MorphShape, RetrievalMode,
+    TemplateMatchMethod, ThresholdType,
 };
 use rustcv::prelude::*;
 
@@ -399,6 +401,242 @@ fn bench_blob_fused(c: &mut Criterion) {
     group.finish();
 }
 
+/// Build a deterministic binary mask (`0`/`255`) from a grayscale frame for morphology, CCL,
+/// distance transform, and contour benchmarks.
+fn make_bench_binary(gray: &Mat) -> Mat {
+    imgproc::threshold(gray, ThresholdType::Binary(110))
+        .expect("threshold benchmark Mat to binary")
+        .0
+}
+
+fn bench_morphology(c: &mut Criterion) {
+    let mut group = c.benchmark_group("morphology");
+    let kernel = imgproc::get_structuring_element(MorphShape::Rect, 3, 3)
+        .expect("build 3x3 rect structuring element");
+    for &(label, w, h) in &RESOLUTIONS {
+        let gray = make_bench_gray(&make_bench_bgr(w, h));
+        let mut erode_dst = Mat::empty();
+        let mut dilate_dst = Mat::empty();
+        let mut scratch = ScratchBuf::new();
+        imgproc::erode_into(&gray, &mut erode_dst, &kernel, 1, &mut scratch).expect("warmup erode");
+        imgproc::dilate_into(&gray, &mut dilate_dst, &kernel, 1, &mut scratch)
+            .expect("warmup dilate");
+
+        group.throughput(Throughput::Elements((w as u64) * (h as u64)));
+        group.bench_with_input(
+            BenchmarkId::new("erode_rect3x3_gray", label),
+            &gray,
+            |b, input| {
+                b.iter(|| {
+                    imgproc::erode_into(black_box(input), &mut erode_dst, &kernel, 1, &mut scratch)
+                        .expect("erode_into");
+                    black_box(erode_dst.data.as_slice());
+                });
+            },
+        );
+        group.bench_with_input(
+            BenchmarkId::new("dilate_rect3x3_gray", label),
+            &gray,
+            |b, input| {
+                b.iter(|| {
+                    imgproc::dilate_into(
+                        black_box(input),
+                        &mut dilate_dst,
+                        &kernel,
+                        1,
+                        &mut scratch,
+                    )
+                    .expect("dilate_into");
+                    black_box(dilate_dst.data.as_slice());
+                });
+            },
+        );
+    }
+    group.finish();
+}
+
+fn bench_binary_and_contours(c: &mut Criterion) {
+    let mut group = c.benchmark_group("binary_and_contours");
+    for &(label, w, h) in &RESOLUTIONS {
+        let mask = make_bench_binary(&make_bench_gray(&make_bench_bgr(w, h)));
+        let mut labels = Vec::new();
+        let mut stats = Vec::new();
+        let mut dist = Mat::empty();
+        let mut contours = Vec::new();
+        let mut hierarchy = Vec::new();
+        let mut scratch = ScratchBuf::new();
+
+        imgproc::connected_components_with_stats_into(
+            &mask,
+            Connectivity::Eight,
+            &mut labels,
+            &mut stats,
+            &mut scratch,
+        )
+        .expect("warmup CCL");
+        imgproc::distance_transform_into(&mask, &mut dist, DistanceType::L2, &mut scratch)
+            .expect("warmup distance_transform");
+        imgproc::find_contours_into(
+            &mask,
+            RetrievalMode::Tree,
+            ContourApprox::Simple,
+            &mut contours,
+            &mut hierarchy,
+            &mut scratch,
+        )
+        .expect("warmup find_contours");
+
+        group.throughput(Throughput::Elements((w as u64) * (h as u64)));
+        group.bench_with_input(
+            BenchmarkId::new("connected_components_8", label),
+            &mask,
+            |b, input| {
+                b.iter(|| {
+                    let n = imgproc::connected_components_with_stats_into(
+                        black_box(input),
+                        Connectivity::Eight,
+                        &mut labels,
+                        &mut stats,
+                        &mut scratch,
+                    )
+                    .expect("connected_components_with_stats_into");
+                    black_box((n, labels.as_slice(), stats.as_slice()));
+                });
+            },
+        );
+        group.bench_with_input(
+            BenchmarkId::new("distance_transform_l2", label),
+            &mask,
+            |b, input| {
+                b.iter(|| {
+                    imgproc::distance_transform_into(
+                        black_box(input),
+                        &mut dist,
+                        DistanceType::L2,
+                        &mut scratch,
+                    )
+                    .expect("distance_transform_into");
+                    black_box(dist.data.as_slice());
+                });
+            },
+        );
+        group.bench_with_input(
+            BenchmarkId::new("find_contours_tree", label),
+            &mask,
+            |b, input| {
+                b.iter(|| {
+                    imgproc::find_contours_into(
+                        black_box(input),
+                        RetrievalMode::Tree,
+                        ContourApprox::Simple,
+                        &mut contours,
+                        &mut hierarchy,
+                        &mut scratch,
+                    )
+                    .expect("find_contours_into");
+                    black_box((contours.len(), hierarchy.len()));
+                });
+            },
+        );
+    }
+    group.finish();
+}
+
+fn bench_match_template_and_undistort(c: &mut Criterion) {
+    let mut group = c.benchmark_group("template_and_calib");
+
+    // 32x32 template over VGA grayscale image (steady-state NCC via summed-area tables).
+    let vga_gray = make_bench_gray(&make_bench_bgr(640, 480));
+    let mut tmpl = Mat::try_new(32, 32, 1).expect("allocate 32x32 template");
+    for r in 0..32i32 {
+        let src_row = vga_gray.row_bytes(120 + r);
+        tmpl.row_bytes_mut(r).copy_from_slice(&src_row[160..192]);
+    }
+    let mut score_map = Mat::empty();
+    let mut scratch = ScratchBuf::new();
+    imgproc::match_template_into(
+        &vga_gray,
+        &tmpl,
+        &mut score_map,
+        TemplateMatchMethod::CCoeffNormed,
+        &mut scratch,
+    )
+    .expect("warmup match_template");
+
+    group.throughput(Throughput::Elements((640 - 31) * (480 - 31)));
+    group.bench_function("match_template_ccoeff_normed_32x32_on_640x480", |b| {
+        b.iter(|| {
+            imgproc::match_template_into(
+                black_box(&vga_gray),
+                black_box(&tmpl),
+                &mut score_map,
+                TemplateMatchMethod::CCoeffNormed,
+                &mut scratch,
+            )
+            .expect("match_template_into");
+            black_box(score_map.data.as_slice());
+        });
+    });
+
+    // Brown-Conrady lens undistortion on VGA & HD BGR frames with pre-allocated map buffers.
+    let dist = DistortionCoeffs {
+        k1: -0.22,
+        k2: 0.05,
+        p1: 0.002,
+        p2: -0.002,
+        k3: 0.0,
+    };
+    for &(label, w, h) in &RESOLUTIONS {
+        let src = make_bench_bgr(w, h);
+        let k = CameraIntrinsics {
+            fx: f64::from(w) * 0.9,
+            fy: f64::from(w) * 0.9,
+            cx: f64::from(w) * 0.5,
+            cy: f64::from(h) * 0.5,
+        };
+        let mut dst = Mat::empty();
+        let mut map_x = Mat::empty();
+        let mut map_y = Mat::empty();
+        imgproc::undistort_into(
+            &src,
+            &mut dst,
+            k,
+            dist,
+            None,
+            Interpolation::Bilinear,
+            BorderMode::Replicate,
+            &mut map_x,
+            &mut map_y,
+        )
+        .expect("warmup undistort");
+
+        group.throughput(Throughput::Elements((w as u64) * (h as u64)));
+        group.bench_with_input(
+            BenchmarkId::new("undistort_bgr", label),
+            &src,
+            |b, input| {
+                b.iter(|| {
+                    imgproc::undistort_into(
+                        black_box(input),
+                        &mut dst,
+                        k,
+                        dist,
+                        None,
+                        Interpolation::Bilinear,
+                        BorderMode::Replicate,
+                        &mut map_x,
+                        &mut map_y,
+                    )
+                    .expect("undistort_into");
+                    black_box(dst.data.as_slice());
+                });
+            },
+        );
+    }
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_cvt_color,
@@ -411,6 +649,9 @@ criterion_group!(
     bench_clahe,
     bench_pyramid,
     bench_histogram,
-    bench_blob_fused
+    bench_blob_fused,
+    bench_morphology,
+    bench_binary_and_contours,
+    bench_match_template_and_undistort
 );
 criterion_main!(benches);

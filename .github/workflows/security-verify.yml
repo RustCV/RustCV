@@ -11,7 +11,11 @@ on:
       - "rustcv/src/imgproc/**"
       - "rustcv/src/imgcodecs/**"
       - "rustcv/src/simd/**"
+      - "rustcv/src/videoio/**"
       - "rustcv-camera/Cargo.toml"
+      - "rustcv-camera/src/backend/uvc/**"
+      - "rustcv-camera/src/backend/android/yuv.rs"
+      - "rustcv-camera/src/backend/libcamera/format.rs"
       - "rustcv-camera/src/decode/**"
       - "rustcv-camera/src/hal/**"
       - "rustcv-camera/src/mat.rs"
@@ -29,7 +33,11 @@ on:
       - "rustcv/src/imgproc/**"
       - "rustcv/src/imgcodecs/**"
       - "rustcv/src/simd/**"
+      - "rustcv/src/videoio/**"
       - "rustcv-camera/Cargo.toml"
+      - "rustcv-camera/src/backend/uvc/**"
+      - "rustcv-camera/src/backend/android/yuv.rs"
+      - "rustcv-camera/src/backend/libcamera/format.rs"
       - "rustcv-camera/src/decode/**"
       - "rustcv-camera/src/hal/**"
       - "rustcv-camera/src/mat.rs"
@@ -77,13 +85,14 @@ jobs:
         run: |
           # `Mat` stores `Vec<u8>` (alloc align 1) and checks alignment at runtime before casting;
           # use strict provenance here and keep symbolic alignment on `AlignedMat` / stride / camera tests below.
-          MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test -p rustcv --no-default-features --features ndarray --lib -- core::aligned core::dlpack core::f16 core::mat core::ndarray_interop core::pool
+          MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test -p rustcv --no-default-features --features ndarray --lib -- core::aligned core::dlpack core::f16 core::mat core::ndarray_interop core::pool imgproc::morphology:: imgproc::binary:: imgproc::contours:: imgproc::match_template:: imgproc::calib::
+          MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test -p rustcv --no-default-features --features video-io --lib -- videoio::container::
           cargo +nightly miri test -p rustcv --no-default-features --features ndarray --test aligned_mat_safety --test mat_stride_safety
 
       - name: Run Miri on Pure-Rust Camera Modules (rustcv-camera)
         shell: bash
         run: |
-          MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check -Zmiri-disable-isolation" cargo +nightly miri test -p rustcv-camera --lib -- hal::frame_slot::tests:: negotiate::tests:: mat::tests:: decode::tests::mjpeg_missing_dht decode::tests::ensure_mjpeg_huffman_tables decode::tests::has_eoi_after_sos decode::tests::scratch_stage_guard decode::tests::turbojpeg_working_set decode::tests::yuyv_to_bgr_basic decode::tests::nv12_to_bgr_white_and_black_with_stride decode::tests::bgra32_to_bgr_with_stride
+          MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check -Zmiri-disable-isolation" cargo +nightly miri test -p rustcv-camera --lib -- hal::frame_slot::tests:: negotiate::tests:: mat::tests:: backend::uvc::descriptor::tests:: backend::uvc::payload::tests:: backend::android::yuv::tests:: backend::libcamera::format::tests:: decode::tests::mjpeg_missing_dht decode::tests::ensure_mjpeg_huffman_tables decode::tests::has_eoi_after_sos decode::tests::scratch_stage_guard decode::tests::turbojpeg_working_set decode::tests::yuyv_to_bgr_basic decode::tests::nv12_to_bgr_white_and_black_with_stride decode::tests::bgra32_to_bgr_with_stride
 
   fuzz-smoke:
     name: Cargo-Fuzz Compile & Smoke Run
@@ -110,3 +119,5 @@ jobs:
           cargo +nightly fuzz run fuzz_imgcodecs_imdecode -- -max_total_time=15 -rss_limit_mb=2048
           cargo +nightly fuzz run fuzz_dlpack_import -- -max_total_time=15 -rss_limit_mb=2048
           cargo +nightly fuzz run fuzz_imgproc_ops -- -max_total_time=15 -rss_limit_mb=2048
+          cargo +nightly fuzz run fuzz_video_container_demux -- -max_total_time=15 -rss_limit_mb=2048
+          cargo +nightly fuzz run fuzz_uvc_descriptor_and_payload -- -max_total_time=15 -rss_limit_mb=2048

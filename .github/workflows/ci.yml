@@ -80,9 +80,11 @@ jobs:
         shell: bash
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
-          cargo clippy -p rustcv --features parallel,ndarray --all-targets -- -D warnings
-          cargo clippy -p rustcv-camera --features parallel --all-targets -- -D warnings
+          cargo clippy -p rustcv --features parallel,ndarray,video-io --all-targets -- -D warnings
+          cargo clippy -p rustcv-camera --features parallel,uvc --all-targets -- -D warnings
+          cargo clippy -p rustcv-doctor --features uvc --all-targets -- -D warnings
           cargo check -p rustcv --features rustcv-camera/parallel
+          cargo check -p rustcv --features uvc
 
       - name: Clippy (turbojpeg)
         if: matrix.os == 'ubuntu-latest'
@@ -95,8 +97,9 @@ jobs:
         shell: bash
         run: |
           cargo test --workspace --verbose
-          cargo test -p rustcv --features parallel,ndarray --verbose
-          cargo test -p rustcv-camera --features parallel --verbose
+          cargo test -p rustcv --features parallel,ndarray,video-io --verbose
+          cargo test -p rustcv-camera --features parallel,uvc --verbose
+          cargo test -p rustcv-doctor --features uvc --verbose
 
       - name: Run turbojpeg Unit & Integration Tests
         if: matrix.os == 'ubuntu-latest'
@@ -112,8 +115,8 @@ jobs:
           RUSTDOCFLAGS: "-D warnings"
         run: |
           cargo doc --workspace --no-deps
-          cargo doc -p rustcv --no-deps --features camera,highgui,imgcodecs,ttf-font,parallel,ndarray
-          cargo doc -p rustcv-camera --no-deps --features tracing,parallel
+          cargo doc -p rustcv --no-deps --features camera,highgui,imgcodecs,ttf-font,parallel,ndarray,video-io,uvc
+          cargo doc -p rustcv-camera --no-deps --features tracing,parallel,uvc
 
       - name: Run Doc-Tests
         if: matrix.os == 'ubuntu-latest'
@@ -136,6 +139,9 @@ jobs:
           cargo run -p rustcv --no-default-features --features parallel --example simd_parallel_demo
           cargo run -p rustcv --example dlpack_blob_demo
           cargo run -p rustcv --no-default-features --features parallel,ndarray --example dlpack_blob_demo
+          cargo run -p rustcv --example morphology_contours_demo
+          cargo run -p rustcv --example homography_undistort_demo
+          cargo run -p rustcv --features video-io --example video_io_demo
           cargo run -p rustcv --example simulation_demo
           cargo run -p rustcv --example list_cameras
           cargo run -p rustcv --example custom_backend_demo
