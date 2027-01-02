@@ -824,8 +824,12 @@ fn build_rs_and_cargo_toml_support_cross_compilation_to_macos() {
     assert!(
         build_rs_code.contains("CARGO_CFG_TARGET_OS")
             && build_rs_code.contains("\"macos\"")
-            && build_rs_code.contains("bridge.m"),
-        "build.rs must inspect CARGO_CFG_TARGET_OS for \"macos\" and compile bridge.m"
+            && build_rs_code.contains("bridge.m")
+            && build_rs_code.contains("bridge_internal.h")
+            && build_rs_code.contains("bridge_pixel.m")
+            && build_rs_code.contains("bridge_discovery.m")
+            && build_rs_code.contains("bridge_controls.m"),
+        "build.rs must inspect CARGO_CFG_TARGET_OS for \"macos\" and compile all AVFoundation bridge units"
     );
 
     let cargo_toml =

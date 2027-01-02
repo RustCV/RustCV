@@ -9,11 +9,20 @@ fn main() {
 }
 
 fn build_avf_bridge() {
-    println!("cargo:rerun-if-changed=src/backend/macos/bridge.m");
     println!("cargo:rerun-if-changed=src/backend/macos/bridge.h");
+    println!("cargo:rerun-if-changed=src/backend/macos/bridge_internal.h");
+    println!("cargo:rerun-if-changed=src/backend/macos/bridge.m");
+    println!("cargo:rerun-if-changed=src/backend/macos/bridge_pixel.m");
+    println!("cargo:rerun-if-changed=src/backend/macos/bridge_discovery.m");
+    println!("cargo:rerun-if-changed=src/backend/macos/bridge_controls.m");
 
     cc::Build::new()
-        .file("src/backend/macos/bridge.m")
+        .files([
+            "src/backend/macos/bridge.m",
+            "src/backend/macos/bridge_pixel.m",
+            "src/backend/macos/bridge_discovery.m",
+            "src/backend/macos/bridge_controls.m",
+        ])
         // Enable Automatic Reference Counting — simplifies ObjC memory management.
         .flag("-fobjc-arc")
         // Enable Clang modules for AVFoundation/CoreMedia/CoreVideo headers.
