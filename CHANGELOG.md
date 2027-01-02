@@ -4,6 +4,24 @@ All notable changes to RustCV are documented in this file.
 
 ## [Unreleased]
 
+### Performance (`rustcv::core::parallel`, `rustcv::simd`, `rustcv::imgproc`)
+- **Lock-Free Parallel Dispatch & Coarse Uniform Row Stripes (`core::parallel`)**:
+  - Added a lock-free seqlock global configuration mirror (`GLOBAL_CONFIG_SEQ`, `GLOBAL_NUM_THREADS`, `GLOBAL_MIN_PIXELS`, `GLOBAL_MIN_ROWS_PER_CHUNK`) eliminating `RwLock` contention on hot `parallel_config()` / dispatch paths, plus coarse uniform stripe helpers (`chunk_rows_uniform`, `for_each_uniform_row_stripe_mut`, `for_each_uniform_row_range`, `for_each_uniform_row_stripe_pair_mut`, `for_each_tile_chunk_mut`) with 0 steady-state heap allocations.
+- **SIMD `cvt_color` (`BGR → HSV` LUT & 2× Unrolled `BGR → Gray`)**:
+  - Replaced all per-pixel HSV integer divisions with compile-time `.rodata` Q17 reciprocal LUTs (`HSV_SDIV_LUT` / `HSV_HDIV_LUT`, exhaustively verified `0 LSB` exact) across scalar, ARM64 NEON, x86_64 AVX2, and WASM SIMD128, and unrolled `bgr_to_gray_row_{neon,avx2}` to 32 px/iter (`1.95×–2.68×` faster HSV vs `v0.5.0` Peak; `4.57×–5.35×` vs `v0.3.0` scalar; `1.65×` faster than OpenCV `5.1.0` C++ at 480p 10T).
+- **Fused 16-Bit SIMD Pyramids (`pyr_down_into`, `pyr_up_into`) & L1 Ring-Buffer `gaussian_blur_into`**:
+  - Added 16-bit `u16` horizontal/vertical pyramid SIMD kernels across NEON/AVX2/WASM and fused `pyr_down_into` (5-row ring), `pyr_up_into` (3-row ring), and `gaussian_blur_into` (3-row/5-row L1 ring buffer + 32 B/iter unrolled 5-tap SIMD) into single parallel stripe passes (`1.94×–4.78×` pyramid speedup vs `v0.5.0` Peak).
+- **16-Bit Q15→Q7 SIMD `resize_into` & Fused `blob_from_image_into` (1:1 & 2:1 Fast Paths)**:
+  - Added pure 16-bit `q15mulr` (`vqrdmulhq_s16` / `_mm256_mulhrs_epi16` / `i16x8_q15mulr_sat`) bilinear kernels (`resize_bilinear_vert_u8_row`, `resize_bilinear_horiz_2x_ch{1,3,4}`, `resize_bilinear_horiz_row_ch{1,3,4}`, `resize_bilinear_vert_u16_row`) shared between `resize` and `blob` (`4.83×–4.94×` faster `resize → 640×640` vs `v0.5.0` Peak / `18.70×–22.39×` vs `v0.3.0`, overtaking OpenCV `5.1.0` C++ at **1.25×–1.77×**; `1280×720` YOLOv8 `F32`/`F16` now **2.49×–3.16×** faster than OpenCV `5.1.0` C++).
+- **Analytical Scanline Clipping & Q16 Fixed-Point SIMD `warp_affine` / Integer `warp_perspective` & `remap`**:
+  - Added `O(1)` exact analytical scanline interior clipping (`clip_linear_span`), pure-outside `fill_pixel_span`, 256-pixel re-anchored Q16 fixed-point SIMD bilinear kernels (`warp_affine_bilinear_interior_ch{1,3,4}`) across NEON/AVX2/WASM/scalar, pure-integer Q16 `u64` interior sampling for `warp_perspective`/`remap`, and parallel `remap_into` (`3.14×–3.51×` faster `warp_affine` vs `v0.5.0` Peak / `9.58×–12.74×` vs `v0.3.0`, overtaking OpenCV `5.1.0` C++ 1T at **1.33×–1.43×**).
+- **4-Bank Unrolled Histograms & Parallel NEON `vqtbl4q_u8` LUT Remap (`calc_hist`, `equalize_hist`)**:
+  - Replaced single-bank histogram loops with 4-bank stack unrolling (`[[u32; 256]; 4]`, periodic `u64` flush), zero-alloc parallel `[AtomicU64; 256]` reduction, and ARM64 NEON in-register 4×64B `vqtbl4q_u8` LUT remap (`3.95×–5.80×` faster `equalize_hist` vs `v0.5.0` Peak, overtaking OpenCV `5.1.0` C++ at **1.76×–5.38×**).
+- **Parallelized `clahe_into` & `canny_into` Interior Stages**:
+  - Parallelized CLAHE tile histogram/CDF generation across all `eff_tx * eff_ty` tiles (4-bank histograms) and bilinear interpolation via run-length grouped Q12 `u32` LUT spans (`5.23×–6.21×` faster vs `v0.5.0` Peak / `5.37×–6.42×` vs `v0.3.0`), and parallelized Canny Stages 2 (Sobel/orientation), 3 (NMS + `u64` zero-skip deterministic seed collection), and 4 (binarization; `1.86×` faster vs `v0.5.0` Peak / `1.99×` vs `v0.3.0` at 720p) with `0 LSB` parallel parity and 0 steady-state heap allocations.
+- **Updated Benchmarks ([`docs/BENCHMARKS.md`](docs/BENCHMARKS.md))**:
+  - Recorded fresh Apple M4 Criterion and dual-track OpenCV `5.1.0` (C++ + Python `cv2`) overtake results, verified WASM `+simd128` bundle at **48,747 B (~47.6 KiB < 60 KiB)**, and validated `fuzz_imgproc_ops` (`197,641` runs / 16 s, 0 crashes).
+
 ### Fixed
 - **Linux V4L2 Queue & Cancellation Recovery ([#155](https://github.com/RustCV/RustCV/pull/155))**:
   - Bounded buffer allocation and validated driver responses before mapping, preserved malformed frame indices for requeue, stopped the kernel queue on disconnect, and handled stale `eventfd` wakeups and long finite timeouts.
