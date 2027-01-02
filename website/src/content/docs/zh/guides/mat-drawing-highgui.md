@@ -100,7 +100,7 @@ imgproc::polylines(
     Scalar::new(0, 200, 255),
     2,
 );
-imgproc::put_text(&mut mat, "RustCV 0.5", Point::new(50, 40), 1.0, Scalar::new(0, 0, 255));
+imgproc::put_text(&mut mat, "RustCV 0.6", Point::new(50, 40), 1.0, Scalar::new(0, 0, 255));
 ```
 
 - **默认 `put_text`**：使用内置 95 字符可打印 ASCII 5×7 位图渲染器，**零内置字体体积**（纯 Rust 源码打包，保持 `+simd128` WASM 构建精简）。

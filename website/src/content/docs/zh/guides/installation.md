@@ -8,7 +8,7 @@ description: 在 Cargo 项目中引入 rustcv 或 rustcv-camera，配置精细 F
 
 ## 引入 `rustcv`
 
-在 `Cargo.toml` 中添加 `rustcv` `0.5`（默认开启 `camera`、`highgui`、`imgcodecs`）：
+在 `Cargo.toml` 中添加 `rustcv` `0.6`（默认开启 `camera`、`highgui`、`imgcodecs`）：
 
 ```toml
 [dependencies]

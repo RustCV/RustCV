@@ -4,7 +4,7 @@
 > Repository: https://github.com/RustCV/RustCV
 > Python Bindings: https://github.com/RustCV/rustcv-python (`pip install rustcv`)
 > Crates.io: https://crates.io/crates/rustcv (v0.6.0)
-> Release Date: 2026-12-28
+> Release Date: 2027-01-02
 > MSRV: Rust 1.88 (Edition 2021)
 > License: MIT OR Apache-2.0
 

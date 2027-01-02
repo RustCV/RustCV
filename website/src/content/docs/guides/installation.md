@@ -8,7 +8,7 @@ The published `rustcv` crate ships **zero bundled binary or font assets** (enfor
 
 ## Adding `rustcv`
 
-Add `rustcv` `0.5` to your `Cargo.toml` (enables `camera`, `highgui`, and `imgcodecs` by default):
+Add `rustcv` `0.6` to your `Cargo.toml` (enables `camera`, `highgui`, and `imgcodecs` by default):
 
 ```toml
 [dependencies]
