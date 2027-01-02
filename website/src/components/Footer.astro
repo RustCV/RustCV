@@ -1,7 +1,6 @@
 ---
 import DefaultFooter from '@astrojs/starlight/components/Footer.astro';
-import { Image } from 'astro:assets';
-import logoImg from '../assets/logo.png';
+import RustCvMark from './RustCvMark.astro';
 
 const { hasSidebar, lang } = Astro.locals.starlightRoute;
 const isZh = lang === 'zh-CN' || lang.startsWith('zh');
@@ -36,7 +35,7 @@ const copy = isZh
         { label: '更新日志', href: `${prefix}/reference/changelog/` },
         { label: '参与贡献', href: `${prefix}/reference/contributing/` },
       ],
-      copyright: '© 2026 RustCV Contributors · 基于 MIT OR Apache-2.0 双协议开源',
+      copyright: '© 2026–2027 RustCV Contributors · 基于 MIT OR Apache-2.0 双协议开源',
       authorPrefix: '作者 ',
     }
   : {
@@ -67,7 +66,7 @@ const copy = isZh
         { label: 'Changelog', href: `${prefix}/reference/changelog/` },
         { label: 'Contributing', href: `${prefix}/reference/contributing/` },
       ],
-      copyright: '© 2026 RustCV Contributors · Dual-licensed under MIT OR Apache-2.0.',
+      copyright: '© 2026–2027 RustCV Contributors · Dual-licensed under MIT OR Apache-2.0.',
       authorPrefix: 'Created by ',
     };
 ---
@@ -77,9 +76,9 @@ const copy = isZh
 <footer class="rustcv-footer not-content">
   <div class="rustcv-footer-grid">
     <div class="rustcv-footer-brand">
-      <a href={`${prefix}/`} class="rustcv-footer-logo">
-        <Image src={logoImg} alt="RustCV Logo" width={32} height={32} />
-        <span>RustCV</span>
+      <a href={`${prefix}/`} class="rustcv-footer-logo rcv-logo-interactive">
+        <RustCvMark size={30} idPrefix="footer" label="RustCV Logo" />
+        <span class="rcv-wordmark" translate="no">Rust<span class="rcv-wordmark-cv">CV</span></span>
       </a>
       <p class="rustcv-footer-tagline">{copy.tagline}</p>
     </div>

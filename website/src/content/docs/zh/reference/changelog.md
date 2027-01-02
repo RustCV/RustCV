@@ -3,6 +3,21 @@ title: 更新日志
 description: RustCV 版本演进、架构里程碑与升级迁移指南。
 ---
 
+## 0.6.0 (2027-01-02)
+
+`rustcv`（`0.6.0`）、`rustcv-camera`（`0.6.0`）、`rustcv-doctor`（`0.6.0`）与 `rustcv-simulation`（`0.6.0`）同步发布，带来纯 Rust 跨平台 `InlineWorkPool` 多核并行、核心 `imgproc` 扩展、纯 Rust `video-io` 视频容器、用户态 UVC / Android / `libcamera` 后端，以及 VI v2.0 自适应 SVG 品牌体系。
+
+### 新增功能
+- **核心 `imgproc` 扩展与 16 位 PNG**：新增形态学（`erode`、`dilate`、`morphology_ex`）、连通域分析、距离变换、轮廓与几何工具、模板匹配、RANSAC 单应性估计、镜头畸变校正与原生 `U16` PNG 读写。
+- **纯 Rust `video-io` 与 `Y16` 直解**：新增 `video-io` 特性，支持 AVI/MP4/图像序列读写、`EncodedPacket`（`Mjpeg`/`H264`/`H265`）零解码直通，以及 `Y16 → U16 Mat` 直解。
+- **非 V4L2 采集后端与 `rustcv-doctor --backend`**：新增纯 Rust 用户态 UVC 1.1/1.5（`--features uvc`，已在 Ubuntu 实测 Orbbec Gemini 335）、Android Camera2 NDK 与实验性 Linux `libcamera` 后端。
+
+### 性能与修复
+- **`InlineWorkPool` 与深度 SIMD 优化**：引入零 C FFI 的纯 Rust 自适应多核调度池，配合 HSV Q17 查表、2 行融合 NEON 高斯模糊、16 位 Q15→Q7 缩放与 AI blob、解析裁剪仿射变换、4 路直方图与并行 CLAHE/Canny（Apple M4 10 线程对比 OpenCV `5.1.0` C++ 与 Python `cv2` 实现 `22 / 22` 全胜）。
+- **复合多流 Bulk UVC 真机修复**：按 `VC_HEADER.baInterfaceNr` 隔离多组 VC/VS 接口、实现多包无头续传/ZLP/粘包状态机，并在热切换与故障恢复时执行排空、`clear_halt()` 与 `VS_COMMIT` 重发。
+- **`camera_demo` 增强**：支持 `--backend`/`--device`/`--width`/`--height` 参数、`3s` 超时防卡死与 `500ms` 空格键防抖。
+- **工程整理与 VI v2.0 品牌升级**：将 `cargo-fuzz` 迁移至 `tools/fuzz/`，全站与文档切换至深/浅色自适应 SVG 标志及官网悬停视场光束推进动效。
+
 ## 0.5.1 (2026-12-31)
 
 `rustcv`（`0.5.1`）、`rustcv-camera`（`0.5.1`）、`rustcv-doctor`（`0.5.1`）与 `rustcv-simulation`（`0.5.1`）同步发布的稳定性与安全加固修订版，与 `v0.5.0` 完全 SemVer 兼容。

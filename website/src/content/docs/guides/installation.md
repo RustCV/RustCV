@@ -12,7 +12,7 @@ Add `rustcv` `0.5` to your `Cargo.toml` (enables `camera`, `highgui`, and `imgco
 
 ```toml
 [dependencies]
-rustcv = "0.5"
+rustcv = "0.6"
 ```
 
 ### Cargo Feature Flags
@@ -34,30 +34,30 @@ rustcv = "0.5"
 
 ```toml
 [dependencies]
-rustcv = { version = "0.5", features = ["parallel", "ndarray", "turbojpeg"] }
+rustcv = { version = "0.6", features = ["parallel", "ndarray", "turbojpeg"] }
 ```
 
 **Desktop with custom TrueType font rendering (`put_text_with_font`):**
 
 ```toml
 [dependencies]
-rustcv = { version = "0.5", features = ["ttf-font"] }
+rustcv = { version = "0.6", features = ["ttf-font"] }
 ```
 
 **Headless edge / robotics (capture + `Mat` + `imgproc`, no GUI or image codecs):**
 
 ```toml
 [dependencies]
-rustcv = { version = "0.5", default-features = false, features = ["camera"] }
+rustcv = { version = "0.6", default-features = false, features = ["camera"] }
 ```
 
 **Compact WebAssembly (`wasm32-unknown-unknown`) (`core` + `imgproc` only):**
 
-Pulls zero `image`, `minifb`, `ab_glyph`, or `rustcv-camera` dependencies (the live 7-mode demo on `rustcv.org` compiles to **46,182 bytes (~45.1 KiB; ~20.2 KiB gzip, `+simd128`)**):
+Pulls zero `image`, `minifb`, `ab_glyph`, or `rustcv-camera` dependencies (supports `+simd128` on `wasm32`):
 
 ```toml
 [dependencies]
-rustcv = { version = "0.5", default-features = false }
+rustcv = { version = "0.6", default-features = false }
 ```
 
 ## Using `rustcv-camera`, `rustcv-simulation` & `rustcv-doctor` CLI
@@ -66,12 +66,12 @@ If you only need low-level, zero-copy camera capture and the pluggable `CameraBa
 
 ```toml
 [dependencies]
-rustcv-camera = "0.5"
-# Optional: rustcv-camera = { version = "0.5", features = ["parallel", "turbojpeg", "tracing"] }
+rustcv-camera = "0.6"
+# Optional: rustcv-camera = { version = "0.6", features = ["parallel", "turbojpeg", "tracing"] }
 
 [dev-dependencies]
 # Deterministic hardware-free CameraBackend for unit tests & headless CI
-rustcv-simulation = "0.5"
+rustcv-simulation = "0.6"
 ```
 
 ## Official Python Bindings (`rustcv-python`)

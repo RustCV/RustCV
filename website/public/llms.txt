@@ -5,22 +5,22 @@
 - Website: https://rustcv.org
 - Repository: https://github.com/RustCV/RustCV
 - Python Bindings: https://github.com/RustCV/rustcv-python (`pip install rustcv`)
-- Crates.io: https://crates.io/crates/rustcv (v0.5.0)
+- Crates.io: https://crates.io/crates/rustcv (v0.6.0)
 - MSRV: Rust 1.88
 - License: MIT OR Apache-2.0
 - Full single-file documentation for LLMs: https://rustcv.org/llms-full.txt
 
 ## Workspace Crates
 
-- `rustcv` (`0.5.0`, zero bundled binary assets): OpenCV-compatible facade (`VideoCapture` backed by `CameraBackend` HAL, multi-type `Mat` (`U8`/`U16`/`I16`/`F16`/`F32`, `HWC`/`CHW`) + `AlignedBuf` + `MatPool` + `MatView` ROI + `ScratchBuf`, `#[non_exhaustive]` `RustCvError`, 18+ SIMD-accelerated pure-Rust `imgproc` operators with zero-allocation `*_into` variants including pyramids, histograms, and fused `blob_from_image`, zero-dependency CPU DLPack v1.0, hardened `imgcodecs` on `image 0.25.4+`, hardened `highgui` on `minifb 0.28`, fine-grained Cargo feature gates: default `camera`, `highgui`, `imgcodecs`; optional `ttf-font`, `parallel`, `ndarray`, `turbojpeg`, `tracing`). Supports `x86_64` (AVX2), `aarch64` (NEON), `riscv64gc` (QEMU-tested CI), and `wasm32-unknown-unknown` (~45.1 KiB `+simd128` live 7-mode demo with `default-features = false`).
-- `rustcv-camera` (`0.5.0`): Cross-platform synchronous zero-copy camera capture engine and public `CameraBackend` HAL (Linux V4L2 direct `ioctl`+`mmap`+`poll/eventfd`, macOS AVFoundation `AVCaptureDeviceDiscoverySession` + `pthread_cond_timedwait` + `vImage`, Windows pure-synchronous Media Foundation + `FrameSlot`), with NEON/AVX2 SIMD YUV decoding, optional `parallel`, `list_devices()`, `open_by_id()`, pre-flight permissions, `timeout()`/`CancelHandle`, synchronous `CameraControls`, dual timestamps + `StreamStats`, atomic `set_resolution` rollback, colorimetry-aware decoders, MJPEG missing-DHT repair, and optional `tracing`.
-- `rustcv-doctor` (`0.5.0`): Standalone one-command hardware diagnostic CLI reporting OS backend, SIMD engine, permissions, USB topology, native modes, control availability, and a 3-second real capture jitter/drop soak probe.
-- `rustcv-simulation` (`0.5.0`): Hardware-free synthetic `CameraBackend` frame generator (`BGR24`, `RGB24`, `BGRA32`, `RGBA32`, `Gray8`, `YUYV`, `NV12` with configurable row stride padding) for deterministic CI testing.
+- `rustcv` (`0.6.0`, zero bundled binary assets): OpenCV-compatible facade (`VideoCapture` backed by `CameraBackend` HAL, multi-type `Mat` (`U8`/`U16`/`I16`/`F16`/`F32`, `HWC`/`CHW`) + `AlignedBuf` + `MatPool` + `MatView` ROI + `ScratchBuf`, `#[non_exhaustive]` `RustCvError`, 18+ SIMD-accelerated pure-Rust `imgproc` operators with zero-allocation `*_into` variants including pyramids, histograms, and fused `blob_from_image`, zero-dependency CPU DLPack v1.0, hardened `imgcodecs` on `image 0.25.4+`, hardened `highgui` on `minifb 0.28`, fine-grained Cargo feature gates: default `camera`, `highgui`, `imgcodecs`; optional `ttf-font`, `parallel`, `ndarray`, `turbojpeg`, `tracing`). Supports `x86_64` (AVX2), `aarch64` (NEON), `riscv64gc` (QEMU-tested CI), and `wasm32-unknown-unknown` (`+simd128` live 7-mode demo with `default-features = false`).
+- `rustcv-camera` (`0.6.0`): Cross-platform synchronous zero-copy camera capture engine and public `CameraBackend` HAL (Linux V4L2 direct `ioctl`+`mmap`+`poll/eventfd`, macOS AVFoundation `AVCaptureDeviceDiscoverySession` + `pthread_cond_timedwait` + `vImage`, Windows pure-synchronous Media Foundation + `FrameSlot`), with NEON/AVX2 SIMD YUV decoding, optional `parallel`, `list_devices()`, `open_by_id()`, pre-flight permissions, `timeout()`/`CancelHandle`, synchronous `CameraControls`, dual timestamps + `StreamStats`, atomic `set_resolution` rollback, colorimetry-aware decoders, MJPEG missing-DHT repair, and optional `tracing`.
+- `rustcv-doctor` (`0.6.0`): Standalone one-command hardware diagnostic CLI reporting OS backend, SIMD engine, permissions, USB topology, native modes, control availability, and a 3-second real capture jitter/drop soak probe.
+- `rustcv-simulation` (`0.6.0`): Hardware-free synthetic `CameraBackend` frame generator (`Bgr24`, `Rgb24`, `Bgra32`, `Yuyv`, `Nv12` with configurable row stride padding) for deterministic CI testing.
 
 ## Documentation (English)
 
 - [Introduction](https://rustcv.org/guides/introduction/): Project overview and comparison with `opencv-rust`.
-- [Installation](https://rustcv.org/guides/installation/): Cargo dependencies (`0.5`), fine-grained feature flags (`camera`, `highgui`, `imgcodecs`, `ttf-font`, `parallel`, `ndarray`, `turbojpeg`, `tracing`), `rustcv-doctor` CLI, official Python bindings (`pip install rustcv`), MSRV `1.88`, headless edge & `wasm32` profiles.
+- [Installation](https://rustcv.org/guides/installation/): Cargo dependencies (`0.6`), fine-grained feature flags (`camera`, `highgui`, `imgcodecs`, `ttf-font`, `parallel`, `ndarray`, `turbojpeg`, `tracing`), `rustcv-doctor` CLI, official Python bindings (`pip install rustcv`), MSRV `1.88`, headless edge & `wasm32` profiles.
 - [Quick Start](https://rustcv.org/guides/quick-start/): Complete live camera capture (`rustcv::Result`, `max_fps()`, hot-reload) plus 15+ hardware-free examples (`mat_roi_demo`, `pyramid_hist_demo`, `simd_parallel_demo`, `dlpack_blob_demo`, `imgcodecs_demo`, `color_transform_demo`, `drawing_demo`, `resize_letterbox_demo`, `warp_remap_demo`, `filter_edges_demo`, `simulation_demo`, `custom_backend_demo`, `cancel_timeout_rollback_demo`, `list_cameras`, `camera_controls_demo`, `colorimetry_and_limits_demo`).
 - [VideoCapture API](https://rustcv.org/guides/videocapture/): OpenCV-style synchronous capture with `CameraConfig::max_fps()` and zero-copy `Mat` buffer reuse.
 - [Zero-Copy Camera API](https://rustcv.org/guides/zero-copy-camera/): Direct `Camera::next_frame() -> Frame<'_>` compile-time lifetime safety and `OwnedFrame`.
@@ -31,16 +31,16 @@
 - [Linux (V4L2)](https://rustcv.org/platforms/linux-v4l2/): Direct kernel `ioctl` + `mmap`, zero `libv4l` C dependency, `VIDIOC_ENUM_FRAMEINTERVALS` `max_fps()`, and low-light FPS lock.
 - [macOS (AVFoundation)](https://rustcv.org/platforms/macos-avf/): Objective-C ARC bridge, native `activeFormat` & discrete UVC FPS negotiation, `32BGRA`, `vImage` fallback, and stride-safe copying.
 - [Windows (MSMF)](https://rustcv.org/platforms/windows-msmf/): Pure-synchronous Media Foundation (`IMFSourceReaderCallback` + `Mutex`/`Condvar`), `max_fps()`, and 2D stride handling.
-- [Web (WebAssembly)](https://rustcv.org/platforms/web-wasm/): Pure-Rust `Mat`, `ScratchBuf`, and 18+ zero-allocation `imgproc` operators on `wasm32-unknown-unknown` (~45.1 KiB `+simd128` live demo, optional `imgcodecs`/`ttf-font`/`ndarray`).
+- [Web (WebAssembly)](https://rustcv.org/platforms/web-wasm/): Pure-Rust `Mat`, `ScratchBuf`, and 18+ zero-allocation `imgproc` operators on `wasm32-unknown-unknown` (`+simd128` live demo, optional `imgcodecs`/`ttf-font`/`ndarray`).
 - [Simulation & Testing](https://rustcv.org/testing/simulation/): Hardware-free end-to-end testing with `rustcv-simulation` (`CameraBackend` + `VideoCapture::from_backend`), Linux `vivid` V4L2 tests, `rustcv-doctor`, `CountingAllocator` zero-alloc tests, and Criterion benchmarks.
-- [Hardware QA & Compatibility](https://rustcv.org/testing/hardware-qa/): Cross-platform `v0.5.0` 4-platform real-machine verification reports (Linux `x86_64` V4L2, macOS `aarch64` & `x86_64` AVFoundation, Windows `x86_64` MSMF — 0 failures, Orbbec Gemini 335 60 FPS RGB-D, USB hot-unplug/replug auto-recovery) and verified camera HCL.
-- [Roadmap & Architecture Vision](https://rustcv.org/reference/roadmap/): `v0.5.0` shipped (SIMD, bounded Rayon parallelism, RISC-V 64, fused AI blob, CPU DLPack v1.0, `rustcv-python`), `v0.6.0` → `v1.0.0` LTS plan, dual pluggable HALs (`CameraBackend` + `AccelBackend`), Embodied AI robotics, and heterogeneous/domestic edge compute.
-- [Changelog](https://rustcv.org/reference/changelog/): Release history including `v0.5.0`, `v0.4.0`, `v0.3.1`, `v0.3.0`, `v0.2.1`, and `v0.2.0`.
+- [Hardware QA & Compatibility](https://rustcv.org/testing/hardware-qa/): Cross-platform `v0.6.0` 4-platform real-machine verification reports (Linux `x86_64` V4L2, macOS `aarch64` & `x86_64` AVFoundation, Windows `x86_64` MSMF — 0 failures, Orbbec Gemini 335 60 FPS RGB-D, USB hot-unplug/replug auto-recovery) and verified camera HCL.
+- [Roadmap & Architecture Vision](https://rustcv.org/reference/roadmap/): `v0.6.0` shipped (SIMD, bounded Rayon parallelism, RISC-V 64, fused AI blob, CPU DLPack v1.0, `rustcv-python`), `v0.6.0` → `v1.0.0` LTS plan, dual pluggable HALs (`CameraBackend` + `AccelBackend`), Embodied AI robotics, and heterogeneous/domestic edge compute.
+- [Changelog](https://rustcv.org/reference/changelog/): Release history including `v0.6.0`, `v0.4.0`, `v0.3.1`, `v0.3.0`, `v0.2.1`, and `v0.2.0`.
 - [Contributing](https://rustcv.org/reference/contributing/): MSRV `1.88`, local verification commands, Criterion benchmarks, `SECURITY.md`, and `deny.toml`.
 
 ## Documentation (简体中文)
 
-- [中文首页](https://rustcv.org/zh/): RustCV 中文官网与 ~45.1 KiB `+simd128` 真实 `rustcv::imgproc` 浏览器实时 7 模式 WASM 摄像头演示。
+- [中文首页](https://rustcv.org/zh/): RustCV 中文官网与 `+simd128` 真实 `rustcv::imgproc` 浏览器实时 7 模式 WASM 摄像头演示。
 - [项目简介](https://rustcv.org/zh/guides/introduction/): 项目定位与设计理念。
 - [安装指南](https://rustcv.org/zh/guides/installation/): Cargo 特性表、MSRV `1.88`、无头边缘端与 `wasm32` 配置。
 - [快速开始](https://rustcv.org/zh/guides/quick-start/): 完整摄像头高帧率采集、热重载与 15+ 无硬件示例。
@@ -53,9 +53,9 @@
 - [Linux (V4L2)](https://rustcv.org/zh/platforms/linux-v4l2/): 直接内核 `ioctl` + `mmap` 零拷贝采集、`max_fps()` 与低光防降帧。
 - [macOS (AVFoundation)](https://rustcv.org/zh/platforms/macos-avf/): 薄 Objective-C ARC 桥接、原生 `activeFormat` 与 UVC 离散帧率协商、`vImage` 回退。
 - [Windows (MSMF)](https://rustcv.org/zh/platforms/windows-msmf/): 纯同步 Media Foundation、`max_fps()` 与 2D Stride 拷贝。
-- [Web (WebAssembly)](https://rustcv.org/zh/platforms/web-wasm/): `wasm32-unknown-unknown` 纯 Rust `Mat`、`ScratchBuf` 与 18+ 零分配 `imgproc` 算子（官网 ~45.1 KiB `+simd128` 演示）。
+- [Web (WebAssembly)](https://rustcv.org/zh/platforms/web-wasm/): `wasm32-unknown-unknown` 纯 Rust `Mat`、`ScratchBuf` 与 18+ 零分配 `imgproc` 算子（官网 `+simd128` 演示）。
 - [仿真与无硬件测试](https://rustcv.org/zh/testing/simulation/): 使用 `rustcv-simulation` 编写无摄像头 CI 测试与 Criterion 基准。
-- [硬件兼容与真机测试报告](https://rustcv.org/zh/testing/hardware-qa/): `v0.5.0` Linux/macOS (M4+Intel)/Windows 四平台全绿实机验收报告（0 失败、Orbbec Gemini 335 60 FPS、USB 热拔线与自动重连恢复）及硬件兼容表（HCL）。
-- [演进路线图](https://rustcv.org/zh/reference/roadmap/): `v0.5.0` 已落地（跨架构 SIMD、RISC-V 64、受控并行、CPU DLPack v1.0、官方 Python 绑定）、双插件化 HAL、具身智能机器人、异构/国产算力与 `v1.0.0` LTS 规划。
-- [更新日志](https://rustcv.org/zh/reference/changelog/): `v0.5.0`、`v0.4.0`、`v0.3.1`、`v0.3.0` 发布说明与迁移指南。
+- [硬件兼容与真机测试报告](https://rustcv.org/zh/testing/hardware-qa/): `v0.6.0` Linux/macOS (M4+Intel)/Windows 四平台全绿实机验收报告（0 失败、Orbbec Gemini 335 60 FPS、USB 热拔线与自动重连恢复）及硬件兼容表（HCL）。
+- [演进路线图](https://rustcv.org/zh/reference/roadmap/): `v0.6.0` 已落地（跨架构 SIMD、RISC-V 64、受控并行、CPU DLPack v1.0、官方 Python 绑定）、双插件化 HAL、具身智能机器人、异构/国产算力与 `v1.0.0` LTS 规划。
+- [更新日志](https://rustcv.org/zh/reference/changelog/): `v0.6.0`、`v0.4.0`、`v0.3.1`、`v0.3.0` 发布说明与迁移指南。
 - [参与贡献](https://rustcv.org/zh/reference/contributing/): MSRV `1.88`、本地校验命令、Criterion 基准、`SECURITY.md` 与 `deny.toml`。

@@ -36,16 +36,16 @@ const structuredData = {
       '@id': 'https://rustcv.org/#software',
       name: 'RustCV',
       alternateName: ['rustcv', 'rustcv-camera', 'rustcv-doctor', 'rustcv-simulation'],
-      version: '0.5.0',
+      version: '0.6.0',
       description:
-        'Pure-Rust, zero-copy, cross-platform computer vision library with zero-allocation imgproc operators and native camera capture compatible with OpenCV workflows.',
+        'Pure-Rust, zero-copy, cross-platform computer vision library with zero-allocation imgproc operators and native camera capture.',
       codeRepository: 'https://github.com/RustCV/RustCV',
       programmingLanguage: 'Rust',
       license: [
         'https://opensource.org/licenses/MIT',
         'https://www.apache.org/licenses/LICENSE-2.0',
       ],
-      operatingSystem: ['Linux', 'macOS', 'Windows', 'WebAssembly'],
+      operatingSystem: ['Linux', 'macOS', 'Windows', 'Android', 'WebAssembly'],
       applicationCategory: 'DeveloperApplication',
       url: 'https://rustcv.org/',
       keywords:
@@ -62,10 +62,11 @@ export default defineConfig({
       description:
         'Modern, zero-copy computer vision framework for the Rust era — OpenCV-compatible API with native Linux V4L2, macOS AVFoundation, Windows MSMF, and WebAssembly support.',
       logo: {
-        src: './src/assets/logo.png',
+        dark: './src/assets/logo-dark.svg',
+        light: './src/assets/logo-light.svg',
         alt: 'RustCV Logo',
       },
-      favicon: '/favicon.png',
+      favicon: '/favicon.svg',
       defaultLocale: 'root',
       locales: {
         root: {
@@ -85,6 +86,8 @@ export default defineConfig({
         baseUrl: 'https://github.com/RustCV/RustCV/edit/main/website/',
       },
       components: {
+        SiteTitle: './src/components/SiteTitle.astro',
+        Hero: './src/components/Hero.astro',
         PageFrame: './src/components/PageFrame.astro',
         Footer: './src/components/Footer.astro',
       },
@@ -116,7 +119,7 @@ export default defineConfig({
           tag: 'meta',
           attrs: {
             name: 'theme-color',
-            content: '#0b0f17',
+            content: '#090D16',
           },
         },
         {

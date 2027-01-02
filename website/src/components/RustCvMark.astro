@@ -1,0 +1,59 @@
+---
+interface Props {
+  size?: number;
+  idPrefix: string;
+  class?: string;
+  label?: string;
+}
+
+const {
+  size = 128,
+  idPrefix,
+  class: className = '',
+  label = 'RustCV Optical Field-of-View C·V',
+} = Astro.props;
+
+const useGradients = size > 32;
+const rustGradId = `rcv-r-${idPrefix}`;
+const cyanGradId = `rcv-c-${idPrefix}`;
+const rustFill = useGradients ? `url(#${rustGradId})` : '#FF5A1F';
+const cyanFill = useGradients ? `url(#${cyanGradId})` : 'var(--rcv-cyan-mark)';
+---
+
+<svg
+  class:list={['rcv-mark-svg', className]}
+  viewBox="0 0 128 128"
+  width={size}
+  height={size}
+  fill="none"
+  role="img"
+  aria-label={label}
+>
+  {useGradients && (
+    <defs>
+      <linearGradient id={rustGradId} x1="0%" y1="0%" x2="100%" y2="100%">
+        <stop offset="0%" stop-color="#FF7A3D" />
+        <stop offset="100%" stop-color="#EA4A12" />
+      </linearGradient>
+      <linearGradient id={cyanGradId} x1="0%" y1="0%" x2="100%" y2="100%">
+        <stop offset="0%" stop-color="#38BDF8" />
+        <stop offset="100%" stop-color="#0284C7" />
+      </linearGradient>
+    </defs>
+  )}
+  <path
+    class="rcv-fov-arc"
+    d="M 74.60 103.88 A 44 44 0 1 1 74.60 24.12 L 66.57 41.34 A 25 25 0 1 0 66.57 86.66 Z"
+    fill="var(--rcv-arc-fill)"
+  />
+  <path
+    class="rcv-fov-top"
+    d="M 54 60 L 92 26 L 116 26 L 78 60 Z"
+    fill={rustFill}
+  />
+  <path
+    class="rcv-fov-bot"
+    d="M 54 68 L 78 68 L 116 102 L 92 102 Z"
+    fill={cyanFill}
+  />
+</svg>

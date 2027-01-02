@@ -1,0 +1,27 @@
+---
+import RustCvMark from './RustCvMark.astro';
+const { siteTitleHref } = Astro.locals.starlightRoute;
+---
+
+<a href={siteTitleHref} class="site-title sl-flex rcv-logo-interactive" aria-label="RustCV">
+  <RustCvMark size={26} idPrefix="nav" label="RustCV Logo" />
+  <span class="rcv-wordmark" translate="no">
+    Rust<span class="rcv-wordmark-cv">CV</span>
+  </span>
+</a>
+
+<style>
+  .site-title {
+    align-items: center;
+    gap: 0.55rem;
+    font-size: 1.25rem;
+    line-height: 1;
+    color: var(--sl-color-white);
+    text-decoration: none;
+    white-space: nowrap;
+  }
+
+  :global(:root[data-theme='light']) .site-title {
+    color: #0F172A;
+  }
+</style>

@@ -12,7 +12,7 @@ description: 在 Cargo 项目中引入 rustcv 或 rustcv-camera，配置精细 F
 
 ```toml
 [dependencies]
-rustcv = "0.5"
+rustcv = "0.6"
 ```
 
 ### Cargo 特性开关（Feature Flags）
@@ -34,30 +34,30 @@ rustcv = "0.5"
 
 ```toml
 [dependencies]
-rustcv = { version = "0.5", features = ["parallel", "ndarray", "turbojpeg"] }
+rustcv = { version = "0.6", features = ["parallel", "ndarray", "turbojpeg"] }
 ```
 
 **桌面端开启自定义 TrueType 字体渲染（`put_text_with_font`）：**
 
 ```toml
 [dependencies]
-rustcv = { version = "0.5", features = ["ttf-font"] }
+rustcv = { version = "0.6", features = ["ttf-font"] }
 ```
 
 **无头边缘设备 / 机器人部署（仅采集 + `Mat` + `imgproc`，不引入 GUI 与图像编解码）：**
 
 ```toml
 [dependencies]
-rustcv = { version = "0.5", default-features = false, features = ["camera"] }
+rustcv = { version = "0.6", default-features = false, features = ["camera"] }
 ```
 
 **极简 WebAssembly（`wasm32-unknown-unknown`）（仅 `core` + `imgproc`）：**
 
-零引入 `image`、`minifb`、`ab_glyph`、`rustcv-camera`（官网 7 模式实测 `+simd128` WASM 体积仅 **46,182 字节，约 45.1 KiB，Gzip 约 20.2 KiB**）：
+零引入 `image`、`minifb`、`ab_glyph`、`rustcv-camera`（支持 `+simd128`）：
 
 ```toml
 [dependencies]
-rustcv = { version = "0.5", default-features = false }
+rustcv = { version = "0.6", default-features = false }
 ```
 
 ## 单独使用 `rustcv-camera`、`rustcv-simulation` 与 `rustcv-doctor` 诊断工具
@@ -66,12 +66,12 @@ rustcv = { version = "0.5", default-features = false }
 
 ```toml
 [dependencies]
-rustcv-camera = "0.5"
-# 可选：rustcv-camera = { version = "0.5", features = ["parallel", "turbojpeg", "tracing"] }
+rustcv-camera = "0.6"
+# 可选：rustcv-camera = { version = "0.6", features = ["parallel", "turbojpeg", "tracing"] }
 
 [dev-dependencies]
 # 无物理摄像头环境下用于单元测试与无头 CI 的确定性虚拟相机后端
-rustcv-simulation = "0.5"
+rustcv-simulation = "0.6"
 ```
 
 ## 官方 Python 绑定（`rustcv-python`）

@@ -1,23 +1,116 @@
 :root {
-  --sl-color-accent-low: #431407;
-  --sl-color-accent: #f97316;
-  --sl-color-accent-high: #fed7aa;
-  --sl-color-bg: #0b0f17;
-  --sl-color-bg-nav: #0f1522;
-  --sl-color-bg-sidebar: #0d121d;
-  --sl-color-hairline-light: #1e293b;
-  --sl-color-hairline: #1e293b;
+  /* RustCV VI v2.0 — Optical Field-of-View C·V Tokens */
+  --rcv-rust: #FF5A1F;
+  --rcv-rust-hover: #FF6B2B;
+  --rcv-rust-deep: #EA4A12;
+  --rcv-cyan: #38BDF8;
+  --rcv-cyan-light: #0284C7;
+  --rcv-arc-fill: #F8FAFC;
+  --rcv-cyan-mark: #38BDF8;
+  --rcv-cv-text: #38BDF8;
+  --rcv-ease-optical: cubic-bezier(0.22, 1, 0.36, 1);
+
+  --sl-color-accent-low: #3B1508;
+  --sl-color-accent: #FF5A1F;
+  --sl-color-accent-high: #FFD6C4;
+  --sl-color-bg: #090D16;
+  --sl-color-bg-nav: #0F1623;
+  --sl-color-bg-sidebar: #0B101B;
+  --sl-color-hairline-light: #1E293B;
+  --sl-color-hairline: #1E293B;
 }
 
 :root[data-theme='light'] {
-  --sl-color-accent-low: #ffedd5;
-  --sl-color-accent: #ea580c;
-  --sl-color-accent-high: #7c2d12;
-  --sl-color-bg: #ffffff;
-  --sl-color-bg-nav: #f8fafc;
-  --sl-color-bg-sidebar: #f8fafc;
-  --sl-color-hairline-light: #e2e8f0;
-  --sl-color-hairline: #e2e8f0;
+  --rcv-arc-fill: #0F172A;
+  --rcv-cyan-mark: #0284C7;
+  --rcv-cv-text: #0284C7;
+
+  --sl-color-accent-low: #FFEDE6;
+  --sl-color-accent: #EA4A12;
+  --sl-color-accent-high: #7C2307;
+  --sl-color-bg: #FFFFFF;
+  --sl-color-bg-nav: #F8FAFC;
+  --sl-color-bg-sidebar: #F8FAFC;
+  --sl-color-hairline-light: #E2E8F0;
+  --sl-color-hairline: #E2E8F0;
+}
+
+/* Wordmark & Hover-Triggered Kinetic FOV Ray Surge */
+.rcv-wordmark {
+  font-weight: 700;
+  letter-spacing: -0.025em;
+}
+
+.rcv-wordmark-cv {
+  font-weight: 500;
+  color: var(--rcv-cv-text);
+}
+
+.rcv-mark-svg {
+  display: block;
+  flex-shrink: 0;
+  overflow: visible;
+}
+
+.rcv-mark-svg .rcv-fov-top,
+.rcv-mark-svg .rcv-fov-bot {
+  transition: transform 420ms var(--rcv-ease-optical);
+  will-change: transform;
+}
+
+.rcv-logo-interactive:hover .rcv-fov-top,
+.rcv-logo-interactive:focus-visible .rcv-fov-top {
+  transform: translate(8px, -7px);
+}
+
+.rcv-logo-interactive:hover .rcv-fov-bot,
+.rcv-logo-interactive:focus-visible .rcv-fov-bot {
+  transform: translate(8px, 7px);
+}
+
+.rcv-hero-mark-card {
+  position: relative;
+  padding: 2.25rem;
+  border-radius: 1.75rem;
+  border: 1px solid #1E293B;
+  background-color: #090D16;
+  background-image:
+    linear-gradient(to right, rgba(148, 163, 184, 0.06) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(148, 163, 184, 0.06) 1px, transparent 1px),
+    radial-gradient(circle at 28% 24%, rgba(255, 90, 31, 0.16), transparent 52%),
+    radial-gradient(circle at 80% 74%, rgba(56, 189, 248, 0.14), transparent 54%);
+  background-size: 20px 20px, 20px 20px, 100% 100%, 100% 100%;
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.35);
+  transition: border-color 280ms ease, box-shadow 280ms ease;
+}
+
+.rcv-hero-mark-card:hover {
+  border-color: rgba(56, 189, 248, 0.55);
+  box-shadow: 0 24px 60px rgba(2, 132, 199, 0.22);
+}
+
+:root[data-theme='light'] .rcv-hero-mark-card {
+  border-color: #CBD5E1;
+  background-color: #FFFFFF;
+  background-image:
+    linear-gradient(to right, rgba(15, 23, 42, 0.055) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(15, 23, 42, 0.055) 1px, transparent 1px),
+    radial-gradient(circle at 28% 24%, rgba(255, 90, 31, 0.1), transparent 52%),
+    radial-gradient(circle at 80% 74%, rgba(2, 132, 199, 0.09), transparent 54%);
+  box-shadow: 0 18px 42px rgba(15, 23, 42, 0.08);
+}
+
+:root[data-theme='light'] .rcv-hero-mark-card:hover {
+  border-color: rgba(2, 132, 199, 0.55);
+  box-shadow: 0 22px 52px rgba(2, 132, 199, 0.14);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rcv-mark-svg .rcv-fov-top,
+  .rcv-mark-svg .rcv-fov-bot {
+    transition: none !important;
+    transform: none !important;
+  }
 }
 
 /* Hero enhancements */
@@ -26,14 +119,14 @@
 }
 
 .hero h1 {
-  background: linear-gradient(135deg, var(--sl-color-white) 0%, #fb923c 100%);
+  background: linear-gradient(135deg, var(--sl-color-white) 0%, #FF7A3D 100%);
   -webkit-background-clip: text;
   -webkit-text-fill-color: transparent;
   background-clip: text;
 }
 
 :root[data-theme='light'] .hero h1 {
-  background: linear-gradient(135deg, #0f172a 0%, #ea580c 100%);
+  background: linear-gradient(135deg, #0F172A 0%, #EA4A12 100%);
   -webkit-background-clip: text;
   -webkit-text-fill-color: transparent;
   background-clip: text;

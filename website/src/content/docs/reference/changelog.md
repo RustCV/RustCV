@@ -3,6 +3,21 @@ title: Changelog
 description: Release notes, architecture milestones, and migration guides for RustCV.
 ---
 
+## 0.6.0 (2027-01-02)
+
+Lockstep release of `rustcv` (`0.6.0`), `rustcv-camera` (`0.6.0`), `rustcv-doctor` (`0.6.0`), and `rustcv-simulation` (`0.6.0`), featuring cross-platform `InlineWorkPool` parallelism, core `imgproc` expansion, pure-Rust `video-io` containers, userspace UVC & Android/libcamera backends, and VI v2.0 SVG branding.
+
+### Added
+- **Core `imgproc` Expansion & 16-Bit PNG**: Added morphology (`erode`, `dilate`, `morphology_ex`), `connected_components_with_stats`, `distance_transform`, `find_contours` + geometry helpers, `match_template` + `min_max_loc`, RANSAC `find_homography`, Brown-Conrady `undistort`, and native `U16` PNG R/W.
+- **Pure-Rust `video-io` & `Y16` Direct Decode**: Opt-in `video-io` feature with AVI, MP4, and image-sequence readers/writers, zero-decode `EncodedPacket` passthrough (`Mjpeg`/`H264`/`H265`), and direct `Y16 → U16 Mat` decoding.
+- **Non-V4L2 Capture Backends & `rustcv-doctor --backend`**: Added pure-Rust userspace UVC 1.1/1.5 (`--features uvc`, verified live on Orbbec Gemini 335), Android Camera2 NDK (`target_os = "android"`), and experimental Linux `libcamera` (`--features libcamera`).
+
+### Performance & Fixed
+- **Caller-Participating `InlineWorkPool` & SIMD Kernels**: Pure-Rust zero-C-FFI adaptive spin-then-park thread pool paired with Q17 LUT HSV, 2-row fused vertical NEON Gaussian blur, 16-bit Q15→Q7 resize/blob, analytical-clipped Q16 warp affine, 4-bank histograms, and parallel CLAHE/Canny (`22 / 22` multi-core wins vs. OpenCV `5.1.0` C++ & Python `cv2` on Apple M4).
+- **Composite Bulk UVC Hardware Fixes**: Bound composite VC/VS interfaces via `VC_HEADER.baInterfaceNr`, added multi-transfer Bulk continuation/ZLP/coalescing assembly, and drained + `clear_halt()` + re-sent `VS_COMMIT` across hot-reload and fault recovery.
+- **`camera_demo` CLI & Hardening**: Added `--backend`, `--device`, `--width`, `--height`, `3s` capture timeout, and `500ms` spacebar debounce.
+- **Repository Hygiene & VI v2.0 Branding**: Relocated `cargo-fuzz` harness to `tools/fuzz/`, added adaptive dark/light SVG logos and hover-interactive inline SVGs on `rustcv.org`.
+
 ## 0.5.1 (2026-12-31)
 
 Lockstep patch release of `rustcv` (`0.5.1`), `rustcv-camera` (`0.5.1`), `rustcv-doctor` (`0.5.1`), and `rustcv-simulation` (`0.5.1`) focusing on cross-platform soundness, memory/resource-limit hardening, zero-allocation MJPEG decoding, and release security. Fully SemVer-compatible with `v0.5.0`.

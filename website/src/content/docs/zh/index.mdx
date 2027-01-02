@@ -3,10 +3,7 @@ title: RustCV
 description: 用现代 Rust 重新定义的零拷贝跨平台计算机视觉框架。
 template: splash
 hero:
-  tagline: 用现代 Rust 重新定义的零拷贝计算机视觉框架 — OpenCV 风格易用 API、三平台原生采集驱动与 WebAssembly 支持。
-  image:
-    file: ../../../assets/logo.png
-    alt: RustCV Logo
+  tagline: 纯 Rust 编写的零拷贝计算机视觉与摄像头采集库 — 原生多平台采集后端、CPU SIMD 与并行加速及 WebAssembly 支持
   actions:
     - text: 快速开始
       link: /zh/guides/introduction/
@@ -26,7 +23,7 @@ import WasmCameraDemo from '../../../components/WasmCameraDemo.astro';
 
 ## 在浏览器中实时体验 RustCV
 
-点击授权摄像头或运行内置模拟帧源——画面中的绿色追踪框、实时 FPS HUD 以及 7 种实时模式（原色 + 6 种 `imgproc` 算子：灰度、Sobel 边缘、5×5 高斯模糊、锐化、均值二值化、热力伪彩）全部直接调用**真实 `rustcv::imgproc::*_into` + `ScratchBuf`，编译为约 45.1 KiB 的 SIMD128 WebAssembly 模块**（46,182 字节，Gzip 约 20.2 KiB，稳态运行零内存增长）在本地浏览器逐帧计算。
+点击授权摄像头或运行内置模拟帧源——画面中的绿色追踪框、实时 FPS HUD 以及 7 种实时模式（原色 + 6 种 `imgproc` 算子：灰度、Sobel 边缘、5×5 高斯模糊、锐化、均值二值化、热力伪彩）全部直接调用**真实 `rustcv::imgproc::*_into` + `ScratchBuf`，编译为 WebAssembly（`SIMD128`）**在本地浏览器逐帧计算，稳态运行零内存增长。
 
 <WasmCameraDemo lang="zh" />
 
@@ -97,7 +94,7 @@ fn main() -> rustcv::Result<()> {
     完整处理硬件行对齐填充，覆盖 <code>YUYV</code>、<code>NV12</code>、<code>BGRA32</code>、<code>RGB24</code>、<code>BGR24</code>、<code>MJPEG</code>，并提供加固版 <code>imgcodecs</code>（EXIF 自动校正、解压缩炸弹防护）与 <code>highgui</code>。
   </Card>
   <Card title="无硬件 CI 与极简 SIMD128 WASM" icon="approve-check">
-    内置 <code>rustcv-simulation</code>、QEMU RISC-V 64 CI 与 15+ 无硬件示例可直接在无头 CI 运行；关闭默认特性后可将真实 <code>rustcv::imgproc</code> 编译为 ~45.1 KiB <code>+simd128</code> <code>wasm32</code> 模块。
+    内置 <code>rustcv-simulation</code>、QEMU RISC-V 64 CI 与 18 个无硬件示例可直接在无头 CI 运行；关闭默认特性后可将真实 <code>rustcv::imgproc</code> 编译为支持 <code>+simd128</code> 的 <code>wasm32</code> 模块。
   </Card>
 </CardGrid>
 
@@ -108,7 +105,7 @@ fn main() -> rustcv::Result<()> {
 | [**Linux**](/zh/platforms/linux-v4l2/)（`x86_64`、`aarch64`、`riscv64gc`） | **V4L2** + **AVX2 / NEON / RISC-V** | 稳定支持 | 直接 `ioctl` + `mmap` + `poll`/`eventfd` 取消、`list_devices()`、V4L2 控制、SIMD 解码、RISC-V 64 QEMU CI |
 | [**macOS**](/zh/platforms/macos-avf/)（`aarch64`、`x86_64`） | **AVFoundation** + **NEON / AVX2** | 稳定支持 | 薄 ObjC 桥接、`AVCaptureDeviceDiscoverySession`、`pthread_cond_timedwait` 取消、原生格式与控制、`vImage` 回退 |
 | [**Windows**](/zh/platforms/windows-msmf/)（`x86_64`） | **MSMF** + **AVX2** | 稳定支持 | 纯同步 Media Foundation + `FrameSlot` 断连/超时、正负 pitch 与 2D Stride、DirectShow 控制、原子热重载 |
-| [**Web**](/zh/platforms/web-wasm/)（`wasm32`） | **WASM (`+simd128`)** | 已支持 | `Mat`、`ScratchBuf`、`imgproc`、融合 `blob` 与可选 `imgcodecs`/`ndarray` 原生支持 `wasm32-unknown-unknown`（官网实测 ~45.1 KiB） |
+| [**Web**](/zh/platforms/web-wasm/)（`wasm32`） | **WASM (`+simd128`)** | 已支持 | `Mat`、`ScratchBuf`、`imgproc`、融合 `blob` 与可选 `imgcodecs`/`ndarray` 原生支持 `wasm32-unknown-unknown` |
 
 ## 桌面端实拍效果
 
@@ -125,4 +122,4 @@ fn main() -> rustcv::Result<()> {
 
 - **原地绘图**（`imgproc::rectangle`、`imgproc::put_text`），零额外拷贝
 - **原子级动态热重载**（`cap.set_resolution(1280, 720)`，失败自动回滚）与 `list_devices()`、`open_by_id()`、`CameraControls`、`CancelHandle`、`rustcv-doctor`
-- **跨平台窗口显示**（`highgui::imshow` / `wait_key` / `is_window_open`） · 查看 [v0.5–v1.0 演进路线图](/zh/reference/roadmap/) 与 [v0.5.1 更新日志](/zh/reference/changelog/)
+- **跨平台窗口显示**（`highgui::imshow` / `wait_key` / `is_window_open`） · 查看 [v0.6–v1.0 演进路线图](/zh/reference/roadmap/) 与 [v0.6.0 更新日志](/zh/reference/changelog/)

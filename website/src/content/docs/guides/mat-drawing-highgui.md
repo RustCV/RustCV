@@ -103,7 +103,7 @@ imgproc::polylines(
 imgproc::put_text(&mut mat, "RustCV 0.5", Point::new(50, 40), 1.0, Scalar::new(0, 0, 255));
 ```
 
-- **Default (`put_text`)**: Uses a built-in 95-character printable ASCII 5×7 bitmap renderer with **zero bundled font payload** (pure Rust source only, keeping `+simd128` WASM builds `~45.1 KiB`).
+- **Default (`put_text`)**: Uses a built-in 95-character printable ASCII 5×7 bitmap renderer with **zero bundled font payload** (pure Rust source only, keeping `+simd128` WASM builds minimal).
 - **Optional TrueType (`features = ["ttf-font"]`)**: Load your own `.ttf`/`.otf` font via `imgproc::Font::from_file` or `imgproc::Font::from_bytes` and render anti-aliased glyphs with `imgproc::put_text_with_font`:
 
 ```rust

@@ -3,10 +3,7 @@ title: RustCV
 description: Modern, zero-copy computer vision framework for the Rust era.
 template: splash
 hero:
-  tagline: Modern, zero-copy computer vision framework for the Rust era — OpenCV-familiar ergonomics with pure Rust native drivers and WebAssembly support.
-  image:
-    file: ../../assets/logo.png
-    alt: RustCV Logo
+  tagline: Modern, zero-copy computer vision and camera capture library in pure Rust — native OS drivers, CPU SIMD & parallelism, and WebAssembly support.
   actions:
     - text: Get Started
       link: /guides/introduction/
@@ -26,7 +23,7 @@ import WasmCameraDemo from '../../components/WasmCameraDemo.astro';
 
 ## Try RustCV Live in Your Browser
 
-Authorize your webcam or launch the built-in synthetic frame source below — every tracking box, HUD overlay, and all 7 live modes (Color + 6 `imgproc` operators: Grayscale, Sobel, 5×5 Blur, Sharpen, Mean Threshold, Thermal Jet) run locally inside **real `rustcv::imgproc::*_into` + `ScratchBuf` compiled to a ~45.1 KiB SIMD128 WebAssembly module** (46,182 bytes, ~20.2 KiB gzip, zero steady-state WASM memory growth).
+Authorize your webcam or launch the built-in synthetic frame source below — every tracking box, HUD overlay, and all 7 live modes (Color + 6 `imgproc` operators: Grayscale, Sobel, 5×5 Blur, Sharpen, Mean Threshold, Thermal Jet) run locally inside **real `rustcv::imgproc::*_into` + `ScratchBuf` compiled to WebAssembly (`SIMD128`)** with zero steady-state memory growth.
 
 <WasmCameraDemo lang="en" />
 
@@ -97,7 +94,7 @@ fn main() -> rustcv::Result<()> {
     Handles padded hardware strides across <code>YUYV</code>, <code>NV12</code>, <code>BGRA32</code>, <code>RGB24</code>, <code>BGR24</code>, and <code>MJPEG</code>, plus hardened <code>imgcodecs</code> (EXIF orientation, decompression-bomb limits) and <code>highgui</code>.
   </Card>
   <Card title="Hardware-Free CI & Compact SIMD128 WASM" icon="approve-check">
-    Built-in <code>rustcv-simulation</code>, QEMU RISC-V 64 CI, and 15+ hardware-free examples run cleanly in headless CI, while <code>default-features = false</code> compiles real <code>rustcv::imgproc</code> to a ~45.1 KiB <code>+simd128</code> <code>wasm32</code> bundle.
+    Built-in <code>rustcv-simulation</code>, QEMU RISC-V 64 CI, and 18 hardware-free examples run cleanly in headless CI, while <code>default-features = false</code> compiles real <code>rustcv::imgproc</code> to <code>wasm32</code> with <code>+simd128</code>.
   </Card>
 </CardGrid>
 
@@ -108,7 +105,7 @@ fn main() -> rustcv::Result<()> {
 | [**Linux**](/platforms/linux-v4l2/) (`x86_64`, `aarch64`, `riscv64gc`) | **V4L2** + **AVX2 / NEON / RISC-V** | Stable | Direct `ioctl` + `mmap` + `poll`/`eventfd` cancel, `list_devices()`, V4L2 controls, SIMD decode, RISC-V 64 QEMU CI |
 | [**macOS**](/platforms/macos-avf/) (`aarch64`, `x86_64`) | **AVFoundation** + **NEON / AVX2** | Stable | Thin ObjC bridge, `AVCaptureDeviceDiscoverySession`, `pthread_cond_timedwait` cancel, native `activeFormat` & controls, `vImage` fallback |
 | [**Windows**](/platforms/windows-msmf/) (`x86_64`) | **MSMF** + **AVX2** | Stable | Pure synchronous Media Foundation + `FrameSlot` disconnect/timeout, bottom-up & 2D stride copy, DirectShow controls, atomic hot-reload |
-| [**Web**](/platforms/web-wasm/) (`wasm32`) | **WASM (`+simd128`)** | Supported | `Mat`, `ScratchBuf`, `imgproc`, fused `blob`, and optional `imgcodecs`/`ndarray` compile cleanly to `wasm32-unknown-unknown` (~45.1 KiB live demo) |
+| [**Web**](/platforms/web-wasm/) (`wasm32`) | **WASM (`+simd128`)** | Supported | `Mat`, `ScratchBuf`, `imgproc`, fused `blob`, and optional `imgcodecs`/`ndarray` compile cleanly to `wasm32-unknown-unknown` |
 
 ## Live Desktop Pipeline
 
@@ -125,4 +122,4 @@ fn main() -> rustcv::Result<()> {
 
 - **In-place drawing** (`imgproc::rectangle`, `imgproc::put_text`) with zero extra frame copies
 - **Atomic hot-reloading** (`cap.set_resolution(1280, 720)`) with automatic rollback, plus `list_devices()`, `open_by_id()`, `CameraControls`, `CancelHandle`, and `rustcv-doctor`
-- **Cross-platform windowing** (`highgui::imshow` / `wait_key` / `is_window_open`) · Explore our [v0.5–v1.0 Roadmap](/reference/roadmap/) & [v0.5.1 Release Notes](/reference/changelog/)
+- **Cross-platform windowing** (`highgui::imshow` / `wait_key` / `is_window_open`) · Explore our [v0.6–v1.0 Roadmap](/reference/roadmap/) & [v0.6.0 Release Notes](/reference/changelog/)
