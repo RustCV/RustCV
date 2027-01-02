@@ -282,22 +282,44 @@ mod gcd {
     use std::ffi::c_void;
     use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
     use std::ptr;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
     use std::sync::Mutex;
 
     use super::{ParallelConfig, ScopedConfigGuard, IN_GCD_DISPATCH};
 
+    /// `QOS_CLASS_USER_INTERACTIVE` from `<sys/qos.h>` on macOS: schedules GCD workqueue threads
+    /// on P-cores first instead of spilling `QOS_CLASS_DEFAULT` CLI work onto E-cores.
+    const QOS_CLASS_USER_INTERACTIVE: isize = 0x21;
+
     extern "C" {
+        /// Apple `libSystem` (`<dispatch/queue.h>`) global concurrent queue lookup.
+        fn dispatch_get_global_queue(identifier: isize, flags: usize) -> *mut c_void;
+
         /// Apple `libSystem` (`<dispatch/apply.h>`) synchronous parallel loop dispatcher.
-        ///
-        /// Passing `queue = NULL` selects `DISPATCH_APPLY_AUTO`, inheriting the caller's QoS
-        /// and executing directly on the calling thread alongside XNU workqueue threads.
         fn dispatch_apply_f(
             iterations: usize,
             queue: *mut c_void,
             context: *mut c_void,
             work: unsafe extern "C" fn(*mut c_void, usize),
         );
+    }
+
+    /// Returns the cached `QOS_CLASS_USER_INTERACTIVE` global concurrent queue (or `NULL`
+    /// `DISPATCH_APPLY_AUTO` fallback if the runtime returns null).
+    #[inline]
+    fn high_qos_queue() -> *mut c_void {
+        static QUEUE: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let cached = QUEUE.load(Ordering::Acquire);
+        if !cached.is_null() {
+            return cached;
+        }
+        // SAFETY: `dispatch_get_global_queue` returns a process-lifetime static queue object
+        // for valid `QOS_CLASS_*` constants and `flags = 0`.
+        let q = unsafe { dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0) };
+        if !q.is_null() {
+            QUEUE.store(q, Ordering::Release);
+        }
+        q
     }
 
     struct GcdDispatchGuard {
@@ -398,15 +420,15 @@ mod gcd {
             .cast::<c_void>();
 
         // SAFETY:
-        // - `queue` is `ptr::null_mut()` (`DISPATCH_APPLY_AUTO`), which is valid per Apple's
-        //   `dispatch_apply_f` contract.
+        // - `high_qos_queue()` returns a valid global concurrent queue (or `NULL` for
+        //   `DISPATCH_APPLY_AUTO`), valid per Apple's `dispatch_apply_f` contract.
         // - `ctx_ptr` points to `ctx` on this stack frame, and `dispatch_apply_f` is strictly
         //   synchronous (all worker invocations complete before it returns).
         // - `F: Sync` and `GcdContext` fields are `Sync`, so shared access from concurrent GCD
         //   workers is data-race-free.
         // - `trampoline` catches all panics via `catch_unwind` before returning across C ABI.
         unsafe {
-            dispatch_apply_f(iterations, ptr::null_mut(), ctx_ptr, trampoline::<F>);
+            dispatch_apply_f(iterations, high_qos_queue(), ctx_ptr, trampoline::<F>);
         }
 
         if ctx.panicked.load(Ordering::Acquire) {
@@ -1021,6 +1043,19 @@ fn resolve_parallel_dispatch_for_tiles(num_tiles: usize, total_work_pixels: usiz
     }
 }
 
+/// Scales macOS GCD worker concurrency with frame work (`~1 worker per 76_800 px`, min `2`)
+/// so `640×480` frames stay on 4 P-cores without waking slower E-cores while `1280×720+` frames
+/// utilize all logical cores (requires `max_tasks >= 1`; returns `0` if `max_tasks == 0`).
+#[cfg(all(target_os = "macos", feature = "parallel", not(miri)))]
+#[inline]
+fn gcd_workers_for_work(work_pixels: usize, max_tasks: usize) -> usize {
+    if max_tasks == 0 {
+        return 0;
+    }
+    let scaled = (work_pixels / 76_800).max(2);
+    scaled.min(host_logical_cpus().max(1)).min(max_tasks)
+}
+
 /// Chunking strategy for row-striped parallel execution.
 #[derive(Clone, Copy)]
 enum RowChunkMode {
@@ -1097,22 +1132,50 @@ fn for_each_row_chunk_mut_impl<F>(
             DispatchPlan::Sequential => {}
             #[cfg(all(target_os = "macos", not(miri)))]
             DispatchPlan::Gcd(cfg) => {
-                let chunk_rows = compute_chunk_rows(cfg, host_logical_cpus());
+                let (num_workers, chunk_rows) = match mode {
+                    RowChunkMode::Dynamic => {
+                        let cr = compute_chunk_rows(cfg, host_logical_cpus());
+                        let nc = active_rows.div_ceil(cr);
+                        (host_logical_cpus().max(1).min(nc), cr)
+                    }
+                    RowChunkMode::Uniform | RowChunkMode::Balanced => {
+                        let nw = gcd_workers_for_work(work_pixels, active_rows);
+                        // Target `2 * nw` chunks for dynamic claiming so fast P-cores never stall
+                        // waiting on slower E-cores at the tail of uniform kernels (`720p BGR->Gray`).
+                        let min_chunk = cfg.min_rows_per_chunk.max(1);
+                        let target_chunks = nw.saturating_mul(2).max(1);
+                        let cr = active_rows
+                            .div_ceil(target_chunks)
+                            .max(min_chunk)
+                            .min(active_rows)
+                            .max(1);
+                        let nc = active_rows.div_ceil(cr);
+                        (nw.min(nc), cr)
+                    }
+                };
                 let num_chunks = active_rows.div_ceil(chunk_rows);
+                let next_chunk = AtomicUsize::new(0);
                 let base = SendMutPtr(active.as_mut_ptr());
-                gcd::dispatch_apply_sync(num_chunks, cfg, |chunk_idx| {
-                    let r_start = chunk_idx * chunk_rows;
-                    let r_end = r_start.saturating_add(chunk_rows).min(active_rows);
-                    let byte_start = r_start * row_stride;
-                    let byte_len = (r_end - r_start) * row_stride;
-                    // SAFETY: `chunk_idx ∈ 0..num_chunks` partitions `[0, active_rows)` into
-                    // strictly disjoint row intervals, so `[byte_start..byte_start + byte_len)`
-                    // ranges never overlap and remain within `active.len()`. `dispatch_apply_sync`
-                    // joins synchronously before `active` is used again.
-                    let chunk = unsafe {
-                        std::slice::from_raw_parts_mut(base.as_ptr().add(byte_start), byte_len)
-                    };
-                    row_fn(r_start, chunk);
+                gcd::dispatch_apply_sync(num_workers, cfg, |_| {
+                    loop {
+                        let chunk_idx = next_chunk.fetch_add(1, Ordering::Relaxed);
+                        if chunk_idx >= num_chunks {
+                            break;
+                        }
+                        let r_start = chunk_idx * chunk_rows;
+                        let r_end = r_start.saturating_add(chunk_rows).min(active_rows);
+                        let byte_start = r_start * row_stride;
+                        let byte_len = (r_end - r_start) * row_stride;
+                        // SAFETY: `next_chunk.fetch_add(1, Ordering::Relaxed)` assigns each
+                        // `chunk_idx ∈ 0..num_chunks` to at most one worker, partitioning
+                        // `[0, active_rows)` into strictly disjoint row intervals within
+                        // `active.len()`. `dispatch_apply_sync` joins synchronously before
+                        // `active` is accessed again.
+                        let chunk = unsafe {
+                            std::slice::from_raw_parts_mut(base.as_ptr().add(byte_start), byte_len)
+                        };
+                        row_fn(r_start, chunk);
+                    }
                 });
                 return;
             }
@@ -1352,7 +1415,7 @@ pub(crate) fn for_each_worker_dynamic_row_tiles_mut<F>(
             DispatchPlan::Sequential => {}
             #[cfg(all(target_os = "macos", not(miri)))]
             DispatchPlan::Gcd(cfg) => {
-                let num_workers = host_logical_cpus().max(1).min(num_tiles);
+                let num_workers = gcd_workers_for_work(work_pixels, num_tiles);
                 let next_tile = AtomicUsize::new(0);
                 let base = SendMutPtr(active.as_mut_ptr());
                 gcd::dispatch_apply_sync(num_workers, cfg, |_| {

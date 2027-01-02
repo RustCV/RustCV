@@ -145,7 +145,7 @@ mod gcd {
     use std::ffi::c_void;
     use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
     use std::ptr;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
     use std::sync::Mutex;
 
     use super::{
@@ -153,13 +153,31 @@ mod gcd {
         IN_GCD_DECODE,
     };
 
+    const QOS_CLASS_USER_INTERACTIVE: isize = 0x21;
+
     extern "C" {
+        fn dispatch_get_global_queue(identifier: isize, flags: usize) -> *mut c_void;
         fn dispatch_apply_f(
             iterations: usize,
             queue: *mut c_void,
             context: *mut c_void,
             work: unsafe extern "C" fn(*mut c_void, usize),
         );
+    }
+
+    #[inline]
+    fn high_qos_queue() -> *mut c_void {
+        static QUEUE: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let cached = QUEUE.load(Ordering::Acquire);
+        if !cached.is_null() {
+            return cached;
+        }
+        // SAFETY: `dispatch_get_global_queue` returns a process-lifetime global queue object.
+        let q = unsafe { dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0) };
+        if !q.is_null() {
+            QUEUE.store(q, Ordering::Release);
+        }
+        q
     }
 
     struct DecodeGcdGuard {
@@ -242,9 +260,9 @@ mod gcd {
         let ctx_ptr = (&ctx as *const GcdContext<'_, F>)
             .cast_mut()
             .cast::<c_void>();
-        // SAFETY: `DISPATCH_APPLY_AUTO` (`NULL`), synchronous call, `F: Sync`, panics caught.
+        // SAFETY: `high_qos_queue()` global queue (or `NULL`), synchronous call, `F: Sync`, panics caught.
         unsafe {
-            dispatch_apply_f(iterations, ptr::null_mut(), ctx_ptr, trampoline::<F>);
+            dispatch_apply_f(iterations, high_qos_queue(), ctx_ptr, trampoline::<F>);
         }
         if ctx.panicked.load(Ordering::Acquire) {
             let payload = ctx
