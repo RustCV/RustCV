@@ -64,7 +64,7 @@ jobs:
       - name: Install Rust nightly with Miri
         uses: dtolnay/rust-toolchain@nightly
         with:
-          components: miri
+          components: miri, rust-src
 
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
@@ -72,7 +72,9 @@ jobs:
       - name: Run Miri on Core Unsafe & Memory Modules (rustcv)
         shell: bash
         run: |
-          cargo +nightly miri test -p rustcv --no-default-features --features ndarray --lib -- core::aligned core::dlpack core::f16 core::mat core::ndarray_interop core::pool
+          # `Mat` stores `Vec<u8>` (alloc align 1) and checks alignment at runtime before casting;
+          # use strict provenance here and keep symbolic alignment on `AlignedMat` / stride / camera tests below.
+          MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test -p rustcv --no-default-features --features ndarray --lib -- core::aligned core::dlpack core::f16 core::mat core::ndarray_interop core::pool
           cargo +nightly miri test -p rustcv --no-default-features --features ndarray --test aligned_mat_safety --test mat_stride_safety
 
       - name: Run Miri on Pure-Rust Camera Modules (rustcv-camera)
