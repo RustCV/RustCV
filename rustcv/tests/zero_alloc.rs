@@ -13,12 +13,13 @@ use rustcv::imgproc::{
     calc_hist_into, calc_hist_view_channel_into, calc_hist_view_into, canny_into, circle,
     clahe_into, connected_components_with_stats_into, cvt_color_into, dilate_into,
     distance_transform_into, equalize_hist_into, erode_into, find_contours_into, flip_into,
-    gaussian_blur_into, get_rotation_matrix_2d, get_structuring_element, letterbox_into, line,
-    match_template_into, min_max_loc, morphology_ex_into, polylines, put_text, pyr_down_into,
-    pyr_up_into, rectangle, remap_into, resize_into, rotate_into, sharpen_into, sobel_into,
-    threshold_into, warp_affine_into, warp_perspective_into, BlobConfig, BlurKernel, BorderMode,
-    ColorConversionCode, ColorMap, Connectivity, ContourApprox, DistanceType, FlipCode,
-    Interpolation, MorphOp, MorphShape, Point, Rect, RetrievalMode, RotateCode, Scalar,
+    gaussian_blur_into, get_rotation_matrix_2d, get_structuring_element,
+    init_undistort_rectify_map_into, letterbox_into, line, match_template_into, min_max_loc,
+    morphology_ex_into, polylines, put_text, pyr_down_into, pyr_up_into, rectangle, remap_into,
+    resize_into, rotate_into, sharpen_into, sobel_into, threshold_into, undistort_into,
+    warp_affine_into, warp_perspective_into, BlobConfig, BlurKernel, BorderMode, CameraIntrinsics,
+    ColorConversionCode, ColorMap, Connectivity, ContourApprox, DistanceType, DistortionCoeffs,
+    FlipCode, Interpolation, MorphOp, MorphShape, Point, Rect, RetrievalMode, RotateCode, Scalar,
     TemplateMatchMethod, ThresholdType,
 };
 
@@ -147,6 +148,21 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
     let morph_ellipse5 = get_structuring_element(MorphShape::Ellipse, 5, 5).unwrap();
     let tmpl_gray = Mat::try_new(9, 11, 1).unwrap();
     let tmpl_bgr = Mat::try_new(9, 11, 3).unwrap();
+    let cam_intrinsics = CameraIntrinsics {
+        fx: 80.0,
+        fy: 80.0,
+        cx: 48.0,
+        cy: 32.0,
+    };
+    let cam_dist = DistortionCoeffs {
+        k1: -0.2,
+        k2: 0.05,
+        p1: 0.002,
+        p2: -0.003,
+        k3: 0.0,
+    };
+    let mut undist_map_x = Mat::empty();
+    let mut undist_map_y = Mat::empty();
 
     // Warm up destination buffer to cover 280x280x4 (exceeding resize X_TILE=128 & Y_TILE=256)
     // and scratch workspace to peak byte capacity.
@@ -290,6 +306,18 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
         &mut dst,
         TemplateMatchMethod::CCoeffNormed,
         &mut scratch,
+    )
+    .unwrap();
+    undistort_into(
+        &strided_bgr,
+        &mut dst,
+        cam_intrinsics,
+        cam_dist,
+        None,
+        Interpolation::Bilinear,
+        BorderMode::Replicate,
+        &mut undist_map_x,
+        &mut undist_map_y,
     )
     .unwrap();
     // Warm up fused AI blob dst buffer (160x160x3xF32 = 307_200 B)
@@ -478,6 +506,30 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
             std::hint::black_box(min_max_loc(&dst).unwrap());
             match_template_into(&strided_bgr, &tmpl_bgr, &mut dst, method, &mut scratch).unwrap();
         }
+
+        // v0.6.0 Wave 2: Lens Undistortion (`init_undistort_rectify_map_into` + `undistort_into`)
+        init_undistort_rectify_map_into(
+            cam_intrinsics,
+            cam_dist,
+            None,
+            96,
+            64,
+            &mut undist_map_x,
+            &mut undist_map_y,
+        )
+        .unwrap();
+        undistort_into(
+            &strided_bgr,
+            &mut dst,
+            cam_intrinsics,
+            cam_dist,
+            None,
+            Interpolation::Bilinear,
+            BorderMode::Replicate,
+            &mut undist_map_x,
+            &mut undist_map_y,
+        )
+        .unwrap();
 
         // v0.5.0 Stage 5: Fused AI / VLA blob preprocessing (CHW F32 + F16, Letterbox + Resize)
         blob_from_image_into(&strided_bgr, &mut blob_dst, &yolov8_cfg).unwrap();
@@ -727,6 +779,18 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
                 &mut scratch,
             )
             .unwrap();
+            undistort_into(
+                &strided_bgr,
+                &mut dst,
+                cam_intrinsics,
+                cam_dist,
+                None,
+                Interpolation::Bilinear,
+                BorderMode::Replicate,
+                &mut undist_map_x,
+                &mut undist_map_y,
+            )
+            .unwrap();
             blob_from_image_into(&strided_bgr, &mut blob_dst, &yolov8_cfg).unwrap();
             blob_from_image_into(&strided_bgr, &mut blob_dst, &clip_f16_cfg).unwrap();
         });
@@ -854,6 +918,28 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
                     match_template_into(&strided_bgr, &tmpl_bgr, &mut dst, method, &mut scratch)
                         .unwrap();
                 }
+                init_undistort_rectify_map_into(
+                    cam_intrinsics,
+                    cam_dist,
+                    None,
+                    96,
+                    64,
+                    &mut undist_map_x,
+                    &mut undist_map_y,
+                )
+                .unwrap();
+                undistort_into(
+                    &strided_bgr,
+                    &mut dst,
+                    cam_intrinsics,
+                    cam_dist,
+                    None,
+                    Interpolation::Bilinear,
+                    BorderMode::Replicate,
+                    &mut undist_map_x,
+                    &mut undist_map_y,
+                )
+                .unwrap();
                 blob_from_image_into(&strided_bgr, &mut blob_dst, &yolov8_cfg).unwrap();
                 blob_from_image_into(&strided_bgr, &mut blob_dst, &clip_f16_cfg).unwrap();
             });

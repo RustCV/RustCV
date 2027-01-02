@@ -16,6 +16,7 @@
 
 pub mod binary;
 pub mod blob;
+pub mod calib;
 pub mod color;
 pub mod contours;
 pub mod drawing;
@@ -34,6 +35,10 @@ pub use binary::{
     DistanceType,
 };
 pub use blob::{blob_from_image, blob_from_image_into, BlobConfig, BlobResizeMode};
+pub use calib::{
+    find_homography, init_undistort_rectify_map, init_undistort_rectify_map_into, undistort,
+    undistort_into, CameraIntrinsics, DistortionCoeffs, HomographyConfig, HomographyResult,
+};
 pub use color::{cvt_color, cvt_color_into, ColorConversionCode};
 pub use contours::{
     approx_poly_dp, arc_length, bounding_rect, contour_area, contour_area_signed, convex_hull,

@@ -7,10 +7,11 @@ use rustcv::core::types::Scalar;
 use rustcv::imgproc::{
     blob_from_image_into, canny_into, clahe_into, cvt_color_into, dilate_into, equalize_hist_into,
     erode_into, gaussian_blur_into, get_rotation_matrix_2d, get_structuring_element,
-    letterbox_into, match_template_into, morphology_ex_into, pyr_down_into, pyr_up_into,
-    remap_into, resize_into, sobel_into, warp_affine_into, warp_perspective_into, BlobConfig,
-    BlobResizeMode, BlurKernel, BorderMode, ColorConversionCode, Interpolation, MorphOp,
-    MorphShape, TemplateMatchMethod,
+    init_undistort_rectify_map_into, letterbox_into, match_template_into, morphology_ex_into,
+    pyr_down_into, pyr_up_into, remap_into, resize_into, sobel_into, undistort_into,
+    warp_affine_into, warp_perspective_into, BlobConfig, BlobResizeMode, BlurKernel, BorderMode,
+    CameraIntrinsics, ColorConversionCode, DistortionCoeffs, Interpolation, MorphOp, MorphShape,
+    TemplateMatchMethod,
 };
 
 fn make_strided(rows: i32, cols: i32, channels: u8, pad: usize) -> Mat {
@@ -481,7 +482,77 @@ fn multi_thread_matches_single_thread_bit_exact_across_all_parallel_operators() 
         }
     }
 
-    // 12. Verify uniform stripe sizing helper matches coarse ~num_threads partitioning.
+    // 12. init_undistort_rectify_map_into & undistort_into (1/3/4ch strided)
+    let intrinsics = CameraIntrinsics {
+        fx: 140.0,
+        fy: 138.0,
+        cx: 81.5,
+        cy: 65.5,
+    };
+    let dist = DistortionCoeffs {
+        k1: -0.22,
+        k2: 0.06,
+        p1: 0.005,
+        p2: -0.004,
+        k3: -0.01,
+    };
+    let mut mx_seq = Mat::empty();
+    let mut my_seq = Mat::empty();
+    let mut mx_par = Mat::empty();
+    let mut my_par = Mat::empty();
+    seq_pool.install(|| {
+        init_undistort_rectify_map_into(intrinsics, dist, None, 163, 131, &mut mx_seq, &mut my_seq)
+            .unwrap()
+    });
+    par_pool.install(|| {
+        init_undistort_rectify_map_into(intrinsics, dist, None, 163, 131, &mut mx_par, &mut my_par)
+            .unwrap()
+    });
+    assert_eq!(
+        mx_par.data, mx_seq.data,
+        "undistort map_x parallel mismatch"
+    );
+    assert_eq!(
+        my_par.data, my_seq.data,
+        "undistort map_y parallel mismatch"
+    );
+    for src in [&gray, &bgr, &bgra] {
+        seq_pool.install(|| {
+            undistort_into(
+                src,
+                &mut d_seq,
+                intrinsics,
+                dist,
+                None,
+                Interpolation::Bilinear,
+                BorderMode::Replicate,
+                &mut mx_seq,
+                &mut my_seq,
+            )
+            .unwrap()
+        });
+        par_pool.install(|| {
+            undistort_into(
+                src,
+                &mut d_par,
+                intrinsics,
+                dist,
+                None,
+                Interpolation::Bilinear,
+                BorderMode::Replicate,
+                &mut mx_par,
+                &mut my_par,
+            )
+            .unwrap()
+        });
+        assert_eq!(
+            d_par.data, d_seq.data,
+            "undistort {}ch parallel mismatch",
+            src.channels
+        );
+    }
+
+    // 13. Verify uniform stripe sizing helper matches coarse ~num_threads partitioning.
     let uniform_cfg = ParallelConfig::new()
         .with_num_threads(4)
         .with_min_pixels(1)

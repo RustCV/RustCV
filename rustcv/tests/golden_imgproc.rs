@@ -14,12 +14,14 @@ use rustcv::imgproc::{
     canny_into, clahe, clahe_into, connected_components, connected_components_with_stats,
     connected_components_with_stats_into, contour_area, contour_area_signed, convex_hull, dilate,
     dilate_into, distance_transform, distance_transform_into, draw_contours, equalize_hist,
-    equalize_hist_into, erode, erode_into, find_contours, find_contours_into, gaussian_blur,
-    gaussian_blur_into, get_rotation_matrix_2d, get_structuring_element, letterbox, match_template,
+    equalize_hist_into, erode, erode_into, find_contours, find_contours_into, find_homography,
+    gaussian_blur, gaussian_blur_into, get_rotation_matrix_2d, get_structuring_element,
+    init_undistort_rectify_map, init_undistort_rectify_map_into, letterbox, match_template,
     match_template_into, min_max_loc, morphology_ex, morphology_ex_into, pyr_down, pyr_down_into,
-    pyr_up, pyr_up_into, remap, resize, sharpen, sobel, threshold, warp_affine, warp_perspective,
-    BlurKernel, BorderMode, ColorMap, ComponentStats, Connectivity, ContourApprox,
-    ContourHierarchy, DistanceType, Interpolation, MorphOp, MorphShape, Point, RetrievalMode,
+    pyr_up, pyr_up_into, remap, resize, sharpen, sobel, threshold, undistort, undistort_into,
+    warp_affine, warp_perspective, warp_perspective_into, BlurKernel, BorderMode, CameraIntrinsics,
+    ColorMap, ComponentStats, Connectivity, ContourApprox, ContourHierarchy, DistanceType,
+    DistortionCoeffs, HomographyConfig, Interpolation, MorphOp, MorphShape, Point, RetrievalMode,
     TemplateMatchMethod, ThresholdType,
 };
 
@@ -1972,4 +1974,193 @@ fn golden_match_template_and_min_max_loc_match_f64_reference() {
     )
     .is_err());
     assert_eq!(dst.data, snap);
+}
+
+#[test]
+fn golden_find_homography_ransac_and_undistort_roundtrip() {
+    fn apply_h(h: &[f64; 9], (x, y): (f64, f64)) -> (f64, f64) {
+        let w = h[6] * x + h[7] * y + h[8];
+        (
+            (h[0] * x + h[1] * y + h[2]) / w,
+            (h[3] * x + h[4] * y + h[5]) / w,
+        )
+    }
+
+    // 1. Exact 4-point homography recovery
+    let h_gt = [
+        1.15, -0.18, 14.5, //
+        0.12, 0.92, -6.25, //
+        0.0004, -0.0003, 1.0,
+    ];
+    let quad_src = [(10.0, 12.0), (110.0, 15.0), (105.0, 95.0), (14.0, 90.0)];
+    let quad_dst: Vec<(f64, f64)> = quad_src.iter().map(|&p| apply_h(&h_gt, p)).collect();
+    let res4 = find_homography(&quad_src, &quad_dst, None).unwrap();
+    assert_eq!(res4.inliers, 4);
+    assert_eq!(res4.inlier_mask, vec![true; 4]);
+    for (i, (&got, &exp)) in res4.matrix.iter().zip(&h_gt).enumerate() {
+        assert!(
+            (got - exp).abs() < 1e-6,
+            "4-pt H[{i}] mismatch: got {got}, expected {exp}"
+        );
+    }
+
+    // 2. RANSAC recovery under 30% gross outliers (14 inliers + 6 gross outliers)
+    let mut src_20 = Vec::with_capacity(20);
+    let mut dst_20 = Vec::with_capacity(20);
+    let mut expected_mask = Vec::with_capacity(20);
+    for i in 0..20usize {
+        let x = 8.0 + ((i % 5) as f64) * 24.0 + ((i / 5) as f64) * 3.0;
+        let y = 10.0 + ((i / 5) as f64) * 22.0 + ((i % 3) as f64) * 2.5;
+        src_20.push((x, y));
+        let mapped = apply_h(&h_gt, (x, y));
+        if matches!(i, 2 | 5 | 9 | 12 | 16 | 19) {
+            dst_20.push((mapped.0 + 45.0, mapped.1 - 52.0));
+            expected_mask.push(false);
+        } else {
+            dst_20.push(mapped);
+            expected_mask.push(true);
+        }
+    }
+    let ransac_res = find_homography(&src_20, &dst_20, Some(HomographyConfig::default())).unwrap();
+    assert_eq!(ransac_res.inliers, 14);
+    assert_eq!(ransac_res.inlier_mask, expected_mask);
+    for (i, (&got, &exp)) in ransac_res.matrix.iter().zip(&h_gt).enumerate() {
+        assert!(
+            (got - exp).abs() < 1e-5,
+            "RANSAC H[{i}] mismatch: got {got}, expected {exp}"
+        );
+    }
+
+    // 3. End-to-end `find_homography -> warp_perspective_into` alignment check
+    let src_img = make_strided_u8(48, 64, 3, 7);
+    let mut warped_gt = Mat::empty();
+    let mut warped_est = Mat::empty();
+    warp_perspective_into(
+        &src_img,
+        &mut warped_gt,
+        &h_gt,
+        64,
+        48,
+        Interpolation::Bilinear,
+        BorderMode::Constant(Scalar::all(0)),
+    )
+    .unwrap();
+    warp_perspective_into(
+        &src_img,
+        &mut warped_est,
+        &ransac_res.matrix,
+        64,
+        48,
+        Interpolation::Bilinear,
+        BorderMode::Constant(Scalar::all(0)),
+    )
+    .unwrap();
+    assert_eq!(max_abs_diff(&warped_gt, &warped_est), 0);
+
+    // 4. Degenerate / collinear / invalid homography inputs cleanly rejected
+    let collinear = [(0.0, 0.0), (1.0, 2.0), (2.0, 4.0), (3.0, 6.0)];
+    assert!(matches!(
+        find_homography(&collinear, &quad_dst, None),
+        Err(RustCvError::InvalidDimensions(_))
+    ));
+    assert!(matches!(
+        find_homography(&quad_src[..3], &quad_dst[..3], None),
+        Err(RustCvError::InvalidDimensions(_))
+    ));
+    let nan_pts = [(f64::NAN, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+    assert!(find_homography(&nan_pts, &quad_dst, None).is_err());
+
+    // 5. Lens undistortion: zero distortion is 0-LSB identity on strided 3ch Mat
+    let k = CameraIntrinsics {
+        fx: 80.0,
+        fy: 80.0,
+        cx: 32.0,
+        cy: 24.0,
+    };
+    let zero_dist = DistortionCoeffs::default();
+    let ident = undistort(
+        &src_img,
+        k,
+        zero_dist,
+        None,
+        Interpolation::Bilinear,
+        BorderMode::Constant(Scalar::all(0)),
+    )
+    .unwrap();
+    assert_eq!(max_abs_diff(&src_img, &ident), 0);
+
+    // 6. Synthetic barrel & pincushion + tangential distortion roundtrip
+    for dist in [
+        DistortionCoeffs {
+            k1: -0.25,
+            k2: 0.05,
+            p1: 0.0,
+            p2: 0.0,
+            k3: 0.0,
+        },
+        DistortionCoeffs {
+            k1: 0.22,
+            k2: -0.04,
+            p1: 0.01,
+            p2: -0.015,
+            k3: 0.005,
+        },
+    ] {
+        let (mx, my) = init_undistort_rectify_map(k, dist, None, 64, 48).unwrap();
+        let mut distorted = Mat::try_new(48, 64, 1).unwrap();
+        for v in 8..40i32 {
+            for u in 10..54i32 {
+                if v == 24 || u == 32 {
+                    let su = mx.at_f32(v, u).unwrap().round() as i32;
+                    let sv = my.at_f32(v, u).unwrap().round() as i32;
+                    if (0..64).contains(&su) && (0..48).contains(&sv) {
+                        distorted.row_bytes_mut(sv)[su as usize] = 255;
+                    }
+                }
+            }
+        }
+        let mut map_x = Mat::empty();
+        let mut map_y = Mat::empty();
+        let mut restored = Mat::empty();
+        undistort_into(
+            &distorted,
+            &mut restored,
+            k,
+            dist,
+            None,
+            Interpolation::Nearest,
+            BorderMode::Constant(Scalar::all(0)),
+            &mut map_x,
+            &mut map_y,
+        )
+        .unwrap();
+        assert_eq!(map_x.data, mx.data);
+        assert_eq!(map_y.data, my.data);
+        for u in 14..50i32 {
+            assert_eq!(restored.row_bytes(24)[u as usize], 255);
+        }
+        for v in 12..36i32 {
+            assert_eq!(restored.row_bytes(v)[32], 255);
+        }
+    }
+
+    // 7. Strong exception safety on invalid intrinsics/dimensions
+    let mut map_x = Mat::try_new_with_type(2, 2, 1, ElementType::F32).unwrap();
+    let mut map_y = Mat::try_new_with_type(2, 2, 1, ElementType::F32).unwrap();
+    map_x.data.fill(0x2A);
+    map_y.data.fill(0x2B);
+    let snap_x = map_x.data.clone();
+    let snap_y = map_y.data.clone();
+    let bad_k = CameraIntrinsics {
+        fx: 0.0,
+        fy: 80.0,
+        cx: 32.0,
+        cy: 24.0,
+    };
+    assert!(init_undistort_rectify_map_into(
+        bad_k, zero_dist, None, 64, 48, &mut map_x, &mut map_y
+    )
+    .is_err());
+    assert_eq!(map_x.data, snap_x);
+    assert_eq!(map_y.data, snap_y);
 }
