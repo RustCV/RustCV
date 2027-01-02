@@ -24,13 +24,14 @@ readme = "../README.md"
 exclude = ["tests/**", "benches/**", "examples/**"]
 
 [package.metadata.docs.rs]
-features = ["ttf-font", "parallel", "ndarray"]
+features = ["ttf-font", "parallel", "ndarray", "video-io"]
 
 [features]
 default = ["camera", "highgui", "imgcodecs"]
 camera = ["dep:rustcv-camera"]
 highgui = ["dep:minifb"]
 imgcodecs = ["dep:image"]
+video-io = ["camera", "imgcodecs"]
 ttf-font = ["dep:ab_glyph"]
 turbojpeg = ["camera", "rustcv-camera/turbojpeg"]
 tracing = ["camera", "rustcv-camera/tracing"]

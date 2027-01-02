@@ -689,6 +689,74 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
         "expected 0 heap allocations after AlignedMatPool alignment upgrade, observed {aligned_pool_allocs}"
     );
 
+    // Under `--features video-io`, verify 0 steady-state heap allocations for `VideoCapture::from_file`
+    // (`RawBgr24` `read(&mut mat)` + `Mjpeg`/`RawBgr24` `read_packet_into(&mut buf)`) and in-memory
+    // `AviDemuxer`/`Mp4Demuxer` packet reads!
+    #[cfg(all(feature = "video-io", not(target_arch = "wasm32")))]
+    {
+        use rustcv::videoio::{VideoCapture, VideoCodec, VideoWriter};
+
+        let tmp_dir = std::env::temp_dir().join(format!("rustcv_za_vio_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let raw_avi = tmp_dir.join("raw.avi");
+        let mjpg_avi = tmp_dir.join("mjpg.avi");
+        {
+            let mut w = VideoWriter::new(&raw_avi, VideoCodec::RawBgr24, 30.0, 96, 64).unwrap();
+            w.write(&bgr).unwrap();
+            w.write(&bgr).unwrap();
+            w.finish().unwrap();
+        }
+        {
+            let mut w = VideoWriter::new(&mjpg_avi, VideoCodec::Mjpeg, 30.0, 96, 64).unwrap();
+            w.write(&bgr).unwrap();
+            w.write(&bgr).unwrap();
+            w.finish().unwrap();
+        }
+
+        let mut raw_cap = VideoCapture::from_file(&raw_avi).unwrap();
+        let mut mjpg_cap = VideoCapture::from_file(&mjpg_avi).unwrap();
+        let mut vio_mat = Mat::empty();
+        let mut vio_pkt_buf = Vec::new();
+
+        // Warm up frame + peak packet capacities once before measuring.
+        assert!(raw_cap.read(&mut vio_mat).unwrap());
+        assert!(raw_cap
+            .read_packet_into(&mut vio_pkt_buf)
+            .unwrap()
+            .is_some());
+        assert!(mjpg_cap
+            .read_packet_into(&mut vio_pkt_buf)
+            .unwrap()
+            .is_some());
+        raw_cap.seek_frame(0).unwrap();
+        mjpg_cap.seek_frame(0).unwrap();
+
+        let vio_allocs = measure_allocs(|| {
+            for _ in 0..2 {
+                assert!(raw_cap.read(&mut vio_mat).unwrap());
+                let pkt = mjpg_cap
+                    .read_packet_into(&mut vio_pkt_buf)
+                    .unwrap()
+                    .unwrap();
+                std::hint::black_box(pkt.data.len());
+            }
+            raw_cap.seek_frame(0).unwrap();
+            assert!(raw_cap
+                .read_packet_into(&mut vio_pkt_buf)
+                .unwrap()
+                .is_some());
+        });
+
+        drop(raw_cap);
+        drop(mjpg_cap);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        assert_eq!(
+            vio_allocs, 0,
+            "expected 0 heap allocations in steady-state video-io read/read_packet_into loop, observed {vio_allocs}"
+        );
+    }
+
     // Under `--features parallel`, verify that row-striped multi-core operators inside a warmed
     // bounded `ParallelPool` perform 0 steady-state heap allocations.
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]

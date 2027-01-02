@@ -13,6 +13,20 @@
 //! passthrough) travel via [`Frame`] / [`rustcv_camera::RawFrame`] and target [`Mat`] directly,
 //! bypassing `rustcv_camera::Mat`.
 
+#[cfg(feature = "video-io")]
+pub mod container;
+#[cfg(feature = "video-io")]
+pub mod packet;
+#[cfg(feature = "video-io")]
+pub mod writer;
+
+#[cfg(feature = "video-io")]
+pub use packet::{
+    EncodedPacket, OwnedEncodedPacket, VideoCodec, VideoDecodeLimits, VideoStreamInfo,
+};
+#[cfg(feature = "video-io")]
+pub use writer::VideoWriter;
+
 use crate::core::mat::{ColorRange, ColorSpace, ElementType, Mat, TensorLayout};
 use crate::error::{Result, RustCvError};
 use rustcv_camera::{
@@ -47,11 +61,27 @@ pub trait FrameSource {
     fn height(&self) -> u32;
 }
 
+#[cfg(feature = "video-io")]
+enum FileContainer {
+    Avi(container::AviDemuxer<std::io::BufReader<std::fs::File>>),
+    Mp4(container::Mp4Demuxer<std::io::BufReader<std::fs::File>>),
+    Sequence(container::ImageSequenceReader),
+}
+
+#[cfg(feature = "video-io")]
+struct FileCaptureSource {
+    container: FileContainer,
+    packet_buf: Vec<u8>,
+    limits: VideoDecodeLimits,
+}
+
 #[allow(deprecated)]
 enum CaptureSource {
     Hardware(Camera),
     Backend(Camera<Box<dyn CameraBackend>>),
     LegacyCustom(Box<dyn FrameSource>),
+    #[cfg(feature = "video-io")]
+    File(Box<FileCaptureSource>),
 }
 
 /// Map `rustcv_camera` colorimetry onto `rustcv::core::mat` colorimetry.
@@ -655,6 +685,186 @@ impl VideoCapture {
         }
     }
 
+    /// Open a video file (`.avi`, `.mp4`), numbered image sequence (`frame_%04d.png`), or image
+    /// directory using [`VideoDecodeLimits::default()`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file cannot be opened, the container format is unsupported or
+    /// malformed, or stream parameters violate [`VideoDecodeLimits::default()`].
+    #[cfg(feature = "video-io")]
+    pub fn from_file(path: impl AsRef<std::path::Path>) -> Result<Self> {
+        Self::from_file_with_limits(path, VideoDecodeLimits::default())
+    }
+
+    /// Open a video file or image sequence while enforcing explicit [`VideoDecodeLimits`].
+    ///
+    /// Automatically detects image sequences (directory or printf `%d`/`%0Nd` pattern),
+    /// RIFF/AVI (`MJPG`, `RawBgr24`), and ISO BMFF/MP4 (`Mjpeg`, `H264`, `H265`) via magic-byte
+    /// probing with extension fallback.
+    #[cfg(feature = "video-io")]
+    pub fn from_file_with_limits(
+        path: impl AsRef<std::path::Path>,
+        limits: VideoDecodeLimits,
+    ) -> Result<Self> {
+        use std::io::{BufReader, Read, Seek, SeekFrom};
+
+        let path = path.as_ref();
+        let container = if path.is_dir()
+            || path
+                .to_str()
+                .and_then(container::sequence::parse_printf_pattern)
+                .is_some()
+        {
+            FileContainer::Sequence(container::ImageSequenceReader::open_with_limits(
+                path, limits,
+            )?)
+        } else {
+            let mut file = std::fs::File::open(path)?;
+            let mut magic = [0u8; 12];
+            let n = file.read(&mut magic)?;
+            file.seek(SeekFrom::Start(0))?;
+            let reader = BufReader::new(file);
+
+            if n >= 12 && &magic[0..4] == b"RIFF" && &magic[8..12] == b"AVI " {
+                FileContainer::Avi(container::AviDemuxer::open_with_limits(reader, limits)?)
+            } else if n >= 8
+                && matches!(
+                    &magic[4..8],
+                    b"ftyp" | b"moov" | b"mdat" | b"free" | b"wide" | b"skip"
+                )
+            {
+                FileContainer::Mp4(container::Mp4Demuxer::open_with_limits(reader, limits)?)
+            } else {
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_default();
+                match ext.as_str() {
+                    "avi" => {
+                        FileContainer::Avi(container::AviDemuxer::open_with_limits(reader, limits)?)
+                    }
+                    "mp4" | "m4v" | "mov" => {
+                        FileContainer::Mp4(container::Mp4Demuxer::open_with_limits(reader, limits)?)
+                    }
+                    _ => {
+                        return Err(RustCvError::UnsupportedFormat(format!(
+                            "unrecognized video container format: {}",
+                            path.display()
+                        )));
+                    }
+                }
+            }
+        };
+
+        let (raw_w, raw_h) = match &container {
+            FileContainer::Avi(d) => (d.stream_info().width, d.stream_info().height),
+            FileContainer::Mp4(d) => (d.stream_info().width, d.stream_info().height),
+            FileContainer::Sequence(s) => (s.stream_info().width, s.stream_info().height),
+        };
+        let width = dim_to_i32(raw_w, "width")?;
+        let height = dim_to_i32(raw_h, "height")?;
+
+        Ok(Self {
+            source: Some(CaptureSource::File(Box::new(FileCaptureSource {
+                container,
+                packet_buf: Vec::new(),
+                limits,
+            }))),
+            width,
+            height,
+        })
+    }
+
+    /// Return parsed [`VideoStreamInfo`] when this `VideoCapture` was opened from a video file
+    /// or image sequence (`None` for live hardware/backend cameras).
+    #[cfg(feature = "video-io")]
+    pub fn stream_info(&self) -> Option<&VideoStreamInfo> {
+        match self.source.as_ref()? {
+            CaptureSource::File(f) => match &f.container {
+                FileContainer::Avi(d) => Some(d.stream_info()),
+                FileContainer::Mp4(d) => Some(d.stream_info()),
+                FileContainer::Sequence(s) => Some(s.stream_info()),
+            },
+            _ => None,
+        }
+    }
+
+    /// Seek a file-backed `VideoCapture` to an exact 0-based frame index (`0..=frame_count`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RustCvError::UnsupportedFormat`] for live camera sources or
+    /// [`RustCvError::InvalidDimensions`] when `frame_index` is out of range.
+    #[cfg(feature = "video-io")]
+    pub fn seek_frame(&mut self, frame_index: u64) -> Result<()> {
+        match self.source.as_mut() {
+            Some(CaptureSource::File(f)) => match &mut f.container {
+                FileContainer::Avi(d) => d.seek_frame(frame_index),
+                FileContainer::Mp4(d) => d.seek_frame(frame_index),
+                FileContainer::Sequence(s) => s.seek_frame(frame_index),
+            },
+            Some(_) => Err(RustCvError::UnsupportedFormat(
+                "seek_frame is only supported for file-backed VideoCapture".to_string(),
+            )),
+            None => Err(RustCvError::Camera(
+                rustcv_camera::CameraError::StreamNotStarted,
+            )),
+        }
+    }
+
+    /// Seek a file-backed `VideoCapture` to the frame at or immediately preceding `timestamp_us`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RustCvError::UnsupportedFormat`] for live camera sources.
+    #[cfg(feature = "video-io")]
+    pub fn seek_timestamp_us(&mut self, timestamp_us: u64) -> Result<()> {
+        match self.source.as_mut() {
+            Some(CaptureSource::File(f)) => match &mut f.container {
+                FileContainer::Avi(d) => d.seek_timestamp_us(timestamp_us),
+                FileContainer::Mp4(d) => d.seek_timestamp_us(timestamp_us),
+                FileContainer::Sequence(s) => s.seek_timestamp_us(timestamp_us),
+            },
+            Some(_) => Err(RustCvError::UnsupportedFormat(
+                "seek_timestamp_us is only supported for file-backed VideoCapture".to_string(),
+            )),
+            None => Err(RustCvError::Camera(
+                rustcv_camera::CameraError::StreamNotStarted,
+            )),
+        }
+    }
+
+    /// Read the next encoded packet from a container file (`AVI` / `MP4`) directly into `buf`
+    /// with zero steady-state heap allocations and zero re-encoding.
+    ///
+    /// Returns `Ok(None)` at end-of-stream or after [`Self::release`]. Use this method for
+    /// zero-reencode [`VideoCodec::H264`], [`VideoCodec::H265`], and [`VideoCodec::Mjpeg`]
+    /// packet passthrough pipelines.
+    #[cfg(feature = "video-io")]
+    pub fn read_packet_into<'a>(
+        &mut self,
+        buf: &'a mut Vec<u8>,
+    ) -> Result<Option<EncodedPacket<'a>>> {
+        let Some(source) = self.source.as_mut() else {
+            return Ok(None);
+        };
+        match source {
+            CaptureSource::File(f) => match &mut f.container {
+                FileContainer::Avi(d) => d.read_packet_into(buf),
+                FileContainer::Mp4(d) => d.read_packet_into(buf),
+                FileContainer::Sequence(_) => Err(RustCvError::UnsupportedFormat(
+                    "read_packet_into is not supported for image sequences; use read(&mut Mat)"
+                        .to_string(),
+                )),
+            },
+            _ => Err(RustCvError::UnsupportedFormat(
+                "read_packet_into is only supported for container-backed VideoCapture".to_string(),
+            )),
+        }
+    }
+
     /// Close and release the underlying capture source immediately.
     pub fn release(&mut self) {
         self.source = None;
@@ -676,6 +886,23 @@ impl VideoCapture {
         let Some(source) = self.source.as_mut() else {
             return Ok(false);
         };
+
+        #[cfg(feature = "video-io")]
+        if let CaptureSource::File(file_src) = source {
+            let res = read_file_frame(file_src, mat);
+            match res {
+                Ok(true) => {
+                    self.width = mat.cols;
+                    self.height = mat.rows;
+                    return Ok(true);
+                }
+                Ok(false) => return Ok(false),
+                Err(err) => {
+                    clear_mat_metadata(mat);
+                    return Err(err);
+                }
+            }
+        }
 
         let mut guard = MatDecodeGuard::new(mat);
 
@@ -711,6 +938,8 @@ impl VideoCapture {
                 Ok(None) => Ok(false),
                 Err(e) => Err(e),
             },
+            #[cfg(feature = "video-io")]
+            CaptureSource::File(_) => unreachable!("handled above"),
         };
 
         match read_res {
@@ -757,6 +986,12 @@ impl VideoCapture {
             CaptureSource::LegacyCustom(src) => {
                 (src.set_resolution(width, height), src.width(), src.height())
             }
+            #[cfg(feature = "video-io")]
+            CaptureSource::File(_) => {
+                return Err(RustCvError::UnsupportedFormat(
+                    "set_resolution is not supported for file-backed VideoCapture".to_string(),
+                ));
+            }
         };
 
         let w_res = dim_to_i32(raw_w, "width");
@@ -780,6 +1015,8 @@ impl VideoCapture {
             CaptureSource::Hardware(cam) => cam.cancel_handle(),
             CaptureSource::Backend(cam) => cam.cancel_handle(),
             CaptureSource::LegacyCustom(_) => None,
+            #[cfg(feature = "video-io")]
+            CaptureSource::File(_) => None,
         }
     }
 
@@ -789,6 +1026,8 @@ impl VideoCapture {
             CaptureSource::Hardware(cam) => cam.controls(),
             CaptureSource::Backend(cam) => cam.controls(),
             CaptureSource::LegacyCustom(_) => None,
+            #[cfg(feature = "video-io")]
+            CaptureSource::File(_) => None,
         }
     }
 
@@ -798,6 +1037,8 @@ impl VideoCapture {
             CaptureSource::Hardware(cam) => Some(cam.stats()),
             CaptureSource::Backend(cam) => Some(cam.stats()),
             CaptureSource::LegacyCustom(_) => None,
+            #[cfg(feature = "video-io")]
+            CaptureSource::File(_) => None,
         }
     }
 
@@ -811,6 +1052,8 @@ impl VideoCapture {
             Some(CaptureSource::Backend(cam)) => cam.is_streaming(),
             #[allow(deprecated)]
             Some(CaptureSource::LegacyCustom(_)) => true,
+            #[cfg(feature = "video-io")]
+            Some(CaptureSource::File(_)) => true,
             None => false,
         }
     }
@@ -835,6 +1078,103 @@ impl VideoCapture {
     /// [`rustcv_camera::VideoCapture::height`]).
     pub fn height(&self) -> u32 {
         u32::try_from(self.height).unwrap_or(0)
+    }
+}
+
+/// Decode the next frame from a file-backed [`FileCaptureSource`] into `mat`, reusing both
+/// `file_src.packet_buf` and `mat.data`.
+#[cfg(feature = "video-io")]
+fn read_file_frame(file_src: &mut FileCaptureSource, mat: &mut Mat) -> Result<bool> {
+    if let FileContainer::Sequence(ref mut s) = file_src.container {
+        return s.read_frame_into(mat);
+    }
+    let (codec, width, height, bottom_up) = match &file_src.container {
+        FileContainer::Avi(d) => (
+            d.stream_info().codec,
+            d.stream_info().width,
+            d.stream_info().height,
+            d.is_bottom_up(),
+        ),
+        FileContainer::Mp4(d) => (
+            d.stream_info().codec,
+            d.stream_info().width,
+            d.stream_info().height,
+            false,
+        ),
+        FileContainer::Sequence(_) => unreachable!(),
+    };
+
+    if matches!(codec, VideoCodec::H264 | VideoCodec::H265) {
+        return Err(RustCvError::UnsupportedFormat(format!(
+            "{codec:?} streams are zero-reencode passthrough-only; call VideoCapture::read_packet_into() instead"
+        )));
+    }
+
+    let pkt_pts = match &mut file_src.container {
+        FileContainer::Avi(d) => match d.read_packet_into(&mut file_src.packet_buf)? {
+            Some(pkt) => pkt.pts_us,
+            None => return Ok(false),
+        },
+        FileContainer::Mp4(d) => match d.read_packet_into(&mut file_src.packet_buf)? {
+            Some(pkt) => pkt.pts_us,
+            None => return Ok(false),
+        },
+        FileContainer::Sequence(_) => unreachable!(),
+    };
+
+    match codec {
+        VideoCodec::RawBgr24 => {
+            let rows = dim_to_i32(height, "height")? as usize;
+            let cols = dim_to_i32(width, "width")? as usize;
+            let row_bytes = cols.checked_mul(3).ok_or_else(|| {
+                RustCvError::InvalidDimensions("RawBgr24 row byte width overflow".to_string())
+            })?;
+            let dib_stride = row_bytes.div_ceil(4) * 4;
+            let need_bytes = rows.checked_mul(dib_stride).ok_or_else(|| {
+                RustCvError::InvalidDimensions("RawBgr24 frame size overflow".to_string())
+            })?;
+            if file_src.packet_buf.len() < need_bytes {
+                return Err(RustCvError::InvalidDimensions(format!(
+                    "RawBgr24 AVI packet truncated: got {} bytes, need {need_bytes} bytes",
+                    file_src.packet_buf.len()
+                )));
+            }
+
+            mat.ensure_size(rows as i32, cols as i32, 3, ElementType::U8)?;
+            mat.color_space = ColorSpace::Srgb;
+            mat.color_range = ColorRange::Full;
+
+            for dst_r in 0..rows {
+                let src_r = if bottom_up { rows - 1 - dst_r } else { dst_r };
+                let s_off = src_r * dib_stride;
+                let d_off = dst_r * row_bytes;
+                mat.data[d_off..d_off + row_bytes]
+                    .copy_from_slice(&file_src.packet_buf[s_off..s_off + row_bytes]);
+            }
+            Ok(true)
+        }
+        VideoCodec::Mjpeg => {
+            let max_out = (file_src.limits.max_width as usize)
+                .saturating_mul(file_src.limits.max_height as usize)
+                .saturating_mul(3);
+            let frame_limits = FrameDecodeLimits {
+                max_width: file_src.limits.max_width,
+                max_height: file_src.limits.max_height,
+                max_output_bytes: max_out.max(file_src.limits.max_packet_bytes),
+            };
+            let frame = Frame::from_slice(
+                &file_src.packet_buf,
+                width,
+                height,
+                0,
+                PixelFormat::Mjpeg,
+                0,
+                pkt_pts,
+            );
+            frame.decode_into_mat_with_limits(mat, frame_limits)?;
+            Ok(true)
+        }
+        VideoCodec::H264 | VideoCodec::H265 => unreachable!(),
     }
 }
 

@@ -11,6 +11,7 @@
 //! | `camera` | Yes | Synchronous zero-copy hardware capture (`videoio`, re-exports from `rustcv-camera`). |
 //! | `highgui` | Yes | Cross-platform desktop preview windows (`minifb`). |
 //! | `imgcodecs` | Yes | Image file and memory codecs (`imread`, `imwrite`, `imdecode`, `imencode`) with EXIF orientation and decode limits. |
+//! | `video-io` | No | Pure-Rust video container reading/writing (`VideoCapture::from_file`, `VideoWriter`, AVI/MP4/image-sequence, `H264`/`H265`/`Mjpeg` `EncodedPacket` passthrough; enables `camera` + `imgcodecs`). |
 //! | `ttf-font` | No | Optional TrueType/OpenType font loading (`Font::from_file` / `Font::from_bytes`) via `ab_glyph`. |
 //! | `parallel` | No | Optional controllable multi-core Rayon acceleration for large-frame decode and `imgproc` kernels (forwarded to `rustcv-camera` when `camera` is also enabled). |
 //! | `ndarray` | No | Optional zero-copy `ndarray` 3D/4D views (`as_array_view3`, `as_array_view4`, mutable & ROI views) respecting `step` and `TensorLayout`. |
@@ -71,6 +72,10 @@ pub use rustcv_camera::{
 };
 #[cfg(all(feature = "camera", not(target_arch = "wasm32")))]
 pub use videoio::{CameraExt, FrameDecodeExt, VideoCapture};
+#[cfg(all(feature = "video-io", not(target_arch = "wasm32")))]
+pub use videoio::{
+    EncodedPacket, OwnedEncodedPacket, VideoCodec, VideoDecodeLimits, VideoStreamInfo, VideoWriter,
+};
 
 /// Convenience prelude (`use rustcv::prelude::*;`).
 pub mod prelude {
@@ -91,6 +96,11 @@ pub mod prelude {
     pub use crate::error::{Result, RustCvError};
     #[cfg(all(feature = "camera", not(target_arch = "wasm32")))]
     pub use crate::videoio::{CameraExt, FrameDecodeExt, VideoCapture};
+    #[cfg(all(feature = "video-io", not(target_arch = "wasm32")))]
+    pub use crate::videoio::{
+        EncodedPacket, OwnedEncodedPacket, VideoCodec, VideoDecodeLimits, VideoStreamInfo,
+        VideoWriter,
+    };
     #[cfg(all(feature = "camera", not(target_arch = "wasm32")))]
     pub use rustcv_camera::{
         ColorRange as CameraColorRange, ColorSpace as CameraColorSpace, Mat as CameraMat,
