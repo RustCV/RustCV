@@ -5,6 +5,7 @@ use crate::error::{CameraError, Result};
 use crate::mat::Mat;
 
 use super::validate_dims_and_limits;
+#[cfg(not(feature = "turbojpeg"))]
 use super::yuv_rgb::rgb_to_bgr;
 
 /// Maximum progressive/multi-scan SOS segments allowed by the TurboJPEG path to prevent
