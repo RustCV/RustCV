@@ -160,8 +160,18 @@ fn simd_parity_resize_bilinear_within_1_lsb_of_f64_reference() {
         let ch = usize::from(channels);
         let src = make_strided_pattern(29, 37, channels, 13);
 
-        // Cover downscale, upscale (heavy 2-row cache reuse), prime sizes, and > X_TILE=128
-        for &(dst_w, dst_h) in &[(1, 1), (15, 11), (16, 16), (33, 41), (71, 63), (145, 73)] {
+        // Cover 1:1 horizontal (dst_w == 37), 2:1 horizontal (src_w == 2 * dst_w via 64->32),
+        // downscale, upscale (heavy 2-row cache reuse), prime sizes, and > X_TILE=128
+        for &(dst_w, dst_h) in &[
+            (1, 1),
+            (15, 11),
+            (16, 16),
+            (33, 41),
+            (37, 53),
+            (37, 17),
+            (71, 63),
+            (145, 73),
+        ] {
             resize_into(&src, &mut dst, dst_w, dst_h, Interpolation::Bilinear).unwrap();
 
             let mut ref_mat = Mat::try_new(dst_h, dst_w, channels).unwrap();
@@ -200,6 +210,64 @@ fn simd_parity_resize_bilinear_within_1_lsb_of_f64_reference() {
                 "resize_bilinear parity diff={diff} > 1 LSB for {channels}ch -> {dst_w}x{dst_h}"
             );
         }
+
+        // Exact 2:1 horizontal decimation fast path (`src.cols == 2 * dst_w`) across prime/SIMD widths
+        for &(src_w, src_h, dst_w, dst_h) in
+            &[(64, 29, 32, 41), (130, 31, 65, 19), (34, 17, 17, 23)]
+        {
+            let src2 = make_strided_pattern(src_h, src_w, channels, 11);
+            resize_into(&src2, &mut dst, dst_w, dst_h, Interpolation::Bilinear).unwrap();
+
+            let mut ref_mat = Mat::try_new(dst_h, dst_w, channels).unwrap();
+            let sy_scale = f64::from(src_h) / f64::from(dst_h);
+            for dy in 0..dst_h {
+                let sy = ((f64::from(dy) + 0.5) * sy_scale - 0.5).clamp(0.0, f64::from(src_h - 1));
+                let y0 = sy.floor() as i32;
+                let y1 = (y0 + 1).min(src_h - 1);
+                let wy = sy - f64::from(y0);
+                let r0 = src2.row_bytes(y0);
+                let r1 = src2.row_bytes(y1);
+                let drow = ref_mat.row_bytes_mut(dy);
+                for dx in 0..dst_w as usize {
+                    for k in 0..ch {
+                        let top = 0.5
+                            * (f64::from(r0[(dx * 2) * ch + k])
+                                + f64::from(r0[(dx * 2 + 1) * ch + k]));
+                        let bot = 0.5
+                            * (f64::from(r1[(dx * 2) * ch + k])
+                                + f64::from(r1[(dx * 2 + 1) * ch + k]));
+                        drow[dx * ch + k] =
+                            (top * (1.0 - wy) + bot * wy).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+            let diff = max_abs_diff(&dst, &ref_mat);
+            assert!(
+                diff <= 1,
+                "resize_bilinear 2:1 parity diff={diff} > 1 LSB for {channels}ch {src_w}x{src_h}->{dst_w}x{dst_h}"
+            );
+        }
+
+        // Ultra-wide `region_w > 2048` fallback (general & 2:1) + exact constant preservation
+        let mut const_src = Mat::try_new(5, 2100, channels).unwrap();
+        const_src.data.fill(173);
+        resize_into(&const_src, &mut dst, 2105, 7, Interpolation::Bilinear).unwrap();
+        assert!(
+            dst.data.iter().all(|&v| v == 173),
+            "constant image drifted on >2048 general resize"
+        );
+        resize_into(&const_src, &mut dst, 2100, 7, Interpolation::Bilinear).unwrap();
+        assert!(
+            dst.data.iter().all(|&v| v == 173),
+            "constant image drifted on >2048 1:1 resize"
+        );
+        let mut const_2x = Mat::try_new(5, 4200, channels).unwrap();
+        const_2x.data.fill(91);
+        resize_into(&const_2x, &mut dst, 2100, 7, Interpolation::Bilinear).unwrap();
+        assert!(
+            dst.data.iter().all(|&v| v == 91),
+            "constant image drifted on >2048 2:1 resize"
+        );
     }
 }
 

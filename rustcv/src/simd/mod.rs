@@ -218,23 +218,151 @@ pub(crate) fn bgr_to_hsv_row_scalar(src_row: &[u8], dst_row: &mut [u8]) {
     }
 }
 
-/// Scalar fallback: Q24 vertical bilinear blend
-/// `((top[i] * inv_wy + bot[i] * wy + (1 << 23)) >> 24) as u8`.
-pub(crate) fn resize_bilinear_vert_row_scalar(
-    top: &[u32],
-    bot: &[u32],
+/// Exact Q15 rounding high-multiply `((a * b + 16_384) >> 15) as i16`.
+///
+/// Matches ARM64 NEON `vqrdmulhq_s16`, x86_64 AVX2 `_mm256_mulhrs_epi16`, and WASM SIMD128
+/// `i16x8_q15mulr_sat` **bit-for-bit (`0 LSB`)** for all `a ∈ [-32_640, +32_640]` and
+/// `b ∈ [0, 32_767]` (where `(-32_768, -32_768)` saturation never occurs).
+#[inline]
+pub(crate) const fn q15mulr(a: i16, b: i16) -> i16 {
+    (((a as i32) * (b as i32) + 16_384) >> 15) as i16
+}
+
+/// Scalar fallback: 1:1 horizontal vertical-only bilinear blend `u8 × u8 -> u8` using Q15
+/// fractional weight `wy_q15 ∈ [0, 32_767]`.
+///
+/// Evaluates `t = (top << 7)`, `b = (bot << 7)`, `v = t + q15mulr(b - t, wy_q15)`,
+/// `((v + 64) >> 7) as u8`. Peak pre-rounding deviation vs `f64` is `< 0.011 LSB` with exact
+/// constant-image preservation.
+pub(crate) fn resize_bilinear_vert_u8_row_scalar(
+    top: &[u8],
+    bot: &[u8],
     dst: &mut [u8],
-    inv_wy: u32,
-    wy: u32,
+    wy_q15: i16,
 ) {
-    const ROUND_BIAS: u32 = 1 << 23;
-    for ((d, &t), &b) in dst.iter_mut().zip(top.iter()).zip(bot.iter()) {
-        *d = ((t
-            .wrapping_mul(inv_wy)
-            .wrapping_add(b.wrapping_mul(wy))
-            .wrapping_add(ROUND_BIAS))
-            >> 24) as u8;
+    let n = dst.len().min(top.len()).min(bot.len());
+    for ((d, &t_u8), &b_u8) in dst[..n].iter_mut().zip(&top[..n]).zip(&bot[..n]) {
+        let t = (i16::from(t_u8)) << 7;
+        let b = (i16::from(b_u8)) << 7;
+        let v = t + q15mulr(b - t, wy_q15);
+        *d = ((v + 64) >> 7) as u8;
     }
+}
+
+/// Scalar fallback: 16-bit Q7 (`0..=32_640`) vertical bilinear blend `u16 × u16 -> u8` using
+/// Q15 fractional weight `wy_q15 ∈ [0, 32_767]`.
+///
+/// Shared by both exact 2:1 horizontal decimation and general arbitrary-ratio bilinear resize,
+/// matching NEON `vqrdmulhq_s16`, AVX2 `_mm256_mulhrs_epi16`, and WASM `i16x8_q15mulr_sat`
+/// bit-for-bit (`0 LSB`, `< 0.011 LSB` vs `f64`, exact constant preservation).
+pub(crate) fn resize_bilinear_vert_u16_row_scalar(
+    top: &[u16],
+    bot: &[u16],
+    dst: &mut [u8],
+    wy_q15: i16,
+) {
+    let n = dst.len().min(top.len()).min(bot.len());
+    for ((d, &t_u16), &b_u16) in dst[..n].iter_mut().zip(&top[..n]).zip(&bot[..n]) {
+        let t = t_u16 as i16;
+        let b = b_u16 as i16;
+        let v = t + q15mulr(b - t, wy_q15);
+        *d = ((v + 64) >> 7) as u8;
+    }
+}
+
+/// Scalar fallback: exact 2:1 horizontal bilinear decimation `u8 -> Q7 u16` (`(p0 + p1) << 6`).
+///
+/// Mathematically identical (`0` mismatches over all `65,536` `(p0, p1)` pairs) to general Q15
+/// horizontal interpolation at `wx = 0.5` (`wx_q15 = 16_384`).
+#[inline]
+pub(crate) fn resize_bilinear_horiz_2x_scalar<const CH: usize>(src_row: &[u8], dst_q7: &mut [u16]) {
+    let (src_px, _) = src_row.as_chunks::<CH>();
+    let (dst_px, _) = dst_q7.as_chunks_mut::<CH>();
+    let n_dst = dst_px.len().min(src_px.len() / 2);
+    for (dc, out) in dst_px[..n_dst].iter_mut().enumerate() {
+        let p0 = src_px[dc * 2];
+        let p1 = src_px[dc * 2 + 1];
+        for c in 0..CH {
+            out[c] = (u16::from(p0[c]) + u16::from(p1[c])) << 6;
+        }
+    }
+}
+
+pub(crate) fn resize_bilinear_horiz_2x_ch1_scalar(src_row: &[u8], dst_q7: &mut [u16]) {
+    resize_bilinear_horiz_2x_scalar::<1>(src_row, dst_q7);
+}
+
+pub(crate) fn resize_bilinear_horiz_2x_ch3_scalar(src_row: &[u8], dst_q7: &mut [u16]) {
+    resize_bilinear_horiz_2x_scalar::<3>(src_row, dst_q7);
+}
+
+pub(crate) fn resize_bilinear_horiz_2x_ch4_scalar(src_row: &[u8], dst_q7: &mut [u16]) {
+    resize_bilinear_horiz_2x_scalar::<4>(src_row, dst_q7);
+}
+
+/// Scalar fallback: general horizontal Q15 -> Q7 (`0..=32_640`) bilinear interpolation.
+#[inline]
+pub(crate) fn resize_bilinear_horiz_row_scalar<const CH: usize>(
+    src_row: &[u8],
+    x0_lut: &[u32],
+    x1_lut: &[u32],
+    wx_q15: &[i16],
+    dst_q7: &mut [u16],
+) {
+    let (src_px, _) = src_row.as_chunks::<CH>();
+    let (dst_px, _) = dst_q7.as_chunks_mut::<CH>();
+    let n = dst_px
+        .len()
+        .min(x0_lut.len())
+        .min(x1_lut.len())
+        .min(wx_q15.len());
+    if src_px.is_empty() || n == 0 {
+        return;
+    }
+    for (((out, &x0), &x1), &wx) in dst_px[..n]
+        .iter_mut()
+        .zip(&x0_lut[..n])
+        .zip(&x1_lut[..n])
+        .zip(&wx_q15[..n])
+    {
+        let p0 = src_px[x0 as usize];
+        let p1 = src_px[x1 as usize];
+        for c in 0..CH {
+            let a = (i16::from(p0[c])) << 7;
+            let b = (i16::from(p1[c])) << 7;
+            out[c] = (a + q15mulr(b - a, wx)) as u16;
+        }
+    }
+}
+
+pub(crate) fn resize_bilinear_horiz_row_ch1_scalar(
+    src_row: &[u8],
+    x0_lut: &[u32],
+    x1_lut: &[u32],
+    wx_q15: &[i16],
+    dst_q7: &mut [u16],
+) {
+    resize_bilinear_horiz_row_scalar::<1>(src_row, x0_lut, x1_lut, wx_q15, dst_q7);
+}
+
+pub(crate) fn resize_bilinear_horiz_row_ch3_scalar(
+    src_row: &[u8],
+    x0_lut: &[u32],
+    x1_lut: &[u32],
+    wx_q15: &[i16],
+    dst_q7: &mut [u16],
+) {
+    resize_bilinear_horiz_row_scalar::<3>(src_row, x0_lut, x1_lut, wx_q15, dst_q7);
+}
+
+pub(crate) fn resize_bilinear_horiz_row_ch4_scalar(
+    src_row: &[u8],
+    x0_lut: &[u32],
+    x1_lut: &[u32],
+    wx_q15: &[i16],
+    dst_q7: &mut [u16],
+) {
+    resize_bilinear_horiz_row_scalar::<4>(src_row, x0_lut, x1_lut, wx_q15, dst_q7);
 }
 
 /// Scalar fallback: 3-tap binomial `[1, 2, 1] / 4` row kernel `(a + 2*b + c + 2) >> 2`.
@@ -720,30 +848,24 @@ pub(crate) fn bgr_to_hsv_row(src_row: &[u8], dst_row: &mut [u8]) {
 }
 
 #[inline]
-pub(crate) fn resize_bilinear_vert_row(
-    top: &[u32],
-    bot: &[u32],
-    dst: &mut [u8],
-    inv_wy: u32,
-    wy: u32,
-) {
+pub(crate) fn resize_bilinear_vert_u8_row(top: &[u8], bot: &[u8], dst: &mut [u8], wy_q15: i16) {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     {
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: Runtime check confirmed AVX2 support on this CPU.
             unsafe {
-                avx2::resize_bilinear_vert_row_avx2(top, bot, dst, inv_wy, wy);
+                avx2::resize_bilinear_vert_u8_row_avx2(top, bot, dst, wy_q15);
             }
             return;
         }
     }
     #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
     {
-        neon::resize_bilinear_vert_row_neon(top, bot, dst, inv_wy, wy);
+        neon::resize_bilinear_vert_u8_row_neon(top, bot, dst, wy_q15);
     }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
     {
-        wasm::resize_bilinear_vert_row_wasm(top, bot, dst, inv_wy, wy);
+        wasm::resize_bilinear_vert_u8_row_wasm(top, bot, dst, wy_q15);
     }
     #[cfg(any(
         miri,
@@ -753,7 +875,249 @@ pub(crate) fn resize_bilinear_vert_row(
         ))
     ))]
     {
-        resize_bilinear_vert_row_scalar(top, bot, dst, inv_wy, wy);
+        resize_bilinear_vert_u8_row_scalar(top, bot, dst, wy_q15);
+    }
+}
+
+#[inline]
+pub(crate) fn resize_bilinear_vert_u16_row(top: &[u16], bot: &[u16], dst: &mut [u8], wy_q15: i16) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: Runtime check confirmed AVX2 support on this CPU.
+            unsafe {
+                avx2::resize_bilinear_vert_u16_row_avx2(top, bot, dst, wy_q15);
+            }
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+    {
+        neon::resize_bilinear_vert_u16_row_neon(top, bot, dst, wy_q15);
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+    {
+        wasm::resize_bilinear_vert_u16_row_wasm(top, bot, dst, wy_q15);
+    }
+    #[cfg(any(
+        miri,
+        not(any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "wasm32", target_feature = "simd128"),
+        ))
+    ))]
+    {
+        resize_bilinear_vert_u16_row_scalar(top, bot, dst, wy_q15);
+    }
+}
+
+#[inline]
+pub(crate) fn resize_bilinear_horiz_2x_ch1(src_row: &[u8], dst_q7: &mut [u16]) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: Runtime check confirmed AVX2 support on this CPU.
+            unsafe {
+                avx2::resize_bilinear_horiz_2x_ch1_avx2(src_row, dst_q7);
+            }
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+    {
+        neon::resize_bilinear_horiz_2x_ch1_neon(src_row, dst_q7);
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+    {
+        wasm::resize_bilinear_horiz_2x_ch1_wasm(src_row, dst_q7);
+    }
+    #[cfg(any(
+        miri,
+        not(any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "wasm32", target_feature = "simd128"),
+        ))
+    ))]
+    {
+        resize_bilinear_horiz_2x_ch1_scalar(src_row, dst_q7);
+    }
+}
+
+#[inline]
+pub(crate) fn resize_bilinear_horiz_2x_ch3(src_row: &[u8], dst_q7: &mut [u16]) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: Runtime check confirmed AVX2 support on this CPU.
+            unsafe {
+                avx2::resize_bilinear_horiz_2x_ch3_avx2(src_row, dst_q7);
+            }
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+    {
+        neon::resize_bilinear_horiz_2x_ch3_neon(src_row, dst_q7);
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+    {
+        wasm::resize_bilinear_horiz_2x_ch3_wasm(src_row, dst_q7);
+    }
+    #[cfg(any(
+        miri,
+        not(any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "wasm32", target_feature = "simd128"),
+        ))
+    ))]
+    {
+        resize_bilinear_horiz_2x_ch3_scalar(src_row, dst_q7);
+    }
+}
+
+#[inline]
+pub(crate) fn resize_bilinear_horiz_2x_ch4(src_row: &[u8], dst_q7: &mut [u16]) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: Runtime check confirmed AVX2 support on this CPU.
+            unsafe {
+                avx2::resize_bilinear_horiz_2x_ch4_avx2(src_row, dst_q7);
+            }
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+    {
+        neon::resize_bilinear_horiz_2x_ch4_neon(src_row, dst_q7);
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+    {
+        wasm::resize_bilinear_horiz_2x_ch4_wasm(src_row, dst_q7);
+    }
+    #[cfg(any(
+        miri,
+        not(any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "wasm32", target_feature = "simd128"),
+        ))
+    ))]
+    {
+        resize_bilinear_horiz_2x_ch4_scalar(src_row, dst_q7);
+    }
+}
+
+#[inline]
+pub(crate) fn resize_bilinear_horiz_row_ch1(
+    src_row: &[u8],
+    x0_lut: &[u32],
+    x1_lut: &[u32],
+    wx_q15: &[i16],
+    dst_q7: &mut [u16],
+) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: Runtime check confirmed AVX2 support on this CPU.
+            unsafe {
+                avx2::resize_bilinear_horiz_row_ch1_avx2(src_row, x0_lut, x1_lut, wx_q15, dst_q7);
+            }
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+    {
+        neon::resize_bilinear_horiz_row_ch1_neon(src_row, x0_lut, x1_lut, wx_q15, dst_q7);
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+    {
+        wasm::resize_bilinear_horiz_row_ch1_wasm(src_row, x0_lut, x1_lut, wx_q15, dst_q7);
+    }
+    #[cfg(any(
+        miri,
+        not(any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "wasm32", target_feature = "simd128"),
+        ))
+    ))]
+    {
+        resize_bilinear_horiz_row_ch1_scalar(src_row, x0_lut, x1_lut, wx_q15, dst_q7);
+    }
+}
+
+#[inline]
+pub(crate) fn resize_bilinear_horiz_row_ch3(
+    src_row: &[u8],
+    x0_lut: &[u32],
+    x1_lut: &[u32],
+    wx_q15: &[i16],
+    dst_q7: &mut [u16],
+) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: Runtime check confirmed AVX2 support on this CPU.
+            unsafe {
+                avx2::resize_bilinear_horiz_row_ch3_avx2(src_row, x0_lut, x1_lut, wx_q15, dst_q7);
+            }
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+    {
+        neon::resize_bilinear_horiz_row_ch3_neon(src_row, x0_lut, x1_lut, wx_q15, dst_q7);
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+    {
+        wasm::resize_bilinear_horiz_row_ch3_wasm(src_row, x0_lut, x1_lut, wx_q15, dst_q7);
+    }
+    #[cfg(any(
+        miri,
+        not(any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "wasm32", target_feature = "simd128"),
+        ))
+    ))]
+    {
+        resize_bilinear_horiz_row_ch3_scalar(src_row, x0_lut, x1_lut, wx_q15, dst_q7);
+    }
+}
+
+#[inline]
+pub(crate) fn resize_bilinear_horiz_row_ch4(
+    src_row: &[u8],
+    x0_lut: &[u32],
+    x1_lut: &[u32],
+    wx_q15: &[i16],
+    dst_q7: &mut [u16],
+) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: Runtime check confirmed AVX2 support on this CPU.
+            unsafe {
+                avx2::resize_bilinear_horiz_row_ch4_avx2(src_row, x0_lut, x1_lut, wx_q15, dst_q7);
+            }
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+    {
+        neon::resize_bilinear_horiz_row_ch4_neon(src_row, x0_lut, x1_lut, wx_q15, dst_q7);
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+    {
+        wasm::resize_bilinear_horiz_row_ch4_wasm(src_row, x0_lut, x1_lut, wx_q15, dst_q7);
+    }
+    #[cfg(any(
+        miri,
+        not(any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "wasm32", target_feature = "simd128"),
+        ))
+    ))]
+    {
+        resize_bilinear_horiz_row_ch4_scalar(src_row, x0_lut, x1_lut, wx_q15, dst_q7);
     }
 }
 
@@ -1545,36 +1909,125 @@ mod tests {
     }
 
     #[test]
-    fn resize_gaussian_box_and_sobel_simd_kernels_match_scalar_bit_exact() {
+    fn resize_16bit_fast_paths_and_general_simd_kernels_match_scalar_bit_exact() {
         for &len in TEST_LENGTHS {
-            // 1. Bilinear vertical Q24 combine across extreme weights
-            let top: Vec<u32> = (0..len)
-                .map(|i| match i {
-                    0 => 0,
-                    1 => 255 * 4096,
-                    _ => ((i * 7919) % (255 * 4096 + 1)) as u32,
-                })
-                .collect();
-            let bot: Vec<u32> = (0..len)
-                .map(|i| match i {
-                    0 => 255 * 4096,
-                    1 => 255 * 4096,
-                    _ => ((i * 6151 + 17) % (255 * 4096 + 1)) as u32,
-                })
-                .collect();
-            for wy in [0u32, 1, 2048, 4095, 4096] {
-                let inv_wy = 4096 - wy;
+            // 1. 1:1 vertical-only u8 x u8 -> u8 (Q15)
+            let top_u8 = pattern_bytes(len, 11);
+            let bot_u8 = pattern_bytes(len, 23);
+            for wy_q15 in [0i16, 1, 8192, 16384, 24576, 32766, 32767] {
                 let mut exp = vec![0xAAu8; len];
                 let mut got = vec![0x55u8; len];
-                resize_bilinear_vert_row_scalar(&top, &bot, &mut exp, inv_wy, wy);
-                resize_bilinear_vert_row(&top, &bot, &mut got, inv_wy, wy);
+                resize_bilinear_vert_u8_row_scalar(&top_u8, &bot_u8, &mut exp, wy_q15);
+                resize_bilinear_vert_u8_row(&top_u8, &bot_u8, &mut got, wy_q15);
                 assert_eq!(
                     got, exp,
-                    "resize_bilinear_vert mismatch at len={len}, wy={wy}"
+                    "resize_bilinear_vert_u8 mismatch at len={len}, wy_q15={wy_q15}"
                 );
             }
 
-            // 2. Gaussian 3-tap & 5-tap
+            // 2. General / 2:1 vertical Q7 u16 -> u8 (Q15)
+            let top_q7: Vec<u16> = (0..len)
+                .map(|i| match i {
+                    0 => 0,
+                    1 => 255 * 128,
+                    _ => (((i * 257 + 13) % 256) * 128) as u16,
+                })
+                .collect();
+            let bot_q7: Vec<u16> = (0..len)
+                .map(|i| match i {
+                    0 => 255 * 128,
+                    1 => 255 * 128,
+                    _ => ((i * 193 + 71) % 32641) as u16,
+                })
+                .collect();
+            for wy_q15 in [0i16, 1, 8192, 16384, 24576, 32766, 32767] {
+                let mut exp = vec![0xAAu8; len];
+                let mut got = vec![0x55u8; len];
+                resize_bilinear_vert_u16_row_scalar(&top_q7, &bot_q7, &mut exp, wy_q15);
+                resize_bilinear_vert_u16_row(&top_q7, &bot_q7, &mut got, wy_q15);
+                assert_eq!(
+                    got, exp,
+                    "resize_bilinear_vert_u16 mismatch at len={len}, wy_q15={wy_q15}"
+                );
+            }
+
+            // 3. Exact 2:1 horizontal decimation (u8 -> Q7 u16) across ch = 1, 3, 4
+            for ch in [1usize, 3, 4] {
+                let src_2x = pattern_bytes(len * 2 * ch, ch * 31 + len);
+                let mut exp = vec![0xAA55u16; len * ch];
+                let mut got = vec![0x55AAu16; len * ch];
+                match ch {
+                    1 => {
+                        resize_bilinear_horiz_2x_ch1_scalar(&src_2x, &mut exp);
+                        resize_bilinear_horiz_2x_ch1(&src_2x, &mut got);
+                    }
+                    3 => {
+                        resize_bilinear_horiz_2x_ch3_scalar(&src_2x, &mut exp);
+                        resize_bilinear_horiz_2x_ch3(&src_2x, &mut got);
+                    }
+                    4 => {
+                        resize_bilinear_horiz_2x_ch4_scalar(&src_2x, &mut exp);
+                        resize_bilinear_horiz_2x_ch4(&src_2x, &mut got);
+                    }
+                    _ => unreachable!(),
+                }
+                assert_eq!(
+                    got, exp,
+                    "resize_bilinear_horiz_2x ch={ch} mismatch at len={len}"
+                );
+            }
+
+            // 4. General horizontal Q15 -> Q7 interpolation across ch = 1, 3, 4
+            let src_cols = 47usize;
+            let x0_lut: Vec<u32> = (0..len).map(|i| ((i * 7) % src_cols) as u32).collect();
+            let x1_lut: Vec<u32> = (0..len)
+                .map(|i| (((i * 7) % src_cols) + 1).min(src_cols - 1) as u32)
+                .collect();
+            let wx_q15: Vec<i16> = (0..len)
+                .map(|i| match i {
+                    0 => 0,
+                    1 => 16384,
+                    2 => 32767,
+                    _ => ((i * 2503) % 32768) as i16,
+                })
+                .collect();
+            for ch in [1usize, 3, 4] {
+                let src = pattern_bytes(src_cols * ch, ch * 43 + len);
+                let mut exp = vec![0xAA55u16; len * ch];
+                let mut got = vec![0x55AAu16; len * ch];
+                match ch {
+                    1 => {
+                        resize_bilinear_horiz_row_ch1_scalar(
+                            &src, &x0_lut, &x1_lut, &wx_q15, &mut exp,
+                        );
+                        resize_bilinear_horiz_row_ch1(&src, &x0_lut, &x1_lut, &wx_q15, &mut got);
+                    }
+                    3 => {
+                        resize_bilinear_horiz_row_ch3_scalar(
+                            &src, &x0_lut, &x1_lut, &wx_q15, &mut exp,
+                        );
+                        resize_bilinear_horiz_row_ch3(&src, &x0_lut, &x1_lut, &wx_q15, &mut got);
+                    }
+                    4 => {
+                        resize_bilinear_horiz_row_ch4_scalar(
+                            &src, &x0_lut, &x1_lut, &wx_q15, &mut exp,
+                        );
+                        resize_bilinear_horiz_row_ch4(&src, &x0_lut, &x1_lut, &wx_q15, &mut got);
+                    }
+                    _ => unreachable!(),
+                }
+                assert_eq!(
+                    got, exp,
+                    "resize_bilinear_horiz_row ch={ch} mismatch at len={len}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn resize_gaussian_box_and_sobel_simd_kernels_match_scalar_bit_exact() {
+        for &len in TEST_LENGTHS {
+            // 1. Gaussian 3-tap & 5-tap
             let s0 = pattern_bytes(len, 10);
             let s1 = pattern_bytes(len, 20);
             let s2 = pattern_bytes(len, 30);

@@ -17,16 +17,16 @@
 
 use crate::core::f16::F16;
 use crate::core::mat::{ElementType, Mat, TensorLayout};
-use crate::core::parallel::{for_each_planar3_row_chunk_mut, for_each_row_chunk_mut};
+use crate::core::parallel::{for_each_planar3_row_chunk_mut, for_each_uniform_row_stripe_mut};
 use crate::core::types::Scalar;
 use crate::error::{Result, RustCvError};
-use crate::imgproc::resize::{compute_letterbox_info, Interpolation, LetterboxInfo};
+use crate::imgproc::resize::{
+    bilinear_y_coords_q15, build_bilinear_x_lut_q15, compute_letterbox_info,
+    resize_bilinear_horiz_2x_dispatch, resize_bilinear_horiz_dispatch, Interpolation,
+    LetterboxInfo, X_HOIST_MAX,
+};
 
-/// Fixed-point fractional precision bits matching `imgproc::resize` (`Q12`, scale = 4096).
-const COEF_BITS: u32 = 12;
-const COEF_SCALE: u32 = 1 << COEF_BITS;
-
-/// Horizontal stack-tile width in pixels (keeps tile LUT + row caches comfortably in L1 cache).
+/// Horizontal stack-tile width in pixels (keeps tile LUT + 16-bit row caches comfortably in L1).
 const X_TILE: usize = 128;
 
 /// Spatial resizing strategy applied during fused blob preprocessing.
@@ -523,58 +523,6 @@ fn build_nearest_x_lut(
     }
 }
 
-/// Precompute OpenCV pixel-center bilinear x-indices (`(dx + 0.5) * scale_x - 0.5`) and Q12
-/// horizontal weights (`0..=4096`) for a horizontal tile of width `tile_w <= X_TILE`.
-///
-/// Matches `imgproc::resize` bit-for-bit so fused `blob_from_image_into` produces zero pixel
-/// drift relative to chaining `letterbox_into` + `cvt_color_into` + normalize + transpose.
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn build_bilinear_x_lut(
-    src_w: usize,
-    region_w: usize,
-    tx: usize,
-    tile_w: usize,
-    ch: usize,
-    x0_lut: &mut [usize; X_TILE],
-    x1_lut: &mut [usize; X_TILE],
-    wx_lut: &mut [u32; X_TILE],
-) {
-    let scale_x = (src_w as f64) / (region_w as f64);
-    let max_sx = (src_w - 1) as isize;
-    for k in 0..tile_w {
-        let fx = (((tx + k) as f64) + 0.5) * scale_x - 0.5;
-        let x0_i = fx.floor() as isize;
-        let frac = fx - (x0_i as f64);
-        let x0 = x0_i.clamp(0, max_sx) as usize;
-        let x1 = (x0_i + 1).clamp(0, max_sx) as usize;
-        x0_lut[k] = x0 * ch;
-        x1_lut[k] = x1 * ch;
-        wx_lut[k] = if x0 == x1 {
-            0
-        } else {
-            ((frac * f64::from(COEF_SCALE)).round() as u32).min(COEF_SCALE)
-        };
-    }
-}
-
-#[inline]
-fn bilinear_y_coords(dy: usize, src_h: usize, region_h: usize) -> (usize, usize, u32) {
-    let scale_y = (src_h as f64) / (region_h as f64);
-    let max_sy = (src_h - 1) as isize;
-    let fy = ((dy as f64) + 0.5) * scale_y - 0.5;
-    let y0_i = fy.floor() as isize;
-    let frac = fy - (y0_i as f64);
-    let y0 = y0_i.clamp(0, max_sy) as usize;
-    let y1 = (y0_i + 1).clamp(0, max_sy) as usize;
-    let wy = if y0 == y1 {
-        0
-    } else {
-        ((frac * f64::from(COEF_SCALE)).round() as u32).min(COEF_SCALE)
-    };
-    (y0, y1, wy)
-}
-
 #[inline]
 fn nearest_y_coord(dy: usize, src_h: usize, region_h: usize) -> usize {
     let scale_y = (src_h as f64) / (region_h as f64);
@@ -583,46 +531,24 @@ fn nearest_y_coord(dy: usize, src_h: usize, region_h: usize) -> usize {
 }
 
 /// Resample a single horizontal tile of width `tile_w` into `tile_out[..tile_w * C]` using
-/// cached horizontal Q12 blends and SIMD-accelerated vertical blending.
-///
-/// ## 2-Slot Row Cache
-///
-/// As output scanlines advance vertically down a tile, consecutive destination rows frequently
-/// share `y0` or `y1` (especially when upscaling or near 1:1). Caching the two most recent
-/// horizontally blended rows (`row_buf0`, `row_buf1`, indexed by `cached_y`) avoids recomputing
-/// the horizontal Q12 blend on cache hits, then delegates the vertical Q24 blend
-/// `((top * (4096 - wy) + bot * wy + 2^23) >> 24)` to [`crate::simd::resize_bilinear_vert_row`].
+/// cached 16-bit Q7 horizontal blends (either exact 2:1 or general Q15) and SIMD vertical blend,
+/// matching `imgproc::resize` **bit-for-bit (`0 LSB`)**.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn compute_bilinear_tile_row<const C: usize>(
-    src: &Mat,
+fn compute_bilinear_tile_row_q7<const C: usize, H>(
     y0: usize,
     y1: usize,
-    wy: u32,
+    wy_q15: i16,
     tile_w: usize,
-    x0_lut: &[usize; X_TILE],
-    x1_lut: &[usize; X_TILE],
-    wx_lut: &[u32; X_TILE],
-    row_buf0: &mut [u32],
-    row_buf1: &mut [u32],
+    row_buf0: &mut [u16],
+    row_buf1: &mut [u16],
     cached_y: &mut [usize; 2],
     tile_out: &mut [u8],
-) {
+    mut load_horiz: H,
+) where
+    H: FnMut(usize, &mut [u16]),
+{
     let count = tile_w * C;
-    let load_row = |sy: usize, hbuf: &mut [u32]| {
-        let srow = src.row_bytes(sy as i32);
-        for k in 0..tile_w {
-            let i0 = x0_lut[k];
-            let i1 = x1_lut[k];
-            let wx = wx_lut[k];
-            let inv_wx = COEF_SCALE - wx;
-            let base = k * C;
-            for c in 0..C {
-                hbuf[base + c] = u32::from(srow[i0 + c]) * inv_wx + u32::from(srow[i1 + c]) * wx;
-            }
-        }
-    };
-
     let slot0 = if cached_y[0] == y0 {
         0
     } else if cached_y[1] == y0 {
@@ -630,9 +556,9 @@ fn compute_bilinear_tile_row<const C: usize>(
     } else {
         let s = usize::from(cached_y[0] == y1);
         if s == 0 {
-            load_row(y0, row_buf0);
+            load_horiz(y0, &mut row_buf0[..count]);
         } else {
-            load_row(y0, row_buf1);
+            load_horiz(y0, &mut row_buf1[..count]);
         }
         cached_y[s] = y0;
         s
@@ -646,22 +572,22 @@ fn compute_bilinear_tile_row<const C: usize>(
     } else {
         let s = 1 - slot0;
         if s == 0 {
-            load_row(y1, row_buf0);
+            load_horiz(y1, &mut row_buf0[..count]);
         } else {
-            load_row(y1, row_buf1);
+            load_horiz(y1, &mut row_buf1[..count]);
         }
         cached_y[s] = y1;
         s
     };
 
-    let (top, bot): (&[u32], &[u32]) = match (slot0, slot1) {
+    let (top, bot): (&[u16], &[u16]) = match (slot0, slot1) {
         (0, 0) => (&row_buf0[..count], &row_buf0[..count]),
         (0, 1) => (&row_buf0[..count], &row_buf1[..count]),
         (1, 0) => (&row_buf1[..count], &row_buf0[..count]),
         _ => (&row_buf1[..count], &row_buf1[..count]),
     };
 
-    crate::simd::resize_bilinear_vert_row(top, bot, &mut tile_out[..count], COEF_SCALE - wy, wy);
+    crate::simd::resize_bilinear_vert_u16_row(top, bot, &mut tile_out[..count], wy_q15);
 }
 
 #[inline]
@@ -739,6 +665,28 @@ fn fused_3ch_chw<O: OutputElem>(src: &Mat, dst: &mut Mat, p: &FusedParams, lut: 
     let is_identity = p.is_identity_region(src);
     let src_w = src.cols as usize;
     let src_h = src.rows as usize;
+    let is_1x_horiz = src_w == p.region_w;
+    let is_2x_horiz = src_w == p.region_w.saturating_mul(2);
+    let hoist_general = !is_identity
+        && p.interpolation == Interpolation::Bilinear
+        && !is_1x_horiz
+        && !is_2x_horiz
+        && p.region_w <= X_HOIST_MAX;
+
+    let mut hoisted_x0 = [0u32; X_HOIST_MAX];
+    let mut hoisted_x1 = [0u32; X_HOIST_MAX];
+    let mut hoisted_wx = [0i16; X_HOIST_MAX];
+    if hoist_general {
+        build_bilinear_x_lut_q15(
+            src_w,
+            p.region_w,
+            0,
+            p.region_w,
+            &mut hoisted_x0,
+            &mut hoisted_x1,
+            &mut hoisted_wx,
+        );
+    }
 
     for_each_planar3_row_chunk_mut(
         p0,
@@ -836,55 +784,164 @@ fn fused_3ch_chw<O: OutputElem>(src: &Mat, dst: &mut Mat, p: &FusedParams, lut: 
                     }
                 }
                 Interpolation::Bilinear => {
-                    let mut x0_lut = [0usize; X_TILE];
-                    let mut x1_lut = [0usize; X_TILE];
-                    let mut wx_lut = [0u32; X_TILE];
-                    let mut row_buf0 = [0u32; X_TILE * 3];
-                    let mut row_buf1 = [0u32; X_TILE * 3];
-                    let mut tx = 0usize;
-                    while tx < p.region_w {
-                        let tile_w = (p.region_w - tx).min(X_TILE);
-                        build_bilinear_x_lut(
-                            src_w,
-                            p.region_w,
-                            tx,
-                            tile_w,
-                            3,
-                            &mut x0_lut,
-                            &mut x1_lut,
-                            &mut wx_lut,
-                        );
-                        let mut cached_y = [usize::MAX; 2];
-                        let x_off = left_bytes + tx * O::BYTES;
-                        let span = tile_w * O::BYTES;
+                    if is_1x_horiz {
+                        // Fast Path A (1:1 horizontal): direct vertical-only u8 SIMD blend.
                         for y in y_lo..y_hi {
-                            let (y0, y1, wy) = bilinear_y_coords(y - p.pad_y, src_h, p.region_h);
-                            compute_bilinear_tile_row::<3>(
-                                src,
-                                y0,
-                                y1,
-                                wy,
-                                tile_w,
-                                &x0_lut,
-                                &x1_lut,
-                                &wx_lut,
-                                &mut row_buf0,
-                                &mut row_buf1,
-                                &mut cached_y,
-                                &mut tile_u8,
-                            );
-                            let off = (y - r_start) * row_bytes + x_off;
-                            scatter_3ch_chw_tile::<O>(
-                                &tile_u8,
-                                tile_w,
-                                p.swap_rb,
-                                lut,
-                                &mut c0[off..off + span],
-                                &mut c1[off..off + span],
-                                &mut c2[off..off + span],
-                            );
+                            let (y0, y1, wy_q15) =
+                                bilinear_y_coords_q15(y - p.pad_y, src_h, p.region_h);
+                            let r0 = src.row_bytes(y0 as i32);
+                            let off_base = (y - r_start) * row_bytes + left_bytes;
+                            if y0 == y1 || wy_q15 == 0 {
+                                let span = p.region_w * O::BYTES;
+                                scatter_3ch_chw_tile::<O>(
+                                    r0,
+                                    p.region_w,
+                                    p.swap_rb,
+                                    lut,
+                                    &mut c0[off_base..off_base + span],
+                                    &mut c1[off_base..off_base + span],
+                                    &mut c2[off_base..off_base + span],
+                                );
+                            } else {
+                                let r1 = src.row_bytes(y1 as i32);
+                                let mut tx = 0usize;
+                                while tx < p.region_w {
+                                    let tile_w = (p.region_w - tx).min(X_TILE);
+                                    let b0 = tx * 3;
+                                    let b1 = b0 + tile_w * 3;
+                                    crate::simd::resize_bilinear_vert_u8_row(
+                                        &r0[b0..b1],
+                                        &r1[b0..b1],
+                                        &mut tile_u8[..tile_w * 3],
+                                        wy_q15,
+                                    );
+                                    let off = off_base + tx * O::BYTES;
+                                    let span = tile_w * O::BYTES;
+                                    scatter_3ch_chw_tile::<O>(
+                                        &tile_u8,
+                                        tile_w,
+                                        p.swap_rb,
+                                        lut,
+                                        &mut c0[off..off + span],
+                                        &mut c1[off..off + span],
+                                        &mut c2[off..off + span],
+                                    );
+                                    tx += tile_w;
+                                }
+                            }
                         }
-                        tx += tile_w;
+                    } else if is_2x_horiz {
+                        // Fast Path B (2:1 horizontal): vectorized pair sum -> Q7 u16 + vertical SIMD.
+                        let mut row_buf0 = [0u16; X_TILE * 3];
+                        let mut row_buf1 = [0u16; X_TILE * 3];
+                        let mut tx = 0usize;
+                        while tx < p.region_w {
+                            let tile_w = (p.region_w - tx).min(X_TILE);
+                            let src_b0 = tx * 6;
+                            let src_b1 = src_b0 + tile_w * 6;
+                            let mut cached_y = [usize::MAX; 2];
+                            let x_off = left_bytes + tx * O::BYTES;
+                            let span = tile_w * O::BYTES;
+                            for y in y_lo..y_hi {
+                                let (y0, y1, wy_q15) =
+                                    bilinear_y_coords_q15(y - p.pad_y, src_h, p.region_h);
+                                compute_bilinear_tile_row_q7::<3, _>(
+                                    y0,
+                                    y1,
+                                    wy_q15,
+                                    tile_w,
+                                    &mut row_buf0,
+                                    &mut row_buf1,
+                                    &mut cached_y,
+                                    &mut tile_u8,
+                                    |sy, hbuf| {
+                                        resize_bilinear_horiz_2x_dispatch(
+                                            &src.row_bytes(sy as i32)[src_b0..src_b1],
+                                            hbuf,
+                                            3,
+                                        );
+                                    },
+                                );
+                                let off = (y - r_start) * row_bytes + x_off;
+                                scatter_3ch_chw_tile::<O>(
+                                    &tile_u8,
+                                    tile_w,
+                                    p.swap_rb,
+                                    lut,
+                                    &mut c0[off..off + span],
+                                    &mut c1[off..off + span],
+                                    &mut c2[off..off + span],
+                                );
+                            }
+                            tx += tile_w;
+                        }
+                    } else {
+                        // General arbitrary ratio: hoisted LUT (<=2048) or tile LUT + 16-bit SIMD.
+                        let mut x0_tile = [0u32; X_TILE];
+                        let mut x1_tile = [0u32; X_TILE];
+                        let mut wx_tile = [0i16; X_TILE];
+                        let mut row_buf0 = [0u16; X_TILE * 3];
+                        let mut row_buf1 = [0u16; X_TILE * 3];
+                        let mut tx = 0usize;
+                        while tx < p.region_w {
+                            let tile_w = (p.region_w - tx).min(X_TILE);
+                            let (x0_s, x1_s, wx_s): (&[u32], &[u32], &[i16]) = if hoist_general {
+                                (
+                                    &hoisted_x0[tx..tx + tile_w],
+                                    &hoisted_x1[tx..tx + tile_w],
+                                    &hoisted_wx[tx..tx + tile_w],
+                                )
+                            } else {
+                                build_bilinear_x_lut_q15(
+                                    src_w,
+                                    p.region_w,
+                                    tx,
+                                    tile_w,
+                                    &mut x0_tile,
+                                    &mut x1_tile,
+                                    &mut wx_tile,
+                                );
+                                (&x0_tile[..tile_w], &x1_tile[..tile_w], &wx_tile[..tile_w])
+                            };
+                            let mut cached_y = [usize::MAX; 2];
+                            let x_off = left_bytes + tx * O::BYTES;
+                            let span = tile_w * O::BYTES;
+                            for y in y_lo..y_hi {
+                                let (y0, y1, wy_q15) =
+                                    bilinear_y_coords_q15(y - p.pad_y, src_h, p.region_h);
+                                compute_bilinear_tile_row_q7::<3, _>(
+                                    y0,
+                                    y1,
+                                    wy_q15,
+                                    tile_w,
+                                    &mut row_buf0,
+                                    &mut row_buf1,
+                                    &mut cached_y,
+                                    &mut tile_u8,
+                                    |sy, hbuf| {
+                                        resize_bilinear_horiz_dispatch(
+                                            src.row_bytes(sy as i32),
+                                            x0_s,
+                                            x1_s,
+                                            wx_s,
+                                            hbuf,
+                                            3,
+                                        );
+                                    },
+                                );
+                                let off = (y - r_start) * row_bytes + x_off;
+                                scatter_3ch_chw_tile::<O>(
+                                    &tile_u8,
+                                    tile_w,
+                                    p.swap_rb,
+                                    lut,
+                                    &mut c0[off..off + span],
+                                    &mut c1[off..off + span],
+                                    &mut c2[off..off + span],
+                                );
+                            }
+                            tx += tile_w;
+                        }
                     }
                 }
             }
@@ -913,8 +970,30 @@ fn fused_3ch_hwc<O: OutputElem>(src: &Mat, dst: &mut Mat, p: &FusedParams, lut: 
     let is_identity = p.is_identity_region(src);
     let src_w = src.cols as usize;
     let src_h = src.rows as usize;
+    let is_1x_horiz = src_w == p.region_w;
+    let is_2x_horiz = src_w == p.region_w.saturating_mul(2);
+    let hoist_general = !is_identity
+        && p.interpolation == Interpolation::Bilinear
+        && !is_1x_horiz
+        && !is_2x_horiz
+        && p.region_w <= X_HOIST_MAX;
 
-    for_each_row_chunk_mut(
+    let mut hoisted_x0 = [0u32; X_HOIST_MAX];
+    let mut hoisted_x1 = [0u32; X_HOIST_MAX];
+    let mut hoisted_wx = [0i16; X_HOIST_MAX];
+    if hoist_general {
+        build_bilinear_x_lut_q15(
+            src_w,
+            p.region_w,
+            0,
+            p.region_w,
+            &mut hoisted_x0,
+            &mut hoisted_x1,
+            &mut hoisted_wx,
+        );
+    }
+
+    for_each_uniform_row_stripe_mut(
         &mut dst.data,
         p.dst_h,
         p.dst_w,
@@ -992,53 +1071,153 @@ fn fused_3ch_hwc<O: OutputElem>(src: &Mat, dst: &mut Mat, p: &FusedParams, lut: 
                     }
                 }
                 Interpolation::Bilinear => {
-                    let mut x0_lut = [0usize; X_TILE];
-                    let mut x1_lut = [0usize; X_TILE];
-                    let mut wx_lut = [0u32; X_TILE];
-                    let mut row_buf0 = [0u32; X_TILE * 3];
-                    let mut row_buf1 = [0u32; X_TILE * 3];
-                    let mut tx = 0usize;
-                    while tx < p.region_w {
-                        let tile_w = (p.region_w - tx).min(X_TILE);
-                        build_bilinear_x_lut(
-                            src_w,
-                            p.region_w,
-                            tx,
-                            tile_w,
-                            3,
-                            &mut x0_lut,
-                            &mut x1_lut,
-                            &mut wx_lut,
-                        );
-                        let mut cached_y = [usize::MAX; 2];
-                        let x_off = left_bytes + tx * pixel_bytes;
-                        let span = tile_w * pixel_bytes;
+                    if is_1x_horiz {
                         for y in y_lo..y_hi {
-                            let (y0, y1, wy) = bilinear_y_coords(y - p.pad_y, src_h, p.region_h);
-                            compute_bilinear_tile_row::<3>(
-                                src,
-                                y0,
-                                y1,
-                                wy,
-                                tile_w,
-                                &x0_lut,
-                                &x1_lut,
-                                &wx_lut,
-                                &mut row_buf0,
-                                &mut row_buf1,
-                                &mut cached_y,
-                                &mut tile_u8,
-                            );
-                            let off = (y - r_start) * row_bytes + x_off;
-                            scatter_3ch_hwc_tile::<O>(
-                                &tile_u8,
-                                tile_w,
-                                p.swap_rb,
-                                lut,
-                                &mut chunk[off..off + span],
-                            );
+                            let (y0, y1, wy_q15) =
+                                bilinear_y_coords_q15(y - p.pad_y, src_h, p.region_h);
+                            let r0 = src.row_bytes(y0 as i32);
+                            let off_base = (y - r_start) * row_bytes + left_bytes;
+                            if y0 == y1 || wy_q15 == 0 {
+                                let span = p.region_w * pixel_bytes;
+                                scatter_3ch_hwc_tile::<O>(
+                                    r0,
+                                    p.region_w,
+                                    p.swap_rb,
+                                    lut,
+                                    &mut chunk[off_base..off_base + span],
+                                );
+                            } else {
+                                let r1 = src.row_bytes(y1 as i32);
+                                let mut tx = 0usize;
+                                while tx < p.region_w {
+                                    let tile_w = (p.region_w - tx).min(X_TILE);
+                                    let b0 = tx * 3;
+                                    let b1 = b0 + tile_w * 3;
+                                    crate::simd::resize_bilinear_vert_u8_row(
+                                        &r0[b0..b1],
+                                        &r1[b0..b1],
+                                        &mut tile_u8[..tile_w * 3],
+                                        wy_q15,
+                                    );
+                                    let off = off_base + tx * pixel_bytes;
+                                    let span = tile_w * pixel_bytes;
+                                    scatter_3ch_hwc_tile::<O>(
+                                        &tile_u8,
+                                        tile_w,
+                                        p.swap_rb,
+                                        lut,
+                                        &mut chunk[off..off + span],
+                                    );
+                                    tx += tile_w;
+                                }
+                            }
                         }
-                        tx += tile_w;
+                    } else if is_2x_horiz {
+                        let mut row_buf0 = [0u16; X_TILE * 3];
+                        let mut row_buf1 = [0u16; X_TILE * 3];
+                        let mut tx = 0usize;
+                        while tx < p.region_w {
+                            let tile_w = (p.region_w - tx).min(X_TILE);
+                            let src_b0 = tx * 6;
+                            let src_b1 = src_b0 + tile_w * 6;
+                            let mut cached_y = [usize::MAX; 2];
+                            let x_off = left_bytes + tx * pixel_bytes;
+                            let span = tile_w * pixel_bytes;
+                            for y in y_lo..y_hi {
+                                let (y0, y1, wy_q15) =
+                                    bilinear_y_coords_q15(y - p.pad_y, src_h, p.region_h);
+                                compute_bilinear_tile_row_q7::<3, _>(
+                                    y0,
+                                    y1,
+                                    wy_q15,
+                                    tile_w,
+                                    &mut row_buf0,
+                                    &mut row_buf1,
+                                    &mut cached_y,
+                                    &mut tile_u8,
+                                    |sy, hbuf| {
+                                        resize_bilinear_horiz_2x_dispatch(
+                                            &src.row_bytes(sy as i32)[src_b0..src_b1],
+                                            hbuf,
+                                            3,
+                                        );
+                                    },
+                                );
+                                let off = (y - r_start) * row_bytes + x_off;
+                                scatter_3ch_hwc_tile::<O>(
+                                    &tile_u8,
+                                    tile_w,
+                                    p.swap_rb,
+                                    lut,
+                                    &mut chunk[off..off + span],
+                                );
+                            }
+                            tx += tile_w;
+                        }
+                    } else {
+                        let mut x0_tile = [0u32; X_TILE];
+                        let mut x1_tile = [0u32; X_TILE];
+                        let mut wx_tile = [0i16; X_TILE];
+                        let mut row_buf0 = [0u16; X_TILE * 3];
+                        let mut row_buf1 = [0u16; X_TILE * 3];
+                        let mut tx = 0usize;
+                        while tx < p.region_w {
+                            let tile_w = (p.region_w - tx).min(X_TILE);
+                            let (x0_s, x1_s, wx_s): (&[u32], &[u32], &[i16]) = if hoist_general {
+                                (
+                                    &hoisted_x0[tx..tx + tile_w],
+                                    &hoisted_x1[tx..tx + tile_w],
+                                    &hoisted_wx[tx..tx + tile_w],
+                                )
+                            } else {
+                                build_bilinear_x_lut_q15(
+                                    src_w,
+                                    p.region_w,
+                                    tx,
+                                    tile_w,
+                                    &mut x0_tile,
+                                    &mut x1_tile,
+                                    &mut wx_tile,
+                                );
+                                (&x0_tile[..tile_w], &x1_tile[..tile_w], &wx_tile[..tile_w])
+                            };
+                            let mut cached_y = [usize::MAX; 2];
+                            let x_off = left_bytes + tx * pixel_bytes;
+                            let span = tile_w * pixel_bytes;
+                            for y in y_lo..y_hi {
+                                let (y0, y1, wy_q15) =
+                                    bilinear_y_coords_q15(y - p.pad_y, src_h, p.region_h);
+                                compute_bilinear_tile_row_q7::<3, _>(
+                                    y0,
+                                    y1,
+                                    wy_q15,
+                                    tile_w,
+                                    &mut row_buf0,
+                                    &mut row_buf1,
+                                    &mut cached_y,
+                                    &mut tile_u8,
+                                    |sy, hbuf| {
+                                        resize_bilinear_horiz_dispatch(
+                                            src.row_bytes(sy as i32),
+                                            x0_s,
+                                            x1_s,
+                                            wx_s,
+                                            hbuf,
+                                            3,
+                                        );
+                                    },
+                                );
+                                let off = (y - r_start) * row_bytes + x_off;
+                                scatter_3ch_hwc_tile::<O>(
+                                    &tile_u8,
+                                    tile_w,
+                                    p.swap_rb,
+                                    lut,
+                                    &mut chunk[off..off + span],
+                                );
+                            }
+                            tx += tile_w;
+                        }
                     }
                 }
             }
@@ -1055,8 +1234,30 @@ fn fused_1ch<O: OutputElem>(src: &Mat, dst: &mut Mat, p: &FusedParams, lut: &Nor
     let is_identity = p.is_identity_region(src);
     let src_w = src.cols as usize;
     let src_h = src.rows as usize;
+    let is_1x_horiz = src_w == p.region_w;
+    let is_2x_horiz = src_w == p.region_w.saturating_mul(2);
+    let hoist_general = !is_identity
+        && p.interpolation == Interpolation::Bilinear
+        && !is_1x_horiz
+        && !is_2x_horiz
+        && p.region_w <= X_HOIST_MAX;
 
-    for_each_row_chunk_mut(
+    let mut hoisted_x0 = [0u32; X_HOIST_MAX];
+    let mut hoisted_x1 = [0u32; X_HOIST_MAX];
+    let mut hoisted_wx = [0i16; X_HOIST_MAX];
+    if hoist_general {
+        build_bilinear_x_lut_q15(
+            src_w,
+            p.region_w,
+            0,
+            p.region_w,
+            &mut hoisted_x0,
+            &mut hoisted_x1,
+            &mut hoisted_wx,
+        );
+    }
+
+    for_each_uniform_row_stripe_mut(
         &mut dst.data,
         p.dst_h,
         p.dst_w,
@@ -1124,52 +1325,147 @@ fn fused_1ch<O: OutputElem>(src: &Mat, dst: &mut Mat, p: &FusedParams, lut: &Nor
                     }
                 }
                 Interpolation::Bilinear => {
-                    let mut x0_lut = [0usize; X_TILE];
-                    let mut x1_lut = [0usize; X_TILE];
-                    let mut wx_lut = [0u32; X_TILE];
-                    let mut row_buf0 = [0u32; X_TILE];
-                    let mut row_buf1 = [0u32; X_TILE];
-                    let mut tx = 0usize;
-                    while tx < p.region_w {
-                        let tile_w = (p.region_w - tx).min(X_TILE);
-                        build_bilinear_x_lut(
-                            src_w,
-                            p.region_w,
-                            tx,
-                            tile_w,
-                            1,
-                            &mut x0_lut,
-                            &mut x1_lut,
-                            &mut wx_lut,
-                        );
-                        let mut cached_y = [usize::MAX; 2];
-                        let x_off = left_bytes + tx * O::BYTES;
-                        let span = tile_w * O::BYTES;
+                    if is_1x_horiz {
                         for y in y_lo..y_hi {
-                            let (y0, y1, wy) = bilinear_y_coords(y - p.pad_y, src_h, p.region_h);
-                            compute_bilinear_tile_row::<1>(
-                                src,
-                                y0,
-                                y1,
-                                wy,
-                                tile_w,
-                                &x0_lut,
-                                &x1_lut,
-                                &wx_lut,
-                                &mut row_buf0,
-                                &mut row_buf1,
-                                &mut cached_y,
-                                &mut tile_u8,
-                            );
-                            let off = (y - r_start) * row_bytes + x_off;
-                            scatter_1ch_tile::<O>(
-                                &tile_u8,
-                                tile_w,
-                                lut,
-                                &mut chunk[off..off + span],
-                            );
+                            let (y0, y1, wy_q15) =
+                                bilinear_y_coords_q15(y - p.pad_y, src_h, p.region_h);
+                            let r0 = src.row_bytes(y0 as i32);
+                            let off_base = (y - r_start) * row_bytes + left_bytes;
+                            if y0 == y1 || wy_q15 == 0 {
+                                let span = p.region_w * O::BYTES;
+                                scatter_1ch_tile::<O>(
+                                    r0,
+                                    p.region_w,
+                                    lut,
+                                    &mut chunk[off_base..off_base + span],
+                                );
+                            } else {
+                                let r1 = src.row_bytes(y1 as i32);
+                                let mut tx = 0usize;
+                                while tx < p.region_w {
+                                    let tile_w = (p.region_w - tx).min(X_TILE);
+                                    crate::simd::resize_bilinear_vert_u8_row(
+                                        &r0[tx..tx + tile_w],
+                                        &r1[tx..tx + tile_w],
+                                        &mut tile_u8[..tile_w],
+                                        wy_q15,
+                                    );
+                                    let off = off_base + tx * O::BYTES;
+                                    let span = tile_w * O::BYTES;
+                                    scatter_1ch_tile::<O>(
+                                        &tile_u8,
+                                        tile_w,
+                                        lut,
+                                        &mut chunk[off..off + span],
+                                    );
+                                    tx += tile_w;
+                                }
+                            }
                         }
-                        tx += tile_w;
+                    } else if is_2x_horiz {
+                        let mut row_buf0 = [0u16; X_TILE];
+                        let mut row_buf1 = [0u16; X_TILE];
+                        let mut tx = 0usize;
+                        while tx < p.region_w {
+                            let tile_w = (p.region_w - tx).min(X_TILE);
+                            let src_b0 = tx * 2;
+                            let src_b1 = src_b0 + tile_w * 2;
+                            let mut cached_y = [usize::MAX; 2];
+                            let x_off = left_bytes + tx * O::BYTES;
+                            let span = tile_w * O::BYTES;
+                            for y in y_lo..y_hi {
+                                let (y0, y1, wy_q15) =
+                                    bilinear_y_coords_q15(y - p.pad_y, src_h, p.region_h);
+                                compute_bilinear_tile_row_q7::<1, _>(
+                                    y0,
+                                    y1,
+                                    wy_q15,
+                                    tile_w,
+                                    &mut row_buf0,
+                                    &mut row_buf1,
+                                    &mut cached_y,
+                                    &mut tile_u8,
+                                    |sy, hbuf| {
+                                        resize_bilinear_horiz_2x_dispatch(
+                                            &src.row_bytes(sy as i32)[src_b0..src_b1],
+                                            hbuf,
+                                            1,
+                                        );
+                                    },
+                                );
+                                let off = (y - r_start) * row_bytes + x_off;
+                                scatter_1ch_tile::<O>(
+                                    &tile_u8,
+                                    tile_w,
+                                    lut,
+                                    &mut chunk[off..off + span],
+                                );
+                            }
+                            tx += tile_w;
+                        }
+                    } else {
+                        let mut x0_tile = [0u32; X_TILE];
+                        let mut x1_tile = [0u32; X_TILE];
+                        let mut wx_tile = [0i16; X_TILE];
+                        let mut row_buf0 = [0u16; X_TILE];
+                        let mut row_buf1 = [0u16; X_TILE];
+                        let mut tx = 0usize;
+                        while tx < p.region_w {
+                            let tile_w = (p.region_w - tx).min(X_TILE);
+                            let (x0_s, x1_s, wx_s): (&[u32], &[u32], &[i16]) = if hoist_general {
+                                (
+                                    &hoisted_x0[tx..tx + tile_w],
+                                    &hoisted_x1[tx..tx + tile_w],
+                                    &hoisted_wx[tx..tx + tile_w],
+                                )
+                            } else {
+                                build_bilinear_x_lut_q15(
+                                    src_w,
+                                    p.region_w,
+                                    tx,
+                                    tile_w,
+                                    &mut x0_tile,
+                                    &mut x1_tile,
+                                    &mut wx_tile,
+                                );
+                                (&x0_tile[..tile_w], &x1_tile[..tile_w], &wx_tile[..tile_w])
+                            };
+                            let mut cached_y = [usize::MAX; 2];
+                            let x_off = left_bytes + tx * O::BYTES;
+                            let span = tile_w * O::BYTES;
+                            for y in y_lo..y_hi {
+                                let (y0, y1, wy_q15) =
+                                    bilinear_y_coords_q15(y - p.pad_y, src_h, p.region_h);
+                                compute_bilinear_tile_row_q7::<1, _>(
+                                    y0,
+                                    y1,
+                                    wy_q15,
+                                    tile_w,
+                                    &mut row_buf0,
+                                    &mut row_buf1,
+                                    &mut cached_y,
+                                    &mut tile_u8,
+                                    |sy, hbuf| {
+                                        resize_bilinear_horiz_dispatch(
+                                            src.row_bytes(sy as i32),
+                                            x0_s,
+                                            x1_s,
+                                            wx_s,
+                                            hbuf,
+                                            1,
+                                        );
+                                    },
+                                );
+                                let off = (y - r_start) * row_bytes + x_off;
+                                scatter_1ch_tile::<O>(
+                                    &tile_u8,
+                                    tile_w,
+                                    lut,
+                                    &mut chunk[off..off + span],
+                                );
+                            }
+                            tx += tile_w;
+                        }
                     }
                 }
             }
@@ -1285,6 +1581,12 @@ mod tests {
             // No swap_rb & identity dimensions (exact 1:1 region)
             BlobConfig::imagenet(143, 97).with_swap_rb(false),
             BlobConfig::yolov8(143, 97).with_swap_rb(true),
+            // Explicit 1:1 horizontal vertical-only bilinear (`src_w == region_w`, `src_h != region_h`)
+            BlobConfig::imagenet(143, 121).with_swap_rb(true),
+            BlobConfig::imagenet(143, 63)
+                .with_swap_rb(false)
+                .with_layout(TensorLayout::Hwc)
+                .with_elem_type(ElementType::F16),
         ];
 
         let mut dst = Mat::empty();
@@ -1298,6 +1600,29 @@ mod tests {
             assert_eq!(dst.elem_type, exp.elem_type);
             assert_eq!(dst.layout, exp.layout);
             assert_eq!(dst.data, exp.data, "3ch data mismatch for {cfg:?}");
+        }
+
+        // Exact 2:1 horizontal decimation (`src_w == 2 * region_w`) across Letterbox/Resize, CHW/HWC, F32/F16
+        let bgr_2x = make_strided(72, 160, 3, 13);
+        let gray_2x = make_strided(72, 160, 1, 9);
+        for cfg in [
+            BlobConfig::yolov8(80, 80),
+            BlobConfig::yolov8(80, 80)
+                .with_swap_rb(false)
+                .with_elem_type(ElementType::F16),
+            BlobConfig::imagenet(80, 53).with_layout(TensorLayout::Hwc),
+            BlobConfig::imagenet(80, 36).with_elem_type(ElementType::F16),
+        ] {
+            for src in [&bgr_2x, &gray_2x] {
+                let (exp, exp_info) = reference_blob(src, &cfg);
+                let got_info = blob_from_image_into(src, &mut dst, &cfg).unwrap();
+                assert_eq!(got_info, exp_info);
+                assert_eq!(
+                    dst.data, exp.data,
+                    "2:1 blob {}ch mismatch for {cfg:?}",
+                    src.channels
+                );
+            }
         }
 
         // 1-channel grayscale across F32/F16, CHW/HWC, Resize/Letterbox, Nearest/Bilinear

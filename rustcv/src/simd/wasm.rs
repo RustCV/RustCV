@@ -24,8 +24,11 @@ use super::{
     pyr_down_horiz_row_ch3_scalar, pyr_down_horiz_row_ch4_scalar, pyr_down_vert_u16_row_scalar,
     pyr_up_horiz_row_ch1_scalar, pyr_up_horiz_row_ch3_scalar, pyr_up_horiz_row_ch4_scalar,
     pyr_up_vert_even_u16_row_scalar, pyr_up_vert_odd_u16_row_scalar,
-    resize_bilinear_vert_row_scalar, sobel_3x3_interior_row_scalar, swap_rb_row_scalar,
-    HSV_HALF_I32, HSV_HDIV_LUT, HSV_SDIV_LUT,
+    resize_bilinear_horiz_2x_ch1_scalar, resize_bilinear_horiz_2x_ch3_scalar,
+    resize_bilinear_horiz_2x_ch4_scalar, resize_bilinear_horiz_row_ch1_scalar,
+    resize_bilinear_horiz_row_ch3_scalar, resize_bilinear_horiz_row_ch4_scalar,
+    resize_bilinear_vert_u16_row_scalar, resize_bilinear_vert_u8_row_scalar,
+    sobel_3x3_interior_row_scalar, swap_rb_row_scalar, HSV_HALF_I32, HSV_HDIV_LUT, HSV_SDIV_LUT,
 };
 
 /// WASM SIMD128 `BGR <-> RGB` row swap processing 16 pixels (48 B = 3 × 16 B) per iteration.
@@ -538,42 +541,403 @@ pub(crate) fn bgr_to_bgra_row_wasm(src_row: &[u8], dst_row: &mut [u8]) {
     }
 }
 
-/// WASM SIMD128 Q24 bilinear vertical blend, 4 elements / iter.
-pub(crate) fn resize_bilinear_vert_row_wasm(
-    top: &[u32],
-    bot: &[u32],
+/// WASM SIMD128 1:1 horizontal vertical-only bilinear blend `u8 × u8 -> u8`, 16 bytes / iter.
+pub(crate) fn resize_bilinear_vert_u8_row_wasm(
+    top: &[u8],
+    bot: &[u8],
     dst: &mut [u8],
-    inv_wy: u32,
-    wy: u32,
+    wy_q15: i16,
 ) {
     let n = dst.len().min(top.len()).min(bot.len());
     let mut i = 0usize;
 
-    if n >= 4 {
-        let v_inv = u32x4_splat(inv_wy);
-        let v_wy = u32x4_splat(wy);
-        let v_bias = u32x4_splat(1 << 23);
+    if n >= 16 {
+        let v_wy = i16x8_splat(wy_q15);
+        let v_bias = u16x8_splat(64);
         let tp = top.as_ptr();
         let bp = bot.as_ptr();
+        let dp = dst.as_mut_ptr();
 
-        // SAFETY: `i + 4 <= n` guarantees 4 readable `u32` elements in `top` and `bot`.
+        // SAFETY: `i + 16 <= n` guarantees 16 readable bytes in `top`/`bot` and 16 writable bytes in `dst`.
         unsafe {
-            while i + 4 <= n {
-                let t = v128_load(tp.add(i).cast::<v128>());
-                let b = v128_load(bp.add(i).cast::<v128>());
-                let acc = i32x4_add(i32x4_add(i32x4_mul(t, v_inv), i32x4_mul(b, v_wy)), v_bias);
-                let res = u32x4_shr(acc, 24);
-                dst[i] = u32x4_extract_lane::<0>(res) as u8;
-                dst[i + 1] = u32x4_extract_lane::<1>(res) as u8;
-                dst[i + 2] = u32x4_extract_lane::<2>(res) as u8;
-                dst[i + 3] = u32x4_extract_lane::<3>(res) as u8;
-                i += 4;
+            while i + 16 <= n {
+                let tv = v128_load(tp.add(i).cast::<v128>());
+                let bv = v128_load(bp.add(i).cast::<v128>());
+
+                let t_lo = i16x8_shl(u16x8_extend_low_u8x16(tv), 7);
+                let b_lo = i16x8_shl(u16x8_extend_low_u8x16(bv), 7);
+                let v_lo = u16x8_shr(
+                    i16x8_add(
+                        i16x8_add(t_lo, i16x8_q15mulr_sat(i16x8_sub(b_lo, t_lo), v_wy)),
+                        v_bias,
+                    ),
+                    7,
+                );
+
+                let t_hi = i16x8_shl(u16x8_extend_high_u8x16(tv), 7);
+                let b_hi = i16x8_shl(u16x8_extend_high_u8x16(bv), 7);
+                let v_hi = u16x8_shr(
+                    i16x8_add(
+                        i16x8_add(t_hi, i16x8_q15mulr_sat(i16x8_sub(b_hi, t_hi), v_wy)),
+                        v_bias,
+                    ),
+                    7,
+                );
+                v128_store(dp.add(i).cast::<v128>(), u8x16_narrow_i16x8(v_lo, v_hi));
+                i += 16;
             }
         }
     }
 
     if i < n {
-        resize_bilinear_vert_row_scalar(&top[i..n], &bot[i..n], &mut dst[i..n], inv_wy, wy);
+        resize_bilinear_vert_u8_row_scalar(&top[i..n], &bot[i..n], &mut dst[i..n], wy_q15);
+    }
+}
+
+/// WASM SIMD128 16-bit Q7 vertical bilinear blend `u16 × u16 -> u8`, 16 elements / iter.
+pub(crate) fn resize_bilinear_vert_u16_row_wasm(
+    top: &[u16],
+    bot: &[u16],
+    dst: &mut [u8],
+    wy_q15: i16,
+) {
+    let n = dst.len().min(top.len()).min(bot.len());
+    let mut i = 0usize;
+
+    if n >= 16 {
+        let v_wy = i16x8_splat(wy_q15);
+        let v_bias = u16x8_splat(64);
+        let tp = top.as_ptr();
+        let bp = bot.as_ptr();
+        let dp = dst.as_mut_ptr();
+
+        // SAFETY: `i + 16 <= n` guarantees 16 readable `u16`s in `top`/`bot` and 16 writable bytes in `dst`.
+        unsafe {
+            while i + 16 <= n {
+                let t0 = v128_load(tp.add(i).cast::<v128>());
+                let b0 = v128_load(bp.add(i).cast::<v128>());
+                let t1 = v128_load(tp.add(i + 8).cast::<v128>());
+                let b1 = v128_load(bp.add(i + 8).cast::<v128>());
+
+                let v0 = u16x8_shr(
+                    i16x8_add(
+                        i16x8_add(t0, i16x8_q15mulr_sat(i16x8_sub(b0, t0), v_wy)),
+                        v_bias,
+                    ),
+                    7,
+                );
+                let v1 = u16x8_shr(
+                    i16x8_add(
+                        i16x8_add(t1, i16x8_q15mulr_sat(i16x8_sub(b1, t1), v_wy)),
+                        v_bias,
+                    ),
+                    7,
+                );
+                v128_store(dp.add(i).cast::<v128>(), u8x16_narrow_i16x8(v0, v1));
+                i += 16;
+            }
+        }
+    }
+
+    if i < n {
+        resize_bilinear_vert_u16_row_scalar(&top[i..n], &bot[i..n], &mut dst[i..n], wy_q15);
+    }
+}
+
+/// WASM SIMD128 exact 2:1 horizontal decimation (`(p0 + p1) << 6`), 1-channel, 8 dst px/iter.
+pub(crate) fn resize_bilinear_horiz_2x_ch1_wasm(src_row: &[u8], dst_q7: &mut [u16]) {
+    let n_dst = dst_q7.len().min(src_row.len() / 2);
+    let mut dc = 0usize;
+    if n_dst >= 8 {
+        let sp = src_row.as_ptr();
+        let dp = dst_q7.as_mut_ptr();
+        // SAFETY: `dc + 8 <= n_dst` guarantees 16 readable bytes at `dc * 2` and 8 writable `u16`s at `dc`.
+        unsafe {
+            while dc + 8 <= n_dst {
+                let v = v128_load(sp.add(dc * 2).cast::<v128>());
+                v128_store(
+                    dp.add(dc).cast::<v128>(),
+                    i16x8_shl(u16x8_extadd_pairwise_u8x16(v), 6),
+                );
+                dc += 8;
+            }
+        }
+    }
+    if dc < n_dst {
+        resize_bilinear_horiz_2x_ch1_scalar(&src_row[dc * 2..n_dst * 2], &mut dst_q7[dc..n_dst]);
+    }
+}
+
+/// WASM SIMD128 exact 2:1 horizontal decimation (`(p0 + p1) << 6`), 3-channel, 4 dst px/iter.
+pub(crate) fn resize_bilinear_horiz_2x_ch3_wasm(src_row: &[u8], dst_q7: &mut [u16]) {
+    let n_dst = (dst_q7.len() / 3).min(src_row.len() / 6);
+    let mut dc = 0usize;
+    if n_dst >= 4 {
+        let ev_a = u8x16(
+            0, 1, 2, 6, 7, 8, 12, 13, 14, 255, 255, 255, 255, 255, 255, 255,
+        );
+        let ev_b = u8x16(
+            255, 255, 255, 255, 255, 255, 255, 255, 255, 10, 11, 12, 255, 255, 255, 255,
+        );
+        let od_a = u8x16(
+            3, 4, 5, 9, 10, 11, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+        );
+        let od_b = u8x16(
+            255, 255, 255, 255, 255, 255, 7, 8, 9, 13, 14, 15, 255, 255, 255, 255,
+        );
+        let sp = src_row.as_ptr();
+        let dp = dst_q7.as_mut_ptr();
+        let mut hi_buf = [0u16; 8];
+        // SAFETY: `dc + 4 <= n_dst` guarantees 24 readable bytes at `dc * 6` and 12 writable `u16`s.
+        unsafe {
+            while dc + 4 <= n_dst {
+                let base = dc * 6;
+                let a = v128_load(sp.add(base).cast::<v128>());
+                let b = v128_load(sp.add(base + 8).cast::<v128>());
+                let ev = v128_or(u8x16_swizzle(a, ev_a), u8x16_swizzle(b, ev_b));
+                let od = v128_or(u8x16_swizzle(a, od_a), u8x16_swizzle(b, od_b));
+                let lo = i16x8_shl(
+                    i16x8_add(u16x8_extend_low_u8x16(ev), u16x8_extend_low_u8x16(od)),
+                    6,
+                );
+                let hi = i16x8_shl(
+                    i16x8_add(u16x8_extend_high_u8x16(ev), u16x8_extend_high_u8x16(od)),
+                    6,
+                );
+                v128_store(dp.add(dc * 3).cast::<v128>(), lo);
+                v128_store(hi_buf.as_mut_ptr().cast::<v128>(), hi);
+                dst_q7[dc * 3 + 8..dc * 3 + 12].copy_from_slice(&hi_buf[..4]);
+                dc += 4;
+            }
+        }
+    }
+    if dc < n_dst {
+        resize_bilinear_horiz_2x_ch3_scalar(
+            &src_row[dc * 6..n_dst * 6],
+            &mut dst_q7[dc * 3..n_dst * 3],
+        );
+    }
+}
+
+/// WASM SIMD128 exact 2:1 horizontal decimation (`(p0 + p1) << 6`), 4-channel, 4 dst px/iter.
+pub(crate) fn resize_bilinear_horiz_2x_ch4_wasm(src_row: &[u8], dst_q7: &mut [u16]) {
+    let n_dst = (dst_q7.len() / 4).min(src_row.len() / 8);
+    let mut dc = 0usize;
+    if n_dst >= 4 {
+        let sp = src_row.as_ptr();
+        let dp = dst_q7.as_mut_ptr();
+        // SAFETY: `dc + 4 <= n_dst` guarantees 32 readable bytes at `dc * 8` and 16 writable `u16`s.
+        unsafe {
+            while dc + 4 <= n_dst {
+                let base = dc * 8;
+                let lo = v128_load(sp.add(base).cast::<v128>());
+                let hi = v128_load(sp.add(base + 16).cast::<v128>());
+                let ev = u32x4_shuffle::<0, 2, 4, 6>(lo, hi);
+                let od = u32x4_shuffle::<1, 3, 5, 7>(lo, hi);
+                let out_lo = i16x8_shl(
+                    i16x8_add(u16x8_extend_low_u8x16(ev), u16x8_extend_low_u8x16(od)),
+                    6,
+                );
+                let out_hi = i16x8_shl(
+                    i16x8_add(u16x8_extend_high_u8x16(ev), u16x8_extend_high_u8x16(od)),
+                    6,
+                );
+                v128_store(dp.add(dc * 4).cast::<v128>(), out_lo);
+                v128_store(dp.add(dc * 4 + 8).cast::<v128>(), out_hi);
+                dc += 4;
+            }
+        }
+    }
+    if dc < n_dst {
+        resize_bilinear_horiz_2x_ch4_scalar(
+            &src_row[dc * 8..n_dst * 8],
+            &mut dst_q7[dc * 4..n_dst * 4],
+        );
+    }
+}
+
+/// WASM SIMD128 general horizontal Q15 -> Q7 interpolation, 1-channel, 8 dst px/iter.
+pub(crate) fn resize_bilinear_horiz_row_ch1_wasm(
+    src_row: &[u8],
+    x0_lut: &[u32],
+    x1_lut: &[u32],
+    wx_q15: &[i16],
+    dst_q7: &mut [u16],
+) {
+    let n = dst_q7
+        .len()
+        .min(x0_lut.len())
+        .min(x1_lut.len())
+        .min(wx_q15.len());
+    if src_row.is_empty() || n == 0 {
+        return;
+    }
+    let mut k = 0usize;
+    if n >= 8 {
+        let wp = wx_q15.as_ptr();
+        let dp = dst_q7.as_mut_ptr();
+        let mut p0_arr = [0u8; 8];
+        let mut p1_arr = [0u8; 8];
+        // SAFETY: `k + 8 <= n` guarantees 8 readable `i16` weights and 8 writable `u16`s.
+        unsafe {
+            while k + 8 <= n {
+                for j in 0..8 {
+                    p0_arr[j] = src_row[x0_lut[k + j] as usize];
+                    p1_arr[j] = src_row[x1_lut[k + j] as usize];
+                }
+                let a = i16x8_shl(
+                    u16x8_extend_low_u8x16(v128_load64_zero(p0_arr.as_ptr().cast::<u64>())),
+                    7,
+                );
+                let b = i16x8_shl(
+                    u16x8_extend_low_u8x16(v128_load64_zero(p1_arr.as_ptr().cast::<u64>())),
+                    7,
+                );
+                let wx = v128_load(wp.add(k).cast::<v128>());
+                let out = i16x8_add(a, i16x8_q15mulr_sat(i16x8_sub(b, a), wx));
+                v128_store(dp.add(k).cast::<v128>(), out);
+                k += 8;
+            }
+        }
+    }
+    if k < n {
+        resize_bilinear_horiz_row_ch1_scalar(
+            src_row,
+            &x0_lut[k..n],
+            &x1_lut[k..n],
+            &wx_q15[k..n],
+            &mut dst_q7[k..n],
+        );
+    }
+}
+
+/// WASM SIMD128 general horizontal Q15 -> Q7 interpolation, 3-channel, 4 dst px/iter.
+pub(crate) fn resize_bilinear_horiz_row_ch3_wasm(
+    src_row: &[u8],
+    x0_lut: &[u32],
+    x1_lut: &[u32],
+    wx_q15: &[i16],
+    dst_q7: &mut [u16],
+) {
+    let (src_px, _) = src_row.as_chunks::<3>();
+    let n = (dst_q7.len() / 3)
+        .min(x0_lut.len())
+        .min(x1_lut.len())
+        .min(wx_q15.len());
+    if src_px.is_empty() || n == 0 {
+        return;
+    }
+    let mut k = 0usize;
+    if n >= 4 {
+        let dp = dst_q7.as_mut_ptr();
+        let mut p0_arr = [0u8; 16];
+        let mut p1_arr = [0u8; 16];
+        let mut w_arr = [0i16; 16];
+        let mut hi_buf = [0u16; 8];
+        // SAFETY: `k + 4 <= n` guarantees 12 writable `u16`s at `dp.add(k * 3)`.
+        unsafe {
+            while k + 4 <= n {
+                for j in 0..4 {
+                    let s0 = src_px[x0_lut[k + j] as usize];
+                    let s1 = src_px[x1_lut[k + j] as usize];
+                    let w = wx_q15[k + j];
+                    let off = j * 3;
+                    p0_arr[off..off + 3].copy_from_slice(&s0);
+                    p1_arr[off..off + 3].copy_from_slice(&s1);
+                    w_arr[off] = w;
+                    w_arr[off + 1] = w;
+                    w_arr[off + 2] = w;
+                }
+                let p0v = v128_load(p0_arr.as_ptr().cast::<v128>());
+                let p1v = v128_load(p1_arr.as_ptr().cast::<v128>());
+                let a_lo = i16x8_shl(u16x8_extend_low_u8x16(p0v), 7);
+                let b_lo = i16x8_shl(u16x8_extend_low_u8x16(p1v), 7);
+                let w_lo = v128_load(w_arr.as_ptr().cast::<v128>());
+                let o_lo = i16x8_add(a_lo, i16x8_q15mulr_sat(i16x8_sub(b_lo, a_lo), w_lo));
+
+                let a_hi = i16x8_shl(u16x8_extend_high_u8x16(p0v), 7);
+                let b_hi = i16x8_shl(u16x8_extend_high_u8x16(p1v), 7);
+                let w_hi = v128_load(w_arr.as_ptr().add(8).cast::<v128>());
+                let o_hi = i16x8_add(a_hi, i16x8_q15mulr_sat(i16x8_sub(b_hi, a_hi), w_hi));
+
+                v128_store(dp.add(k * 3).cast::<v128>(), o_lo);
+                v128_store(hi_buf.as_mut_ptr().cast::<v128>(), o_hi);
+                dst_q7[k * 3 + 8..k * 3 + 12].copy_from_slice(&hi_buf[..4]);
+                k += 4;
+            }
+        }
+    }
+    if k < n {
+        resize_bilinear_horiz_row_ch3_scalar(
+            src_row,
+            &x0_lut[k..n],
+            &x1_lut[k..n],
+            &wx_q15[k..n],
+            &mut dst_q7[k * 3..n * 3],
+        );
+    }
+}
+
+/// WASM SIMD128 general horizontal Q15 -> Q7 interpolation, 4-channel, 4 dst px/iter.
+pub(crate) fn resize_bilinear_horiz_row_ch4_wasm(
+    src_row: &[u8],
+    x0_lut: &[u32],
+    x1_lut: &[u32],
+    wx_q15: &[i16],
+    dst_q7: &mut [u16],
+) {
+    let (src_px, _) = src_row.as_chunks::<4>();
+    let n = (dst_q7.len() / 4)
+        .min(x0_lut.len())
+        .min(x1_lut.len())
+        .min(wx_q15.len());
+    if src_px.is_empty() || n == 0 {
+        return;
+    }
+    let mut k = 0usize;
+    if n >= 4 {
+        let dp = dst_q7.as_mut_ptr();
+        let mut p0_arr = [0u8; 16];
+        let mut p1_arr = [0u8; 16];
+        let mut w_arr = [0i16; 16];
+        // SAFETY: `k + 4 <= n` guarantees 16 writable `u16`s at `dp.add(k * 4)`.
+        unsafe {
+            while k + 4 <= n {
+                for j in 0..4 {
+                    let s0 = src_px[x0_lut[k + j] as usize];
+                    let s1 = src_px[x1_lut[k + j] as usize];
+                    let w = wx_q15[k + j];
+                    let off = j * 4;
+                    p0_arr[off..off + 4].copy_from_slice(&s0);
+                    p1_arr[off..off + 4].copy_from_slice(&s1);
+                    w_arr[off..off + 4].fill(w);
+                }
+                let p0v = v128_load(p0_arr.as_ptr().cast::<v128>());
+                let p1v = v128_load(p1_arr.as_ptr().cast::<v128>());
+                let a_lo = i16x8_shl(u16x8_extend_low_u8x16(p0v), 7);
+                let b_lo = i16x8_shl(u16x8_extend_low_u8x16(p1v), 7);
+                let w_lo = v128_load(w_arr.as_ptr().cast::<v128>());
+                let o_lo = i16x8_add(a_lo, i16x8_q15mulr_sat(i16x8_sub(b_lo, a_lo), w_lo));
+
+                let a_hi = i16x8_shl(u16x8_extend_high_u8x16(p0v), 7);
+                let b_hi = i16x8_shl(u16x8_extend_high_u8x16(p1v), 7);
+                let w_hi = v128_load(w_arr.as_ptr().add(8).cast::<v128>());
+                let o_hi = i16x8_add(a_hi, i16x8_q15mulr_sat(i16x8_sub(b_hi, a_hi), w_hi));
+
+                v128_store(dp.add(k * 4).cast::<v128>(), o_lo);
+                v128_store(dp.add(k * 4 + 8).cast::<v128>(), o_hi);
+                k += 4;
+            }
+        }
+    }
+    if k < n {
+        resize_bilinear_horiz_row_ch4_scalar(
+            src_row,
+            &x0_lut[k..n],
+            &x1_lut[k..n],
+            &wx_q15[k..n],
+            &mut dst_q7[k * 4..n * 4],
+        );
     }
 }
 

@@ -15,46 +15,123 @@
 //!
 //! ## Zero-Allocation Architecture & Fixed-Point Arithmetic
 //!
-//! Rather than heap-allocating per-column index and weight lookup tables (`Vec`), both kernels
-//! process the destination image in bounded 2D stack tiles (`X_TILE = 128`, `Y_TILE = 256`).
-//! Horizontal indices and Q12 fixed-point weights are computed once per tile strip on the stack
-//! (~2.3 KiB), guaranteeing zero heap allocations once `dst` has sufficient capacity while
-//! keeping active memory within L1/L2 cache even for 4K/8K frames.
+//! Bilinear resizing accelerates three tiers with bit-exact (`0 LSB`) cross-architecture parity
+//! and zero heap allocations once `dst` has sufficient capacity:
 //!
-//! Bilinear blending uses unsigned 32-bit Q12 fixed-point weights (`scale = 4096`) accumulated
-//! at full Q24 precision before final half-LSB rounding, which cannot overflow `u32` and stays
-//! within `<= 0.0623` LSB of an exact `f64` computation (`max_abs_diff <= 1` for all inputs).
+//! - **1:1 horizontal fast path (`src_w == region_w`)**: Direct vertical-only `u8 × u8 -> u8`
+//!   Q15 SIMD blend with zero horizontal buffer or LUT.
+//! - **2:1 horizontal fast path (`src_w == 2 * region_w`)**: Vectorized adjacent-pair Q7 `u16`
+//!   sum (`(p0 + p1) << 6`) + 16-bit Q15 vertical SIMD blend with zero LUT gather.
+//! - **General arbitrary ratios**: 16-bit Q15 → Q7 (`0..=32_640 <= i16::MAX`) horizontal and
+//!   vertical SIMD (`vqrdmulhq_s16` / `_mm256_mulhrs_epi16` / `i16x8_q15mulr_sat`) with hoisted
+//!   X-LUTs (up to `X_HOIST_MAX = 2048` px computed once outside parallel stripes, falling back to
+//!   bounded `X_TILE` stack tiles for ultra-wide frames). Peak pre-rounding error vs `f64` is
+//!   `< 0.011 LSB` (`max_abs_diff <= 1`), with exact constant-image preservation.
 //!
 //! For [`letterbox_into`], padding margins are filled directly in `dst` and the scaled source is
 //! resampled straight into the active interior sub-rectangle without any intermediate [`Mat`].
 //! For 4-channel images, `pad_color` fills channels `[v0, v1, v2, 255]` (opaque alpha).
 
 use crate::core::mat::{ElementType, Mat};
+use crate::core::parallel::for_each_uniform_row_stripe_mut;
 use crate::core::types::{Rect, Scalar};
 use crate::error::{Result, RustCvError};
 
-/// Fixed-point fractional precision bits for bilinear weights (`Q12`, scale = 4096).
-///
-/// ## Overflow & Error Proof (`u32`)
-///
-/// For 8-bit pixel components (`v ∈ [0, 255]`) and weights `wx, wy ∈ [0, 4096]`:
-/// - Horizontal blend: `top = v00 * (4096 - wx) + v01 * wx <= 255 * 4096 = 1_044_480`.
-/// - Vertical blend (full Q24 precision, avoiding double rounding):
-///   `sum = top * (4096 - wy) + bot * wy <= 255 * 4096 * 4096 = 4_278_190_080`.
-/// - Adding half-LSB rounding bias (`1 << 23 = 8_388_608`):
-///   `sum + 8_388_608 <= 4_286_578_688 < u32::MAX (4_294_967_295)`.
-/// - Shifting right by `24` yields a value strictly in `0..=255`, preserving uniform images
-///   bit-exactly (`v00 = v01 = v10 = v11 = c => c`) with worst-case pre-rounding deviation
-///   `<= 510 / 8192 ≈ 0.0623` LSB vs exact `f64` arithmetic.
-const COEF_BITS: u32 = 12;
-const COEF_SCALE: u32 = 1 << COEF_BITS;
+/// Maximum destination region width eligible for pre-hoisted stack X-LUTs (2048 px = 20 KiB LUT,
+/// computed once outside parallel worker stripes). Wider regions use bounded `X_TILE` stack strips.
+pub(crate) const X_HOIST_MAX: usize = 2048;
 
-/// Horizontal stack-tile width in pixels (128 pixels ≈ 2.3 KiB of stack LUT storage).
+/// Horizontal stack-tile width in pixels for nearest-neighbor and ultra-wide (`> 2048` px) bilinear
+/// fallback strips.
 const X_TILE: usize = 128;
 
-/// Vertical band height in pixels to keep active tile working sets cache- and TLB-resident
-/// even on very large (4K/8K) destination canvases.
+/// Vertical band height in pixels for tiled nearest-neighbor / ultra-wide bilinear sweeps.
 const Y_TILE: i32 = 256;
+
+/// Compute pixel-center bilinear vertical indices `(y0, y1)` and Q15 weight `wy_q15 ∈ [0, 32_767]`.
+///
+/// Shared by `resize` and `blob_from_image` so both operators produce `0 LSB` identical pixels.
+#[inline]
+pub(crate) fn bilinear_y_coords_q15(
+    dy: usize,
+    src_h: usize,
+    region_h: usize,
+) -> (usize, usize, i16) {
+    let scale_y = (src_h as f64) / (region_h as f64);
+    let max_sy = (src_h - 1) as isize;
+    let fy = ((dy as f64) + 0.5) * scale_y - 0.5;
+    let y0_i = fy.floor() as isize;
+    let frac = fy - (y0_i as f64);
+    let y0 = y0_i.clamp(0, max_sy) as usize;
+    let y1 = (y0_i + 1).clamp(0, max_sy) as usize;
+    let wy = if y0 == y1 {
+        0
+    } else {
+        ((frac * 32_768.0).round() as i32).clamp(0, 32_767) as i16
+    };
+    (y0, y1, wy)
+}
+
+/// Precompute pixel-center bilinear horizontal pixel indices (`x0, x1`) and Q15 weights
+/// (`0..=32_767`) for destination columns `x_start .. x_start + len`.
+///
+/// Shared by `resize` and `blob_from_image` for `0 LSB` parity.
+#[inline]
+pub(crate) fn build_bilinear_x_lut_q15(
+    src_w: usize,
+    region_w: usize,
+    x_start: usize,
+    len: usize,
+    x0_lut: &mut [u32],
+    x1_lut: &mut [u32],
+    wx_lut: &mut [i16],
+) {
+    let scale_x = (src_w as f64) / (region_w as f64);
+    let max_sx = (src_w - 1) as isize;
+    for k in 0..len {
+        let fx = (((x_start + k) as f64) + 0.5) * scale_x - 0.5;
+        let x0_i = fx.floor() as isize;
+        let frac = fx - (x0_i as f64);
+        let x0 = x0_i.clamp(0, max_sx) as usize;
+        let x1 = (x0_i + 1).clamp(0, max_sx) as usize;
+        x0_lut[k] = x0 as u32;
+        x1_lut[k] = x1 as u32;
+        wx_lut[k] = if x0 == x1 {
+            0
+        } else {
+            ((frac * 32_768.0).round() as i32).clamp(0, 32_767) as i16
+        };
+    }
+}
+
+/// Dispatch exact 2:1 horizontal decimation (`u8 -> Q7 u16`) for channel count `CH ∈ {1, 3, 4}`.
+#[inline]
+pub(crate) fn resize_bilinear_horiz_2x_dispatch(src_row: &[u8], dst_q7: &mut [u16], ch: usize) {
+    match ch {
+        1 => crate::simd::resize_bilinear_horiz_2x_ch1(src_row, dst_q7),
+        3 => crate::simd::resize_bilinear_horiz_2x_ch3(src_row, dst_q7),
+        4 => crate::simd::resize_bilinear_horiz_2x_ch4(src_row, dst_q7),
+        _ => unreachable!("channels validated as 1, 3, or 4"),
+    }
+}
+
+/// Dispatch general horizontal Q15 → Q7 interpolation for channel count `CH ∈ {1, 3, 4}`.
+#[inline]
+pub(crate) fn resize_bilinear_horiz_dispatch(
+    src_row: &[u8],
+    x0_lut: &[u32],
+    x1_lut: &[u32],
+    wx_lut: &[i16],
+    dst_q7: &mut [u16],
+    ch: usize,
+) {
+    match ch {
+        1 => crate::simd::resize_bilinear_horiz_row_ch1(src_row, x0_lut, x1_lut, wx_lut, dst_q7),
+        3 => crate::simd::resize_bilinear_horiz_row_ch3(src_row, x0_lut, x1_lut, wx_lut, dst_q7),
+        4 => crate::simd::resize_bilinear_horiz_row_ch4(src_row, x0_lut, x1_lut, wx_lut, dst_q7),
+        _ => unreachable!("channels validated as 1, 3, or 4"),
+    }
+}
 
 /// Resampling interpolation method for resizing and geometric warping operators.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -524,17 +601,16 @@ fn resize_nearest_region<const C: usize>(
     );
 }
 
-/// Zero-allocation stack-tiled Q12 fixed-point bilinear resampling (`INTER_LINEAR` semantics)
-/// specialized for compile-time channel count `C ∈ {1, 3, 4}`.
+/// Zero-allocation 16-bit Q15/Q7 bilinear resampling (`INTER_LINEAR` semantics) specialized for
+/// compile-time channel count `C ∈ {1, 3, 4}`.
 ///
-/// Maps destination pixel `(dx, dy)` to continuous pixel-center source coordinates:
-/// - `sx = clamp((dx + 0.5) * src_w / dst_w - 0.5, 0, src_w - 1)`
-/// - `sy = clamp((dy + 0.5) * src_h / dst_h - 0.5, 0, src_h - 1)`
-///
-/// Each 2×2 source neighborhood `(y0..=y1, x0..=x1)` is blended with Q12 integer weights
-/// (`scale = 4096`) at full Q24 intermediate precision without clamping or `u32` overflow.
-/// Monomorphizing on `C` allows LLVM to fully unroll the per-channel loop and eliminate inner
-/// bounds checks.
+/// Routes automatically across three zero-allocation SIMD paths:
+/// 1. **Fast Path A (`src.cols == region_w`, 1:1 horizontal)**: Direct vertical-only `u8 -> u8`
+///    SIMD blend with zero horizontal buffer or LUT.
+/// 2. **Fast Path B (`src.cols == 2 * region_w`, 2:1 horizontal)**: Vectorized adjacent-pair Q7
+///    horizontal sum + 16-bit vertical SIMD blend with zero LUT gather.
+/// 3. **General Arbitrary Ratio**: Hoisted X-LUT (for `region_w <= 2048`) + 16-bit horizontal and
+///    vertical SIMD, with bounded `X_TILE` stack-tile fallback beyond 2048 px.
 fn resize_bilinear_region<const C: usize>(
     src: &Mat,
     dst: &mut Mat,
@@ -543,148 +619,399 @@ fn resize_bilinear_region<const C: usize>(
     region_w: i32,
     region_h: i32,
 ) {
-    let scale_x = f64::from(src.cols) / f64::from(region_w);
-    let scale_y = f64::from(src.rows) / f64::from(region_h);
-    let max_sx = f64::from(src.cols - 1);
-    let max_sy = f64::from(src.rows - 1);
-    let max_sx_usize = (src.cols - 1) as usize;
-    let max_sy_i32 = src.rows - 1;
-
+    let src_w = src.cols as usize;
+    let src_h = src.rows as usize;
     let region_w_usize = region_w as usize;
     let region_h_usize = region_h as usize;
     let dst_x0_usize = dst_x0 as usize;
     let dst_step = dst.step;
     let y_byte_start = (dst_y0 as usize) * dst_step;
     let y_byte_end = y_byte_start + region_h_usize * dst_step;
+    let dst_byte_start = dst_x0_usize * C;
+    let row_elems = region_w_usize * C;
 
-    #[inline(always)]
-    fn interp_horiz_strip<const C: usize>(
-        src_row: &[u8],
-        x0_lut: &[usize],
-        x1_lut: &[usize],
-        wx_lut: &[u16],
-        out: &mut [u32],
-    ) {
-        let (src_px, _) = src_row.as_chunks::<C>();
-        let (out_px, _) = out.as_chunks_mut::<C>();
-        for (((dst_p, &x0), &x1), &wx_u16) in out_px
-            .iter_mut()
-            .zip(x0_lut.iter())
-            .zip(x1_lut.iter())
-            .zip(wx_lut.iter())
-        {
-            let wx_q = u32::from(wx_u16);
-            let inv_wx_q = COEF_SCALE - wx_q;
-            let p0 = src_px[x0];
-            let p1 = src_px[x1];
-            for c in 0..C {
-                dst_p[c] = u32::from(p0[c]) * inv_wx_q + u32::from(p1[c]) * wx_q;
-            }
-        }
+    // Fast Path A: Exact 1:1 horizontal (`src_w == region_w`) — vertical-only `u8` SIMD blend.
+    if src_w == region_w_usize {
+        for_each_uniform_row_stripe_mut(
+            &mut dst.data[y_byte_start..y_byte_end],
+            region_h_usize,
+            region_w_usize,
+            dst_step,
+            |stripe_y0, stripe_buf| {
+                for (local_dy, dst_row) in stripe_buf.chunks_exact_mut(dst_step).enumerate() {
+                    let (y0, y1, wy_q15) =
+                        bilinear_y_coords_q15(stripe_y0 + local_dy, src_h, region_h_usize);
+                    let dst_span = &mut dst_row[dst_byte_start..dst_byte_start + row_elems];
+                    let r0 = &src.row_bytes(y0 as i32)[..row_elems];
+                    if y0 == y1 || wy_q15 == 0 {
+                        dst_span.copy_from_slice(r0);
+                    } else {
+                        let r1 = &src.row_bytes(y1 as i32)[..row_elems];
+                        crate::simd::resize_bilinear_vert_u8_row(r0, r1, dst_span, wy_q15);
+                    }
+                }
+            },
+        );
+        return;
     }
 
-    crate::core::parallel::for_each_row_chunk_mut(
+    // Fast Path B: Exact 2:1 horizontal decimation (`src_w == 2 * region_w`) — zero LUT gather.
+    if src_w == region_w_usize.saturating_mul(2) {
+        if region_w_usize <= X_HOIST_MAX {
+            for_each_uniform_row_stripe_mut(
+                &mut dst.data[y_byte_start..y_byte_end],
+                region_h_usize,
+                region_w_usize,
+                dst_step,
+                |stripe_y0, stripe_buf| {
+                    let mut row_buf0 = [0u16; X_HOIST_MAX * 4];
+                    let mut row_buf1 = [0u16; X_HOIST_MAX * 4];
+                    let mut cached_y = [usize::MAX; 2];
+
+                    for (local_dy, dst_row) in stripe_buf.chunks_exact_mut(dst_step).enumerate() {
+                        let (y0, y1, wy_q15) =
+                            bilinear_y_coords_q15(stripe_y0 + local_dy, src_h, region_h_usize);
+
+                        let slot0 = if cached_y[0] == y0 {
+                            0
+                        } else if cached_y[1] == y0 {
+                            1
+                        } else {
+                            let s = usize::from(cached_y[0] == y1);
+                            let hbuf = if s == 0 {
+                                &mut row_buf0[..row_elems]
+                            } else {
+                                &mut row_buf1[..row_elems]
+                            };
+                            resize_bilinear_horiz_2x_dispatch(src.row_bytes(y0 as i32), hbuf, C);
+                            cached_y[s] = y0;
+                            s
+                        };
+
+                        let slot1 = if y1 == y0 {
+                            slot0
+                        } else if cached_y[0] == y1 {
+                            0
+                        } else if cached_y[1] == y1 {
+                            1
+                        } else {
+                            let s = 1 - slot0;
+                            let hbuf = if s == 0 {
+                                &mut row_buf0[..row_elems]
+                            } else {
+                                &mut row_buf1[..row_elems]
+                            };
+                            resize_bilinear_horiz_2x_dispatch(src.row_bytes(y1 as i32), hbuf, C);
+                            cached_y[s] = y1;
+                            s
+                        };
+
+                        let (top, bot): (&[u16], &[u16]) = match (slot0, slot1) {
+                            (0, 0) => (&row_buf0[..row_elems], &row_buf0[..row_elems]),
+                            (0, 1) => (&row_buf0[..row_elems], &row_buf1[..row_elems]),
+                            (1, 0) => (&row_buf1[..row_elems], &row_buf0[..row_elems]),
+                            _ => (&row_buf1[..row_elems], &row_buf1[..row_elems]),
+                        };
+                        crate::simd::resize_bilinear_vert_u16_row(
+                            top,
+                            bot,
+                            &mut dst_row[dst_byte_start..dst_byte_start + row_elems],
+                            wy_q15,
+                        );
+                    }
+                },
+            );
+            return;
+        }
+
+        // Ultra-wide 2:1 fallback (`region_w > X_HOIST_MAX`): bounded `X_TILE` strips.
+        for_each_uniform_row_stripe_mut(
+            &mut dst.data[y_byte_start..y_byte_end],
+            region_h_usize,
+            region_w_usize,
+            dst_step,
+            |stripe_y0, stripe_buf| {
+                let stripe_h = stripe_buf.len() / dst_step;
+                let mut row_buf0 = [0u16; X_TILE * 4];
+                let mut row_buf1 = [0u16; X_TILE * 4];
+                let mut x_start = 0usize;
+                while x_start < region_w_usize {
+                    let tile_len = (region_w_usize - x_start).min(X_TILE);
+                    let n_elems = tile_len * C;
+                    let src_byte_start = x_start * 2 * C;
+                    let src_byte_end = src_byte_start + n_elems * 2;
+                    let d_start = (dst_x0_usize + x_start) * C;
+                    let mut cached_y = [usize::MAX; 2];
+
+                    for local_dy in 0..stripe_h {
+                        let (y0, y1, wy_q15) =
+                            bilinear_y_coords_q15(stripe_y0 + local_dy, src_h, region_h_usize);
+
+                        let slot0 = if cached_y[0] == y0 {
+                            0
+                        } else if cached_y[1] == y0 {
+                            1
+                        } else {
+                            let s = usize::from(cached_y[0] == y1);
+                            let hbuf = if s == 0 {
+                                &mut row_buf0[..n_elems]
+                            } else {
+                                &mut row_buf1[..n_elems]
+                            };
+                            resize_bilinear_horiz_2x_dispatch(
+                                &src.row_bytes(y0 as i32)[src_byte_start..src_byte_end],
+                                hbuf,
+                                C,
+                            );
+                            cached_y[s] = y0;
+                            s
+                        };
+
+                        let slot1 = if y1 == y0 {
+                            slot0
+                        } else if cached_y[0] == y1 {
+                            0
+                        } else if cached_y[1] == y1 {
+                            1
+                        } else {
+                            let s = 1 - slot0;
+                            let hbuf = if s == 0 {
+                                &mut row_buf0[..n_elems]
+                            } else {
+                                &mut row_buf1[..n_elems]
+                            };
+                            resize_bilinear_horiz_2x_dispatch(
+                                &src.row_bytes(y1 as i32)[src_byte_start..src_byte_end],
+                                hbuf,
+                                C,
+                            );
+                            cached_y[s] = y1;
+                            s
+                        };
+
+                        let (top, bot): (&[u16], &[u16]) = match (slot0, slot1) {
+                            (0, 0) => (&row_buf0[..n_elems], &row_buf0[..n_elems]),
+                            (0, 1) => (&row_buf0[..n_elems], &row_buf1[..n_elems]),
+                            (1, 0) => (&row_buf1[..n_elems], &row_buf0[..n_elems]),
+                            _ => (&row_buf1[..n_elems], &row_buf1[..n_elems]),
+                        };
+                        let row_off = local_dy * dst_step;
+                        crate::simd::resize_bilinear_vert_u16_row(
+                            top,
+                            bot,
+                            &mut stripe_buf[row_off + d_start..row_off + d_start + n_elems],
+                            wy_q15,
+                        );
+                    }
+                    x_start += tile_len;
+                }
+            },
+        );
+        return;
+    }
+
+    // General Arbitrary Ratio: hoist X-LUT once outside parallel stripes for `region_w <= 2048`.
+    if region_w_usize <= X_HOIST_MAX {
+        let mut x0_lut = [0u32; X_HOIST_MAX];
+        let mut x1_lut = [0u32; X_HOIST_MAX];
+        let mut wx_lut = [0i16; X_HOIST_MAX];
+        build_bilinear_x_lut_q15(
+            src_w,
+            region_w_usize,
+            0,
+            region_w_usize,
+            &mut x0_lut,
+            &mut x1_lut,
+            &mut wx_lut,
+        );
+        let x0_ref = &x0_lut[..region_w_usize];
+        let x1_ref = &x1_lut[..region_w_usize];
+        let wx_ref = &wx_lut[..region_w_usize];
+
+        for_each_uniform_row_stripe_mut(
+            &mut dst.data[y_byte_start..y_byte_end],
+            region_h_usize,
+            region_w_usize,
+            dst_step,
+            |stripe_y0, stripe_buf| {
+                let mut row_buf0 = [0u16; X_HOIST_MAX * 4];
+                let mut row_buf1 = [0u16; X_HOIST_MAX * 4];
+                let mut cached_y = [usize::MAX; 2];
+
+                for (local_dy, dst_row) in stripe_buf.chunks_exact_mut(dst_step).enumerate() {
+                    let (y0, y1, wy_q15) =
+                        bilinear_y_coords_q15(stripe_y0 + local_dy, src_h, region_h_usize);
+
+                    let slot0 = if cached_y[0] == y0 {
+                        0
+                    } else if cached_y[1] == y0 {
+                        1
+                    } else {
+                        let s = usize::from(cached_y[0] == y1);
+                        let hbuf = if s == 0 {
+                            &mut row_buf0[..row_elems]
+                        } else {
+                            &mut row_buf1[..row_elems]
+                        };
+                        resize_bilinear_horiz_dispatch(
+                            src.row_bytes(y0 as i32),
+                            x0_ref,
+                            x1_ref,
+                            wx_ref,
+                            hbuf,
+                            C,
+                        );
+                        cached_y[s] = y0;
+                        s
+                    };
+
+                    let slot1 = if y1 == y0 {
+                        slot0
+                    } else if cached_y[0] == y1 {
+                        0
+                    } else if cached_y[1] == y1 {
+                        1
+                    } else {
+                        let s = 1 - slot0;
+                        let hbuf = if s == 0 {
+                            &mut row_buf0[..row_elems]
+                        } else {
+                            &mut row_buf1[..row_elems]
+                        };
+                        resize_bilinear_horiz_dispatch(
+                            src.row_bytes(y1 as i32),
+                            x0_ref,
+                            x1_ref,
+                            wx_ref,
+                            hbuf,
+                            C,
+                        );
+                        cached_y[s] = y1;
+                        s
+                    };
+
+                    let (top, bot): (&[u16], &[u16]) = match (slot0, slot1) {
+                        (0, 0) => (&row_buf0[..row_elems], &row_buf0[..row_elems]),
+                        (0, 1) => (&row_buf0[..row_elems], &row_buf1[..row_elems]),
+                        (1, 0) => (&row_buf1[..row_elems], &row_buf0[..row_elems]),
+                        _ => (&row_buf1[..row_elems], &row_buf1[..row_elems]),
+                    };
+                    crate::simd::resize_bilinear_vert_u16_row(
+                        top,
+                        bot,
+                        &mut dst_row[dst_byte_start..dst_byte_start + row_elems],
+                        wy_q15,
+                    );
+                }
+            },
+        );
+        return;
+    }
+
+    // Ultra-wide general fallback (`region_w > X_HOIST_MAX`): bounded `X_TILE × Y_TILE` stack strips.
+    for_each_uniform_row_stripe_mut(
         &mut dst.data[y_byte_start..y_byte_end],
         region_h_usize,
         region_w_usize,
         dst_step,
         |stripe_y0, stripe_buf| {
             let stripe_h = (stripe_buf.len() / dst_step) as i32;
-            let mut x0_lut = [0usize; X_TILE];
-            let mut x1_lut = [0usize; X_TILE];
-            let mut wx_lut = [0u16; X_TILE];
-            // Two-row per-worker stack cache (`4 KiB`, 0 heap allocations) holding horizontally
-            // Q12-interpolated strips (`tile_len * C` `u32` values). Consecutive output rows
-            // sharing `y0` or `y1` reuse cached horizontal rows directly, while the vertical
-            // Q24 combine runs in contiguous SIMD (`NEON` / `AVX2` / `WASM SIMD128`).
-            let mut row_bufs = [[0u32; X_TILE * 4]; 2];
+            let mut x0_lut = [0u32; X_TILE];
+            let mut x1_lut = [0u32; X_TILE];
+            let mut wx_lut = [0i16; X_TILE];
+            let mut row_buf0 = [0u16; X_TILE * 4];
+            let mut row_buf1 = [0u16; X_TILE * 4];
 
             let mut local_y_start = 0i32;
             while local_y_start < stripe_h {
                 let local_y_end = local_y_start.saturating_add(Y_TILE).min(stripe_h);
-
                 let mut x_start = 0usize;
                 while x_start < region_w_usize {
                     let tile_len = (region_w_usize - x_start).min(X_TILE);
                     let n_elems = tile_len * C;
-
-                    // Precompute horizontal indices and Q12 weights for this strip once per Y band.
-                    for i in 0..tile_len {
-                        let dx = (x_start + i) as f64;
-                        let sx = ((dx + 0.5) * scale_x - 0.5).clamp(0.0, max_sx);
-                        let x0 = sx.floor() as usize;
-                        let x1 = (x0 + 1).min(max_sx_usize);
-                        let wx = sx - (x0 as f64);
-                        let wx_q =
-                            ((wx * f64::from(COEF_SCALE)).round() as u32).min(COEF_SCALE) as u16;
-                        x0_lut[i] = x0;
-                        x1_lut[i] = x1;
-                        wx_lut[i] = wx_q;
-                    }
-
-                    let dst_byte_start = (dst_x0_usize + x_start) * C;
-                    let dst_byte_end = dst_byte_start + n_elems;
-                    let mut cached_y = [-1i32; 2];
+                    build_bilinear_x_lut_q15(
+                        src_w,
+                        region_w_usize,
+                        x_start,
+                        tile_len,
+                        &mut x0_lut,
+                        &mut x1_lut,
+                        &mut wx_lut,
+                    );
+                    let d_start = (dst_x0_usize + x_start) * C;
+                    let mut cached_y = [usize::MAX; 2];
 
                     for local_dy in local_y_start..local_y_end {
-                        let dy = stripe_y0 + (local_dy as usize);
-                        let sy = ((dy as f64 + 0.5) * scale_y - 0.5).clamp(0.0, max_sy);
-                        let y0 = sy.floor() as i32;
-                        let y1 = (y0 + 1).min(max_sy_i32);
-                        let wy = sy - f64::from(y0);
-                        let wy_q = ((wy * f64::from(COEF_SCALE)).round() as u32).min(COEF_SCALE);
-                        let inv_wy_q = COEF_SCALE - wy_q;
+                        let (y0, y1, wy_q15) = bilinear_y_coords_q15(
+                            stripe_y0 + (local_dy as usize),
+                            src_h,
+                            region_h_usize,
+                        );
 
-                        let idx0 = if cached_y[0] == y0 {
+                        let slot0 = if cached_y[0] == y0 {
                             0
                         } else if cached_y[1] == y0 {
                             1
                         } else {
-                            let slot = usize::from(cached_y[0] == y1);
-                            interp_horiz_strip::<C>(
-                                src.row_bytes(y0),
+                            let s = usize::from(cached_y[0] == y1);
+                            let hbuf = if s == 0 {
+                                &mut row_buf0[..n_elems]
+                            } else {
+                                &mut row_buf1[..n_elems]
+                            };
+                            resize_bilinear_horiz_dispatch(
+                                src.row_bytes(y0 as i32),
                                 &x0_lut[..tile_len],
                                 &x1_lut[..tile_len],
                                 &wx_lut[..tile_len],
-                                &mut row_bufs[slot][..n_elems],
+                                hbuf,
+                                C,
                             );
-                            cached_y[slot] = y0;
-                            slot
+                            cached_y[s] = y0;
+                            s
                         };
 
-                        let idx1 = if y1 == y0 {
-                            idx0
+                        let slot1 = if y1 == y0 {
+                            slot0
                         } else if cached_y[0] == y1 {
                             0
                         } else if cached_y[1] == y1 {
                             1
                         } else {
-                            let slot = 1 - idx0;
-                            interp_horiz_strip::<C>(
-                                src.row_bytes(y1),
+                            let s = 1 - slot0;
+                            let hbuf = if s == 0 {
+                                &mut row_buf0[..n_elems]
+                            } else {
+                                &mut row_buf1[..n_elems]
+                            };
+                            resize_bilinear_horiz_dispatch(
+                                src.row_bytes(y1 as i32),
                                 &x0_lut[..tile_len],
                                 &x1_lut[..tile_len],
                                 &wx_lut[..tile_len],
-                                &mut row_bufs[slot][..n_elems],
+                                hbuf,
+                                C,
                             );
-                            cached_y[slot] = y1;
-                            slot
+                            cached_y[s] = y1;
+                            s
                         };
 
+                        let (top, bot): (&[u16], &[u16]) = match (slot0, slot1) {
+                            (0, 0) => (&row_buf0[..n_elems], &row_buf0[..n_elems]),
+                            (0, 1) => (&row_buf0[..n_elems], &row_buf1[..n_elems]),
+                            (1, 0) => (&row_buf1[..n_elems], &row_buf0[..n_elems]),
+                            _ => (&row_buf1[..n_elems], &row_buf1[..n_elems]),
+                        };
                         let row_off = (local_dy as usize) * dst_step;
-                        let dst_row = &mut stripe_buf[row_off..row_off + dst_step];
-                        crate::simd::resize_bilinear_vert_row(
-                            &row_bufs[idx0][..n_elems],
-                            &row_bufs[idx1][..n_elems],
-                            &mut dst_row[dst_byte_start..dst_byte_end],
-                            inv_wy_q,
-                            wy_q,
+                        crate::simd::resize_bilinear_vert_u16_row(
+                            top,
+                            bot,
+                            &mut stripe_buf[row_off + d_start..row_off + d_start + n_elems],
+                            wy_q15,
                         );
                     }
-
                     x_start += tile_len;
                 }
-
                 local_y_start = local_y_end;
             }
         },

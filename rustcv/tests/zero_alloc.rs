@@ -229,10 +229,12 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
         rotate_into(&bgr, &mut dst, RotateCode::Rotate180).unwrap();
         rotate_into(&bgr, &mut dst, RotateCode::Rotate90Ccw).unwrap();
 
-        // Sprint 3.2: Resize (including > X_TILE=128 / Y_TILE=256 strided 280x280),
+        // Sprint 3.2: Resize (including 1:1, 2:1, and > X_TILE=128 / Y_TILE=256 strided 280x280),
         // letterbox, affine, perspective, remap
         resize_into(&bgr, &mut dst, 48, 32, Interpolation::Nearest).unwrap();
         resize_into(&bgr, &mut dst, 64, 48, Interpolation::Bilinear).unwrap();
+        resize_into(&strided_bgr, &mut dst, 96, 48, Interpolation::Bilinear).unwrap();
+        resize_into(&strided_bgr, &mut dst, 48, 48, Interpolation::Bilinear).unwrap();
         resize_into(&strided_bgr, &mut dst, 280, 280, Interpolation::Nearest).unwrap();
         resize_into(&strided_bgr, &mut dst, 280, 280, Interpolation::Bilinear).unwrap();
         letterbox_into(
@@ -524,6 +526,8 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
                 cvt_color_into(&strided_bgr, &mut dst, ColorConversionCode::BgrToRgb).unwrap();
                 cvt_color_into(&strided_bgr, &mut dst, ColorConversionCode::BgrToGray).unwrap();
                 cvt_color_into(&strided_bgr, &mut dst, ColorConversionCode::BgrToHsv).unwrap();
+                resize_into(&strided_bgr, &mut dst, 96, 48, Interpolation::Bilinear).unwrap();
+                resize_into(&strided_bgr, &mut dst, 48, 48, Interpolation::Bilinear).unwrap();
                 resize_into(&strided_bgr, &mut dst, 160, 120, Interpolation::Bilinear).unwrap();
                 resize_into(&strided_bgr, &mut dst, 160, 120, Interpolation::Nearest).unwrap();
                 letterbox_into(

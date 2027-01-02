@@ -31,8 +31,12 @@ use super::{
     pyr_down_horiz_row_ch3_scalar, pyr_down_horiz_row_ch4_scalar, pyr_down_vert_u16_row_scalar,
     pyr_up_horiz_row_ch1_scalar, pyr_up_horiz_row_ch3_scalar, pyr_up_horiz_row_ch4_scalar,
     pyr_up_vert_even_u16_row_scalar, pyr_up_vert_odd_u16_row_scalar,
-    resize_bilinear_vert_row_scalar, sobel_3x3_interior_row_scalar, swap_rb_row_scalar,
-    HSV_HALF_I32, HSV_HALF_U32, HSV_HDIV_LUT, HSV_SDIV_LUT,
+    resize_bilinear_horiz_2x_ch1_scalar, resize_bilinear_horiz_2x_ch3_scalar,
+    resize_bilinear_horiz_2x_ch4_scalar, resize_bilinear_horiz_row_ch1_scalar,
+    resize_bilinear_horiz_row_ch3_scalar, resize_bilinear_horiz_row_ch4_scalar,
+    resize_bilinear_vert_u16_row_scalar, resize_bilinear_vert_u8_row_scalar,
+    sobel_3x3_interior_row_scalar, swap_rb_row_scalar, HSV_HALF_I32, HSV_HALF_U32, HSV_HDIV_LUT,
+    HSV_SDIV_LUT,
 };
 
 /// NEON `BGR <-> RGB` row swap using 16-pixel `vld3q_u8` / `vst3q_u8` (48 B / iter).
@@ -323,75 +327,353 @@ pub(crate) fn bgr_to_bgra_row_neon(src_row: &[u8], dst_row: &mut [u8]) {
     }
 }
 
-/// NEON Q24 bilinear vertical blend (`((top * inv_wy + bot * wy + (1 << 23)) >> 24) as u8`),
-/// 16 elements / iter.
-pub(crate) fn resize_bilinear_vert_row_neon(
-    top: &[u32],
-    bot: &[u32],
+/// NEON 1:1 horizontal vertical-only bilinear blend `u8 × u8 -> u8` (Q15 -> Q7 -> u8), 16 B/iter.
+pub(crate) fn resize_bilinear_vert_u8_row_neon(
+    top: &[u8],
+    bot: &[u8],
     dst: &mut [u8],
-    inv_wy: u32,
-    wy: u32,
+    wy_q15: i16,
 ) {
     let n = dst.len().min(top.len()).min(bot.len());
     let mut i = 0usize;
 
     if n >= 16 {
-        let top_ptr = top.as_ptr();
-        let bot_ptr = bot.as_ptr();
-        let dst_ptr = dst.as_mut_ptr();
-        // SAFETY: `i + 16 <= n` guarantees 16 readable `u32` elements in `top`/`bot` and
-        // 16 writable `u8` bytes in `dst`.
+        let tp = top.as_ptr();
+        let bp = bot.as_ptr();
+        let dp = dst.as_mut_ptr();
+        // SAFETY: `i + 16 <= n` guarantees 16 readable bytes in `top`/`bot` and 16 writable bytes
+        // in `dst`. `t_q7, b_q7 ∈ [0, 32_640]`, so `b_q7 - t_q7 ∈ [-32_640, +32_640]`, matching
+        // scalar `q15mulr` bit-for-bit via `vqrdmulhq_s16` and `vrshrn_n_u16::<7>`.
         unsafe {
-            let v_inv = vdupq_n_u32(inv_wy);
-            let v_wy = vdupq_n_u32(wy);
-            let v_bias = vdupq_n_u32(1 << 23);
-
+            let v_wy = vdupq_n_s16(wy_q15);
             while i + 16 <= n {
-                let r0 = vmovn_u32(vshrq_n_u32::<24>(vaddq_u32(
-                    vmlaq_u32(
-                        vmulq_u32(vld1q_u32(top_ptr.add(i)), v_inv),
-                        vld1q_u32(bot_ptr.add(i)),
-                        v_wy,
-                    ),
-                    v_bias,
-                )));
-                let r1 = vmovn_u32(vshrq_n_u32::<24>(vaddq_u32(
-                    vmlaq_u32(
-                        vmulq_u32(vld1q_u32(top_ptr.add(i + 4)), v_inv),
-                        vld1q_u32(bot_ptr.add(i + 4)),
-                        v_wy,
-                    ),
-                    v_bias,
-                )));
-                let r2 = vmovn_u32(vshrq_n_u32::<24>(vaddq_u32(
-                    vmlaq_u32(
-                        vmulq_u32(vld1q_u32(top_ptr.add(i + 8)), v_inv),
-                        vld1q_u32(bot_ptr.add(i + 8)),
-                        v_wy,
-                    ),
-                    v_bias,
-                )));
-                let r3 = vmovn_u32(vshrq_n_u32::<24>(vaddq_u32(
-                    vmlaq_u32(
-                        vmulq_u32(vld1q_u32(top_ptr.add(i + 12)), v_inv),
-                        vld1q_u32(bot_ptr.add(i + 12)),
-                        v_wy,
-                    ),
-                    v_bias,
-                )));
+                let tv = vld1q_u8(tp.add(i));
+                let bv = vld1q_u8(bp.add(i));
 
-                let out = vcombine_u8(
-                    vmovn_u16(vcombine_u16(r0, r1)),
-                    vmovn_u16(vcombine_u16(r2, r3)),
-                );
-                vst1q_u8(dst_ptr.add(i), out);
+                let t_lo = vreinterpretq_s16_u16(vshll_n_u8::<7>(vget_low_u8(tv)));
+                let b_lo = vreinterpretq_s16_u16(vshll_n_u8::<7>(vget_low_u8(bv)));
+                let v_lo = vreinterpretq_u16_s16(vaddq_s16(
+                    t_lo,
+                    vqrdmulhq_s16(vsubq_s16(b_lo, t_lo), v_wy),
+                ));
+
+                let t_hi = vreinterpretq_s16_u16(vshll_n_u8::<7>(vget_high_u8(tv)));
+                let b_hi = vreinterpretq_s16_u16(vshll_n_u8::<7>(vget_high_u8(bv)));
+                let v_hi = vreinterpretq_u16_s16(vaddq_s16(
+                    t_hi,
+                    vqrdmulhq_s16(vsubq_s16(b_hi, t_hi), v_wy),
+                ));
+
+                let out = vcombine_u8(vrshrn_n_u16::<7>(v_lo), vrshrn_n_u16::<7>(v_hi));
+                vst1q_u8(dp.add(i), out);
                 i += 16;
             }
         }
     }
 
     if i < n {
-        resize_bilinear_vert_row_scalar(&top[i..n], &bot[i..n], &mut dst[i..n], inv_wy, wy);
+        resize_bilinear_vert_u8_row_scalar(&top[i..n], &bot[i..n], &mut dst[i..n], wy_q15);
+    }
+}
+
+/// NEON 16-bit Q7 (`0..=32_640`) vertical bilinear blend `u16 × u16 -> u8`, 16 elements / iter.
+pub(crate) fn resize_bilinear_vert_u16_row_neon(
+    top: &[u16],
+    bot: &[u16],
+    dst: &mut [u8],
+    wy_q15: i16,
+) {
+    let n = dst.len().min(top.len()).min(bot.len());
+    let mut i = 0usize;
+
+    if n >= 16 {
+        let tp = top.as_ptr().cast::<i16>();
+        let bp = bot.as_ptr().cast::<i16>();
+        let dp = dst.as_mut_ptr();
+        // SAFETY: `i + 16 <= n` guarantees 16 readable `u16`/`i16` elements in `top`/`bot` and
+        // 16 writable `u8` bytes in `dst`. Inputs lie in `0..=32_640 <= i16::MAX`.
+        unsafe {
+            let v_wy = vdupq_n_s16(wy_q15);
+            while i + 16 <= n {
+                let t0 = vld1q_s16(tp.add(i));
+                let b0 = vld1q_s16(bp.add(i));
+                let t1 = vld1q_s16(tp.add(i + 8));
+                let b1 = vld1q_s16(bp.add(i + 8));
+
+                let v0 =
+                    vreinterpretq_u16_s16(vaddq_s16(t0, vqrdmulhq_s16(vsubq_s16(b0, t0), v_wy)));
+                let v1 =
+                    vreinterpretq_u16_s16(vaddq_s16(t1, vqrdmulhq_s16(vsubq_s16(b1, t1), v_wy)));
+                let out = vcombine_u8(vrshrn_n_u16::<7>(v0), vrshrn_n_u16::<7>(v1));
+                vst1q_u8(dp.add(i), out);
+                i += 16;
+            }
+        }
+    }
+
+    if i < n {
+        resize_bilinear_vert_u16_row_scalar(&top[i..n], &bot[i..n], &mut dst[i..n], wy_q15);
+    }
+}
+
+/// NEON exact 2:1 horizontal bilinear decimation (`(p0 + p1) << 6`), 1-channel, 8 dst px/iter.
+pub(crate) fn resize_bilinear_horiz_2x_ch1_neon(src_row: &[u8], dst_q7: &mut [u16]) {
+    let n_dst = dst_q7.len().min(src_row.len() / 2);
+    let mut dc = 0usize;
+    if n_dst >= 8 {
+        let sp = src_row.as_ptr();
+        let dp = dst_q7.as_mut_ptr();
+        // SAFETY: `dc + 8 <= n_dst` guarantees `dc * 2 + 16 <= src_row.len()` and `dc + 8 <= dst_q7.len()`.
+        unsafe {
+            while dc + 8 <= n_dst {
+                let v = vld1q_u8(sp.add(dc * 2));
+                vst1q_u16(dp.add(dc), vshlq_n_u16::<6>(vpaddlq_u8(v)));
+                dc += 8;
+            }
+        }
+    }
+    if dc < n_dst {
+        resize_bilinear_horiz_2x_ch1_scalar(&src_row[dc * 2..n_dst * 2], &mut dst_q7[dc..n_dst]);
+    }
+}
+
+/// NEON exact 2:1 horizontal bilinear decimation (`(p0 + p1) << 6`), 3-channel, 8 dst px/iter.
+pub(crate) fn resize_bilinear_horiz_2x_ch3_neon(src_row: &[u8], dst_q7: &mut [u16]) {
+    let n_dst = (dst_q7.len() / 3).min(src_row.len() / 6);
+    let mut dc = 0usize;
+    if n_dst >= 8 {
+        let sp = src_row.as_ptr();
+        let dp = dst_q7.as_mut_ptr();
+        // SAFETY: `dc + 8 <= n_dst` guarantees 48 readable bytes at `dc * 6` and 24 writable `u16`s at `dc * 3`.
+        unsafe {
+            while dc + 8 <= n_dst {
+                let v = vld3q_u8(sp.add(dc * 6));
+                let o0 = vshlq_n_u16::<6>(vpaddlq_u8(v.0));
+                let o1 = vshlq_n_u16::<6>(vpaddlq_u8(v.1));
+                let o2 = vshlq_n_u16::<6>(vpaddlq_u8(v.2));
+                vst3q_u16(dp.add(dc * 3), uint16x8x3_t(o0, o1, o2));
+                dc += 8;
+            }
+        }
+    }
+    if dc < n_dst {
+        resize_bilinear_horiz_2x_ch3_scalar(
+            &src_row[dc * 6..n_dst * 6],
+            &mut dst_q7[dc * 3..n_dst * 3],
+        );
+    }
+}
+
+/// NEON exact 2:1 horizontal bilinear decimation (`(p0 + p1) << 6`), 4-channel, 8 dst px/iter.
+pub(crate) fn resize_bilinear_horiz_2x_ch4_neon(src_row: &[u8], dst_q7: &mut [u16]) {
+    let n_dst = (dst_q7.len() / 4).min(src_row.len() / 8);
+    let mut dc = 0usize;
+    if n_dst >= 8 {
+        let sp = src_row.as_ptr();
+        let dp = dst_q7.as_mut_ptr();
+        // SAFETY: `dc + 8 <= n_dst` guarantees 64 readable bytes at `dc * 8` and 32 writable `u16`s at `dc * 4`.
+        unsafe {
+            while dc + 8 <= n_dst {
+                let v = vld4q_u8(sp.add(dc * 8));
+                let o0 = vshlq_n_u16::<6>(vpaddlq_u8(v.0));
+                let o1 = vshlq_n_u16::<6>(vpaddlq_u8(v.1));
+                let o2 = vshlq_n_u16::<6>(vpaddlq_u8(v.2));
+                let o3 = vshlq_n_u16::<6>(vpaddlq_u8(v.3));
+                vst4q_u16(dp.add(dc * 4), uint16x8x4_t(o0, o1, o2, o3));
+                dc += 8;
+            }
+        }
+    }
+    if dc < n_dst {
+        resize_bilinear_horiz_2x_ch4_scalar(
+            &src_row[dc * 8..n_dst * 8],
+            &mut dst_q7[dc * 4..n_dst * 4],
+        );
+    }
+}
+
+/// NEON general horizontal Q15 -> Q7 interpolation, 1-channel, 8 dst px/iter.
+pub(crate) fn resize_bilinear_horiz_row_ch1_neon(
+    src_row: &[u8],
+    x0_lut: &[u32],
+    x1_lut: &[u32],
+    wx_q15: &[i16],
+    dst_q7: &mut [u16],
+) {
+    let n = dst_q7
+        .len()
+        .min(x0_lut.len())
+        .min(x1_lut.len())
+        .min(wx_q15.len());
+    if src_row.is_empty() || n == 0 {
+        return;
+    }
+    let mut k = 0usize;
+    if n >= 8 {
+        let wp = wx_q15.as_ptr();
+        let dp = dst_q7.as_mut_ptr();
+        let mut p0_arr = [0u8; 8];
+        let mut p1_arr = [0u8; 8];
+        // SAFETY: `k + 8 <= n` guarantees 8 readable `i16` weights at `wp.add(k)` and 8 writable
+        // `u16`s at `dp.add(k)`; source pixels are bounds-checked via safe slice indexing.
+        unsafe {
+            while k + 8 <= n {
+                for j in 0..8 {
+                    p0_arr[j] = src_row[x0_lut[k + j] as usize];
+                    p1_arr[j] = src_row[x1_lut[k + j] as usize];
+                }
+                let a = vreinterpretq_s16_u16(vshll_n_u8::<7>(vld1_u8(p0_arr.as_ptr())));
+                let b = vreinterpretq_s16_u16(vshll_n_u8::<7>(vld1_u8(p1_arr.as_ptr())));
+                let wx = vld1q_s16(wp.add(k));
+                let out = vreinterpretq_u16_s16(vaddq_s16(a, vqrdmulhq_s16(vsubq_s16(b, a), wx)));
+                vst1q_u16(dp.add(k), out);
+                k += 8;
+            }
+        }
+    }
+    if k < n {
+        resize_bilinear_horiz_row_ch1_scalar(
+            src_row,
+            &x0_lut[k..n],
+            &x1_lut[k..n],
+            &wx_q15[k..n],
+            &mut dst_q7[k..n],
+        );
+    }
+}
+
+/// NEON general horizontal Q15 -> Q7 interpolation, 3-channel, 8 dst px/iter.
+pub(crate) fn resize_bilinear_horiz_row_ch3_neon(
+    src_row: &[u8],
+    x0_lut: &[u32],
+    x1_lut: &[u32],
+    wx_q15: &[i16],
+    dst_q7: &mut [u16],
+) {
+    let (src_px, _) = src_row.as_chunks::<3>();
+    let n = (dst_q7.len() / 3)
+        .min(x0_lut.len())
+        .min(x1_lut.len())
+        .min(wx_q15.len());
+    if src_px.is_empty() || n == 0 {
+        return;
+    }
+    let mut k = 0usize;
+    if n >= 8 {
+        let wp = wx_q15.as_ptr();
+        let dp = dst_q7.as_mut_ptr();
+        let mut a0 = [0u8; 8];
+        let mut a1 = [0u8; 8];
+        let mut a2 = [0u8; 8];
+        let mut b0 = [0u8; 8];
+        let mut b1 = [0u8; 8];
+        let mut b2 = [0u8; 8];
+        // SAFETY: `k + 8 <= n` guarantees 8 readable `i16` weights and 24 writable `u16`s at `k * 3`.
+        // Source reads are bounds-checked via safe `src_px[idx]` indexing.
+        unsafe {
+            while k + 8 <= n {
+                for j in 0..8 {
+                    let s0 = src_px[x0_lut[k + j] as usize];
+                    let s1 = src_px[x1_lut[k + j] as usize];
+                    a0[j] = s0[0];
+                    a1[j] = s0[1];
+                    a2[j] = s0[2];
+                    b0[j] = s1[0];
+                    b1[j] = s1[1];
+                    b2[j] = s1[2];
+                }
+                let wx = vld1q_s16(wp.add(k));
+                let interp = |pa: &[u8; 8], pb: &[u8; 8]| -> uint16x8_t {
+                    let va = vreinterpretq_s16_u16(vshll_n_u8::<7>(vld1_u8(pa.as_ptr())));
+                    let vb = vreinterpretq_s16_u16(vshll_n_u8::<7>(vld1_u8(pb.as_ptr())));
+                    vreinterpretq_u16_s16(vaddq_s16(va, vqrdmulhq_s16(vsubq_s16(vb, va), wx)))
+                };
+                let o0 = interp(&a0, &b0);
+                let o1 = interp(&a1, &b1);
+                let o2 = interp(&a2, &b2);
+                vst3q_u16(dp.add(k * 3), uint16x8x3_t(o0, o1, o2));
+                k += 8;
+            }
+        }
+    }
+    if k < n {
+        resize_bilinear_horiz_row_ch3_scalar(
+            src_row,
+            &x0_lut[k..n],
+            &x1_lut[k..n],
+            &wx_q15[k..n],
+            &mut dst_q7[k * 3..n * 3],
+        );
+    }
+}
+
+/// NEON general horizontal Q15 -> Q7 interpolation, 4-channel, 8 dst px/iter.
+pub(crate) fn resize_bilinear_horiz_row_ch4_neon(
+    src_row: &[u8],
+    x0_lut: &[u32],
+    x1_lut: &[u32],
+    wx_q15: &[i16],
+    dst_q7: &mut [u16],
+) {
+    let (src_px, _) = src_row.as_chunks::<4>();
+    let n = (dst_q7.len() / 4)
+        .min(x0_lut.len())
+        .min(x1_lut.len())
+        .min(wx_q15.len());
+    if src_px.is_empty() || n == 0 {
+        return;
+    }
+    let mut k = 0usize;
+    if n >= 8 {
+        let wp = wx_q15.as_ptr();
+        let dp = dst_q7.as_mut_ptr();
+        let mut a0 = [0u8; 8];
+        let mut a1 = [0u8; 8];
+        let mut a2 = [0u8; 8];
+        let mut a3 = [0u8; 8];
+        let mut b0 = [0u8; 8];
+        let mut b1 = [0u8; 8];
+        let mut b2 = [0u8; 8];
+        let mut b3 = [0u8; 8];
+        // SAFETY: `k + 8 <= n` guarantees 8 readable `i16` weights and 32 writable `u16`s at `k * 4`.
+        // Source reads are bounds-checked via safe `src_px[idx]` indexing.
+        unsafe {
+            while k + 8 <= n {
+                for j in 0..8 {
+                    let s0 = src_px[x0_lut[k + j] as usize];
+                    let s1 = src_px[x1_lut[k + j] as usize];
+                    a0[j] = s0[0];
+                    a1[j] = s0[1];
+                    a2[j] = s0[2];
+                    a3[j] = s0[3];
+                    b0[j] = s1[0];
+                    b1[j] = s1[1];
+                    b2[j] = s1[2];
+                    b3[j] = s1[3];
+                }
+                let wx = vld1q_s16(wp.add(k));
+                let interp = |pa: &[u8; 8], pb: &[u8; 8]| -> uint16x8_t {
+                    let va = vreinterpretq_s16_u16(vshll_n_u8::<7>(vld1_u8(pa.as_ptr())));
+                    let vb = vreinterpretq_s16_u16(vshll_n_u8::<7>(vld1_u8(pb.as_ptr())));
+                    vreinterpretq_u16_s16(vaddq_s16(va, vqrdmulhq_s16(vsubq_s16(vb, va), wx)))
+                };
+                let o0 = interp(&a0, &b0);
+                let o1 = interp(&a1, &b1);
+                let o2 = interp(&a2, &b2);
+                let o3 = interp(&a3, &b3);
+                vst4q_u16(dp.add(k * 4), uint16x8x4_t(o0, o1, o2, o3));
+                k += 8;
+            }
+        }
+    }
+    if k < n {
+        resize_bilinear_horiz_row_ch4_scalar(
+            src_row,
+            &x0_lut[k..n],
+            &x1_lut[k..n],
+            &wx_q15[k..n],
+            &mut dst_q7[k * 4..n * 4],
+        );
     }
 }
 

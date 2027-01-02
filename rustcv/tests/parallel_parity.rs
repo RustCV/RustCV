@@ -62,9 +62,9 @@ fn multi_thread_matches_single_thread_bit_exact_across_all_parallel_operators() 
         assert_eq!(d_par.data, d_seq.data, "cvt_color {code:?} mismatch");
     }
 
-    // 2. resize_into (Nearest & Bilinear, upscale & downscale, > X_TILE=128) & letterbox_into
+    // 2. resize_into (Nearest & Bilinear, 1:1, 2:1, arbitrary, >2048 fallback) & letterbox_into
     for interp in [Interpolation::Nearest, Interpolation::Bilinear] {
-        for &(w, h) in &[(73, 59), (263, 197)] {
+        for &(w, h) in &[(73, 59), (163, 197), (263, 197)] {
             for src in [&gray, &bgr, &bgra] {
                 seq_pool.install(|| resize_into(src, &mut d_seq, w, h, interp).unwrap());
                 par_pool.install(|| resize_into(src, &mut d_par, w, h, interp).unwrap());
@@ -75,6 +75,16 @@ fn multi_thread_matches_single_thread_bit_exact_across_all_parallel_operators() 
                 );
             }
         }
+    }
+    let bgr_even = make_strided(97, 164, 3, 11);
+    for &(w, h) in &[(164, 131), (82, 131), (82, 49)] {
+        seq_pool
+            .install(|| resize_into(&bgr_even, &mut d_seq, w, h, Interpolation::Bilinear).unwrap());
+        par_pool
+            .install(|| resize_into(&bgr_even, &mut d_par, w, h, Interpolation::Bilinear).unwrap());
+        assert_eq!(d_par.data, d_seq.data, "resize 1:1/2:1 -> {w}x{h} mismatch");
+    }
+    for interp in [Interpolation::Nearest, Interpolation::Bilinear] {
         for src in [&gray, &bgr, &bgra] {
             // Vertical padding (`pad_y > 0`) AND horizontal padding (`pad_x > 0`, non-zero `dst_x0`)
             for &(dst_w, dst_h) in &[(224, 224), (320, 120)] {
@@ -235,9 +245,13 @@ fn multi_thread_matches_single_thread_bit_exact_across_all_parallel_operators() 
         assert_eq!(d_par.data, d_seq.data, "strip {r}x{c} sobel mismatch");
     }
 
-    // 7. Fused blob_from_image_into (CHW/HWC, F32/F16, Letterbox/Resize, 1ch/3ch)
+    // 7. Fused blob_from_image_into (CHW/HWC, F32/F16, Letterbox/Resize, 1:1, 2:1, arbitrary, swap_rb)
     for cfg in [
         BlobConfig::yolov8(224, 224),
+        BlobConfig::yolov8(164, 164),
+        BlobConfig::yolov8(82, 82).with_swap_rb(false),
+        BlobConfig::yolov8(82, 131).with_resize_mode(BlobResizeMode::Resize),
+        BlobConfig::yolov8(164, 131).with_resize_mode(BlobResizeMode::Resize),
         BlobConfig::yolov8(320, 120)
             .with_resize_mode(BlobResizeMode::Letterbox {
                 pad_color: Scalar::new(13, 114, 219),
@@ -248,7 +262,7 @@ fn multi_thread_matches_single_thread_bit_exact_across_all_parallel_operators() 
             .with_interpolation(Interpolation::Nearest)
             .with_elem_type(ElementType::F16),
     ] {
-        for src in [&bgr, &gray] {
+        for src in [&bgr_even, &gray] {
             let info_seq =
                 seq_pool.install(|| blob_from_image_into(src, &mut d_seq, &cfg).unwrap());
             let info_par =
