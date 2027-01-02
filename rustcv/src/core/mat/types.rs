@@ -1,6 +1,6 @@
 //! Primitive element types, colorimetry metadata, and tensor layout enums for [`super::Mat`].
 
-/// Primitive element type stored inside a [`Mat`].
+/// Primitive element type stored inside a [`super::Mat`].
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ElementType {
@@ -53,7 +53,7 @@ pub enum ColorRange {
     Limited,
 }
 
-/// Memory layout of channel data inside a [`Mat`].
+/// Memory layout of channel data inside a [`super::Mat`].
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TensorLayout {
