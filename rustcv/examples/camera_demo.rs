@@ -22,7 +22,17 @@ use rustcv::{
     prelude::*, // Imports VideoCapture, Mat, Result, RustCvError, etc.
     CameraConfig,
 };
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// Bounded per-frame capture timeout so a stalled camera never freezes the GUI window.
+const CAPTURE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Minimum interval between resolution hot-reloads to prevent spacebar key-repeat storms.
+const RELOAD_COOLDOWN: Duration = Duration::from_millis(500);
+
+fn reload_cooldown_elapsed(last_reload: Option<Instant>, now: Instant) -> bool {
+    last_reload.is_none_or(|prev| now.duration_since(prev) >= RELOAD_COOLDOWN)
+}
 
 /// Capture backend selectable from `--backend`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,7 +170,8 @@ fn print_usage() {
 fn open_capture(args: &DemoArgs) -> Result<VideoCapture> {
     let config = CameraConfig::new()
         .resolution(args.width, args.height)
-        .max_fps();
+        .max_fps()
+        .timeout(CAPTURE_TIMEOUT);
 
     match args.backend {
         BackendChoice::Native => {
@@ -258,6 +269,7 @@ fn main() -> Result<()> {
     // Pre-allocate an empty Mat (internal buffer is reused after the first frame).
     let mut frame = Mat::empty();
     let mut high_res_mode = cap.get_width() >= 1280;
+    let mut last_reload: Option<Instant> = None;
 
     // Rolling FPS tracker.
     let mut last_time = Instant::now();
@@ -325,6 +337,9 @@ fn main() -> Result<()> {
 
         // Hot-reload demo (press SPACE to toggle between 640x480 and 1280x720).
         if key == 32 {
+            if !reload_cooldown_elapsed(last_reload, Instant::now()) {
+                continue;
+            }
             let (w, h) = if high_res_mode {
                 (640, 480)
             } else {
@@ -338,6 +353,7 @@ fn main() -> Result<()> {
                 println!("Reloaded to {}x{}!", cap.get_width(), cap.get_height());
             }
             high_res_mode = cap.get_width() >= 1280;
+            last_reload = Some(Instant::now());
         }
     }
 
@@ -412,5 +428,17 @@ mod tests {
             overlay_rect(1280, 720),
             imgproc::Rect::new(520, 240, 240, 240)
         );
+    }
+
+    #[test]
+    fn reload_cooldown_blocks_rapid_repeats() {
+        let t0 = Instant::now();
+        assert!(reload_cooldown_elapsed(None, t0));
+        assert!(!reload_cooldown_elapsed(Some(t0), t0));
+        assert!(!reload_cooldown_elapsed(
+            Some(t0),
+            t0 + Duration::from_millis(250)
+        ));
+        assert!(reload_cooldown_elapsed(Some(t0), t0 + RELOAD_COOLDOWN));
     }
 }
