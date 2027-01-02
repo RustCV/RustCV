@@ -1476,35 +1476,53 @@ mod tests {
             }
         }
         let orig_ptr = chw_f32.data.as_ptr();
+        let f32_aligned = (orig_ptr as usize).is_multiple_of(core::mem::align_of::<f32>());
 
-        // Borrowed zero-copy view
-        let view = chw_f32.as_dlpack_view(true).unwrap();
-        assert_eq!(view.shape(), &[1, 3, 5, 7]);
-        assert_eq!(view.strides(), &[3 * 5 * 16, 5 * 16, 16, 1]);
-        let dl_t = view.as_dl_tensor();
-        assert_eq!(dl_t.data as *const u8, orig_ptr);
-        assert_eq!(dl_t.device, DLDevice::cpu());
+        // Borrowed zero-copy view (Vec<u8> may legitimately be 1-byte aligned under Miri).
+        if cfg!(not(miri)) || f32_aligned {
+            let view = chw_f32.as_dlpack_view(true).unwrap();
+            assert_eq!(view.shape(), &[1, 3, 5, 7]);
+            assert_eq!(view.strides(), &[3 * 5 * 16, 5 * 16, 16, 1]);
+            let dl_t = view.as_dl_tensor();
+            assert_eq!(dl_t.data as *const u8, orig_ptr);
+            assert_eq!(dl_t.device, DLDevice::cpu());
+        } else {
+            assert!(matches!(
+                chw_f32.as_dlpack_view(true),
+                Err(RustCvError::InvalidDimensions(_))
+            ));
+        }
 
         // Owned classic DLManagedTensor (zero-copy pointer preserved!)
-        let owned = chw_f32.clone().into_dlpack(true).unwrap();
-        assert_eq!(owned.shape(), &[1, 3, 5, 7]);
-        assert_eq!(owned.strides(), Some(&[240i64, 80, 16, 1][..]));
-        // Raw FFI roundtrip via into_raw -> from_raw
-        let raw = owned.into_raw();
-        let adopted = unsafe { DlPackTensor::from_raw(raw) }.unwrap();
-        let imported = adopted.to_mat(TensorLayout::Chw).unwrap();
-        assert_eq!(imported.rows, 5);
-        assert_eq!(imported.cols, 7);
-        assert_eq!(imported.channels, 3);
-        assert_eq!(imported.elem_type, ElementType::F32);
-        assert_eq!(imported.layout, TensorLayout::Chw);
-        for c in 0..3u8 {
-            for r in 0..5i32 {
-                assert_eq!(
-                    imported.try_plane_row_bytes(c, r).unwrap(),
-                    chw_f32.try_plane_row_bytes(c, r).unwrap()
-                );
+        let chw_f32_clone = chw_f32.clone();
+        if cfg!(not(miri))
+            || (chw_f32_clone.data.as_ptr() as usize).is_multiple_of(core::mem::align_of::<f32>())
+        {
+            let owned = chw_f32_clone.into_dlpack(true).unwrap();
+            assert_eq!(owned.shape(), &[1, 3, 5, 7]);
+            assert_eq!(owned.strides(), Some(&[240i64, 80, 16, 1][..]));
+            // Raw FFI roundtrip via into_raw -> from_raw
+            let raw = owned.into_raw();
+            let adopted = unsafe { DlPackTensor::from_raw(raw) }.unwrap();
+            let imported = adopted.to_mat(TensorLayout::Chw).unwrap();
+            assert_eq!(imported.rows, 5);
+            assert_eq!(imported.cols, 7);
+            assert_eq!(imported.channels, 3);
+            assert_eq!(imported.elem_type, ElementType::F32);
+            assert_eq!(imported.layout, TensorLayout::Chw);
+            for c in 0..3u8 {
+                for r in 0..5i32 {
+                    assert_eq!(
+                        imported.try_plane_row_bytes(c, r).unwrap(),
+                        chw_f32.try_plane_row_bytes(c, r).unwrap()
+                    );
+                }
             }
+        } else {
+            assert!(matches!(
+                chw_f32_clone.into_dlpack(true),
+                Err(RustCvError::InvalidDimensions(_))
+            ));
         }
 
         // Owned DLPack v1.0 versioned tensor (3D CHW F16)
@@ -1518,15 +1536,25 @@ mod tests {
                 }
             }
         }
-        let ver = chw_f16.clone().into_dlpack_versioned(false).unwrap();
-        assert_eq!(ver.version(), DLPackVersion::V1_0);
-        assert_eq!(ver.flags(), 0);
-        assert_eq!(ver.shape(), &[3, 4, 6]);
-        let ver_raw = ver.into_raw();
-        let ver_adopted = unsafe { DlPackTensorVersioned::from_raw(ver_raw) }.unwrap();
-        assert_eq!(ver_adopted.elem_type().unwrap(), ElementType::F16);
-        let ver_mat = ver_adopted.to_mat(TensorLayout::Chw).unwrap();
-        assert_eq!(ver_mat.data, chw_f16.data);
+        let chw_f16_clone = chw_f16.clone();
+        if cfg!(not(miri))
+            || (chw_f16_clone.data.as_ptr() as usize).is_multiple_of(core::mem::align_of::<F16>())
+        {
+            let ver = chw_f16_clone.into_dlpack_versioned(false).unwrap();
+            assert_eq!(ver.version(), DLPackVersion::V1_0);
+            assert_eq!(ver.flags(), 0);
+            assert_eq!(ver.shape(), &[3, 4, 6]);
+            let ver_raw = ver.into_raw();
+            let ver_adopted = unsafe { DlPackTensorVersioned::from_raw(ver_raw) }.unwrap();
+            assert_eq!(ver_adopted.elem_type().unwrap(), ElementType::F16);
+            let ver_mat = ver_adopted.to_mat(TensorLayout::Chw).unwrap();
+            assert_eq!(ver_mat.data, chw_f16.data);
+        } else {
+            assert!(matches!(
+                chw_f16_clone.into_dlpack_versioned(false),
+                Err(RustCvError::InvalidDimensions(_))
+            ));
+        }
 
         // 2. Strided HWC U8 -> [H, W, C] zero-copy MatView roundtrip
         let mut hwc =
@@ -1559,10 +1587,20 @@ mod tests {
             for (i, chunk) in m.data.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                 *chunk = ((i as i16) * -7).to_ne_bytes();
             }
-            let dl = m.clone().into_dlpack(true).unwrap();
-            assert_eq!(dl.shape(), &[1, 3, 4, 1]);
-            let back = dl.to_mat(TensorLayout::Hwc).unwrap();
-            assert_eq!(back.data, m.data);
+            let m_clone = m.clone();
+            if cfg!(not(miri))
+                || (m_clone.data.as_ptr() as usize).is_multiple_of(core::mem::align_of::<u16>())
+            {
+                let dl = m_clone.into_dlpack(true).unwrap();
+                assert_eq!(dl.shape(), &[1, 3, 4, 1]);
+                let back = dl.to_mat(TensorLayout::Hwc).unwrap();
+                assert_eq!(back.data, m.data);
+            } else {
+                assert!(matches!(
+                    m_clone.into_dlpack(true),
+                    Err(RustCvError::InvalidDimensions(_))
+                ));
+            }
         }
     }
 

@@ -275,6 +275,12 @@ mod tests {
         }
     }
 
+    // Bit-exact IEEE-754 power-of-two helper avoids soft-float `powi` ULP drift under Miri.
+    const fn pow2_f32(exp: i32) -> f32 {
+        assert!(exp >= -126 && exp <= 127);
+        f32::from_bits(((127 + exp) as u32) << 23)
+    }
+
     #[test]
     fn special_values_and_exact_constants() {
         assert_eq!(F16::ZERO.to_f32().to_bits(), 0.0f32.to_bits());
@@ -285,8 +291,8 @@ mod tests {
         assert_eq!(F16::NEG_ONE.to_f32(), -1.0);
         assert_eq!(F16::MAX.to_f32(), 65504.0);
         assert_eq!(F16::MIN.to_f32(), -65504.0);
-        assert_eq!(F16::MIN_POSITIVE.to_f32(), 2.0f32.powi(-14));
-        assert_eq!(F16::MIN_POSITIVE_SUBNORMAL.to_f32(), 2.0f32.powi(-24));
+        assert_eq!(F16::MIN_POSITIVE.to_f32(), pow2_f32(-14));
+        assert_eq!(F16::MIN_POSITIVE_SUBNORMAL.to_f32(), pow2_f32(-24));
         assert!(F16::INFINITY.to_f32().is_infinite());
         assert!(!F16::INFINITY.is_sign_negative());
         assert!(F16::NEG_INFINITY.to_f32().is_infinite());
@@ -298,15 +304,15 @@ mod tests {
     #[test]
     fn round_to_nearest_ties_to_even_and_overflow_underflow() {
         // Exact tie between 1.0 (0x3C00, even) and 1.0 + 2^-10 (0x3C01, odd) -> rounds to even (0x3C00)
-        assert_eq!(F16::from_f32(1.0 + 2.0f32.powi(-11)).to_bits(), 0x3C00);
+        assert_eq!(F16::from_f32(1.0 + pow2_f32(-11)).to_bits(), 0x3C00);
         // Slightly above tie -> rounds up to 0x3C01
         assert_eq!(
-            F16::from_f32(1.0 + 2.0f32.powi(-11) + 2.0f32.powi(-23)).to_bits(),
+            F16::from_f32(1.0 + pow2_f32(-11) + pow2_f32(-23)).to_bits(),
             0x3C01
         );
         // Exact tie between 0x3C01 (odd) and 0x3C02 (even) -> rounds up to even (0x3C02)
         assert_eq!(
-            F16::from_f32(1.0 + 2.0f32.powi(-10) + 2.0f32.powi(-11)).to_bits(),
+            F16::from_f32(1.0 + pow2_f32(-10) + pow2_f32(-11)).to_bits(),
             0x3C02
         );
 
@@ -322,16 +328,16 @@ mod tests {
 
         // Subnormal underflow boundary: smallest subnormal is 2^-24.
         // Midpoint 2^-25 ties to even -> +0.0; slightly above 2^-25 rounds to 0x0001.
-        assert_eq!(F16::from_f32(2.0f32.powi(-25)).to_bits(), 0x0000);
-        assert_eq!(F16::from_f32(-2.0f32.powi(-25)).to_bits(), 0x8000);
+        assert_eq!(F16::from_f32(pow2_f32(-25)).to_bits(), 0x0000);
+        assert_eq!(F16::from_f32(-pow2_f32(-25)).to_bits(), 0x8000);
         assert_eq!(
-            F16::from_f32(2.0f32.powi(-25) * 1.001).to_bits(),
+            F16::from_f32(pow2_f32(-25) * 1.001).to_bits(),
             F16::MIN_POSITIVE_SUBNORMAL.to_bits()
         );
 
         // Subnormal-to-normal carry boundary: largest subnormal is 0x03FF = (1023/1024)*2^-14.
         // Midpoint between 0x03FF (odd) and 0x0400 (even normal 2^-14) carries cleanly to 0x0400.
-        let sub_normal_mid = (1023.5 / 1024.0) * 2.0f32.powi(-14);
+        let sub_normal_mid = (1023.5 / 1024.0) * pow2_f32(-14);
         assert_eq!(F16::from_f32(sub_normal_mid).to_bits(), 0x0400);
 
         // Signaling NaN in f32 becomes quiet NaN in F16 without turning into Infinity.

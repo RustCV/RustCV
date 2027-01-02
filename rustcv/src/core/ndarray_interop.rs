@@ -613,35 +613,64 @@ mod tests {
     #[test]
     fn ndarray_views_respect_hwc_chw_strides_mutation_and_all_element_types() {
         // 1. Strided 64B-aligned CHW F32 -> 3D (C, H, W) and 4D (1, C, H, W)
+        // (`Vec<u8>` may legitimately be 1-byte aligned under Miri.)
         let mut chw =
             Mat::try_new_aligned(5, 7, 3, ElementType::F32, TensorLayout::Chw, SIMD_ALIGN).unwrap();
         assert_eq!(chw.step, 64);
         let base_ptr = chw.data.as_ptr().cast::<f32>();
 
+        if cfg!(not(miri))
+            || (chw.data.as_ptr() as usize).is_multiple_of(core::mem::align_of::<f32>())
         {
-            let mut v3 = chw.as_array_view_mut3::<f32>().unwrap();
-            assert_eq!(v3.dim(), (3, 5, 7));
-            assert_eq!(v3.as_ptr(), base_ptr);
-            for c in 0..3 {
-                for r in 0..5 {
-                    for x in 0..7 {
-                        v3[[c, r, x]] = (c as f32) * 100.0 + (r as f32) * 10.0 + (x as f32);
+            {
+                let mut v3 = chw.as_array_view_mut3::<f32>().unwrap();
+                assert_eq!(v3.dim(), (3, 5, 7));
+                assert_eq!(v3.as_ptr(), base_ptr);
+                for c in 0..3 {
+                    for r in 0..5 {
+                        for x in 0..7 {
+                            v3[[c, r, x]] = (c as f32) * 100.0 + (r as f32) * 10.0 + (x as f32);
+                        }
                     }
                 }
             }
+
+            let v4 = chw.as_array_view4::<f32>().unwrap();
+            assert_eq!(v4.dim(), (1, 3, 5, 7));
+            assert_eq!(v4.as_ptr(), base_ptr);
+            assert_eq!(v4[[0, 2, 4, 6]], 246.0);
+            assert_eq!(v4[[0, 1, 3, 2]], 132.0);
+
+            // Round-trip `from_array_view3`
+            let imported =
+                Mat::from_array_view3(chw.as_array_view3::<f32>().unwrap(), TensorLayout::Chw)
+                    .unwrap();
+            assert_eq!(imported.step, 7 * 4);
+            let row = imported.try_plane_row_bytes(2, 4).unwrap();
+            assert_eq!(
+                f32::from_ne_bytes(row[6 * 4..7 * 4].try_into().unwrap()),
+                246.0
+            );
+            if cfg!(not(miri))
+                || (imported.data.as_ptr() as usize).is_multiple_of(core::mem::align_of::<f32>())
+            {
+                assert_eq!(imported.as_array_view3::<f32>().unwrap()[[2, 4, 6]], 246.0);
+            } else {
+                assert!(matches!(
+                    imported.as_array_view3::<f32>(),
+                    Err(RustCvError::InvalidDimensions(_))
+                ));
+            }
+        } else {
+            assert!(matches!(
+                chw.as_array_view_mut3::<f32>(),
+                Err(RustCvError::InvalidDimensions(_))
+            ));
+            assert!(matches!(
+                chw.as_array_view4::<f32>(),
+                Err(RustCvError::InvalidDimensions(_))
+            ));
         }
-
-        let v4 = chw.as_array_view4::<f32>().unwrap();
-        assert_eq!(v4.dim(), (1, 3, 5, 7));
-        assert_eq!(v4.as_ptr(), base_ptr);
-        assert_eq!(v4[[0, 2, 4, 6]], 246.0);
-        assert_eq!(v4[[0, 1, 3, 2]], 132.0);
-
-        // Round-trip `from_array_view3`
-        let imported =
-            Mat::from_array_view3(chw.as_array_view3::<f32>().unwrap(), TensorLayout::Chw).unwrap();
-        assert_eq!(imported.step, 7 * 4);
-        assert_eq!(imported.as_array_view3::<f32>().unwrap()[[2, 4, 6]], 246.0);
 
         // 2. Strided HWC U8 + zero-copy ROI MatView / MatViewMut
         let mut hwc =
@@ -671,19 +700,46 @@ mod tests {
 
         // 3. F16, I16, U16 support
         let mut f16_mat = Mat::try_new_chw(3, 4, 3, ElementType::F16).unwrap();
-        f16_mat.as_array_view_mut3::<F16>().unwrap()[[1, 2, 3]] = F16::from_f32(3.5);
-        assert_eq!(
-            f16_mat.as_array_view4::<F16>().unwrap()[[0, 1, 2, 3]].to_f32(),
-            3.5
-        );
+        if cfg!(not(miri))
+            || (f16_mat.data.as_ptr() as usize).is_multiple_of(core::mem::align_of::<F16>())
+        {
+            f16_mat.as_array_view_mut3::<F16>().unwrap()[[1, 2, 3]] = F16::from_f32(3.5);
+            assert_eq!(
+                f16_mat.as_array_view4::<F16>().unwrap()[[0, 1, 2, 3]].to_f32(),
+                3.5
+            );
+        } else {
+            assert!(matches!(
+                f16_mat.as_array_view_mut3::<F16>(),
+                Err(RustCvError::InvalidDimensions(_))
+            ));
+        }
 
         let mut i16_mat = Mat::try_new_with_type(2, 3, 1, ElementType::I16).unwrap();
-        i16_mat.as_array_view_mut4::<i16>().unwrap()[[0, 1, 2, 0]] = -1234;
-        assert_eq!(i16_mat.at_i16(1, 2), Some(-1234));
+        if cfg!(not(miri))
+            || (i16_mat.data.as_ptr() as usize).is_multiple_of(core::mem::align_of::<i16>())
+        {
+            i16_mat.as_array_view_mut4::<i16>().unwrap()[[0, 1, 2, 0]] = -1234;
+            assert_eq!(i16_mat.at_i16(1, 2), Some(-1234));
+        } else {
+            assert!(matches!(
+                i16_mat.as_array_view_mut4::<i16>(),
+                Err(RustCvError::InvalidDimensions(_))
+            ));
+        }
 
         let mut u16_mat = Mat::try_new_with_type(2, 3, 1, ElementType::U16).unwrap();
-        u16_mat.as_array_view_mut3::<u16>().unwrap()[[1, 2, 0]] = 54321;
-        assert_eq!(u16_mat.at_u16(1, 2), Some(54321));
+        if cfg!(not(miri))
+            || (u16_mat.data.as_ptr() as usize).is_multiple_of(core::mem::align_of::<u16>())
+        {
+            u16_mat.as_array_view_mut3::<u16>().unwrap()[[1, 2, 0]] = 54321;
+            assert_eq!(u16_mat.at_u16(1, 2), Some(54321));
+        } else {
+            assert!(matches!(
+                u16_mat.as_array_view_mut3::<u16>(),
+                Err(RustCvError::InvalidDimensions(_))
+            ));
+        }
     }
 
     #[test]

@@ -905,12 +905,12 @@ fn aligned_mat_pool_enforces_alignment_bounds_and_zero_alloc_reuse() {
     assert_eq!(pool.len(), 0);
 }
 
-#[cfg(target_pointer_width = "64")]
+#[cfg(all(not(miri), target_pointer_width = "64"))]
 const fn pointer_width_oom_dims() -> (i32, i32) {
     (1_000_000_000, 1_000_000_000)
 }
 
-#[cfg(target_pointer_width = "32")]
+#[cfg(all(not(miri), target_pointer_width = "32"))]
 const fn pointer_width_oom_dims() -> (i32, i32) {
     (32_768, 16_384)
 }
@@ -929,30 +929,34 @@ fn mat_pool_and_aligned_pool_oom_and_overflow_preserve_buffers_across_pointer_wi
     assert!(bytes_32bit_oom.unwrap() > i32::MAX as u32);
     assert_eq!(1_000_000_000u32.checked_mul(4_000_000_000u32), None);
 
-    let (oom_rows, oom_cols) = pointer_width_oom_dims();
-
     // 1. Empty MatPool: OOM returns MemoryLimitExceeded, overflow returns InvalidDimensions,
     //    and neither pollutes the pool with a dummy buffer.
+    // Miri aborts with host `resource exhaustion` on multi-exabyte allocation requests
+    // instead of returning `TryReserveError`; skip only the OOM allocation calls under Miri.
     let empty_mat_pool = MatPool::new(4);
-    assert!(matches!(
-        empty_mat_pool.acquire(oom_rows, oom_cols, 1, ElementType::F32),
-        Err(RustCvError::MemoryLimitExceeded(_))
-    ));
-    assert!(empty_mat_pool.is_empty());
-    assert_eq!(empty_mat_pool.len(), 0);
+    #[cfg(not(miri))]
+    {
+        let (oom_rows, oom_cols) = pointer_width_oom_dims();
+        assert!(matches!(
+            empty_mat_pool.acquire(oom_rows, oom_cols, 1, ElementType::F32),
+            Err(RustCvError::MemoryLimitExceeded(_))
+        ));
+        assert!(empty_mat_pool.is_empty());
+        assert_eq!(empty_mat_pool.len(), 0);
 
-    assert!(matches!(
-        empty_mat_pool.acquire_aligned(
-            oom_rows,
-            oom_cols,
-            1,
-            ElementType::F32,
-            TensorLayout::Chw,
-            SIMD_ALIGN,
-        ),
-        Err(RustCvError::MemoryLimitExceeded(_))
-    ));
-    assert!(empty_mat_pool.is_empty());
+        assert!(matches!(
+            empty_mat_pool.acquire_aligned(
+                oom_rows,
+                oom_cols,
+                1,
+                ElementType::F32,
+                TensorLayout::Chw,
+                SIMD_ALIGN,
+            ),
+            Err(RustCvError::MemoryLimitExceeded(_))
+        ));
+        assert!(empty_mat_pool.is_empty());
+    }
 
     assert!(matches!(
         empty_mat_pool.acquire(i32::MAX, i32::MAX, 4, ElementType::F32),
@@ -968,11 +972,15 @@ fn mat_pool_and_aligned_pool_oom_and_overflow_preserve_buffers_across_pointer_wi
     };
     assert_eq!(pop_mat_pool.len(), 1);
 
-    assert!(matches!(
-        pop_mat_pool.acquire(oom_rows, oom_cols, 1, ElementType::F32),
-        Err(RustCvError::MemoryLimitExceeded(_))
-    ));
-    assert_eq!(pop_mat_pool.len(), 1);
+    #[cfg(not(miri))]
+    {
+        let (oom_rows, oom_cols) = pointer_width_oom_dims();
+        assert!(matches!(
+            pop_mat_pool.acquire(oom_rows, oom_cols, 1, ElementType::F32),
+            Err(RustCvError::MemoryLimitExceeded(_))
+        ));
+        assert_eq!(pop_mat_pool.len(), 1);
+    }
 
     assert!(matches!(
         pop_mat_pool.acquire(i32::MAX, i32::MAX, 4, ElementType::F32),
@@ -985,25 +993,35 @@ fn mat_pool_and_aligned_pool_oom_and_overflow_preserve_buffers_across_pointer_wi
 
     // 3. Empty AlignedMatPool: OOM returns MemoryLimitExceeded, overflow returns InvalidDimensions.
     let empty_aligned_pool = AlignedMatPool::new(4, SIMD_ALIGN).unwrap();
-    assert!(matches!(
-        empty_aligned_pool.acquire_aligned(
-            oom_rows,
-            oom_cols,
-            1,
-            ElementType::F32,
-            TensorLayout::Hwc,
-            SIMD_ALIGN,
-        ),
-        Err(RustCvError::MemoryLimitExceeded(_))
-    ));
-    assert!(empty_aligned_pool.is_empty());
-    assert_eq!(empty_aligned_pool.len(), 0);
+    #[cfg(not(miri))]
+    {
+        let (oom_rows, oom_cols) = pointer_width_oom_dims();
+        assert!(matches!(
+            empty_aligned_pool.acquire_aligned(
+                oom_rows,
+                oom_cols,
+                1,
+                ElementType::F32,
+                TensorLayout::Hwc,
+                SIMD_ALIGN,
+            ),
+            Err(RustCvError::MemoryLimitExceeded(_))
+        ));
+        assert!(empty_aligned_pool.is_empty());
+        assert_eq!(empty_aligned_pool.len(), 0);
 
-    assert!(matches!(
-        empty_aligned_pool.acquire_simd(oom_rows, oom_cols, 1, ElementType::F32, TensorLayout::Chw),
-        Err(RustCvError::MemoryLimitExceeded(_))
-    ));
-    assert!(empty_aligned_pool.is_empty());
+        assert!(matches!(
+            empty_aligned_pool.acquire_simd(
+                oom_rows,
+                oom_cols,
+                1,
+                ElementType::F32,
+                TensorLayout::Chw
+            ),
+            Err(RustCvError::MemoryLimitExceeded(_))
+        ));
+        assert!(empty_aligned_pool.is_empty());
+    }
 
     assert!(matches!(
         empty_aligned_pool.acquire_aligned(
@@ -1029,18 +1047,22 @@ fn mat_pool_and_aligned_pool_oom_and_overflow_preserve_buffers_across_pointer_wi
     };
     assert_eq!(pop_aligned_pool.len(), 1);
 
-    assert!(matches!(
-        pop_aligned_pool.acquire_aligned(
-            oom_rows,
-            oom_cols,
-            1,
-            ElementType::F32,
-            TensorLayout::Hwc,
-            SIMD_ALIGN,
-        ),
-        Err(RustCvError::MemoryLimitExceeded(_))
-    ));
-    assert_eq!(pop_aligned_pool.len(), 1);
+    #[cfg(not(miri))]
+    {
+        let (oom_rows, oom_cols) = pointer_width_oom_dims();
+        assert!(matches!(
+            pop_aligned_pool.acquire_aligned(
+                oom_rows,
+                oom_cols,
+                1,
+                ElementType::F32,
+                TensorLayout::Hwc,
+                SIMD_ALIGN,
+            ),
+            Err(RustCvError::MemoryLimitExceeded(_))
+        ));
+        assert_eq!(pop_aligned_pool.len(), 1);
+    }
 
     assert!(matches!(
         pop_aligned_pool.acquire_aligned(
@@ -1063,6 +1085,10 @@ fn mat_pool_and_aligned_pool_oom_and_overflow_preserve_buffers_across_pointer_wi
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "static source contract test reads src/core/pool.rs from disk; covered by cargo test"
+)]
 fn pool_test_uses_pointer_width_safe_oom_dims() {
     let pool_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/core/pool.rs");
     if !pool_path.exists() {
