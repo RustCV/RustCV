@@ -77,6 +77,62 @@ pub(crate) const fn box_blur_u32_recip(k: u32) -> u32 {
     (1u32 << 24).div_ceil(k)
 }
 
+/// Fixed-point fractional shift (`Q17`) shared by [`HSV_SDIV_LUT`] and [`HSV_HDIV_LUT`].
+pub(crate) const HSV_SHIFT: u32 = 17;
+/// Unsigned half-LSB rounding bias (`2^16`) for [`HSV_SDIV_LUT`].
+pub(crate) const HSV_HALF_U32: u32 = 1 << (HSV_SHIFT - 1);
+/// Signed half-LSB rounding bias (`2^16`) for [`HSV_HDIV_LUT`].
+pub(crate) const HSV_HALF_I32: i32 = 1 << (HSV_SHIFT - 1);
+
+/// Compile-time `.rodata` Q17 reciprocal table for HSV saturation `S = round(255 * delta / max)`.
+///
+/// ## Exact 0-LSB Derivation & Non-Overflow Proof
+///
+/// - `HSV_SDIV_LUT[0] = 0` so pure black (`max == 0, delta == 0`) evaluates branchlessly to `0`.
+/// - For `m ∈ 1..=255`, `HSV_SDIV_LUT[m] = ceil(255 * 2^17 / m) = (255 * 2^17 + r) / m` with
+///   `0 <= r < m`.
+/// - Evaluating `((delta * HSV_SDIV_LUT[m] + 2^16) >> 17)` introduces an upper rounding slack of
+///   `delta * r / (m * 2^17) < m / 2^17 <= 255 / 131_072 ≈ 0.00195 < 1 / 255`, which is strictly
+///   smaller than the minimum `1 / m` quantization step for all `0 <= delta <= m <= 255`.
+/// - Peak intermediate `delta * LUT[m] + 2^16 <= 255 * 2^17 + 255 + 2^16 = 33_489_151 << i32::MAX`,
+///   so signed/unsigned 32-bit multiply-add never overflows across scalar, NEON, AVX2, and WASM.
+pub(crate) static HSV_SDIV_LUT: [u32; 256] = {
+    let mut lut = [0u32; 256];
+    let mut m = 1usize;
+    while m < 256 {
+        lut[m] = (255u32 << HSV_SHIFT).div_ceil(m as u32);
+        m += 1;
+    }
+    lut
+};
+
+/// Compile-time `.rodata` Q17 reciprocal table for HSV hue `q = round_sym(30 * diff / delta)`.
+///
+/// ## Exact 0-LSB Derivation & Branchless Signed Rounding Identity
+///
+/// - `HSV_HDIV_LUT[0] = 0` so achromatic pixels (`delta == 0, diff == 0`, with `max == r` giving
+///   `base = 0`) evaluate branchlessly to `H = 0`.
+/// - For `d ∈ 1..=255`, `HSV_HDIV_LUT[d] = ceil(30 * 2^17 / d) as i32`.
+/// - For any signed `diff ∈ [-d, +d]`:
+///   `q = (diff * HSV_HDIV_LUT[d] + 2^16 + (diff >> 31)) >> 17`.
+///   - When `diff >= 0`, `diff >> 31 == 0`, giving `floor((diff * L_d + 2^16) / 2^17)`.
+///   - When `diff < 0`, `diff >> 31 == -1`; writing `X = (-diff) * L_d`, the exact integer
+///     identity `floor((-X + 2^16 - 1) / 2^17) == -floor((X + 2^16) / 2^17)` guarantees symmetric
+///     half-away-from-zero rounding identical to `(30 * diff ± delta/2) / delta` for all `65,280`
+///     valid `(diff, delta)` pairs.
+/// - Because `base ∈ {0, 60, 120}` and `q ∈ [-30, +30]`, `h_raw = base + q ∈ [-30, +150]` is
+///   never `>= 180`, so branchless `h_raw + ((h_raw >> 31) & 180)` maps all outputs into `[0, 179]`.
+/// - Peak magnitude `|diff * LUT[d]| + 2^16 <= 30 * 2^17 + 255 + 2^16 = 3_997_951 << i32::MAX`.
+pub(crate) static HSV_HDIV_LUT: [i32; 256] = {
+    let mut lut = [0i32; 256];
+    let mut d = 1usize;
+    while d < 256 {
+        lut[d] = (30u32 << HSV_SHIFT).div_ceil(d as u32) as i32;
+        d += 1;
+    }
+    lut
+};
+
 // ============================================================================
 // Branchless Chunked Scalar Reference Implementations (RISC-V / RVV-Friendly)
 // ============================================================================
@@ -123,6 +179,42 @@ pub(crate) fn bgr_to_bgra_row_scalar(src_row: &[u8], dst_row: &mut [u8]) {
         d[1] = s[1];
         d[2] = s[2];
         d[3] = 255;
+    }
+}
+
+/// Scalar fallback: division-free 3-channel BGR -> 3-channel OpenCV 8-bit HSV using
+/// [`HSV_SDIV_LUT`] and [`HSV_HDIV_LUT`] (`0 LSB` identical to exact integer division).
+pub(crate) fn bgr_to_hsv_row_scalar(src_row: &[u8], dst_row: &mut [u8]) {
+    let (src_px, _) = src_row.as_chunks::<3>();
+    let (dst_px, _) = dst_row.as_chunks_mut::<3>();
+    for (s, d) in src_px.iter().zip(dst_px.iter_mut()) {
+        let b = s[0];
+        let g = s[1];
+        let r = s[2];
+
+        let max_val = r.max(g).max(b);
+        let min_val = r.min(g).min(b);
+        let delta = max_val - min_val;
+
+        let s_out = ((u32::from(delta) * HSV_SDIV_LUT[usize::from(max_val)] + HSV_HALF_U32)
+            >> HSV_SHIFT) as u8;
+
+        let (base, diff) = if max_val == r {
+            (0i32, i32::from(g) - i32::from(b))
+        } else if max_val == g {
+            (60i32, i32::from(b) - i32::from(r))
+        } else {
+            (120i32, i32::from(r) - i32::from(g))
+        };
+
+        let q =
+            (diff * HSV_HDIV_LUT[usize::from(delta)] + HSV_HALF_I32 + (diff >> 31)) >> HSV_SHIFT;
+        let h_raw = base + q;
+        let h_out = (h_raw + ((h_raw >> 31) & 180)) as u8;
+
+        d[0] = h_out;
+        d[1] = s_out;
+        d[2] = max_val;
     }
 }
 
@@ -371,6 +463,38 @@ pub(crate) fn bgr_to_bgra_row(src_row: &[u8], dst_row: &mut [u8]) {
 }
 
 #[inline]
+pub(crate) fn bgr_to_hsv_row(src_row: &[u8], dst_row: &mut [u8]) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: Runtime check confirmed AVX2 support on this CPU.
+            unsafe {
+                avx2::bgr_to_hsv_row_avx2(src_row, dst_row);
+            }
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+    {
+        neon::bgr_to_hsv_row_neon(src_row, dst_row);
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+    {
+        wasm::bgr_to_hsv_row_wasm(src_row, dst_row);
+    }
+    #[cfg(any(
+        miri,
+        not(any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "wasm32", target_feature = "simd128"),
+        ))
+    ))]
+    {
+        bgr_to_hsv_row_scalar(src_row, dst_row);
+    }
+}
+
+#[inline]
 pub(crate) fn resize_bilinear_vert_row(
     top: &[u32],
     bot: &[u32],
@@ -583,7 +707,7 @@ mod tests {
     use super::*;
 
     const TEST_LENGTHS: &[usize] = &[
-        0, 1, 2, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, 48, 63, 64, 65, 129,
+        0, 1, 2, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, 48, 63, 64, 65, 95, 96, 97, 129, 131,
     ];
 
     fn pattern_bytes(len: usize, seed: usize) -> Vec<u8> {
@@ -653,6 +777,143 @@ mod tests {
             bgr_to_bgra_row_scalar(&src3, &mut exp4);
             bgr_to_bgra_row(&src3, &mut got4);
             assert_eq!(got4, exp4, "bgr_to_bgra mismatch at px={px}");
+
+            let mut exp_hsv = vec![0xAAu8; px * 3];
+            let mut got_hsv = vec![0x55u8; px * 3];
+            bgr_to_hsv_row_scalar(&src3, &mut exp_hsv);
+            bgr_to_hsv_row(&src3, &mut got_hsv);
+            assert_eq!(got_hsv, exp_hsv, "bgr_to_hsv mismatch at px={px}");
+        }
+    }
+
+    /// Reference integer-division OpenCV 8-bit HSV conversion used to verify 0-LSB LUT & SIMD parity.
+    fn bgr_to_hsv_ref_div(b: u8, g: u8, r: u8) -> [u8; 3] {
+        let max_val = r.max(g).max(b);
+        let min_val = r.min(g).min(b);
+        let delta = max_val - min_val;
+
+        let max_u32 = u32::from(max_val);
+        let s_out = (u32::from(delta) * 255 + max_u32 / 2)
+            .checked_div(max_u32)
+            .unwrap_or(0) as u8;
+
+        let delta_i32 = i32::from(delta);
+        let half_delta = delta_i32 / 2;
+        let (base, diff) = if max_val == r {
+            (0i32, i32::from(g) - i32::from(b))
+        } else if max_val == g {
+            (60i32, i32::from(b) - i32::from(r))
+        } else {
+            (120i32, i32::from(r) - i32::from(g))
+        };
+        let num = 30 * diff;
+        let rounded = if num >= 0 {
+            num + half_delta
+        } else {
+            num - half_delta
+        };
+        let h_out = rounded
+            .checked_div(delta_i32)
+            .map_or(0, |q| (base + q).rem_euclid(180)) as u8;
+        [h_out, s_out, max_val]
+    }
+
+    #[test]
+    fn hsv_luts_match_exact_integer_division_exhaustively_and_simd_matches_reference() {
+        // 1. Exhaustive verification over ALL 32,896 valid `(delta, max)` pairs (0 <= delta <= max <= 255).
+        for max_val in 0u32..=255 {
+            for delta in 0u32..=max_val {
+                let exact_s = (delta * 255 + max_val / 2)
+                    .checked_div(max_val)
+                    .unwrap_or(0) as u8;
+                let lut_s =
+                    ((delta * HSV_SDIV_LUT[max_val as usize] + HSV_HALF_U32) >> HSV_SHIFT) as u8;
+                assert_eq!(
+                    lut_s, exact_s,
+                    "SDIV_LUT mismatch at max={max_val}, delta={delta}"
+                );
+            }
+        }
+
+        // 2. Exhaustive verification over ALL 65,280 `(diff, delta)` pairs + `delta == 0` across all 3 sectors.
+        for delta in 0i32..=255 {
+            let half_delta = delta / 2;
+            for diff in -delta..=delta {
+                let num = 30 * diff;
+                let rounded = if num >= 0 {
+                    num + half_delta
+                } else {
+                    num - half_delta
+                };
+                let exact_q = rounded.checked_div(delta).unwrap_or(0);
+                let lut_q = (diff * HSV_HDIV_LUT[delta as usize] + HSV_HALF_I32 + (diff >> 31))
+                    >> HSV_SHIFT;
+                assert_eq!(
+                    lut_q, exact_q,
+                    "HDIV_LUT mismatch at delta={delta}, diff={diff}"
+                );
+                for base in [0i32, 60, 120] {
+                    if delta == 0 && base != 0 {
+                        continue;
+                    }
+                    let exact_h = (base + exact_q).rem_euclid(180) as u8;
+                    let h_raw = base + lut_q;
+                    let lut_h = (h_raw + ((h_raw >> 31) & 180)) as u8;
+                    assert_eq!(lut_h, exact_h);
+                    assert!(lut_h < 180);
+                }
+            }
+        }
+
+        // 3. Targeted corner pixels + dense 32x32x32 RGB cube (32,768 triplets) through SIMD & scalar.
+        let mut src = Vec::with_capacity((32 * 32 * 32 + 16) * 3);
+        // Corner cases: black, white, grays, negative red-sector wrap (-1 -> 179), 180 -> 0, ties.
+        for px in [
+            [0u8, 0, 0],
+            [255, 255, 255],
+            [128, 128, 128],
+            [1, 1, 1],
+            [5, 0, 255],
+            [1, 0, 255],
+            [255, 0, 255],
+            [0, 255, 255],
+            [255, 255, 0],
+            [0, 0, 255],
+            [0, 255, 0],
+            [255, 0, 0],
+            [2, 1, 2],
+            [1, 0, 2],
+            [254, 255, 255],
+            [255, 254, 255],
+        ] {
+            src.extend_from_slice(&px);
+        }
+        // 32x32x32 dense grid covering 0..=255 inclusively (step 8 + 255).
+        let vals: [u8; 32] = core::array::from_fn(|i| if i == 31 { 255 } else { (i * 8) as u8 });
+        for &r in &vals {
+            for &g in &vals {
+                for &b in &vals {
+                    src.extend_from_slice(&[b, g, r]);
+                }
+            }
+        }
+        let n_px = src.len() / 3;
+        let mut got_scalar = vec![0u8; src.len()];
+        let mut got_simd = vec![0u8; src.len()];
+        bgr_to_hsv_row_scalar(&src, &mut got_scalar);
+        bgr_to_hsv_row(&src, &mut got_simd);
+        assert_eq!(got_simd, got_scalar, "SIMD vs scalar bgr_to_hsv mismatch");
+
+        for i in 0..n_px {
+            let b = src[i * 3];
+            let g = src[i * 3 + 1];
+            let r = src[i * 3 + 2];
+            let expected = bgr_to_hsv_ref_div(b, g, r);
+            let actual = [got_simd[i * 3], got_simd[i * 3 + 1], got_simd[i * 3 + 2]];
+            assert_eq!(
+                actual, expected,
+                "0-LSB HSV mismatch for BGR({b},{g},{r}): got={actual:?}, expected={expected:?}"
+            );
         }
     }
 

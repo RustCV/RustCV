@@ -111,13 +111,14 @@ pub fn cvt_color_into(src: &Mat, dst: &mut Mat, code: ColorConversionCode) -> Re
     dst.color_space = src.color_space;
     dst.color_range = src.color_range;
 
-    // Process active scanlines in row stripes (automatically parallelized when `--features parallel`
-    // is active and the frame exceeds `ParallelConfig::min_pixels`), skipping trailing `src.step`
-    // padding bytes while writing tightly packed `dst` rows.
+    // Process active scanlines in coarse uniform row stripes (automatically parallelized when
+    // `--features parallel` is active and the frame exceeds `ParallelConfig::min_pixels`),
+    // avoiding 2× over-splitting on short memory-bound color-conversion passes while skipping
+    // trailing `src.step` padding bytes and writing tightly packed `dst` rows.
     let rows = src.rows as usize;
     let cols = src.cols as usize;
     let dst_step = dst.step;
-    crate::core::parallel::for_each_row_chunk_mut(
+    crate::core::parallel::for_each_uniform_row_stripe_mut(
         &mut dst.data,
         rows,
         cols,
@@ -204,7 +205,9 @@ fn bgr_to_bgra_row(src_row: &[u8], dst_row: &mut [u8]) {
     crate::simd::bgr_to_bgra_row(src_row, dst_row);
 }
 
-/// Converts a 3-channel BGR row into 3-channel HSV following OpenCV's 8-bit integer convention.
+/// Converts a 3-channel BGR row into 3-channel HSV following OpenCV's 8-bit integer convention
+/// via [`crate::simd::bgr_to_hsv_row`] (`NEON` / `AVX2` / `WASM SIMD128` / division-free Q17 LUT
+/// scalar fallback).
 ///
 /// ## OpenCV 8-Bit HSV Range Convention
 ///
@@ -212,70 +215,11 @@ fn bgr_to_bgra_row(src_row: &[u8], dst_row: &mut [u8]) {
 ///   in a single `u8` byte (`0° -> 0`, `60° -> 30`, `120° -> 60`, `180° -> 90`, `240° -> 120`,
 ///   `300° -> 150`, with `360°` wrapping back to `0`).
 /// - **Saturation (`S ∈ [0, 255]`)**: `S = 0` when `cmax == 0`, otherwise
-///   `S = round(255 * delta / cmax)` computed without floating point as
-///   `(delta * 255 + cmax / 2) / cmax` where `delta = cmax - cmin`.
+///   `S = round(255 * delta / cmax)` evaluated division-free via Q17 `.rodata` reciprocal table
+///   (`0 LSB` identical to `(delta * 255 + cmax / 2) / cmax`).
 /// - **Value (`V ∈ [0, 255]`)**: `V = cmax = max(R, G, B)`.
-///
-/// ## Sector Arithmetic and Negative Wrap-Around
-///
-/// In full degrees, the dominant RGB channel selects one of three `120°`-spaced sectors with a
-/// `60°` linear interpolation slope across `diff / delta`:
-/// - `cmax == R`: `0°   + 60° * (G - B) / delta`
-/// - `cmax == G`: `120° + 60° * (B - R) / delta`
-/// - `cmax == B`: `240° + 60° * (R - G) / delta`
-///
-/// Halving to OpenCV's `[0, 180)` half-degree scale maps bases `(0°, 120°, 240°)` to
-/// `(0, 60, 120)` and the `60°` multiplier to `30`: `H_raw = base + round(30 * diff / delta)`.
-/// Because `diff` can be negative (for instance, magenta-red pixels with `cmax == R` and
-/// `B > G` yield negative values just below `0`), rounding adds `+delta/2` for `num >= 0` and
-/// subtracts `delta/2` for `num < 0` before truncating integer division. When `delta == 0`
-/// (achromatic pixels), `checked_div(0)` short-circuits to `H = 0`. Finally,
-/// `(base + q).rem_euclid(180)` performs Euclidean modulo `180`, wrapping negative hues cleanly
-/// into `[150, 179]` and folding exact `180` back to `0` so `H` is strictly within `[0, 179]`.
 fn bgr_to_hsv_row(src_row: &[u8], dst_row: &mut [u8]) {
-    let (src_px, _) = src_row.as_chunks::<3>();
-    let (dst_px, _) = dst_row.as_chunks_mut::<3>();
-    for (s, d) in src_px.iter().zip(dst_px.iter_mut()) {
-        let b = s[0];
-        let g = s[1];
-        let r = s[2];
-
-        let max_val = r.max(g).max(b);
-        let min_val = r.min(g).min(b);
-        let delta = max_val - min_val;
-
-        // S = round(255 * delta / cmax), with S = 0 when cmax == 0 (pure black).
-        let max_u32 = u32::from(max_val);
-        let s_out = (u32::from(delta) * 255 + max_u32 / 2)
-            .checked_div(max_u32)
-            .unwrap_or(0) as u8;
-
-        // Half-degree sector base (0, 60, 120) and signed numerator `30 * diff`.
-        let delta_i32 = i32::from(delta);
-        let half_delta = delta_i32 / 2;
-        let (base, diff) = if max_val == r {
-            (0i32, i32::from(g) - i32::from(b))
-        } else if max_val == g {
-            (60i32, i32::from(b) - i32::from(r))
-        } else {
-            (120i32, i32::from(r) - i32::from(g))
-        };
-        let num = 30 * diff;
-        // Symmetric half-away-from-zero bias prior to Rust's truncating integer division.
-        let rounded = if num >= 0 {
-            num + half_delta
-        } else {
-            num - half_delta
-        };
-        // Euclidean remainder wraps negative red-sector hues (e.g. -1 -> 179) and folds 180 -> 0.
-        let h_out = rounded
-            .checked_div(delta_i32)
-            .map_or(0, |q| (base + q).rem_euclid(180)) as u8;
-
-        d[0] = h_out;
-        d[1] = s_out;
-        d[2] = max_val;
-    }
+    crate::simd::bgr_to_hsv_row(src_row, dst_row);
 }
 
 #[cfg(test)]

@@ -54,7 +54,9 @@ fn simd_backend_is_well_formed() {
 #[test]
 fn simd_parity_cvt_color_across_lane_boundaries_and_strides() {
     let mut dst = Mat::empty();
-    for &cols in &[1, 2, 3, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 131] {
+    for &cols in &[
+        1, 2, 3, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 95, 96, 97, 131,
+    ] {
         let bgr = make_strided_pattern(7, cols, 3, 11);
         let bgra = make_strided_pattern(7, cols, 4, 9);
 
@@ -105,6 +107,47 @@ fn simd_parity_cvt_color_across_lane_boundaries_and_strides() {
             for c in 0..cols as usize {
                 assert_eq!(&d[c * 4..c * 4 + 3], &s[c * 3..c * 3 + 3]);
                 assert_eq!(d[c * 4 + 3], 255);
+            }
+        }
+
+        // BgrToHsv (0 LSB exact against exact integer reference)
+        cvt_color_into(&bgr, &mut dst, ColorConversionCode::BgrToHsv).unwrap();
+        for r in 0..bgr.rows {
+            let s = bgr.row_bytes(r);
+            let d = dst.row_bytes(r);
+            for c in 0..cols as usize {
+                let b = s[c * 3];
+                let g = s[c * 3 + 1];
+                let r_ch = s[c * 3 + 2];
+                let max_val = r_ch.max(g).max(b);
+                let min_val = r_ch.min(g).min(b);
+                let delta = max_val - min_val;
+                let exp_s = (u32::from(delta) * 255 + u32::from(max_val) / 2)
+                    .checked_div(u32::from(max_val))
+                    .unwrap_or(0) as u8;
+                let delta_i32 = i32::from(delta);
+                let half_delta = delta_i32 / 2;
+                let (base, diff) = if max_val == r_ch {
+                    (0i32, i32::from(g) - i32::from(b))
+                } else if max_val == g {
+                    (60i32, i32::from(b) - i32::from(r_ch))
+                } else {
+                    (120i32, i32::from(r_ch) - i32::from(g))
+                };
+                let num = 30 * diff;
+                let rounded = if num >= 0 {
+                    num + half_delta
+                } else {
+                    num - half_delta
+                };
+                let exp_h = rounded
+                    .checked_div(delta_i32)
+                    .map_or(0, |q| (base + q).rem_euclid(180)) as u8;
+                assert_eq!(
+                    [d[c * 3], d[c * 3 + 1], d[c * 3 + 2]],
+                    [exp_h, exp_s, max_val],
+                    "BgrToHsv parity mismatch at cols={cols}, r={r}, c={c}"
+                );
             }
         }
     }

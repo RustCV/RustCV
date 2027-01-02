@@ -175,7 +175,21 @@ fn multi_thread_matches_single_thread_bit_exact_across_all_parallel_operators() 
         fine_par_pool.install(|| {
             cvt_color_into(&strip_bgr, &mut d_par, ColorConversionCode::BgrToGray).unwrap()
         });
-        assert_eq!(d_par.data, d_seq.data, "strip {r}x{c} cvt_color mismatch");
+        assert_eq!(
+            d_par.data, d_seq.data,
+            "strip {r}x{c} cvt_color gray mismatch"
+        );
+
+        seq_pool.install(|| {
+            cvt_color_into(&strip_bgr, &mut d_seq, ColorConversionCode::BgrToHsv).unwrap()
+        });
+        fine_par_pool.install(|| {
+            cvt_color_into(&strip_bgr, &mut d_par, ColorConversionCode::BgrToHsv).unwrap()
+        });
+        assert_eq!(
+            d_par.data, d_seq.data,
+            "strip {r}x{c} cvt_color hsv mismatch"
+        );
 
         seq_pool.install(|| {
             resize_into(

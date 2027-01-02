@@ -18,10 +18,10 @@
 use core::arch::wasm32::*;
 
 use super::{
-    bgr_to_bgra_row_scalar, bgr_to_gray_row_scalar, bgra_to_bgr_row_scalar,
+    bgr_to_bgra_row_scalar, bgr_to_gray_row_scalar, bgr_to_hsv_row_scalar, bgra_to_bgr_row_scalar,
     box_blur_div_u32_row_scalar, box_blur_slide_u32_row_scalar, box_blur_u32_recip,
     gaussian_3tap_row_scalar, gaussian_5tap_row_scalar, resize_bilinear_vert_row_scalar,
-    sobel_3x3_interior_row_scalar, swap_rb_row_scalar,
+    sobel_3x3_interior_row_scalar, swap_rb_row_scalar, HSV_HALF_I32, HSV_HDIV_LUT, HSV_SDIV_LUT,
 };
 
 /// WASM SIMD128 `BGR <-> RGB` row swap processing 16 pixels (48 B = 3 × 16 B) per iteration.
@@ -179,6 +179,261 @@ pub(crate) fn bgr_to_gray_row_wasm(src_row: &[u8], dst_row: &mut [u8]) {
 
     if px < n_px {
         bgr_to_gray_row_scalar(&src_row[px * 3..n_px * 3], &mut dst_row[px..n_px]);
+    }
+}
+
+/// WASM SIMD128 division-free `BGR -> HSV` row conversion (16 px / 48 B per iter) using
+/// `u8x16_swizzle`, `v128_bitselect`, and Q17 `.rodata` reciprocal LUTs (`0 LSB` bit-exact).
+pub(crate) fn bgr_to_hsv_row_wasm(src_row: &[u8], dst_row: &mut [u8]) {
+    let n_px = (src_row.len() / 3).min(dst_row.len() / 3);
+    let mut px = 0usize;
+
+    if n_px >= 16 {
+        let mb_a = u8x16(
+            0, 3, 6, 9, 12, 15, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+        );
+        let mb_b = u8x16(
+            255, 255, 255, 255, 255, 255, 2, 5, 8, 11, 14, 255, 255, 255, 255, 255,
+        );
+        let mb_c = u8x16(
+            255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 1, 4, 7, 10, 13,
+        );
+
+        let mg_a = u8x16(
+            1, 4, 7, 10, 13, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+        );
+        let mg_b = u8x16(
+            255, 255, 255, 255, 255, 0, 3, 6, 9, 12, 15, 255, 255, 255, 255, 255,
+        );
+        let mg_c = u8x16(
+            255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 2, 5, 8, 11, 14,
+        );
+
+        let mr_a = u8x16(
+            2, 5, 8, 11, 14, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+        );
+        let mr_b = u8x16(
+            255, 255, 255, 255, 255, 1, 4, 7, 10, 13, 255, 255, 255, 255, 255, 255,
+        );
+        let mr_c = u8x16(
+            255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 3, 6, 9, 12, 15,
+        );
+
+        let i0_h = u8x16(
+            0, 255, 255, 1, 255, 255, 2, 255, 255, 3, 255, 255, 4, 255, 255, 5,
+        );
+        let i0_s = u8x16(
+            255, 0, 255, 255, 1, 255, 255, 2, 255, 255, 3, 255, 255, 4, 255, 255,
+        );
+        let i0_v = u8x16(
+            255, 255, 0, 255, 255, 1, 255, 255, 2, 255, 255, 3, 255, 255, 4, 255,
+        );
+
+        let i1_h = u8x16(
+            255, 255, 6, 255, 255, 7, 255, 255, 8, 255, 255, 9, 255, 255, 10, 255,
+        );
+        let i1_s = u8x16(
+            5, 255, 255, 6, 255, 255, 7, 255, 255, 8, 255, 255, 9, 255, 255, 10,
+        );
+        let i1_v = u8x16(
+            255, 5, 255, 255, 6, 255, 255, 7, 255, 255, 8, 255, 255, 9, 255, 255,
+        );
+
+        let i2_h = u8x16(
+            255, 11, 255, 255, 12, 255, 255, 13, 255, 255, 14, 255, 255, 15, 255, 255,
+        );
+        let i2_s = u8x16(
+            255, 255, 11, 255, 255, 12, 255, 255, 13, 255, 255, 14, 255, 255, 15, 255,
+        );
+        let i2_v = u8x16(
+            10, 255, 255, 11, 255, 255, 12, 255, 255, 13, 255, 255, 14, 255, 255, 15,
+        );
+
+        let v0 = u8x16_splat(0);
+        let v60 = u8x16_splat(60);
+        let v120 = u8x16_splat(120);
+        let v180 = i16x8_splat(180);
+        let v_half = i32x4_splat(HSV_HALF_I32);
+
+        let sp = src_row.as_ptr();
+        let dp = dst_row.as_mut_ptr();
+        let mut max_arr = [0u8; 16];
+        let mut delta_arr = [0u8; 16];
+        let mut sdiv_arr = [0u32; 16];
+        let mut hdiv_arr = [0i32; 16];
+
+        // SAFETY: `wasm32` + `simd128` is gated by module `#[cfg]`.
+        // `px + 16 <= n_px` guarantees 48 readable bytes in `src_row` and 48 writable bytes in
+        // `dst_row`. Stack arrays have exact length 16 for 128-bit `v128_store`/`v128_load`, and
+        // every LUT index is a `u8` in `0..=255`.
+        unsafe {
+            while px + 16 <= n_px {
+                let off = px * 3;
+                let a = v128_load(sp.add(off).cast::<v128>());
+                let b = v128_load(sp.add(off + 16).cast::<v128>());
+                let c = v128_load(sp.add(off + 32).cast::<v128>());
+
+                let b8 = v128_or(
+                    v128_or(u8x16_swizzle(a, mb_a), u8x16_swizzle(b, mb_b)),
+                    u8x16_swizzle(c, mb_c),
+                );
+                let g8 = v128_or(
+                    v128_or(u8x16_swizzle(a, mg_a), u8x16_swizzle(b, mg_b)),
+                    u8x16_swizzle(c, mg_c),
+                );
+                let r8 = v128_or(
+                    v128_or(u8x16_swizzle(a, mr_a), u8x16_swizzle(b, mr_b)),
+                    u8x16_swizzle(c, mr_c),
+                );
+
+                let vmax = u8x16_max(u8x16_max(b8, g8), r8);
+                let vmin = u8x16_min(u8x16_min(b8, g8), r8);
+                let vdelta = i8x16_sub(vmax, vmin);
+
+                let mask_r = i8x16_eq(vmax, r8);
+                let mask_g = i8x16_eq(vmax, g8);
+                let base8 = v128_bitselect(v0, v128_bitselect(v60, v120, mask_g), mask_r);
+                let diff_a = v128_bitselect(g8, v128_bitselect(b8, r8, mask_g), mask_r);
+                let diff_c = v128_bitselect(b8, v128_bitselect(r8, g8, mask_g), mask_r);
+
+                let diff_lo16 = i16x8_sub(
+                    u16x8_extend_low_u8x16(diff_a),
+                    u16x8_extend_low_u8x16(diff_c),
+                );
+                let diff_hi16 = i16x8_sub(
+                    u16x8_extend_high_u8x16(diff_a),
+                    u16x8_extend_high_u8x16(diff_c),
+                );
+
+                v128_store(max_arr.as_mut_ptr().cast::<v128>(), vmax);
+                v128_store(delta_arr.as_mut_ptr().cast::<v128>(), vdelta);
+                for i in 0..16 {
+                    sdiv_arr[i] = HSV_SDIV_LUT[usize::from(max_arr[i])];
+                    hdiv_arr[i] = HSV_HDIV_LUT[usize::from(delta_arr[i])];
+                }
+
+                // Saturation S = (delta * SDIV[max] + 2^16) >> 17.
+                let d_lo16 = u16x8_extend_low_u8x16(vdelta);
+                let d_hi16 = u16x8_extend_high_u8x16(vdelta);
+                let s0 = u32x4_shr(
+                    i32x4_add(
+                        i32x4_mul(
+                            u32x4_extend_low_u16x8(d_lo16),
+                            v128_load(sdiv_arr.as_ptr().cast::<v128>()),
+                        ),
+                        v_half,
+                    ),
+                    17,
+                );
+                let s1 = u32x4_shr(
+                    i32x4_add(
+                        i32x4_mul(
+                            u32x4_extend_high_u16x8(d_lo16),
+                            v128_load(sdiv_arr.as_ptr().add(4).cast::<v128>()),
+                        ),
+                        v_half,
+                    ),
+                    17,
+                );
+                let s2 = u32x4_shr(
+                    i32x4_add(
+                        i32x4_mul(
+                            u32x4_extend_low_u16x8(d_hi16),
+                            v128_load(sdiv_arr.as_ptr().add(8).cast::<v128>()),
+                        ),
+                        v_half,
+                    ),
+                    17,
+                );
+                let s3 = u32x4_shr(
+                    i32x4_add(
+                        i32x4_mul(
+                            u32x4_extend_high_u16x8(d_hi16),
+                            v128_load(sdiv_arr.as_ptr().add(12).cast::<v128>()),
+                        ),
+                        v_half,
+                    ),
+                    17,
+                );
+                let s8 = u8x16_narrow_i16x8(i16x8_narrow_i32x4(s0, s1), i16x8_narrow_i32x4(s2, s3));
+
+                // Hue q = (diff * HDIV[delta] + 2^16 + (diff >> 31)) >> 17.
+                let df0 = i32x4_extend_low_i16x8(diff_lo16);
+                let df1 = i32x4_extend_high_i16x8(diff_lo16);
+                let df2 = i32x4_extend_low_i16x8(diff_hi16);
+                let df3 = i32x4_extend_high_i16x8(diff_hi16);
+
+                let q0 = i32x4_shr(
+                    i32x4_add(
+                        i32x4_add(
+                            i32x4_mul(df0, v128_load(hdiv_arr.as_ptr().cast::<v128>())),
+                            v_half,
+                        ),
+                        i32x4_shr(df0, 31),
+                    ),
+                    17,
+                );
+                let q1 = i32x4_shr(
+                    i32x4_add(
+                        i32x4_add(
+                            i32x4_mul(df1, v128_load(hdiv_arr.as_ptr().add(4).cast::<v128>())),
+                            v_half,
+                        ),
+                        i32x4_shr(df1, 31),
+                    ),
+                    17,
+                );
+                let q2 = i32x4_shr(
+                    i32x4_add(
+                        i32x4_add(
+                            i32x4_mul(df2, v128_load(hdiv_arr.as_ptr().add(8).cast::<v128>())),
+                            v_half,
+                        ),
+                        i32x4_shr(df2, 31),
+                    ),
+                    17,
+                );
+                let q3 = i32x4_shr(
+                    i32x4_add(
+                        i32x4_add(
+                            i32x4_mul(df3, v128_load(hdiv_arr.as_ptr().add(12).cast::<v128>())),
+                            v_half,
+                        ),
+                        i32x4_shr(df3, 31),
+                    ),
+                    17,
+                );
+
+                let h_raw_lo = i16x8_add(u16x8_extend_low_u8x16(base8), i16x8_narrow_i32x4(q0, q1));
+                let h_raw_hi =
+                    i16x8_add(u16x8_extend_high_u8x16(base8), i16x8_narrow_i32x4(q2, q3));
+                let h_lo = i16x8_add(h_raw_lo, v128_and(i16x8_shr(h_raw_lo, 15), v180));
+                let h_hi = i16x8_add(h_raw_hi, v128_and(i16x8_shr(h_raw_hi, 15), v180));
+                let h8 = u8x16_narrow_i16x8(h_lo, h_hi);
+
+                let out0 = v128_or(
+                    v128_or(u8x16_swizzle(h8, i0_h), u8x16_swizzle(s8, i0_s)),
+                    u8x16_swizzle(vmax, i0_v),
+                );
+                let out1 = v128_or(
+                    v128_or(u8x16_swizzle(h8, i1_h), u8x16_swizzle(s8, i1_s)),
+                    u8x16_swizzle(vmax, i1_v),
+                );
+                let out2 = v128_or(
+                    v128_or(u8x16_swizzle(h8, i2_h), u8x16_swizzle(s8, i2_s)),
+                    u8x16_swizzle(vmax, i2_v),
+                );
+
+                v128_store(dp.add(off).cast::<v128>(), out0);
+                v128_store(dp.add(off + 16).cast::<v128>(), out1);
+                v128_store(dp.add(off + 32).cast::<v128>(), out2);
+                px += 16;
+            }
+        }
+    }
+
+    if px < n_px {
+        bgr_to_hsv_row_scalar(&src_row[px * 3..n_px * 3], &mut dst_row[px * 3..n_px * 3]);
     }
 }
 

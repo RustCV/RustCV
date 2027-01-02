@@ -464,6 +464,7 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
             );
             cvt_color_into(&strided_bgr, &mut dst, ColorConversionCode::BgrToRgb).unwrap();
             cvt_color_into(&strided_bgr, &mut dst, ColorConversionCode::BgrToGray).unwrap();
+            cvt_color_into(&strided_bgr, &mut dst, ColorConversionCode::BgrToHsv).unwrap();
             resize_into(&strided_bgr, &mut dst, 160, 120, Interpolation::Bilinear).unwrap();
             letterbox_into(
                 &strided_bgr,
@@ -520,6 +521,7 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
             par_pool.install(|| {
                 cvt_color_into(&strided_bgr, &mut dst, ColorConversionCode::BgrToRgb).unwrap();
                 cvt_color_into(&strided_bgr, &mut dst, ColorConversionCode::BgrToGray).unwrap();
+                cvt_color_into(&strided_bgr, &mut dst, ColorConversionCode::BgrToHsv).unwrap();
                 resize_into(&strided_bgr, &mut dst, 160, 120, Interpolation::Bilinear).unwrap();
                 resize_into(&strided_bgr, &mut dst, 160, 120, Interpolation::Nearest).unwrap();
                 letterbox_into(

@@ -5,9 +5,12 @@
 //!
 //! Every kernel matches the scalar reference **bit-for-bit (`0 LSB`)** by preserving identical
 //! integer widths and rounding biases:
-//! - `BGR -> Gray`: `vld3q_u8` de-interleaves 16 pixels into `(B, G, R)` planes; `vmull_u8` /
-//!   `vmlal_u8` accumulate `29*B + 150*G + 77*R <= 65_280 <= u16::MAX`, and `vrshrn_n_u16::<8>`
-//!   computes exact `(sum + 128) >> 8`.
+//! - `BGR -> Gray`: 2× unrolled (32 pixels / 96 B -> 32 B per iter) using paired `vld3q_u8`
+//!   de-interleave + `vmull_u8`/`vmlal_u8` (`29*B + 150*G + 77*R <= 65_280 <= u16::MAX`) +
+//!   `vrshrn_n_u16::<8>` for exact `(sum + 128) >> 8`.
+//! - `BGR -> HSV`: 16 pixels / iter via `vld3q_u8`/`vst3q_u8`, branchless `vbslq_u8` sector
+//!   selection, and Q17 `.rodata` reciprocal LUT (`HSV_SDIV_LUT` / `HSV_HDIV_LUT`) multiply-add
+//!   with zero integer divisions (`0 LSB` bit-exact).
 //! - `resize` vertical blend: processes 4 `u32` lanes per vector (16 elements / iter) via
 //!   `vmulq_u32` / `vmlaq_u32` + `vshrq_n_u32::<24>` in Q24 (`peak 4,286,578,688 <= u32::MAX`).
 //! - `gaussian_blur` (`3×3` & `5×5`): exact `[1, 2, 1] / 4` (`vrshrn::<2>`) and
@@ -22,10 +25,11 @@
 use std::arch::aarch64::*;
 
 use super::{
-    bgr_to_bgra_row_scalar, bgr_to_gray_row_scalar, bgra_to_bgr_row_scalar,
+    bgr_to_bgra_row_scalar, bgr_to_gray_row_scalar, bgr_to_hsv_row_scalar, bgra_to_bgr_row_scalar,
     box_blur_div_u32_row_scalar, box_blur_slide_u32_row_scalar, box_blur_u32_recip,
     gaussian_3tap_row_scalar, gaussian_5tap_row_scalar, resize_bilinear_vert_row_scalar,
-    sobel_3x3_interior_row_scalar, swap_rb_row_scalar,
+    sobel_3x3_interior_row_scalar, swap_rb_row_scalar, HSV_HALF_I32, HSV_HALF_U32, HSV_HDIV_LUT,
+    HSV_SDIV_LUT,
 };
 
 /// NEON `BGR <-> RGB` row swap using 16-pixel `vld3q_u8` / `vst3q_u8` (48 B / iter).
@@ -53,7 +57,8 @@ pub(crate) fn swap_rb_row_neon(src_row: &[u8], dst_row: &mut [u8]) {
     }
 }
 
-/// NEON `BGR -> Gray` row conversion (`(29*B + 150*G + 77*R + 128) >> 8`), 16 px / iter.
+/// NEON `BGR -> Gray` row conversion (`(29*B + 150*G + 77*R + 128) >> 8`), 2× unrolled
+/// (32 px / 96 B -> 32 B per iter) with a 16-pixel remainder and scalar tail.
 pub(crate) fn bgr_to_gray_row_neon(src_row: &[u8], dst_row: &mut [u8]) {
     let n_px = (src_row.len() / 3).min(dst_row.len());
     let mut px = 0usize;
@@ -61,14 +66,52 @@ pub(crate) fn bgr_to_gray_row_neon(src_row: &[u8], dst_row: &mut [u8]) {
     if n_px >= 16 {
         let src_ptr = src_row.as_ptr();
         let dst_ptr = dst_row.as_mut_ptr();
-        // SAFETY: `px + 16 <= n_px` guarantees 48 readable bytes in `src_row` and 16 writable
-        // bytes in `dst_row`. Max weighted sum `256 * 255 = 65_280 <= u16::MAX`; `vrshrn_n_u16`
-        // performs exact 17-bit `(sum + 128) >> 8` rounding without overflow.
+        // SAFETY: `aarch64` with NEON is enforced by the module `#[cfg]`.
+        // - In the 2× unrolled loop, `px + 32 <= n_px` guarantees `px * 3 + 96 <= src_row.len()`
+        //   (96 readable bytes) and `px + 32 <= dst_row.len()` (32 writable bytes).
+        // - In the 16-pixel remainder, `px + 16 <= n_px` guarantees 48 readable bytes in `src_row`
+        //   and 16 writable bytes in `dst_row`.
+        // - Max weighted sum `256 * 255 = 65_280 <= u16::MAX`; `vrshrn_n_u16::<8>` performs exact
+        //   17-bit `(sum + 128) >> 8` rounding without overflow.
         unsafe {
             let wb = vdup_n_u8(29);
             let wg = vdup_n_u8(150);
             let wr = vdup_n_u8(77);
-            while px + 16 <= n_px {
+
+            while px + 32 <= n_px {
+                let off = px * 3;
+                let v0 = vld3q_u8(src_ptr.add(off));
+                let v1 = vld3q_u8(src_ptr.add(off + 48));
+
+                let lo0 = vmlal_u8(
+                    vmlal_u8(vmull_u8(vget_low_u8(v0.0), wb), vget_low_u8(v0.1), wg),
+                    vget_low_u8(v0.2),
+                    wr,
+                );
+                let lo1 = vmlal_u8(
+                    vmlal_u8(vmull_u8(vget_low_u8(v1.0), wb), vget_low_u8(v1.1), wg),
+                    vget_low_u8(v1.2),
+                    wr,
+                );
+                let hi0 = vmlal_u8(
+                    vmlal_u8(vmull_u8(vget_high_u8(v0.0), wb), vget_high_u8(v0.1), wg),
+                    vget_high_u8(v0.2),
+                    wr,
+                );
+                let hi1 = vmlal_u8(
+                    vmlal_u8(vmull_u8(vget_high_u8(v1.0), wb), vget_high_u8(v1.1), wg),
+                    vget_high_u8(v1.2),
+                    wr,
+                );
+
+                let out0 = vcombine_u8(vrshrn_n_u16::<8>(lo0), vrshrn_n_u16::<8>(hi0));
+                let out1 = vcombine_u8(vrshrn_n_u16::<8>(lo1), vrshrn_n_u16::<8>(hi1));
+                vst1q_u8(dst_ptr.add(px), out0);
+                vst1q_u8(dst_ptr.add(px + 16), out1);
+                px += 32;
+            }
+
+            if px + 16 <= n_px {
                 let v = vld3q_u8(src_ptr.add(px * 3));
                 let lo = vmlal_u8(
                     vmlal_u8(vmull_u8(vget_low_u8(v.0), wb), vget_low_u8(v.1), wg),
@@ -89,6 +132,144 @@ pub(crate) fn bgr_to_gray_row_neon(src_row: &[u8], dst_row: &mut [u8]) {
 
     if px < n_px {
         bgr_to_gray_row_scalar(&src_row[px * 3..n_px * 3], &mut dst_row[px..n_px]);
+    }
+}
+
+/// NEON division-free `BGR -> HSV` row conversion (16 px / 48 B per iter) using `vld3q_u8` /
+/// `vst3q_u8`, branchless `vbslq_u8` sector selection, and Q17 `.rodata` reciprocal LUTs
+/// (`0 LSB` bit-exact with [`bgr_to_hsv_row_scalar`]).
+pub(crate) fn bgr_to_hsv_row_neon(src_row: &[u8], dst_row: &mut [u8]) {
+    let n_px = (src_row.len() / 3).min(dst_row.len() / 3);
+    let mut px = 0usize;
+
+    if n_px >= 16 {
+        let src_ptr = src_row.as_ptr();
+        let dst_ptr = dst_row.as_mut_ptr();
+
+        // SAFETY: `aarch64` with NEON is enforced by the module `#[cfg]`.
+        // `px + 16 <= n_px` guarantees `px * 3 + 48 <= src_row.len()` and `dst_row.len()`.
+        // Every stack buffer (`max_arr`, `delta_arr`, `sdiv_arr`, `hdiv_arr`) has exact length 16,
+        // matching the 16-byte `vst1q_u8` stores and four 4-lane `vld1q_u32`/`vld1q_s32` loads.
+        // All LUT indices come from `u8` values (`0..=255`), strictly within the 256-entry LUTs.
+        unsafe {
+            let v0 = vdupq_n_u8(0);
+            let v60 = vdupq_n_u8(60);
+            let v120 = vdupq_n_u8(120);
+            let v180_s16 = vdupq_n_s16(180);
+            let v_half_u32 = vdupq_n_u32(HSV_HALF_U32);
+            let v_half_s32 = vdupq_n_s32(HSV_HALF_I32);
+
+            let mut max_arr = [0u8; 16];
+            let mut delta_arr = [0u8; 16];
+            let mut sdiv_arr = [0u32; 16];
+            let mut hdiv_arr = [0i32; 16];
+
+            while px + 16 <= n_px {
+                let off = px * 3;
+                let v = vld3q_u8(src_ptr.add(off));
+                let b = v.0;
+                let g = v.1;
+                let r = v.2;
+
+                let vmax = vmaxq_u8(vmaxq_u8(b, g), r);
+                let vmin = vminq_u8(vminq_u8(b, g), r);
+                let vdelta = vsubq_u8(vmax, vmin);
+
+                // Priority: `max == r` -> base 0, diff = g - b;
+                // else `max == g` -> base 60, diff = b - r;
+                // else (`max == b`) -> base 120, diff = r - g.
+                let mask_r = vceqq_u8(vmax, r);
+                let mask_g = vceqq_u8(vmax, g);
+                let base8 = vbslq_u8(mask_r, v0, vbslq_u8(mask_g, v60, v120));
+                let diff_a = vbslq_u8(mask_r, g, vbslq_u8(mask_g, b, r));
+                let diff_c = vbslq_u8(mask_r, b, vbslq_u8(mask_g, r, g));
+
+                // `vsubl_u8` wraps in `u16` and reinterprets identically as signed `i16 ∈ [-255, 255]`.
+                let diff_lo16 =
+                    vreinterpretq_s16_u16(vsubl_u8(vget_low_u8(diff_a), vget_low_u8(diff_c)));
+                let diff_hi16 =
+                    vreinterpretq_s16_u16(vsubl_u8(vget_high_u8(diff_a), vget_high_u8(diff_c)));
+
+                // Gather Q17 reciprocals from `.rodata` LUTs (L1-resident, 2 KiB total).
+                vst1q_u8(max_arr.as_mut_ptr(), vmax);
+                vst1q_u8(delta_arr.as_mut_ptr(), vdelta);
+                for i in 0..16 {
+                    sdiv_arr[i] = HSV_SDIV_LUT[usize::from(max_arr[i])];
+                    hdiv_arr[i] = HSV_HDIV_LUT[usize::from(delta_arr[i])];
+                }
+
+                // Saturation S = ((delta * SDIV[max] + 2^16) >> 17) across 4 × 4 u32 lanes.
+                let d_lo16 = vmovl_u8(vget_low_u8(vdelta));
+                let d_hi16 = vmovl_u8(vget_high_u8(vdelta));
+                let s0 = vmovn_u32(vshrq_n_u32::<17>(vmlaq_u32(
+                    v_half_u32,
+                    vmovl_u16(vget_low_u16(d_lo16)),
+                    vld1q_u32(sdiv_arr.as_ptr()),
+                )));
+                let s1 = vmovn_u32(vshrq_n_u32::<17>(vmlaq_u32(
+                    v_half_u32,
+                    vmovl_u16(vget_high_u16(d_lo16)),
+                    vld1q_u32(sdiv_arr.as_ptr().add(4)),
+                )));
+                let s2 = vmovn_u32(vshrq_n_u32::<17>(vmlaq_u32(
+                    v_half_u32,
+                    vmovl_u16(vget_low_u16(d_hi16)),
+                    vld1q_u32(sdiv_arr.as_ptr().add(8)),
+                )));
+                let s3 = vmovn_u32(vshrq_n_u32::<17>(vmlaq_u32(
+                    v_half_u32,
+                    vmovl_u16(vget_high_u16(d_hi16)),
+                    vld1q_u32(sdiv_arr.as_ptr().add(12)),
+                )));
+                let s_u8 = vcombine_u8(
+                    vmovn_u16(vcombine_u16(s0, s1)),
+                    vmovn_u16(vcombine_u16(s2, s3)),
+                );
+
+                // Hue q = (diff * HDIV[delta] + 2^16 + (diff >> 31)) >> 17 across 4 × 4 i32 lanes.
+                let df0 = vmovl_s16(vget_low_s16(diff_lo16));
+                let df1 = vmovl_s16(vget_high_s16(diff_lo16));
+                let df2 = vmovl_s16(vget_low_s16(diff_hi16));
+                let df3 = vmovl_s16(vget_high_s16(diff_hi16));
+
+                let q0 = vmovn_s32(vshrq_n_s32::<17>(vaddq_s32(
+                    vmlaq_s32(v_half_s32, df0, vld1q_s32(hdiv_arr.as_ptr())),
+                    vshrq_n_s32::<31>(df0),
+                )));
+                let q1 = vmovn_s32(vshrq_n_s32::<17>(vaddq_s32(
+                    vmlaq_s32(v_half_s32, df1, vld1q_s32(hdiv_arr.as_ptr().add(4))),
+                    vshrq_n_s32::<31>(df1),
+                )));
+                let q2 = vmovn_s32(vshrq_n_s32::<17>(vaddq_s32(
+                    vmlaq_s32(v_half_s32, df2, vld1q_s32(hdiv_arr.as_ptr().add(8))),
+                    vshrq_n_s32::<31>(df2),
+                )));
+                let q3 = vmovn_s32(vshrq_n_s32::<17>(vaddq_s32(
+                    vmlaq_s32(v_half_s32, df3, vld1q_s32(hdiv_arr.as_ptr().add(12))),
+                    vshrq_n_s32::<31>(df3),
+                )));
+
+                // Branchless wrap: `h_raw = base + q ∈ [-30, +150]`; add 180 where `h_raw < 0`.
+                let base_lo = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(base8)));
+                let base_hi = vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(base8)));
+                let h_raw_lo = vaddq_s16(base_lo, vcombine_s16(q0, q1));
+                let h_raw_hi = vaddq_s16(base_hi, vcombine_s16(q2, q3));
+
+                let h_lo = vaddq_s16(h_raw_lo, vandq_s16(vshrq_n_s16::<15>(h_raw_lo), v180_s16));
+                let h_hi = vaddq_s16(h_raw_hi, vandq_s16(vshrq_n_s16::<15>(h_raw_hi), v180_s16));
+                let h_u8 = vcombine_u8(
+                    vmovn_u16(vreinterpretq_u16_s16(h_lo)),
+                    vmovn_u16(vreinterpretq_u16_s16(h_hi)),
+                );
+
+                vst3q_u8(dst_ptr.add(off), uint8x16x3_t(h_u8, s_u8, vmax));
+                px += 16;
+            }
+        }
+    }
+
+    if px < n_px {
+        bgr_to_hsv_row_scalar(&src_row[px * 3..n_px * 3], &mut dst_row[px * 3..n_px * 3]);
     }
 }
 

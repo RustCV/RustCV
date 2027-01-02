@@ -8,8 +8,12 @@
 //! and match the scalar reference **bit-for-bit (`0 LSB`)**:
 //! - `BGR <-> RGB` / `BGRA <-> BGR`: 3-register (48 B / 64 B) `pshufb` shuffle networks swap or
 //!   pack/unpack 16 pixels per iteration with zero branch mispredictions.
-//! - `BGR -> Gray`: extracts 16 pixels into `u16` lanes, accumulates `29*B + 150*G + 77*R + 128`,
-//!   shifts right by 8, and packs to `u8` via `_mm_packus_epi16`.
+//! - `BGR -> Gray`: 2× unrolled (32 pixels / 96 B -> 32 B per iter) extracting `(B, G, R)` planes
+//!   into `u16` lanes, accumulating `29*B + 150*G + 77*R + 128`, shifting right by 8, and packing
+//!   to `u8` via `_mm_packus_epi16`.
+//! - `BGR -> HSV`: 16 pixels / iter via `pshufb` de-interleave, `_mm_blendv_epi8` sector masks,
+//!   `_mm256_i32gather_epi32` + `_mm256_mullo_epi32` Q17 LUT math, and `pshufb` re-interleave
+//!   (`0 LSB` bit-exact).
 //! - `resize` vertical blend & `box_blur` reciprocal: uses 32-bit `_mm256_mullo_epi32` +
 //!   logical `_mm256_srli_epi32::<24>` across 8 `u32` lanes per vector (both peak products stay
 //!   `<= 4,286,610,688 <= u32::MAX`, matching scalar `u32` arithmetic identically).
@@ -19,10 +23,10 @@
 use std::arch::x86_64::*;
 
 use super::{
-    bgr_to_bgra_row_scalar, bgr_to_gray_row_scalar, bgra_to_bgr_row_scalar,
+    bgr_to_bgra_row_scalar, bgr_to_gray_row_scalar, bgr_to_hsv_row_scalar, bgra_to_bgr_row_scalar,
     box_blur_div_u32_row_scalar, box_blur_slide_u32_row_scalar, box_blur_u32_recip,
     gaussian_3tap_row_scalar, gaussian_5tap_row_scalar, resize_bilinear_vert_row_scalar,
-    sobel_3x3_interior_row_scalar, swap_rb_row_scalar,
+    sobel_3x3_interior_row_scalar, swap_rb_row_scalar, HSV_HALF_I32, HSV_HDIV_LUT, HSV_SDIV_LUT,
 };
 
 /// Pack 16 non-negative `i16`/`u16` values (each `<= 32767`) across both 128-bit lanes of a
@@ -108,7 +112,8 @@ pub(crate) unsafe fn swap_rb_row_avx2(src_row: &[u8], dst_row: &mut [u8]) {
     }
 }
 
-/// AVX2 `BGR -> Gray` row conversion (`(29*B + 150*G + 77*R + 128) >> 8`), 16 px / iter.
+/// AVX2 `BGR -> Gray` row conversion (`(29*B + 150*G + 77*R + 128) >> 8`), 2× unrolled
+/// (32 px / 96 B -> 32 B per iter) with a 16-pixel remainder and scalar tail.
 ///
 /// SAFETY: Caller must verify `std::arch::is_x86_feature_detected!("avx2")`.
 #[target_feature(enable = "avx2")]
@@ -137,7 +142,71 @@ pub(crate) unsafe fn bgr_to_gray_row_avx2(src_row: &[u8], dst_row: &mut [u8]) {
         let sp = src_row.as_ptr();
         let dp = dst_row.as_mut_ptr();
 
-        while px + 16 <= n_px {
+        // 2× unrolled loop: 32 pixels (96 B -> 32 B) per iteration to hide shuffle/mul latency.
+        while px + 32 <= n_px {
+            let off = px * 3;
+            // SAFETY: `px + 32 <= n_px` guarantees `px * 3 + 96 <= src_row.len()` (96 readable
+            // bytes) and `px + 32 <= dst_row.len()` (32 writable bytes).
+            unsafe {
+                let a0 = _mm_loadu_si128(sp.add(off).cast::<__m128i>());
+                let b0 = _mm_loadu_si128(sp.add(off + 16).cast::<__m128i>());
+                let c0 = _mm_loadu_si128(sp.add(off + 32).cast::<__m128i>());
+                let a1 = _mm_loadu_si128(sp.add(off + 48).cast::<__m128i>());
+                let b1 = _mm_loadu_si128(sp.add(off + 64).cast::<__m128i>());
+                let c1 = _mm_loadu_si128(sp.add(off + 80).cast::<__m128i>());
+
+                let b8_0 = _mm_or_si128(
+                    _mm_or_si128(_mm_shuffle_epi8(a0, mb_a), _mm_shuffle_epi8(b0, mb_b)),
+                    _mm_shuffle_epi8(c0, mb_c),
+                );
+                let g8_0 = _mm_or_si128(
+                    _mm_or_si128(_mm_shuffle_epi8(a0, mg_a), _mm_shuffle_epi8(b0, mg_b)),
+                    _mm_shuffle_epi8(c0, mg_c),
+                );
+                let r8_0 = _mm_or_si128(
+                    _mm_or_si128(_mm_shuffle_epi8(a0, mr_a), _mm_shuffle_epi8(b0, mr_b)),
+                    _mm_shuffle_epi8(c0, mr_c),
+                );
+
+                let b8_1 = _mm_or_si128(
+                    _mm_or_si128(_mm_shuffle_epi8(a1, mb_a), _mm_shuffle_epi8(b1, mb_b)),
+                    _mm_shuffle_epi8(c1, mb_c),
+                );
+                let g8_1 = _mm_or_si128(
+                    _mm_or_si128(_mm_shuffle_epi8(a1, mg_a), _mm_shuffle_epi8(b1, mg_b)),
+                    _mm_shuffle_epi8(c1, mg_c),
+                );
+                let r8_1 = _mm_or_si128(
+                    _mm_or_si128(_mm_shuffle_epi8(a1, mr_a), _mm_shuffle_epi8(b1, mr_b)),
+                    _mm_shuffle_epi8(c1, mr_c),
+                );
+
+                // Max sum `256 * 255 + 128 = 65_408 <= u16::MAX`; logical `_mm256_srli_epi16`
+                // preserves unsigned high bit before narrowing to `[0..=255]`.
+                let sum0 = _mm256_add_epi16(
+                    _mm256_add_epi16(
+                        _mm256_mullo_epi16(_mm256_cvtepu8_epi16(b8_0), wb),
+                        _mm256_mullo_epi16(_mm256_cvtepu8_epi16(g8_0), wg),
+                    ),
+                    _mm256_add_epi16(_mm256_mullo_epi16(_mm256_cvtepu8_epi16(r8_0), wr), bias),
+                );
+                let sum1 = _mm256_add_epi16(
+                    _mm256_add_epi16(
+                        _mm256_mullo_epi16(_mm256_cvtepu8_epi16(b8_1), wb),
+                        _mm256_mullo_epi16(_mm256_cvtepu8_epi16(g8_1), wg),
+                    ),
+                    _mm256_add_epi16(_mm256_mullo_epi16(_mm256_cvtepu8_epi16(r8_1), wr), bias),
+                );
+
+                let out0 = pack_u16x16_to_u8x16(_mm256_srli_epi16::<8>(sum0));
+                let out1 = pack_u16x16_to_u8x16(_mm256_srli_epi16::<8>(sum1));
+                _mm_storeu_si128(dp.add(px).cast::<__m128i>(), out0);
+                _mm_storeu_si128(dp.add(px + 16).cast::<__m128i>(), out1);
+            }
+            px += 32;
+        }
+
+        if px + 16 <= n_px {
             let off = px * 3;
             // SAFETY: `px + 16 <= n_px` guarantees 48 readable bytes and 16 writable bytes.
             unsafe {
@@ -158,8 +227,6 @@ pub(crate) unsafe fn bgr_to_gray_row_avx2(src_row: &[u8], dst_row: &mut [u8]) {
                     _mm_shuffle_epi8(c, mr_c),
                 );
 
-                // Max sum `256 * 255 + 128 = 65_408 <= u16::MAX`; logical `_mm256_srli_epi16`
-                // preserves unsigned high bit before narrowing to `[0..=255]`.
                 let sum = _mm256_add_epi16(
                     _mm256_add_epi16(
                         _mm256_mullo_epi16(_mm256_cvtepu8_epi16(b8), wb),
@@ -176,6 +243,166 @@ pub(crate) unsafe fn bgr_to_gray_row_avx2(src_row: &[u8], dst_row: &mut [u8]) {
 
     if px < n_px {
         bgr_to_gray_row_scalar(&src_row[px * 3..n_px * 3], &mut dst_row[px..n_px]);
+    }
+}
+
+/// AVX2 division-free `BGR -> HSV` row conversion (16 px / 48 B per iter) via `pshufb`
+/// de-interleave, `_mm256_i32gather_epi32` + `_mm256_mullo_epi32` Q17 LUT arithmetic, and
+/// `pshufb` re-interleave (`0 LSB` bit-exact with [`bgr_to_hsv_row_scalar`]).
+///
+/// SAFETY: Caller must verify `std::arch::is_x86_feature_detected!("avx2")`.
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn bgr_to_hsv_row_avx2(src_row: &[u8], dst_row: &mut [u8]) {
+    let n_px = (src_row.len() / 3).min(dst_row.len() / 3);
+    let mut px = 0usize;
+
+    if n_px >= 16 {
+        // De-interleave 48 B -> (B, G, R) 16-byte vectors.
+        let mb_a = _mm_setr_epi8(0, 3, 6, 9, 12, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+        let mb_b = _mm_setr_epi8(-1, -1, -1, -1, -1, -1, 2, 5, 8, 11, 14, -1, -1, -1, -1, -1);
+        let mb_c = _mm_setr_epi8(-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 1, 4, 7, 10, 13);
+
+        let mg_a = _mm_setr_epi8(1, 4, 7, 10, 13, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+        let mg_b = _mm_setr_epi8(-1, -1, -1, -1, -1, 0, 3, 6, 9, 12, 15, -1, -1, -1, -1, -1);
+        let mg_c = _mm_setr_epi8(-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 2, 5, 8, 11, 14);
+
+        let mr_a = _mm_setr_epi8(2, 5, 8, 11, 14, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+        let mr_b = _mm_setr_epi8(-1, -1, -1, -1, -1, 1, 4, 7, 10, 13, -1, -1, -1, -1, -1, -1);
+        let mr_c = _mm_setr_epi8(-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0, 3, 6, 9, 12, 15);
+
+        // Re-interleave (H, S, V) 16-byte vectors -> 48 B interleaved HSV.
+        let i0_h = _mm_setr_epi8(0, -1, -1, 1, -1, -1, 2, -1, -1, 3, -1, -1, 4, -1, -1, 5);
+        let i0_s = _mm_setr_epi8(-1, 0, -1, -1, 1, -1, -1, 2, -1, -1, 3, -1, -1, 4, -1, -1);
+        let i0_v = _mm_setr_epi8(-1, -1, 0, -1, -1, 1, -1, -1, 2, -1, -1, 3, -1, -1, 4, -1);
+
+        let i1_h = _mm_setr_epi8(-1, -1, 6, -1, -1, 7, -1, -1, 8, -1, -1, 9, -1, -1, 10, -1);
+        let i1_s = _mm_setr_epi8(5, -1, -1, 6, -1, -1, 7, -1, -1, 8, -1, -1, 9, -1, -1, 10);
+        let i1_v = _mm_setr_epi8(-1, 5, -1, -1, 6, -1, -1, 7, -1, -1, 8, -1, -1, 9, -1, -1);
+
+        let i2_h = _mm_setr_epi8(
+            -1, 11, -1, -1, 12, -1, -1, 13, -1, -1, 14, -1, -1, 15, -1, -1,
+        );
+        let i2_s = _mm_setr_epi8(
+            -1, -1, 11, -1, -1, 12, -1, -1, 13, -1, -1, 14, -1, -1, 15, -1,
+        );
+        let i2_v = _mm_setr_epi8(
+            10, -1, -1, 11, -1, -1, 12, -1, -1, 13, -1, -1, 14, -1, -1, 15,
+        );
+
+        let v0 = _mm_setzero_si128();
+        let v60 = _mm_set1_epi8(60);
+        let v120 = _mm_set1_epi8(120);
+        let v180 = _mm256_set1_epi16(180);
+        let v_half = _mm256_set1_epi32(HSV_HALF_I32);
+
+        let sp = src_row.as_ptr();
+        let dp = dst_row.as_mut_ptr();
+        let sdiv_ptr = HSV_SDIV_LUT.as_ptr().cast::<i32>();
+        let hdiv_ptr = HSV_HDIV_LUT.as_ptr();
+
+        while px + 16 <= n_px {
+            let off = px * 3;
+            // SAFETY: `px + 16 <= n_px` guarantees 48 readable bytes in `src_row` and 48 writable
+            // bytes in `dst_row`. Every index vector passed to `_mm256_i32gather_epi32::<4>` is
+            // zero-extended from `u8` (`0..=255`), strictly within the 256-entry static `.rodata`
+            // tables `HSV_SDIV_LUT` (`[u32; 256]`, max entry `<= i32::MAX`) and `HSV_HDIV_LUT`.
+            unsafe {
+                let a = _mm_loadu_si128(sp.add(off).cast::<__m128i>());
+                let b = _mm_loadu_si128(sp.add(off + 16).cast::<__m128i>());
+                let c = _mm_loadu_si128(sp.add(off + 32).cast::<__m128i>());
+
+                let b8 = _mm_or_si128(
+                    _mm_or_si128(_mm_shuffle_epi8(a, mb_a), _mm_shuffle_epi8(b, mb_b)),
+                    _mm_shuffle_epi8(c, mb_c),
+                );
+                let g8 = _mm_or_si128(
+                    _mm_or_si128(_mm_shuffle_epi8(a, mg_a), _mm_shuffle_epi8(b, mg_b)),
+                    _mm_shuffle_epi8(c, mg_c),
+                );
+                let r8 = _mm_or_si128(
+                    _mm_or_si128(_mm_shuffle_epi8(a, mr_a), _mm_shuffle_epi8(b, mr_b)),
+                    _mm_shuffle_epi8(c, mr_c),
+                );
+
+                let vmax = _mm_max_epu8(_mm_max_epu8(b8, g8), r8);
+                let vmin = _mm_min_epu8(_mm_min_epu8(b8, g8), r8);
+                let vdelta = _mm_sub_epi8(vmax, vmin);
+
+                let mask_r = _mm_cmpeq_epi8(vmax, r8);
+                let mask_g = _mm_cmpeq_epi8(vmax, g8);
+                let base8 = _mm_blendv_epi8(_mm_blendv_epi8(v120, v60, mask_g), v0, mask_r);
+                let diff_a = _mm_blendv_epi8(_mm_blendv_epi8(r8, b8, mask_g), g8, mask_r);
+                let diff_c = _mm_blendv_epi8(_mm_blendv_epi8(g8, r8, mask_g), b8, mask_r);
+
+                let diff16 =
+                    _mm256_sub_epi16(_mm256_cvtepu8_epi16(diff_a), _mm256_cvtepu8_epi16(diff_c));
+
+                let max_lo = _mm256_cvtepu8_epi32(vmax);
+                let max_hi = _mm256_cvtepu8_epi32(_mm_srli_si128::<8>(vmax));
+                let delta_lo = _mm256_cvtepu8_epi32(vdelta);
+                let delta_hi = _mm256_cvtepu8_epi32(_mm_srli_si128::<8>(vdelta));
+
+                // Gather Q17 reciprocals for 16 lanes in two 8-lane vectors.
+                let sdiv_lo = _mm256_i32gather_epi32::<4>(sdiv_ptr, max_lo);
+                let sdiv_hi = _mm256_i32gather_epi32::<4>(sdiv_ptr, max_hi);
+                let hdiv_lo = _mm256_i32gather_epi32::<4>(hdiv_ptr, delta_lo);
+                let hdiv_hi = _mm256_i32gather_epi32::<4>(hdiv_ptr, delta_hi);
+
+                // Saturation S = (delta * SDIV[max] + 2^16) >> 17.
+                let s_lo = _mm256_srli_epi32::<17>(_mm256_add_epi32(
+                    _mm256_mullo_epi32(delta_lo, sdiv_lo),
+                    v_half,
+                ));
+                let s_hi = _mm256_srli_epi32::<17>(_mm256_add_epi32(
+                    _mm256_mullo_epi32(delta_hi, sdiv_hi),
+                    v_half,
+                ));
+                let s16 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(s_lo, s_hi));
+                let s8 = pack_u16x16_to_u8x16(s16);
+
+                // Hue q = (diff * HDIV[delta] + 2^16 + (diff >> 31)) >> 17.
+                let df_lo = _mm256_cvtepi16_epi32(_mm256_castsi256_si128(diff16));
+                let df_hi = _mm256_cvtepi16_epi32(_mm256_extracti128_si256::<1>(diff16));
+                let q_lo = _mm256_srai_epi32::<17>(_mm256_add_epi32(
+                    _mm256_add_epi32(_mm256_mullo_epi32(df_lo, hdiv_lo), v_half),
+                    _mm256_srai_epi32::<31>(df_lo),
+                ));
+                let q_hi = _mm256_srai_epi32::<17>(_mm256_add_epi32(
+                    _mm256_add_epi32(_mm256_mullo_epi32(df_hi, hdiv_hi), v_half),
+                    _mm256_srai_epi32::<31>(df_hi),
+                ));
+                let q16 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(q_lo, q_hi));
+                let h_raw = _mm256_add_epi16(_mm256_cvtepu8_epi16(base8), q16);
+                let h16 = _mm256_add_epi16(
+                    h_raw,
+                    _mm256_and_si256(_mm256_srai_epi16::<15>(h_raw), v180),
+                );
+                let h8 = pack_u16x16_to_u8x16(h16);
+
+                // Re-interleave (h8, s8, vmax) into 48 bytes.
+                let out0 = _mm_or_si128(
+                    _mm_or_si128(_mm_shuffle_epi8(h8, i0_h), _mm_shuffle_epi8(s8, i0_s)),
+                    _mm_shuffle_epi8(vmax, i0_v),
+                );
+                let out1 = _mm_or_si128(
+                    _mm_or_si128(_mm_shuffle_epi8(h8, i1_h), _mm_shuffle_epi8(s8, i1_s)),
+                    _mm_shuffle_epi8(vmax, i1_v),
+                );
+                let out2 = _mm_or_si128(
+                    _mm_or_si128(_mm_shuffle_epi8(h8, i2_h), _mm_shuffle_epi8(s8, i2_s)),
+                    _mm_shuffle_epi8(vmax, i2_v),
+                );
+
+                _mm_storeu_si128(dp.add(off).cast::<__m128i>(), out0);
+                _mm_storeu_si128(dp.add(off + 16).cast::<__m128i>(), out1);
+                _mm_storeu_si128(dp.add(off + 32).cast::<__m128i>(), out2);
+            }
+            px += 16;
+        }
+    }
+
+    if px < n_px {
+        bgr_to_hsv_row_scalar(&src_row[px * 3..n_px * 3], &mut dst_row[px * 3..n_px * 3]);
     }
 }
 
