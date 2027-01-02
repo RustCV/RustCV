@@ -164,6 +164,7 @@ impl ParallelConfig {
     /// (clamped to `[min_rows_per_chunk.max(1), total_rows]`) for dynamic load balancing on
     /// heterogeneous P+E CPUs (e.g., Apple Silicon, ARM big.LITTLE, Intel hybrid) and non-uniform
     /// per-row workloads such as affine warping or HSV conversion.
+    #[cfg(any(all(feature = "parallel", not(target_arch = "wasm32")), test))]
     #[inline]
     pub(crate) fn chunk_rows_dynamic(self, total_rows: usize, effective_threads: usize) -> usize {
         if total_rows == 0 {
