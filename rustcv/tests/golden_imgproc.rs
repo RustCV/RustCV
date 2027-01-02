@@ -9,15 +9,17 @@ use rustcv::core::mat::{ElementType, Mat, ScratchBuf};
 use rustcv::core::types::{Rect, Scalar};
 use rustcv::error::RustCvError;
 use rustcv::imgproc::{
-    apply_color_map, apply_color_map_into, box_blur, box_blur_into, calc_hist,
-    calc_hist_channel_into, calc_hist_into, calc_hist_view, canny, canny_into, clahe, clahe_into,
-    connected_components, connected_components_with_stats, connected_components_with_stats_into,
-    dilate, dilate_into, distance_transform, distance_transform_into, equalize_hist,
-    equalize_hist_into, erode, erode_into, gaussian_blur, gaussian_blur_into,
-    get_rotation_matrix_2d, get_structuring_element, letterbox, morphology_ex, morphology_ex_into,
-    pyr_down, pyr_down_into, pyr_up, pyr_up_into, remap, resize, sharpen, sobel, threshold,
-    warp_affine, warp_perspective, BlurKernel, BorderMode, ColorMap, ComponentStats, Connectivity,
-    DistanceType, Interpolation, MorphOp, MorphShape, ThresholdType,
+    apply_color_map, apply_color_map_into, approx_poly_dp, arc_length, bounding_rect, box_blur,
+    box_blur_into, calc_hist, calc_hist_channel_into, calc_hist_into, calc_hist_view, canny,
+    canny_into, clahe, clahe_into, connected_components, connected_components_with_stats,
+    connected_components_with_stats_into, contour_area, contour_area_signed, convex_hull, dilate,
+    dilate_into, distance_transform, distance_transform_into, draw_contours, equalize_hist,
+    equalize_hist_into, erode, erode_into, find_contours, find_contours_into, gaussian_blur,
+    gaussian_blur_into, get_rotation_matrix_2d, get_structuring_element, letterbox, morphology_ex,
+    morphology_ex_into, pyr_down, pyr_down_into, pyr_up, pyr_up_into, remap, resize, sharpen,
+    sobel, threshold, warp_affine, warp_perspective, BlurKernel, BorderMode, ColorMap,
+    ComponentStats, Connectivity, ContourApprox, ContourHierarchy, DistanceType, Interpolation,
+    MorphOp, MorphShape, Point, RetrievalMode, ThresholdType,
 };
 
 const PAD_SENTINEL: u8 = 0xA5;
@@ -1435,4 +1437,267 @@ fn golden_connected_components_and_distance_transform_match_bruteforce_reference
     assert_eq!(guarded_stats.len(), 1);
     assert_eq!(guarded_stats[0].area, 5);
     assert_eq!(guarded_dt.data, snap_dt);
+}
+
+#[test]
+fn golden_contours_hierarchy_and_geometry_utilities() {
+    fn make_strided_binary(rows: i32, cols: i32, extra_pad: usize, mask: &[u8]) -> Mat {
+        assert_eq!(mask.len(), (rows * cols) as usize);
+        let step = cols as usize + extra_pad;
+        let mut data = vec![PAD_SENTINEL; rows as usize * step];
+        for r in 0..rows as usize {
+            data[r * step..r * step + cols as usize]
+                .copy_from_slice(&mask[r * cols as usize..(r + 1) * cols as usize]);
+        }
+        Mat::from_raw_parts(data, rows, cols, step, 1, ElementType::U8).unwrap()
+    }
+
+    // 1. Nested concentric rectangles + separate 1-pixel dot + border-touching rectangle:
+    //    Canvas 16x20:
+    //    - Outer box: rows 1..=13, cols 1..=13 (width 13, height 13)
+    //    - Hole inside outer box: rows 3..=11, cols 3..=11
+    //    - Inner island inside hole: rows 5..=9, cols 5..=9
+    //    - Separate 1-pixel dot at (x=17, y=2)
+    //    - Border-touching 3x3 square at rows 13..=15, cols 17..=19
+    let mut canvas = vec![0u8; 16 * 20];
+    for r in 1..=13 {
+        for c in 1..=13 {
+            canvas[r * 20 + c] = 255;
+        }
+    }
+    for r in 3..=11 {
+        for c in 3..=11 {
+            canvas[r * 20 + c] = 0;
+        }
+    }
+    for r in 5..=9 {
+        for c in 5..=9 {
+            canvas[r * 20 + c] = 255;
+        }
+    }
+    canvas[2 * 20 + 17] = 1; // 1-pixel isolated dot
+    for r in 13..=15 {
+        for c in 17..=19 {
+            canvas[r * 20 + c] = 255;
+        }
+    }
+    let img = make_strided_binary(16, 20, 7, &canvas);
+
+    // RetrievalMode::Tree must discover all 5 contours with exact parent/child/sibling links:
+    //   0: outer box (parent=-1, next=1, prev=-1, first_child=2)
+    //   1: 1-pixel dot at (17, 2) (parent=-1, next=4, prev=0, first_child=-1)
+    //   2: hole inside outer box (parent=0, next=-1, prev=-1, first_child=3)
+    //   3: inner island (parent=2, next=-1, prev=-1, first_child=-1)
+    //   4: border-touching 3x3 square (parent=-1, next=-1, prev=1, first_child=-1)
+    let tree_simple = find_contours(&img, RetrievalMode::Tree, ContourApprox::Simple).unwrap();
+    assert_eq!(tree_simple.contours.len(), 5);
+    assert_eq!(tree_simple.hierarchy.len(), 5);
+    assert_eq!(
+        tree_simple.hierarchy[0],
+        ContourHierarchy {
+            next: 1,
+            prev: -1,
+            first_child: 2,
+            parent: -1
+        }
+    );
+    assert_eq!(
+        tree_simple.hierarchy[1],
+        ContourHierarchy {
+            next: 4,
+            prev: 0,
+            first_child: -1,
+            parent: -1
+        }
+    );
+    assert_eq!(
+        tree_simple.hierarchy[2],
+        ContourHierarchy {
+            next: -1,
+            prev: -1,
+            first_child: 3,
+            parent: 0
+        }
+    );
+    assert_eq!(
+        tree_simple.hierarchy[3],
+        ContourHierarchy {
+            next: -1,
+            prev: -1,
+            first_child: -1,
+            parent: 2
+        }
+    );
+    assert_eq!(
+        tree_simple.hierarchy[4],
+        ContourHierarchy {
+            next: -1,
+            prev: 1,
+            first_child: -1,
+            parent: -1
+        }
+    );
+
+    // Outer box Simple contour has 4 corners, area = 12 * 12 = 144.0, perimeter = 48.0, bbox (1,1,13,13)
+    assert_eq!(tree_simple.contours[0].len(), 4);
+    assert!((contour_area(&tree_simple.contours[0]) - 144.0).abs() < 1e-9);
+    assert!((arc_length(&tree_simple.contours[0], true) - 48.0).abs() < 1e-9);
+    assert_eq!(
+        bounding_rect(&tree_simple.contours[0]),
+        Some(Rect::new(1, 1, 13, 13))
+    );
+    // 1-pixel dot
+    assert_eq!(tree_simple.contours[1], vec![Point::new(17, 2)]);
+    assert_eq!(contour_area(&tree_simple.contours[1]), 0.0);
+    assert_eq!(
+        bounding_rect(&tree_simple.contours[1]),
+        Some(Rect::new(17, 2, 1, 1))
+    );
+    // Inner island: 5x5 square -> Simple has 4 corners, area = 4*4 = 16.0, bbox (5,5,5,5)
+    assert_eq!(tree_simple.contours[3].len(), 4);
+    assert!((contour_area(&tree_simple.contours[3]) - 16.0).abs() < 1e-9);
+    assert_eq!(
+        bounding_rect(&tree_simple.contours[3]),
+        Some(Rect::new(5, 5, 5, 5))
+    );
+    // Border-touching 3x3 square at (17..=19, 13..=15) -> area = 2*2 = 4.0, bbox (17,13,3,3)
+    assert_eq!(tree_simple.contours[4].len(), 4);
+    assert!((contour_area(&tree_simple.contours[4]) - 4.0).abs() < 1e-9);
+    assert_eq!(
+        bounding_rect(&tree_simple.contours[4]),
+        Some(Rect::new(17, 13, 3, 3))
+    );
+
+    // RetrievalMode::External must return ONLY the 3 top-level outer contours (0, 1, 4),
+    // excluding BOTH the hole AND the inner island nested inside the hole!
+    let ext = find_contours(&img, RetrievalMode::External, ContourApprox::Simple).unwrap();
+    assert_eq!(ext.contours.len(), 3);
+    assert_eq!(ext.contours[0], tree_simple.contours[0]);
+    assert_eq!(ext.contours[1], tree_simple.contours[1]);
+    assert_eq!(ext.contours[2], tree_simple.contours[4]);
+    assert!(ext
+        .hierarchy
+        .iter()
+        .all(|h| h.parent == -1 && h.first_child == -1));
+
+    // RetrievalMode::List returns all 5 contours in flat sibling list
+    let list = find_contours(&img, RetrievalMode::List, ContourApprox::None).unwrap();
+    assert_eq!(list.contours.len(), 5);
+    assert_eq!(list.contours[0].len(), 48); // Full boundary of 13x13 box = 4 * 12 = 48 pixels
+    assert!(list
+        .hierarchy
+        .iter()
+        .all(|h| h.parent == -1 && h.first_child == -1));
+
+    // Verify `find_contours_into` matches `find_contours` bit-for-bit across reuse
+    let mut reuse_c = Vec::new();
+    let mut reuse_h = Vec::new();
+    let mut scratch = ScratchBuf::new();
+    find_contours_into(
+        &img,
+        RetrievalMode::Tree,
+        ContourApprox::Simple,
+        &mut reuse_c,
+        &mut reuse_h,
+        &mut scratch,
+    )
+    .unwrap();
+    assert_eq!(reuse_c, tree_simple.contours);
+    assert_eq!(reuse_h, tree_simple.hierarchy);
+
+    // 2. Geometry utilities: signed area, approx_poly_dp, convex_hull, draw_contours
+    let ccw_sq = [
+        Point::new(0, 0),
+        Point::new(10, 0),
+        Point::new(10, 10),
+        Point::new(0, 10),
+    ];
+    let cw_sq = [
+        Point::new(0, 0),
+        Point::new(0, 10),
+        Point::new(10, 10),
+        Point::new(10, 0),
+    ];
+    assert!((contour_area_signed(&ccw_sq) - 100.0).abs() < 1e-12);
+    assert!((contour_area_signed(&cw_sq) + 100.0).abs() < 1e-12);
+    assert!((arc_length(&ccw_sq, false) - 30.0).abs() < 1e-12);
+    assert!((arc_length(&ccw_sq, true) - 40.0).abs() < 1e-12);
+
+    // Ramer-Douglas-Peucker simplifies the 48-point box boundary back to 4 corners
+    let approx = approx_poly_dp(&list.contours[0], 0.5, true);
+    assert_eq!(approx.len(), 4);
+    assert!((contour_area(&approx) - 144.0).abs() < 1e-9);
+
+    // Open polyline RDP keeps sharp kink and drops collinear/near-collinear points
+    let open_line = [
+        Point::new(0, 0),
+        Point::new(5, 0),
+        Point::new(10, 1),
+        Point::new(15, 0),
+        Point::new(20, 0),
+    ];
+    assert_eq!(
+        approx_poly_dp(&open_line, 0.5, false),
+        vec![Point::new(0, 0), Point::new(10, 1), Point::new(20, 0)]
+    );
+    assert_eq!(
+        approx_poly_dp(&open_line, 2.0, false),
+        vec![Point::new(0, 0), Point::new(20, 0)]
+    );
+
+    // Convex hull with duplicates, interior points, and collinear edge points
+    let cloud = [
+        Point::new(0, 0),
+        Point::new(5, 0),
+        Point::new(10, 0),
+        Point::new(10, 0), // duplicate
+        Point::new(5, 5),  // interior
+        Point::new(10, 10),
+        Point::new(0, 10),
+        Point::new(0, 5), // collinear on edge
+    ];
+    let hull = convex_hull(&cloud);
+    assert_eq!(hull.len(), 4);
+    assert!((contour_area(&hull) - 100.0).abs() < 1e-12);
+    // Collinear-only set reduces to its 2 endpoints
+    assert_eq!(
+        convex_hull(&[Point::new(0, 0), Point::new(3, 3), Point::new(6, 6)]),
+        vec![Point::new(0, 0), Point::new(6, 6)]
+    );
+
+    // draw_contours filled (`thickness = -1`) and outline (`thickness = 1`)
+    let mut draw_dst = Mat::try_new(16, 20, 1).unwrap();
+    draw_contours(
+        &mut draw_dst,
+        &tree_simple.contours,
+        Some(3),
+        Scalar::all(200),
+        -1,
+    )
+    .unwrap();
+    assert_eq!(draw_dst.row_bytes(7)[7], 200); // interior of 5x5 inner island
+    assert_eq!(draw_dst.row_bytes(0)[0], 0); // outside
+    assert!(draw_contours(
+        &mut draw_dst,
+        &tree_simple.contours,
+        Some(99),
+        Scalar::all(1),
+        1
+    )
+    .is_err());
+
+    // Strong exception safety on invalid input
+    let snap_c = reuse_c.clone();
+    let snap_h = reuse_h.clone();
+    assert!(find_contours_into(
+        &Mat::empty(),
+        RetrievalMode::Tree,
+        ContourApprox::Simple,
+        &mut reuse_c,
+        &mut reuse_h,
+        &mut scratch,
+    )
+    .is_err());
+    assert_eq!(reuse_c, snap_c);
+    assert_eq!(reuse_h, snap_h);
 }

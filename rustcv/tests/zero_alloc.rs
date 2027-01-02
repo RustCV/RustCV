@@ -12,12 +12,13 @@ use rustcv::imgproc::{
     apply_color_map_into, blob_from_image_into, box_blur_into, calc_hist_channel_into,
     calc_hist_into, calc_hist_view_channel_into, calc_hist_view_into, canny_into, circle,
     clahe_into, connected_components_with_stats_into, cvt_color_into, dilate_into,
-    distance_transform_into, equalize_hist_into, erode_into, flip_into, gaussian_blur_into,
-    get_rotation_matrix_2d, get_structuring_element, letterbox_into, line, morphology_ex_into,
-    polylines, put_text, pyr_down_into, pyr_up_into, rectangle, remap_into, resize_into,
-    rotate_into, sharpen_into, sobel_into, threshold_into, warp_affine_into, warp_perspective_into,
-    BlobConfig, BlurKernel, BorderMode, ColorConversionCode, ColorMap, Connectivity, DistanceType,
-    FlipCode, Interpolation, MorphOp, MorphShape, Point, Rect, RotateCode, Scalar, ThresholdType,
+    distance_transform_into, equalize_hist_into, erode_into, find_contours_into, flip_into,
+    gaussian_blur_into, get_rotation_matrix_2d, get_structuring_element, letterbox_into, line,
+    morphology_ex_into, polylines, put_text, pyr_down_into, pyr_up_into, rectangle, remap_into,
+    resize_into, rotate_into, sharpen_into, sobel_into, threshold_into, warp_affine_into,
+    warp_perspective_into, BlobConfig, BlurKernel, BorderMode, ColorConversionCode, ColorMap,
+    Connectivity, ContourApprox, DistanceType, FlipCode, Interpolation, MorphOp, MorphShape, Point,
+    Rect, RetrievalMode, RotateCode, Scalar, ThresholdType,
 };
 
 struct CountingAllocator;
@@ -252,6 +253,26 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
     distance_transform_into(&strided_binary, &mut dst, DistanceType::L2, &mut scratch).unwrap();
     distance_transform_into(&strided_binary, &mut dst, DistanceType::L1, &mut scratch).unwrap();
     distance_transform_into(&strided_binary, &mut dst, DistanceType::C, &mut scratch).unwrap();
+    let mut contours_buf = Vec::new();
+    let mut hierarchy_buf = Vec::new();
+    find_contours_into(
+        &strided_binary,
+        RetrievalMode::Tree,
+        ContourApprox::None,
+        &mut contours_buf,
+        &mut hierarchy_buf,
+        &mut scratch,
+    )
+    .unwrap();
+    find_contours_into(
+        &strided_binary,
+        RetrievalMode::Tree,
+        ContourApprox::Simple,
+        &mut contours_buf,
+        &mut hierarchy_buf,
+        &mut scratch,
+    )
+    .unwrap();
     // Warm up fused AI blob dst buffer (160x160x3xF32 = 307_200 B)
     let mut blob_dst = Mat::empty();
     let yolov8_cfg = BlobConfig::yolov8(160, 160);
@@ -397,6 +418,33 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
         distance_transform_into(&strided_binary, &mut dst, DistanceType::L1, &mut scratch).unwrap();
         distance_transform_into(&strided_binary, &mut dst, DistanceType::L2, &mut scratch).unwrap();
         distance_transform_into(&strided_binary, &mut dst, DistanceType::C, &mut scratch).unwrap();
+        find_contours_into(
+            &strided_binary,
+            RetrievalMode::Tree,
+            ContourApprox::Simple,
+            &mut contours_buf,
+            &mut hierarchy_buf,
+            &mut scratch,
+        )
+        .unwrap();
+        find_contours_into(
+            &strided_binary,
+            RetrievalMode::Tree,
+            ContourApprox::None,
+            &mut contours_buf,
+            &mut hierarchy_buf,
+            &mut scratch,
+        )
+        .unwrap();
+        find_contours_into(
+            &strided_binary,
+            RetrievalMode::External,
+            ContourApprox::Simple,
+            &mut contours_buf,
+            &mut hierarchy_buf,
+            &mut scratch,
+        )
+        .unwrap();
 
         // v0.5.0 Stage 5: Fused AI / VLA blob preprocessing (CHW F32 + F16, Letterbox + Resize)
         blob_from_image_into(&strided_bgr, &mut blob_dst, &yolov8_cfg).unwrap();

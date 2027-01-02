@@ -17,6 +17,7 @@
 pub mod binary;
 pub mod blob;
 pub mod color;
+pub mod contours;
 pub mod drawing;
 pub mod filter;
 pub mod hist;
@@ -33,6 +34,11 @@ pub use binary::{
 };
 pub use blob::{blob_from_image, blob_from_image_into, BlobConfig, BlobResizeMode};
 pub use color::{cvt_color, cvt_color_into, ColorConversionCode};
+pub use contours::{
+    approx_poly_dp, arc_length, bounding_rect, contour_area, contour_area_signed, convex_hull,
+    draw_contours, find_contours, find_contours_into, ContourApprox, ContourHierarchy,
+    ContoursResult, RetrievalMode,
+};
 pub use drawing::{circle, line, polylines, put_text, rectangle, Point, Rect, Scalar};
 #[cfg(feature = "ttf-font")]
 pub use drawing::{put_text_with_font, Font};
