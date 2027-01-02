@@ -3,32 +3,38 @@
 
   # `rustcv-camera`
 
-  Cross-platform, synchronous, zero-copy camera capture engine and pluggable `CameraBackend` HAL powering [**RustCV**](https://github.com/RustCV/RustCV) ([rustcv.org](https://rustcv.org)).
+  Cross-platform camera capture library and pluggable `CameraBackend` interface powering [**RustCV**](https://github.com/RustCV/RustCV) ([rustcv.org](https://rustcv.org)).
 </div>
 
 ---
 
-## Features
+## Overview
 
-- **Pluggable Zero-Cost Camera HAL (`hal::CameraBackend`)**: `Camera<B: CameraBackend = PlatformBackend>` delivers zero-overhead static dispatch for native OS drivers while `impl CameraBackend for Box<dyn CameraBackend>` enables heterogeneous multi-camera containers and external ecosystem plugins (MCAP, LeRobot, ROS 2, Zenoh, Dora-rs, vendor SDKs).
-- **6 Built-In Native & Userspace Capture Backends**:
-  - **Linux (`V4L2`)**: Direct `ioctl` + `mmap` + `poll`/`eventfd` zero-copy capture with bounded queue/cancellation recovery and V4L2 `CameraControls`.
-  - **macOS (`AVFoundation`)**: Modular Objective-C bridge (`AVCaptureDeviceDiscoverySession`, `pthread_cond_timedwait`, discrete UVC FPS negotiation, Accelerate `vImage`).
-  - **Windows (`Media Foundation`)**: Synchronous MSMF (`YUYV`/`NV12`/`BGRA32`/`MJPEG`) with negative-pitch 2D stride safety, USB disconnect wakeups, and race-free MTA COM shutdown.
-  - **Android (`Camera2 NDK`, `API >= 24`)**: Zero-bindgen `libcamera2ndk` + `libmediandk` backend (`PlatformBackend` on `target_os = "android"`) with pure-Rust 0-`unsafe` `YUV_420_888 → NV12` packing.
-  - **Pure-Rust Userspace UVC (`--features uvc`)**: Cross-platform USB Video Class 1.1/1.5 `UvcBackend` via `nusb` (descriptor parser, 26/34/48-byte Probe/Commit, bounded `UvcPayloadAssembler` for `YUY2`/`NV12`/`Y16`/`MJPEG`, and `CameraControls`).
-  - **Experimental Linux `libcamera` (`--features libcamera`)**: Zero-extra-crate `LibcameraBackend` with pure-Rust DRM FourCC/colorimetry validation and page-aligned DMABUF C++17 bridge.
-- **Cross-Architecture SIMD & Bounded Parallel Decoding**: Bit-exact (`0 LSB`) ARM64 NEON, x86_64 AVX2, and RISC-V 64 branchless scalar `YUYV`/`NV12` decoders (`rustcv_camera::simd_backend()`), plus optional `parallel` feature sharing a bounded worker pool with `rustcv`.
-- **Zero-Alloc & Colorimetry-Aware Decoding + High-Bit-Depth/Compressed Transport**: Built-in `YUYV`, `NV12`, `BGRA32`, `RGB24`, `BGR24`, and direct zero-allocation `YCbCr → BGR` `MJPEG` decoders respecting `BT.601`/`BT.709`/`BT.2020` + `Limited`/`Full` ranges, automatic Annex K Huffman table (`DHT`) injection, strict `FrameDecodeLimits`, plus raw `PixelFormat::Y16` and `fcc::{H264, HEVC, H265}` transport.
-- **Device Discovery, Pre-Flight Permissions, Controls & Atomic Rollback**: `Camera::list_devices()` (with USB `bus_info`), `open_by_id()`, `permission_status()` / `request_permission()`, `timeout(Duration)` + `CancelHandle`, synchronous `CameraControls`, dual sensor/host timestamps + `StreamStats`, and atomic `set_resolution` rollback preserving stopped state.
+`rustcv-camera` provides a unified Rust API for discovering cameras, reading live frames, controlling hardware settings, and decoding common pixel formats across desktop and mobile platforms.
 
-## Quick Start
+- **Pluggable `CameraBackend` trait**: Swap between native OS drivers, userspace USB/UVC, synthetic test cameras, or custom backends through a single interface.
+- **Built-in platform backends**: Supports Linux (`V4L2`), macOS (`AVFoundation`), Windows (`Media Foundation`), and Android (`Camera2`), plus optional pure-Rust USB/UVC (`--features uvc` via `nusb`) and experimental Linux `libcamera` (`--features libcamera`).
+- **Format decoding & colorimetry**: Converts `YUYV`, `NV12`, `BGRA32`, `RGB24`, `BGR24`, and `MJPEG` into BGR frames while respecting `BT.601`, `BT.709`, and `BT.2020` color spaces and ranges and decode size limits; also exposes raw `Y16`, `H264`, and `H265` transport.
+- **Operational controls**: Includes device discovery (`list_devices`, `open_by_id`), OS permission checks, camera controls (exposure, gain, focus, white balance), timeouts, cross-thread cancellation (`CancelHandle`), sensor/host timestamps, stream statistics, and resolution-change rollback on error.
 
-### Device Discovery + Zero-Copy Capture with Timeout & CancelHandle
+## Installation & Optional Features
+
+```toml
+[dependencies]
+# Default: native OS backend with pure-Rust MJPEG and SIMD YUV decoding
+rustcv-camera = "0.5"
+
+# Optional features: userspace USB/UVC, Linux libcamera, parallel decode, turbojpeg, tracing
+# rustcv-camera = { version = "0.5", features = ["uvc", "parallel", "turbojpeg", "tracing"] }
+```
+
+## Usage
+
+### Device Discovery & Raw Frame Capture
 
 ```rust
-use std::time::Duration;
 use rustcv_camera::{Camera, CameraConfig};
+use std::time::Duration;
 
 fn main() -> rustcv_camera::Result<()> {
     println!("Permission: {:?}", Camera::permission_status());
@@ -54,18 +60,20 @@ fn main() -> rustcv_camera::Result<()> {
             frame.host_arrival_timestamp_us(),
         );
     }
+
     println!("Stats: {:?}", cam.stats());
     Ok(())
 }
 ```
 
-### OpenCV-Compatible API (Reusable `Mat`)
+### Decoded BGR Frame Capture (`VideoCapture`)
 
 ```rust
 use rustcv_camera::{CameraConfig, Mat, VideoCapture};
 
 fn main() -> rustcv_camera::Result<()> {
-    let mut cap = VideoCapture::open_with(0, CameraConfig::new().resolution(640, 480).max_fps())?;
+    let config = CameraConfig::new().resolution(640, 480).max_fps();
+    let mut cap = VideoCapture::open_with(0, config)?;
     let mut mat = Mat::new();
 
     while cap.read(&mut mat)? {
@@ -75,29 +83,16 @@ fn main() -> rustcv_camera::Result<()> {
 }
 ```
 
-## Optional Features
-
-```toml
-[dependencies]
-# Pure-Rust MJPEG (direct YCbCr -> BGR) and SIMD YUV decoding, zero C library dependencies on Linux
-rustcv-camera = "0.5"
-
-# Optional userspace UVC (nusb), experimental Linux libcamera, parallel YUV decode, turbojpeg, or tracing
-# rustcv-camera = { version = "0.5", features = ["uvc", "parallel", "turbojpeg", "tracing"] }
-```
-
 ## Diagnostics, Examples & Tests
 
 ```bash
-# Run hardware-free unit & UVC parser/assembler tests
 cargo test -p rustcv-camera --features uvc
-
-# One-command hardware diagnostics & 3-second jitter/drop profiler
 cargo run -p rustcv-doctor --features uvc -- --backend native
-cargo run -p rustcv-doctor --features uvc -- --backend uvc
-
-# Run live camera demos
 cargo run --release --example raw_camera_demo -p rustcv-camera
 cargo run --release --example zero_copy_demo -p rustcv-camera
 cargo run --release --example resolution_bench -p rustcv-camera
 ```
+
+## License
+
+Dual-licensed under either [Apache License, Version 2.0](https://github.com/RustCV/RustCV/blob/main/LICENSE-APACHE) or [MIT License](https://github.com/RustCV/RustCV/blob/main/LICENSE-MIT), at your option.
