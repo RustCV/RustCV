@@ -462,16 +462,18 @@ fn decode_reader<R: BufRead + Seek>(
 }
 
 /// Stage 4 (post-conversion output layout check): Validate `i32` OpenCV dimensions, stride,
-/// and final `Mat` byte footprint against `max_alloc_bytes`.
+/// and final `Mat` byte footprint (`width * height * channels * elem_type.byte_size()`) against
+/// `max_alloc_bytes`.
 ///
 /// Channel expansion during conversion (e.g., decoding 1-channel grayscale as 3-channel
-/// `ImreadMode::Color`, or promoting 2-channel `La8` to 4-channel `BGRA32` under
+/// `ImreadMode::Color`, or promoting 2-channel `La8`/`La16` to 4-channel `BGRA32`/`BGRA16` under
 /// `ImreadMode::Unchanged`) can multiply memory usage by 2×–3× beyond `decoder.total_bytes()`,
 /// so this final check prevents expanded buffers from breaching `max_alloc_bytes`.
 fn checked_output_layout(
     width: u32,
     height: u32,
     channels: u8,
+    elem_type: ElementType,
     max_alloc_bytes: u64,
 ) -> Result<(i32, i32, usize)> {
     let cols = i32::try_from(width).map_err(|_| {
@@ -480,9 +482,11 @@ fn checked_output_layout(
     let rows = i32::try_from(height).map_err(|_| {
         RustCvError::InvalidDimensions(format!("image height {height} exceeds i32::MAX"))
     })?;
+    let elem_bytes = elem_type.byte_size();
     let total_bytes = u64::from(width)
         .checked_mul(u64::from(height))
         .and_then(|px| px.checked_mul(u64::from(channels)))
+        .and_then(|samples| samples.checked_mul(elem_bytes as u64))
         .ok_or_else(|| {
             RustCvError::MemoryLimitExceeded("output image byte size overflow".to_string())
         })?;
@@ -493,15 +497,30 @@ fn checked_output_layout(
     }
     let step = (width as usize)
         .checked_mul(channels as usize)
+        .and_then(|row_samples| row_samples.checked_mul(elem_bytes))
         .ok_or_else(|| RustCvError::InvalidDimensions("row stride overflow".to_string()))?;
     Ok((rows, cols, step))
 }
 
-/// Dispatch a decoded `DynamicImage` to the target `U8` [`Mat`] layout according to [`ImreadMode`].
+/// Fallibly allocate an output byte buffer for decoded 16-bit rasters without aborting on OOM.
+fn try_alloc_decode_buf(total_bytes: usize) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    data.try_reserve_exact(total_bytes).map_err(|_| {
+        RustCvError::MemoryLimitExceeded(format!(
+            "failed to allocate {total_bytes} bytes for decoded image buffer"
+        ))
+    })?;
+    Ok(data)
+}
+
+/// Dispatch a decoded `DynamicImage` to the target [`Mat`] layout according to [`ImreadMode`].
 ///
-/// Under [`ImreadMode::Unchanged`], grayscale sources (`L8`/`L16`) remain 1-channel, any
-/// alpha-bearing source (`La*`/`Rgba*`) is preserved as 4-channel `BGRA32`, and all other
-/// color types default to 3-channel `BGR24`.
+/// - [`ImreadMode::Color`]: 3-channel 8-bit `BGR24` (16-bit sources deterministically downscaled).
+/// - [`ImreadMode::Grayscale`]: 1-channel 8-bit grayscale (16-bit sources deterministically downscaled).
+/// - [`ImreadMode::Unchanged`]: preserves 16-bit depth as native-endian `ElementType::U16` for
+///   `L16` (1ch), `Rgb16` (3ch BGR), and `La16`/`Rgba16` (4ch BGRA), and yields `ElementType::U8`
+///   for 8-bit and floating-point sources (`L8` -> 1ch, `La8`/`Rgba8`/`Rgba32F` -> 4ch BGRA,
+///   others -> 3ch BGR).
 fn dynamic_image_to_mat(
     img: image::DynamicImage,
     mode: ImreadMode,
@@ -511,14 +530,15 @@ fn dynamic_image_to_mat(
         ImreadMode::Color => dynamic_image_to_bgr(img, max_alloc_bytes),
         ImreadMode::Grayscale => dynamic_image_to_gray(img, max_alloc_bytes),
         ImreadMode::Unchanged => match img.color() {
-            image::ColorType::L8 | image::ColorType::L16 => {
-                dynamic_image_to_gray(img, max_alloc_bytes)
+            image::ColorType::L8 => dynamic_image_to_gray(img, max_alloc_bytes),
+            image::ColorType::L16 => dynamic_image_to_gray16(img, max_alloc_bytes),
+            image::ColorType::Rgb16 => dynamic_image_to_bgr16(img, max_alloc_bytes),
+            image::ColorType::La16 | image::ColorType::Rgba16 => {
+                dynamic_image_to_bgra16(img, max_alloc_bytes)
             }
-            image::ColorType::La8
-            | image::ColorType::La16
-            | image::ColorType::Rgba8
-            | image::ColorType::Rgba16
-            | image::ColorType::Rgba32F => dynamic_image_to_bgra(img, max_alloc_bytes),
+            image::ColorType::La8 | image::ColorType::Rgba8 | image::ColorType::Rgba32F => {
+                dynamic_image_to_bgra(img, max_alloc_bytes)
+            }
             _ => dynamic_image_to_bgr(img, max_alloc_bytes),
         },
     }
@@ -527,7 +547,13 @@ fn dynamic_image_to_mat(
 /// Convert a `DynamicImage` into a tightly packed 1-channel `U8` grayscale [`Mat`],
 /// transferring ownership of the underlying `Vec<u8>` directly without an extra copy.
 fn dynamic_image_to_gray(img: image::DynamicImage, max_alloc_bytes: u64) -> Result<Mat> {
-    let (rows, cols, step) = checked_output_layout(img.width(), img.height(), 1, max_alloc_bytes)?;
+    let (rows, cols, step) = checked_output_layout(
+        img.width(),
+        img.height(),
+        1,
+        ElementType::U8,
+        max_alloc_bytes,
+    )?;
     let data = img.into_luma8().into_raw();
     Mat::from_raw_parts(data, rows, cols, step, 1, ElementType::U8)
 }
@@ -535,7 +561,13 @@ fn dynamic_image_to_gray(img: image::DynamicImage, max_alloc_bytes: u64) -> Resu
 /// Convert a `DynamicImage` into a tightly packed 3-channel `BGR24` [`Mat`] with zero extra
 /// allocation by swapping `R ↔ B` in-place on the owned RGB buffer.
 fn dynamic_image_to_bgr(img: image::DynamicImage, max_alloc_bytes: u64) -> Result<Mat> {
-    let (rows, cols, step) = checked_output_layout(img.width(), img.height(), 3, max_alloc_bytes)?;
+    let (rows, cols, step) = checked_output_layout(
+        img.width(),
+        img.height(),
+        3,
+        ElementType::U8,
+        max_alloc_bytes,
+    )?;
     // Take ownership of the tightly packed RGB `Vec<u8>` (zero-copy when already `ImageRgb8`),
     // then reinterpret it as fixed-width `[u8; 3]` pixel chunks via `as_chunks_mut::<3>()`.
     // Swapping indices 0 and 2 (`R ↔ B`, leaving `G` untouched) converts RGB → BGR directly
@@ -552,7 +584,13 @@ fn dynamic_image_to_bgr(img: image::DynamicImage, max_alloc_bytes: u64) -> Resul
 /// Convert a `DynamicImage` into a tightly packed 4-channel `BGRA32` [`Mat`] with zero extra
 /// allocation by swapping `R ↔ B` in-place on the owned RGBA buffer.
 fn dynamic_image_to_bgra(img: image::DynamicImage, max_alloc_bytes: u64) -> Result<Mat> {
-    let (rows, cols, step) = checked_output_layout(img.width(), img.height(), 4, max_alloc_bytes)?;
+    let (rows, cols, step) = checked_output_layout(
+        img.width(),
+        img.height(),
+        4,
+        ElementType::U8,
+        max_alloc_bytes,
+    )?;
     // Take ownership of the tightly packed RGBA `Vec<u8>` (zero-copy when already `ImageRgba8`),
     // chunk it into `&mut [[u8; 4]]` via `as_chunks_mut::<4>()`, and swap indices 0 and 2
     // (`R ↔ B`) in place while preserving `G` (index 1) and `A` (index 3). This avoids
@@ -563,4 +601,74 @@ fn dynamic_image_to_bgra(img: image::DynamicImage, max_alloc_bytes: u64) -> Resu
         px.swap(0, 2);
     }
     Mat::from_raw_parts(data, rows, cols, step, 4, ElementType::U8)
+}
+
+/// Convert a 16-bit grayscale `DynamicImage` (`L16`) into a tightly packed 1-channel
+/// native-endian `ElementType::U16` [`Mat`].
+fn dynamic_image_to_gray16(img: image::DynamicImage, max_alloc_bytes: u64) -> Result<Mat> {
+    let (rows, cols, step) = checked_output_layout(
+        img.width(),
+        img.height(),
+        1,
+        ElementType::U16,
+        max_alloc_bytes,
+    )?;
+    let raw = img.into_luma16().into_raw();
+    let total_bytes = (rows as usize)
+        .checked_mul(step)
+        .ok_or_else(|| RustCvError::MemoryLimitExceeded("U16 buffer size overflow".to_string()))?;
+    let mut data = try_alloc_decode_buf(total_bytes)?;
+    for sample in raw {
+        data.extend_from_slice(&sample.to_ne_bytes());
+    }
+    Mat::from_raw_parts(data, rows, cols, step, 1, ElementType::U16)
+}
+
+/// Convert a 16-bit RGB `DynamicImage` (`Rgb16`) into a tightly packed 3-channel native-endian
+/// `ElementType::U16` [`Mat`] in OpenCV `BGR` channel order.
+fn dynamic_image_to_bgr16(img: image::DynamicImage, max_alloc_bytes: u64) -> Result<Mat> {
+    let (rows, cols, step) = checked_output_layout(
+        img.width(),
+        img.height(),
+        3,
+        ElementType::U16,
+        max_alloc_bytes,
+    )?;
+    let raw = img.into_rgb16().into_raw();
+    let total_bytes = (rows as usize)
+        .checked_mul(step)
+        .ok_or_else(|| RustCvError::MemoryLimitExceeded("U16 buffer size overflow".to_string()))?;
+    let mut data = try_alloc_decode_buf(total_bytes)?;
+    let (pixels, _) = raw.as_chunks::<3>();
+    for &[r, g, b] in pixels {
+        data.extend_from_slice(&b.to_ne_bytes());
+        data.extend_from_slice(&g.to_ne_bytes());
+        data.extend_from_slice(&r.to_ne_bytes());
+    }
+    Mat::from_raw_parts(data, rows, cols, step, 3, ElementType::U16)
+}
+
+/// Convert a 16-bit alpha-bearing `DynamicImage` (`La16`/`Rgba16`) into a tightly packed
+/// 4-channel native-endian `ElementType::U16` [`Mat`] in OpenCV `BGRA` channel order.
+fn dynamic_image_to_bgra16(img: image::DynamicImage, max_alloc_bytes: u64) -> Result<Mat> {
+    let (rows, cols, step) = checked_output_layout(
+        img.width(),
+        img.height(),
+        4,
+        ElementType::U16,
+        max_alloc_bytes,
+    )?;
+    let raw = img.into_rgba16().into_raw();
+    let total_bytes = (rows as usize)
+        .checked_mul(step)
+        .ok_or_else(|| RustCvError::MemoryLimitExceeded("U16 buffer size overflow".to_string()))?;
+    let mut data = try_alloc_decode_buf(total_bytes)?;
+    let (pixels, _) = raw.as_chunks::<4>();
+    for &[r, g, b, a] in pixels {
+        data.extend_from_slice(&b.to_ne_bytes());
+        data.extend_from_slice(&g.to_ne_bytes());
+        data.extend_from_slice(&r.to_ne_bytes());
+        data.extend_from_slice(&a.to_ne_bytes());
+    }
+    Mat::from_raw_parts(data, rows, cols, step, 4, ElementType::U16)
 }

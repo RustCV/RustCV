@@ -328,16 +328,26 @@ fn encode_rejects_empty_and_unsupported_mats() {
     ));
 
     let u16_mat = Mat::try_new_with_type(4, 4, 1, ElementType::U16).unwrap();
-    assert!(matches!(
-        imencode(ImageFormat::Png, &u16_mat),
-        Err(RustCvError::UnsupportedFormat(_))
-    ));
+    for fmt in [ImageFormat::Jpeg, ImageFormat::Bmp] {
+        assert!(
+            matches!(
+                imencode(fmt, &u16_mat),
+                Err(RustCvError::UnsupportedFormat(_))
+            ),
+            "expected UnsupportedFormat for U16 with {fmt:?}"
+        );
+    }
 
-    let f32_mat = Mat::try_new_with_type(4, 4, 1, ElementType::F32).unwrap();
-    assert!(matches!(
-        imencode(ImageFormat::Png, &f32_mat),
-        Err(RustCvError::UnsupportedFormat(_))
-    ));
+    for bad_ty in [ElementType::I16, ElementType::F16, ElementType::F32] {
+        let unsupported = Mat::try_new_with_type(4, 4, 1, bad_ty).unwrap();
+        assert!(
+            matches!(
+                imencode(ImageFormat::Png, &unsupported),
+                Err(RustCvError::UnsupportedFormat(_))
+            ),
+            "expected UnsupportedFormat for {bad_ty:?} PNG"
+        );
+    }
 
     let mut bad_channels = Mat::try_new(4, 4, 3).unwrap();
     bad_channels.channels = 2;
@@ -946,4 +956,257 @@ fn png_oversized_exif_chunk_rejected_before_triple_clone() {
     // Base PNG without oversized eXIf still decodes cleanly under the same limit.
     let decoded = imdecode_with_limits(&base_png, ImreadMode::Color, &limits).unwrap();
     assert_eq!((decoded.rows, decoded.cols), (1, 1));
+}
+
+// ─── Wave 2 Stage 1: 16-Bit PNG (`ElementType::U16`) Read & Write ─────────
+
+fn make_strided_u16(rows: i32, cols: i32, channels: u8, pad_bytes: usize) -> Mat {
+    let ch = usize::from(channels);
+    let row_bytes = (cols as usize) * ch * 2;
+    let step = row_bytes + pad_bytes;
+    let mut data = vec![0xA5u8; (rows as usize) * step];
+    for y in 0..rows as usize {
+        for x in 0..cols as usize {
+            for c in 0..ch {
+                let v: u16 = match (y, x, c) {
+                    (0, 0, 0) => 0,
+                    (0, 1, 0) => 1,
+                    (0, 2, 0) => 255,
+                    (0, 3, 0) => 256,
+                    (1, 0, 0) => 32_767,
+                    (1, 1, 0) => 32_768,
+                    (1, 2, 0) => 65_534,
+                    (1, 3, 0) => 65_535,
+                    _ => ((y * 4099 + x * 2053 + c * 17_389 + 137) & 0xFFFF) as u16,
+                };
+                let off = y * step + (x * ch + c) * 2;
+                data[off..off + 2].copy_from_slice(&v.to_ne_bytes());
+            }
+        }
+    }
+    Mat::from_raw_parts(data, rows, cols, step, channels, ElementType::U16).unwrap()
+}
+
+fn png_crc32(chunk_type: &[u8; 4], payload: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in chunk_type.iter().chain(payload.iter()) {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+fn inject_png_exif_orientation(base_png: &[u8], orientation: u8) -> Vec<u8> {
+    assert!(base_png.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
+    let ihdr_end = 33usize;
+    // Standard raw TIFF EXIF payload for PNG `eXIf` chunk (no "Exif\0\0" JPEG APP1 prefix).
+    let exif_payload: [u8; 26] = [
+        b'I',
+        b'I',
+        0x2A,
+        0x00,
+        0x08,
+        0x00,
+        0x00,
+        0x00, // Little-endian TIFF header
+        0x01,
+        0x00, // 1 IFD0 entry
+        0x12,
+        0x01, // Tag 0x0112 (Orientation)
+        0x03,
+        0x00, // Type SHORT
+        0x01,
+        0x00,
+        0x00,
+        0x00, // Count = 1
+        orientation,
+        0x00,
+        0x00,
+        0x00, // Orientation value (1..=8)
+        0x00,
+        0x00,
+        0x00,
+        0x00, // Next IFD offset = 0
+    ];
+    let crc = png_crc32(b"eXIf", &exif_payload);
+    let mut out = Vec::with_capacity(base_png.len() + 12 + exif_payload.len());
+    out.extend_from_slice(&base_png[..ihdr_end]);
+    out.extend_from_slice(&(exif_payload.len() as u32).to_be_bytes());
+    out.extend_from_slice(b"eXIf");
+    out.extend_from_slice(&exif_payload);
+    out.extend_from_slice(&crc.to_be_bytes());
+    out.extend_from_slice(&base_png[ihdr_end..]);
+    out
+}
+
+#[test]
+fn png_16bit_lossless_roundtrip_strided_luma16_bgr16_bgra16() {
+    for &ch in &[1u8, 3, 4] {
+        for &pad in &[0usize, 10] {
+            let src = make_strided_u16(6, 8, ch, pad);
+            let encoded = imencode(ImageFormat::Png, &src).unwrap();
+            let decoded = imdecode(&encoded, ImreadMode::Unchanged).unwrap();
+            assert_eq!(decoded.elem_type, ElementType::U16);
+            assert_eq!(decoded.channels, ch);
+            assert!(decoded.is_continuous());
+            assert_mats_equal(&src, &decoded);
+
+            let file = TempFile::new(&format!("png16_ch{ch}_pad{pad}"), "png");
+            imwrite(&file.0, &src).unwrap();
+            let from_disk = imread_with_mode(&file.0, ImreadMode::Unchanged).unwrap();
+            assert_eq!(from_disk.elem_type, ElementType::U16);
+            assert_mats_equal(&src, &from_disk);
+        }
+    }
+}
+
+#[test]
+fn png_16bit_downconversion_color_and_grayscale_modes() {
+    // 16-bit BGR pixel with distinct high/low bytes verifying channel order and >> 8 downscale.
+    let mut src = Mat::try_new_with_type(2, 3, 3, ElementType::U16).unwrap();
+    let sample_bgr: [u16; 3] = [0x1234, 0x8000, 0xFEDC];
+    for r in 0..2 {
+        let row = src.row_bytes_mut(r);
+        for c in 0..3usize {
+            row[c * 6..c * 6 + 2].copy_from_slice(&sample_bgr[0].to_ne_bytes());
+            row[c * 6 + 2..c * 6 + 4].copy_from_slice(&sample_bgr[1].to_ne_bytes());
+            row[c * 6 + 4..c * 6 + 6].copy_from_slice(&sample_bgr[2].to_ne_bytes());
+        }
+    }
+
+    let png = imencode(ImageFormat::Png, &src).unwrap();
+
+    let color = imdecode(&png, ImreadMode::Color).unwrap();
+    assert_eq!((color.rows, color.cols, color.channels), (2, 3, 3));
+    assert_eq!(color.elem_type, ElementType::U8);
+    assert_eq!(color.at_bgr(0, 0), Some([0x12, 0x80, 0xFE]));
+
+    let gray = imdecode(&png, ImreadMode::Grayscale).unwrap();
+    assert_eq!((gray.rows, gray.cols, gray.channels), (2, 3, 1));
+    assert_eq!(gray.elem_type, ElementType::U8);
+
+    // 16-bit grayscale downconverted under Color -> 3ch U8, Grayscale -> 1ch U8.
+    let mut g16 = Mat::try_new_with_type(2, 2, 1, ElementType::U16).unwrap();
+    for r in 0..2 {
+        for c in 0..2usize {
+            g16.row_bytes_mut(r)[c * 2..c * 2 + 2].copy_from_slice(&0xAB55u16.to_ne_bytes());
+        }
+    }
+    let g16_png = imencode(ImageFormat::Png, &g16).unwrap();
+    let g_as_gray = imdecode(&g16_png, ImreadMode::Grayscale).unwrap();
+    assert_eq!(g_as_gray.elem_type, ElementType::U8);
+    assert_eq!(g_as_gray.channels, 1);
+    assert_eq!(g_as_gray.row_bytes(0)[0], 0xAB);
+
+    let g_as_color = imdecode(&g16_png, ImreadMode::Color).unwrap();
+    assert_eq!(g_as_color.elem_type, ElementType::U8);
+    assert_eq!(g_as_color.channels, 3);
+    assert_eq!(g_as_color.at_bgr(0, 0), Some([0xAB, 0xAB, 0xAB]));
+}
+
+#[test]
+fn png_16bit_exif_orientations_and_decode_limits() {
+    // 4x2 (cols=4, rows=2) 16-bit BGR image with unique 16-bit corner markers.
+    let mut src = Mat::try_new_with_type(2, 4, 3, ElementType::U16).unwrap();
+    let set_px = |m: &mut Mat, r: i32, c: usize, bgr: [u16; 3]| {
+        let row = m.row_bytes_mut(r);
+        row[c * 6..c * 6 + 2].copy_from_slice(&bgr[0].to_ne_bytes());
+        row[c * 6 + 2..c * 6 + 4].copy_from_slice(&bgr[1].to_ne_bytes());
+        row[c * 6 + 4..c * 6 + 6].copy_from_slice(&bgr[2].to_ne_bytes());
+    };
+    let get_px = |m: &Mat, r: i32, c: usize| -> [u16; 3] {
+        let row = m.row_bytes(r);
+        [
+            u16::from_ne_bytes([row[c * 6], row[c * 6 + 1]]),
+            u16::from_ne_bytes([row[c * 6 + 2], row[c * 6 + 3]]),
+            u16::from_ne_bytes([row[c * 6 + 4], row[c * 6 + 5]]),
+        ]
+    };
+
+    let tl = [0x1111, 0x2222, 0x3333];
+    let tr = [0x4444, 0x5555, 0x6666];
+    let bl = [0x7777, 0x8888, 0x9999];
+    let br = [0xAAAA, 0xBBBB, 0xCCCC];
+    set_px(&mut src, 0, 0, tl);
+    set_px(&mut src, 0, 3, tr);
+    set_px(&mut src, 1, 0, bl);
+    set_px(&mut src, 1, 3, br);
+
+    let base_png = imencode(ImageFormat::Png, &src).unwrap();
+
+    // Orientation 6 (Rotate90CW): 4x2 -> 2x4 (cols=2, rows=4), TL moves to top-right (0, 1),
+    // BL moves to top-left (0, 0), TR moves to bottom-right (3, 1), BR moves to bottom-left (3, 0).
+    let rot90_png = inject_png_exif_orientation(&base_png, 6);
+    let rot90 = imdecode(&rot90_png, ImreadMode::Unchanged).unwrap();
+    assert_eq!(rot90.elem_type, ElementType::U16);
+    assert_eq!((rot90.rows, rot90.cols, rot90.channels), (4, 2, 3));
+    assert_eq!(get_px(&rot90, 0, 0), bl);
+    assert_eq!(get_px(&rot90, 0, 1), tl);
+    assert_eq!(get_px(&rot90, 3, 0), br);
+    assert_eq!(get_px(&rot90, 3, 1), tr);
+
+    // Orientation 3 (Rotate180): 4x2 -> 4x2, TL and BR swap.
+    let rot180_png = inject_png_exif_orientation(&base_png, 3);
+    let rot180 = imdecode(&rot180_png, ImreadMode::Unchanged).unwrap();
+    assert_eq!(rot180.elem_type, ElementType::U16);
+    assert_eq!((rot180.rows, rot180.cols), (2, 4));
+    assert_eq!(get_px(&rot180, 0, 0), br);
+    assert_eq!(get_px(&rot180, 1, 3), tl);
+
+    // All 8 orientations preserve `ElementType::U16` and exact oriented dimensions.
+    for orientation in 1u8..=8 {
+        let oriented_png = inject_png_exif_orientation(&base_png, orientation);
+        let dec = imdecode(&oriented_png, ImreadMode::Unchanged).unwrap();
+        assert_eq!(dec.elem_type, ElementType::U16);
+        let (exp_r, exp_c) = if orientation >= 5 { (4, 2) } else { (2, 4) };
+        assert_eq!(
+            (dec.rows, dec.cols),
+            (exp_r, exp_c),
+            "16-bit PNG orientation {orientation} dimensions mismatch"
+        );
+    }
+
+    // `ImageDecodeLimits`: 4 * 2 * 3 * 2 = 48 bytes for U16 BGR.
+    // A 47-byte allocation limit must reject, while a generous limit accepts.
+    let too_tight = ImageDecodeLimits::default().with_max_alloc_bytes(47);
+    assert!(matches!(
+        imdecode_with_limits(&base_png, ImreadMode::Unchanged, &too_tight),
+        Err(RustCvError::MemoryLimitExceeded(_))
+    ));
+    let exact_or_more = ImageDecodeLimits::default().with_max_alloc_bytes(4096);
+    let ok = imdecode_with_limits(&base_png, ImreadMode::Unchanged, &exact_or_more).unwrap();
+    assert_eq!(ok.elem_type, ElementType::U16);
+    assert_eq!(ok.data.len(), 48);
+}
+
+#[test]
+fn non_png_formats_reject_u16_without_touching_files() {
+    let u16_mat = make_strided_u16(4, 4, 3, 4);
+
+    // Existing file must NOT be truncated or overwritten when `imwrite` rejects `U16` on JPEG/BMP.
+    for ext in ["jpg", "bmp"] {
+        let existing = TempFile::new(&format!("u16_keep_{ext}"), ext);
+        std::fs::write(&existing.0, b"EXISTING_SENTINEL").unwrap();
+        let err = imwrite(&existing.0, &u16_mat);
+        assert!(
+            matches!(err, Err(RustCvError::UnsupportedFormat(_))),
+            "expected UnsupportedFormat for U16 .{ext}, got {err:?}"
+        );
+        assert_eq!(std::fs::read(&existing.0).unwrap(), b"EXISTING_SENTINEL");
+
+        // Non-existent file must NOT be created.
+        let fresh = TempFile::new(&format!("u16_nocreate_{ext}"), ext);
+        let _ = std::fs::remove_file(&fresh.0);
+        assert!(matches!(
+            imwrite(&fresh.0, &u16_mat),
+            Err(RustCvError::UnsupportedFormat(_))
+        ));
+        assert!(!fresh.0.exists(), "failed U16 .{ext} imwrite created file");
+    }
 }

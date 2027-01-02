@@ -72,12 +72,17 @@ impl Drop for TempFileGuard {
     }
 }
 
-/// Save a `U8` [`Mat`] (1-channel grayscale, 3-channel `BGR24`, or 4-channel `BGRA32`) to a file.
+/// Save a [`Mat`] (`U8` for PNG/JPEG/BMP, or `U16` for 16-bit PNG; 1, 3, or 4 channels) to a file.
 ///
 /// The container format is inferred from the file extension (`.png`, `.jpg`/`.jpeg`, `.bmp`).
 /// Row stride padding (`mat.step > mat.row_byte_width()`) is packed transparently via
 /// [`Mat::try_row_bytes`]. When writing a 4-channel `BGRA32` matrix to JPEG, the alpha channel
 /// is dropped automatically because baseline JPEG has no alpha plane.
+///
+/// `ElementType::U16` matrices are supported exclusively for lossless 16-bit PNG output
+/// (`Luma16`, `Rgb16`, `Rgba16` with automatic `BGR(A) → RGB(A)` channel swizzling); attempting
+/// to save a `U16` matrix to JPEG or BMP returns [`RustCvError::UnsupportedFormat`] before
+/// creating or modifying any file on disk.
 ///
 /// Writes atomically via a unique sibling temporary file (`create_new(true)`) followed by
 /// `std::fs::rename`, so a failed encode or I/O error never truncates or destroys an existing
@@ -85,7 +90,8 @@ impl Drop for TempFileGuard {
 ///
 /// # Errors
 /// Returns [`RustCvError::InvalidDimensions`] if `mat` is empty or has invalid/truncated row
-/// storage, [`RustCvError::UnsupportedFormat`] if `mat.elem_type != ElementType::U8`,
+/// storage, [`RustCvError::UnsupportedFormat`] if `mat.elem_type` is unsupported for the target
+/// format (only `U8` for JPEG/BMP, `U8` or `U16` for PNG) or layout is not `Hwc`,
 /// [`RustCvError::UnsupportedChannels`] if `mat.channels` is not `1`, `3`, or `4`,
 /// [`RustCvError::MemoryLimitExceeded`] if allocating the packed staging buffer fails,
 /// [`RustCvError::Io`] if writing the file fails, or [`RustCvError::ImageCodec`] if encoding fails.
@@ -97,7 +103,7 @@ pub fn imwrite<P: AsRef<Path>>(path: P, mat: &Mat) -> Result<()> {
 
     let path_ref = path.as_ref();
     let format = image::ImageFormat::from_path(path_ref).map_err(map_image_error)?;
-    let img = mat_to_dynamic_image(mat)?;
+    let img = mat_to_dynamic_image(mat, format)?;
     // Baseline JFIF/JPEG supports only 1-channel grayscale and 3-channel RGB/YCbCr; `image` 0.25
     // rejects `DynamicImage::ImageRgba8` when saving to JPEG rather than silently ignoring alpha.
     // Drop the alpha plane via `into_rgb8()` (non-premultiplied) for OpenCV `cv::imwrite` parity,
@@ -157,21 +163,24 @@ pub fn imwrite<P: AsRef<Path>>(path: P, mat: &Mat) -> Result<()> {
     Ok(())
 }
 
-/// Encode a `U8` [`Mat`] (1-channel grayscale, 3-channel `BGR24`, or 4-channel `BGRA32`) into bytes.
+/// Encode a [`Mat`] (`U8` for PNG/JPEG/BMP, or `U16` for 16-bit PNG; 1, 3, or 4 channels) into bytes.
 ///
 /// Supports [`ImageFormat::Png`], [`ImageFormat::Jpeg`], and [`ImageFormat::Bmp`].
 /// Row stride padding (`mat.step > mat.row_byte_width()`) is packed transparently via
 /// [`Mat::try_row_bytes`]. When encoding a 4-channel `BGRA32` matrix as [`ImageFormat::Jpeg`],
 /// the alpha channel is dropped automatically because baseline JPEG has no alpha plane.
+/// `ElementType::U16` matrices are supported exclusively for [`ImageFormat::Png`].
 ///
 /// # Errors
 /// Returns [`RustCvError::InvalidDimensions`] if `mat` is empty or has invalid/truncated row
-/// storage, [`RustCvError::UnsupportedFormat`] if `mat.elem_type != ElementType::U8`,
+/// storage, [`RustCvError::UnsupportedFormat`] if `mat.elem_type` is unsupported for `format`
+/// (only `U8` for JPEG/BMP, `U8` or `U16` for PNG) or layout is not `Hwc`,
 /// [`RustCvError::UnsupportedChannels`] if `mat.channels` is not `1`, `3`, or `4`,
 /// [`RustCvError::MemoryLimitExceeded`] if allocating the packed staging buffer fails, or
 /// [`RustCvError::ImageCodec`] if the container encoder fails.
 pub fn imencode(format: ImageFormat, mat: &Mat) -> Result<Vec<u8>> {
-    let img = mat_to_dynamic_image(mat)?;
+    let img_format = format.into_image_format();
+    let img = mat_to_dynamic_image(mat, img_format)?;
     // Drop alpha on 4-channel `BGRA32` inputs when targeting JPEG: JFIF/JPEG has no alpha channel
     // and `image` 0.25 errors on `ImageRgba8` JPEG writes. Converting to `ImageRgb8` strips the
     // alpha byte cleanly without premultiplication, matching OpenCV's `cv::imencode` behavior.
@@ -181,7 +190,7 @@ pub fn imencode(format: ImageFormat, mat: &Mat) -> Result<Vec<u8>> {
         img
     };
     let mut out = Vec::new();
-    img.write_to(&mut Cursor::new(&mut out), format.into_image_format())
+    img.write_to(&mut Cursor::new(&mut out), img_format)
         .map_err(map_image_error)?;
     Ok(out)
 }
@@ -197,25 +206,44 @@ pub(super) fn try_alloc_encode_buf(total: usize) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// Convert a `U8` [`Mat`] (1ch grayscale, 3ch `BGR24`, or 4ch `BGRA32`) into a tightly packed
-/// `image::DynamicImage` suitable for container encoding.
+/// Fallibly pre-allocate a staging `u16` buffer for 16-bit PNG encoding without aborting on OOM.
+fn try_alloc_encode_buf_u16(total_samples: usize) -> Result<Vec<u16>> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(total_samples).map_err(|_| {
+        RustCvError::MemoryLimitExceeded(format!(
+            "failed to allocate {} bytes for 16-bit image encoding",
+            total_samples.saturating_mul(2)
+        ))
+    })?;
+    Ok(buf)
+}
+
+/// Convert a [`Mat`] (`U8` for PNG/JPEG/BMP, or `U16` for PNG; 1, 3, or 4 channels) into a
+/// tightly packed `image::DynamicImage` suitable for container encoding.
 ///
 /// The `image` crate's `*Image::from_raw` constructors strictly require contiguous buffers of
 /// exact length `width * height * channels` with zero inter-row padding. Because a [`Mat`] may
 /// carry alignment stride padding (`mat.step > mat.row_byte_width()`), every branch iterates
 /// scanlines via [`Mat::try_row_bytes`], which simultaneously validates buffer bounds and slices
-/// strictly the active `cols * channels` payload bytes—skipping trailing stride padding.
-fn mat_to_dynamic_image(mat: &Mat) -> Result<image::DynamicImage> {
+/// strictly the active payload bytes—skipping trailing stride padding.
+fn mat_to_dynamic_image(mat: &Mat, format: image::ImageFormat) -> Result<image::DynamicImage> {
     if mat.is_empty() {
         return Err(RustCvError::InvalidDimensions(
             "cannot encode an empty Mat".to_string(),
         ));
     }
-    if mat.elem_type != ElementType::U8 {
-        return Err(RustCvError::UnsupportedFormat(format!(
-            "image encoding requires ElementType::U8, got {:?}",
-            mat.elem_type
-        )));
+    match (mat.elem_type, format) {
+        (ElementType::U8, _) | (ElementType::U16, image::ImageFormat::Png) => {}
+        (ElementType::U16, other) => {
+            return Err(RustCvError::UnsupportedFormat(format!(
+                "ElementType::U16 image encoding is only supported for PNG, not {other:?}"
+            )));
+        }
+        (other, _) => {
+            return Err(RustCvError::UnsupportedFormat(format!(
+                "image encoding requires ElementType::U8 (or ElementType::U16 for PNG), got {other:?}"
+            )));
+        }
     }
     mat.validate_hwc("image encoding")?;
     let width = u32::try_from(mat.cols).map_err(|_| {
@@ -224,6 +252,10 @@ fn mat_to_dynamic_image(mat: &Mat) -> Result<image::DynamicImage> {
     let height = u32::try_from(mat.rows).map_err(|_| {
         RustCvError::InvalidDimensions(format!("invalid image height: {}", mat.rows))
     })?;
+
+    if mat.elem_type == ElementType::U16 {
+        return mat_u16_to_dynamic_image(mat, width, height);
+    }
 
     match mat.channels {
         1 => {
@@ -293,6 +325,100 @@ fn mat_to_dynamic_image(mat: &Mat) -> Result<image::DynamicImage> {
                 RustCvError::ImageCodec("failed to construct RGBA image buffer".to_string())
             })?;
             Ok(image::DynamicImage::ImageRgba8(buf))
+        }
+        actual => Err(RustCvError::UnsupportedChannels {
+            expected: "1, 3, or 4".to_string(),
+            actual,
+        }),
+    }
+}
+
+/// Convert a native-endian `ElementType::U16` [`Mat`] (1ch grayscale, 3ch `BGR`, or 4ch `BGRA`)
+/// into a tightly packed 16-bit `image::DynamicImage` (`ImageLuma16`, `ImageRgb16`, or
+/// `ImageRgba16`), skipping any trailing row stride padding and swizzling `BGR(A) → RGB(A)`.
+fn mat_u16_to_dynamic_image(mat: &Mat, width: u32, height: u32) -> Result<image::DynamicImage> {
+    match mat.channels {
+        1 => {
+            let total = (width as usize)
+                .checked_mul(height as usize)
+                .ok_or_else(|| {
+                    RustCvError::InvalidDimensions("16-bit image buffer size overflow".to_string())
+                })?;
+            let mut luma = try_alloc_encode_buf_u16(total)?;
+            for r in 0..mat.rows {
+                let row = mat.try_row_bytes(r)?;
+                let (samples, _) = row.as_chunks::<2>();
+                for &b in samples {
+                    luma.push(u16::from_ne_bytes(b));
+                }
+            }
+            let buf =
+                image::ImageBuffer::<image::Luma<u16>, Vec<u16>>::from_raw(width, height, luma)
+                    .ok_or_else(|| {
+                        RustCvError::ImageCodec(
+                            "failed to construct 16-bit grayscale image buffer".to_string(),
+                        )
+                    })?;
+            Ok(image::DynamicImage::ImageLuma16(buf))
+        }
+        3 => {
+            let total = (width as usize)
+                .checked_mul(height as usize)
+                .and_then(|px| px.checked_mul(3))
+                .ok_or_else(|| {
+                    RustCvError::InvalidDimensions("16-bit image buffer size overflow".to_string())
+                })?;
+            let mut rgb = try_alloc_encode_buf_u16(total)?;
+            for r in 0..mat.rows {
+                let row = mat.try_row_bytes(r)?;
+                let (pixels, _) = row.as_chunks::<6>();
+                for &px in pixels {
+                    let b = u16::from_ne_bytes([px[0], px[1]]);
+                    let g = u16::from_ne_bytes([px[2], px[3]]);
+                    let red = u16::from_ne_bytes([px[4], px[5]]);
+                    rgb.push(red);
+                    rgb.push(g);
+                    rgb.push(b);
+                }
+            }
+            let buf = image::ImageBuffer::<image::Rgb<u16>, Vec<u16>>::from_raw(width, height, rgb)
+                .ok_or_else(|| {
+                    RustCvError::ImageCodec(
+                        "failed to construct 16-bit RGB image buffer".to_string(),
+                    )
+                })?;
+            Ok(image::DynamicImage::ImageRgb16(buf))
+        }
+        4 => {
+            let total = (width as usize)
+                .checked_mul(height as usize)
+                .and_then(|px| px.checked_mul(4))
+                .ok_or_else(|| {
+                    RustCvError::InvalidDimensions("16-bit image buffer size overflow".to_string())
+                })?;
+            let mut rgba = try_alloc_encode_buf_u16(total)?;
+            for r in 0..mat.rows {
+                let row = mat.try_row_bytes(r)?;
+                let (pixels, _) = row.as_chunks::<8>();
+                for &px in pixels {
+                    let b = u16::from_ne_bytes([px[0], px[1]]);
+                    let g = u16::from_ne_bytes([px[2], px[3]]);
+                    let red = u16::from_ne_bytes([px[4], px[5]]);
+                    let a = u16::from_ne_bytes([px[6], px[7]]);
+                    rgba.push(red);
+                    rgba.push(g);
+                    rgba.push(b);
+                    rgba.push(a);
+                }
+            }
+            let buf =
+                image::ImageBuffer::<image::Rgba<u16>, Vec<u16>>::from_raw(width, height, rgba)
+                    .ok_or_else(|| {
+                        RustCvError::ImageCodec(
+                            "failed to construct 16-bit RGBA image buffer".to_string(),
+                        )
+                    })?;
+            Ok(image::DynamicImage::ImageRgba16(buf))
         }
         actual => Err(RustCvError::UnsupportedChannels {
             expected: "1, 3, or 4".to_string(),
