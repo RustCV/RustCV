@@ -286,7 +286,7 @@ thread_local! {
 /// Key properties matching/exceeding native `oneTBB` on short CV kernels (`20–300 µs`):
 /// - Spawns strictly `N - 1` persistent OS worker threads (`rustcv-inline-{idx}`); the calling
 ///   thread executes inline as `worker_id = 0` (`<= N` total concurrent threads, 0 oversubscription).
-/// - Adaptive ~200 µs user-space `spin_loop()` keep-alive (`< 1.5 µs` hot wakeup, 0 syscalls in
+/// - Adaptive ~2 ms user-space `spin_loop()` keep-alive (`< 1.5 µs` hot wakeup, 0 syscalls in
 ///   pipelines) before sleeping on a `Condvar` (0% idle CPU).
 /// - Pre-allocates `N` disjoint 48 KiB (`u64`-aligned) scratch buffers once at construction
 ///   (0 steady-state heap allocations, 0 per-frame stack zero-fill, 0 macOS 16 KiB stack probes).
@@ -312,9 +312,11 @@ pub(crate) mod inline_pool {
     /// Maximum supported worker count (fits within the 16-bit `active_workers` field in `gen_and_active`).
     const MAX_INLINE_THREADS: usize = 16_384;
 
-    /// User-space spin keep-alive duration before workers park on the `Condvar`.
+    /// User-space spin keep-alive duration before workers park on the `Condvar` (2 ms keeps
+    /// multi-stage CV pipelines hot in user space at `< 1.5 µs` wakeup with 0 syscalls, while
+    /// idle pools still drop to 0% CPU after 2 ms).
     #[cfg(not(miri))]
-    const SPIN_KEEPALIVE_MICROS: u64 = 200;
+    const SPIN_KEEPALIVE_MICROS: u64 = 2_000;
 
     /// Bit shift separating the 48-bit dispatch generation from the 16-bit `active_workers` count.
     const GEN_SHIFT: u32 = 16;
@@ -390,7 +392,11 @@ pub(crate) mod inline_pool {
         dispatch_lock: CachePadded<AtomicBool>,
         wake: WakeState,
         remaining: CachePadded<AtomicUsize>,
-        parked_count: CachePadded<AtomicUsize>,
+        /// Bitmask of parked background workers with `worker_id < 64` (avoids waking inactive
+        /// workers on smaller dispatches such as 4-worker `640×480` frames).
+        parked_mask: CachePadded<AtomicU64>,
+        /// Count of parked background workers with `worker_id >= 64`.
+        parked_overflow: CachePadded<AtomicUsize>,
         sleep_mu: Mutex<()>,
         sleep_cv: Condvar,
         job: UnsafeCell<JobDescriptor>,
@@ -506,18 +512,41 @@ pub(crate) mod inline_pool {
 
             // Adaptive spin window expired: sleep on Condvar using SeqCst zero-lost-wakeup protocol.
             let mut guard = inner.sleep_mu.lock().unwrap_or_else(|e| e.into_inner());
-            inner.parked_count.0.fetch_add(1, Ordering::SeqCst);
+            if worker_id < 64 {
+                inner
+                    .parked_mask
+                    .0
+                    .fetch_or(1u64 << worker_id, Ordering::SeqCst);
+            } else {
+                inner.parked_overflow.0.fetch_add(1, Ordering::SeqCst);
+            }
             loop {
-                let word = inner.wake.gen_and_active.load(Ordering::SeqCst);
-                if (word >> GEN_SHIFT) != my_gen || inner.wake.shutdown.load(Ordering::SeqCst) {
+                if inner.wake.shutdown.load(Ordering::SeqCst) {
                     break;
+                }
+                let word = inner.wake.gen_and_active.load(Ordering::SeqCst);
+                let cur_gen = word >> GEN_SHIFT;
+                if cur_gen != my_gen {
+                    let active = (word & ACTIVE_MASK) as usize;
+                    if worker_id < active {
+                        break;
+                    }
+                    // Inactive for this dispatch: advance generation and stay parked.
+                    my_gen = cur_gen;
                 }
                 guard = inner
                     .sleep_cv
                     .wait(guard)
                     .unwrap_or_else(|e| e.into_inner());
             }
-            inner.parked_count.0.fetch_sub(1, Ordering::Relaxed);
+            if worker_id < 64 {
+                inner
+                    .parked_mask
+                    .0
+                    .fetch_and(!(1u64 << worker_id), Ordering::Relaxed);
+            } else {
+                inner.parked_overflow.0.fetch_sub(1, Ordering::Relaxed);
+            }
             drop(guard);
         }
     }
@@ -540,11 +569,16 @@ pub(crate) mod inline_pool {
                 }
                 #[cfg(not(miri))]
                 {
-                    if spins < 4096 {
+                    if spins < 200_000 {
                         std::hint::spin_loop();
-                        spins += 1;
+                        spins = spins.wrapping_add(1);
                     } else {
-                        std::thread::yield_now();
+                        spins = spins.wrapping_add(1);
+                        if spins & 1023 == 0 {
+                            std::thread::yield_now();
+                        } else {
+                            std::hint::spin_loop();
+                        }
                     }
                 }
             }
@@ -580,7 +614,8 @@ pub(crate) mod inline_pool {
                     shutdown: AtomicBool::new(false),
                 },
                 remaining: CachePadded(AtomicUsize::new(0)),
-                parked_count: CachePadded(AtomicUsize::new(0)),
+                parked_mask: CachePadded(AtomicU64::new(0)),
+                parked_overflow: CachePadded(AtomicUsize::new(0)),
                 sleep_mu: Mutex::new(()),
                 sleep_cv: Condvar::new(),
                 job: UnsafeCell::new(JobDescriptor::empty()),
@@ -696,8 +731,17 @@ pub(crate) mod inline_pool {
                 .gen_and_active
                 .store(pack_gen_active(next_gen, active_workers), Ordering::SeqCst);
 
-            // Zero-syscall hot path: only lock & notify if at least one worker actually parked.
-            if self.inner.parked_count.0.load(Ordering::SeqCst) > 0 {
+            // Zero-syscall hot path: only lock & notify if a *participating* background worker
+            // (`1..active_workers`) is actually parked, avoiding waking idle E-core workers on
+            // smaller dispatches.
+            let needed_mask = if active_workers >= 64 {
+                !1u64
+            } else {
+                ((1u64 << active_workers) - 1) & !1u64
+            };
+            let need_wake = (self.inner.parked_mask.0.load(Ordering::SeqCst) & needed_mask) != 0
+                || (active_workers > 64 && self.inner.parked_overflow.0.load(Ordering::SeqCst) > 0);
+            if need_wake {
                 let _g = self
                     .inner
                     .sleep_mu
@@ -1204,7 +1248,7 @@ pub fn set_parallel_config(config: ParallelConfig) -> Result<()> {
 ///   thread and forces strictly sequential execution for all `rustcv` operators and camera decode.
 /// - Calling [`ParallelPool::install`] with `num_threads == 0` runs on the caller thread with the
 ///   pool's `min_pixels` / `min_rows_per_chunk` thresholds: if called outside any `ParallelPool`
-///   it dispatches via the global [`InlineWorkPool`] (ignoring any process-wide
+///   it dispatches via the global `InlineWorkPool` (ignoring any process-wide
 ///   `set_parallel_config` thread cap); if nested inside an enclosing `ParallelPool`, it remains
 ///   within the enclosing pool to avoid oversubscribing threads.
 pub struct ParallelPool {
