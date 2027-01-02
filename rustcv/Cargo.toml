@@ -123,3 +123,13 @@ name = "simd_parallel_demo"
 
 [[example]]
 name = "dlpack_blob_demo"
+
+[[example]]
+name = "morphology_contours_demo"
+
+[[example]]
+name = "homography_undistort_demo"
+
+[[example]]
+name = "video_io_demo"
+required-features = ["video-io"]
