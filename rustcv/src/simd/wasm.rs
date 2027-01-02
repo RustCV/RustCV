@@ -20,10 +20,11 @@ use core::arch::wasm32::*;
 use super::{
     bgr_to_bgra_row_scalar, bgr_to_gray_row_scalar, bgr_to_hsv_row_scalar, bgra_to_bgr_row_scalar,
     box_blur_div_u32_row_scalar, box_blur_slide_u32_row_scalar, box_blur_u32_recip,
-    gaussian_3tap_row_scalar, gaussian_5tap_row_scalar, pyr_down_horiz_row_ch1_scalar,
-    pyr_down_horiz_row_ch3_scalar, pyr_down_horiz_row_ch4_scalar, pyr_down_vert_u16_row_scalar,
-    pyr_up_horiz_row_ch1_scalar, pyr_up_horiz_row_ch3_scalar, pyr_up_horiz_row_ch4_scalar,
-    pyr_up_vert_even_u16_row_scalar, pyr_up_vert_odd_u16_row_scalar,
+    gaussian_3tap_row_scalar, gaussian_5tap_row_scalar, morph_max3_u8_row_scalar,
+    morph_max_acc_u8_row_scalar, morph_min3_u8_row_scalar, morph_min_acc_u8_row_scalar,
+    pyr_down_horiz_row_ch1_scalar, pyr_down_horiz_row_ch3_scalar, pyr_down_horiz_row_ch4_scalar,
+    pyr_down_vert_u16_row_scalar, pyr_up_horiz_row_ch1_scalar, pyr_up_horiz_row_ch3_scalar,
+    pyr_up_horiz_row_ch4_scalar, pyr_up_vert_even_u16_row_scalar, pyr_up_vert_odd_u16_row_scalar,
     resize_bilinear_horiz_2x_ch1_scalar, resize_bilinear_horiz_2x_ch3_scalar,
     resize_bilinear_horiz_2x_ch4_scalar, resize_bilinear_horiz_row_ch1_scalar,
     resize_bilinear_horiz_row_ch3_scalar, resize_bilinear_horiz_row_ch4_scalar,
@@ -2241,5 +2242,99 @@ pub(crate) fn warp_affine_bilinear_interior_ch4_wasm(
             step_x,
             step_y,
         );
+    }
+}
+
+/// WASM SIMD128 3-way unsigned byte minimum `dst[i] = min(a[i], b[i], c[i])`, 16 bytes / iter.
+pub(crate) fn morph_min3_u8_row_wasm(a: &[u8], b: &[u8], c: &[u8], dst: &mut [u8]) {
+    let n = dst.len().min(a.len()).min(b.len()).min(c.len());
+    let mut i = 0usize;
+    if n >= 16 {
+        let pa = a.as_ptr();
+        let pb = b.as_ptr();
+        let pc = c.as_ptr();
+        let dp = dst.as_mut_ptr();
+        // SAFETY: `i + 16 <= n` guarantees 16 readable bytes in `a, b, c` and 16 writable bytes in `dst`.
+        unsafe {
+            while i + 16 <= n {
+                let va = v128_load(pa.add(i).cast::<v128>());
+                let vb = v128_load(pb.add(i).cast::<v128>());
+                let vc = v128_load(pc.add(i).cast::<v128>());
+                v128_store(dp.add(i).cast::<v128>(), u8x16_min(u8x16_min(va, vb), vc));
+                i += 16;
+            }
+        }
+    }
+    if i < n {
+        morph_min3_u8_row_scalar(&a[i..n], &b[i..n], &c[i..n], &mut dst[i..n]);
+    }
+}
+
+/// WASM SIMD128 3-way unsigned byte maximum `dst[i] = max(a[i], b[i], c[i])`, 16 bytes / iter.
+pub(crate) fn morph_max3_u8_row_wasm(a: &[u8], b: &[u8], c: &[u8], dst: &mut [u8]) {
+    let n = dst.len().min(a.len()).min(b.len()).min(c.len());
+    let mut i = 0usize;
+    if n >= 16 {
+        let pa = a.as_ptr();
+        let pb = b.as_ptr();
+        let pc = c.as_ptr();
+        let dp = dst.as_mut_ptr();
+        // SAFETY: `i + 16 <= n` guarantees 16 readable bytes in `a, b, c` and 16 writable bytes in `dst`.
+        unsafe {
+            while i + 16 <= n {
+                let va = v128_load(pa.add(i).cast::<v128>());
+                let vb = v128_load(pb.add(i).cast::<v128>());
+                let vc = v128_load(pc.add(i).cast::<v128>());
+                v128_store(dp.add(i).cast::<v128>(), u8x16_max(u8x16_max(va, vb), vc));
+                i += 16;
+            }
+        }
+    }
+    if i < n {
+        morph_max3_u8_row_scalar(&a[i..n], &b[i..n], &c[i..n], &mut dst[i..n]);
+    }
+}
+
+/// WASM SIMD128 in-place unsigned byte minimum accumulate `dst[i] = dst[i].min(src[i])`, 16 bytes / iter.
+pub(crate) fn morph_min_acc_u8_row_wasm(dst: &mut [u8], src: &[u8]) {
+    let n = dst.len().min(src.len());
+    let mut i = 0usize;
+    if n >= 16 {
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        // SAFETY: `i + 16 <= n` guarantees 16 readable/writable bytes in `dst` and `src`.
+        unsafe {
+            while i + 16 <= n {
+                let vd = v128_load(dp.add(i).cast::<v128>());
+                let vs = v128_load(sp.add(i).cast::<v128>());
+                v128_store(dp.add(i).cast::<v128>(), u8x16_min(vd, vs));
+                i += 16;
+            }
+        }
+    }
+    if i < n {
+        morph_min_acc_u8_row_scalar(&mut dst[i..n], &src[i..n]);
+    }
+}
+
+/// WASM SIMD128 in-place unsigned byte maximum accumulate `dst[i] = dst[i].max(src[i])`, 16 bytes / iter.
+pub(crate) fn morph_max_acc_u8_row_wasm(dst: &mut [u8], src: &[u8]) {
+    let n = dst.len().min(src.len());
+    let mut i = 0usize;
+    if n >= 16 {
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        // SAFETY: `i + 16 <= n` guarantees 16 readable/writable bytes in `dst` and `src`.
+        unsafe {
+            while i + 16 <= n {
+                let vd = v128_load(dp.add(i).cast::<v128>());
+                let vs = v128_load(sp.add(i).cast::<v128>());
+                v128_store(dp.add(i).cast::<v128>(), u8x16_max(vd, vs));
+                i += 16;
+            }
+        }
+    }
+    if i < n {
+        morph_max_acc_u8_row_scalar(&mut dst[i..n], &src[i..n]);
     }
 }

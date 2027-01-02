@@ -5,10 +5,11 @@ use rustcv::core::mat::{ElementType, Mat, ScratchBuf, TensorLayout};
 use rustcv::core::parallel::{ParallelConfig, ParallelPool};
 use rustcv::core::types::Scalar;
 use rustcv::imgproc::{
-    blob_from_image_into, canny_into, clahe_into, cvt_color_into, equalize_hist_into,
-    gaussian_blur_into, get_rotation_matrix_2d, letterbox_into, pyr_down_into, pyr_up_into,
-    remap_into, resize_into, sobel_into, warp_affine_into, warp_perspective_into, BlobConfig,
-    BlobResizeMode, BlurKernel, BorderMode, ColorConversionCode, Interpolation,
+    blob_from_image_into, canny_into, clahe_into, cvt_color_into, dilate_into, equalize_hist_into,
+    erode_into, gaussian_blur_into, get_rotation_matrix_2d, get_structuring_element,
+    letterbox_into, morphology_ex_into, pyr_down_into, pyr_up_into, remap_into, resize_into,
+    sobel_into, warp_affine_into, warp_perspective_into, BlobConfig, BlobResizeMode, BlurKernel,
+    BorderMode, ColorConversionCode, Interpolation, MorphOp, MorphShape,
 };
 
 fn make_strided(rows: i32, cols: i32, channels: u8, pad: usize) -> Mat {
@@ -406,7 +407,54 @@ fn multi_thread_matches_single_thread_bit_exact_across_all_parallel_operators() 
         );
     }
 
-    // 10. Verify uniform stripe sizing helper matches coarse ~num_threads partitioning.
+    // 10. morphology (erode/dilate/morphology_ex across Rect & Ellipse kernels, 1/3/4ch)
+    let k_rect3 = get_structuring_element(MorphShape::Rect, 3, 3).unwrap();
+    let k_rect5 = get_structuring_element(MorphShape::Rect, 5, 5).unwrap();
+    let k_ellipse5 = get_structuring_element(MorphShape::Ellipse, 5, 5).unwrap();
+    for src in [&gray, &bgr, &bgra] {
+        for (kname, kernel) in [
+            ("rect3", &k_rect3),
+            ("rect5", &k_rect5),
+            ("ellipse5", &k_ellipse5),
+        ] {
+            seq_pool.install(|| erode_into(src, &mut d_seq, kernel, 2, &mut s_seq).unwrap());
+            par_pool.install(|| erode_into(src, &mut d_par, kernel, 2, &mut s_par).unwrap());
+            assert_eq!(
+                d_par.data, d_seq.data,
+                "erode {}ch {kname} mismatch",
+                src.channels
+            );
+
+            seq_pool.install(|| dilate_into(src, &mut d_seq, kernel, 1, &mut s_seq).unwrap());
+            par_pool.install(|| dilate_into(src, &mut d_par, kernel, 1, &mut s_par).unwrap());
+            assert_eq!(
+                d_par.data, d_seq.data,
+                "dilate {}ch {kname} mismatch",
+                src.channels
+            );
+        }
+        for op in [
+            MorphOp::Open,
+            MorphOp::Close,
+            MorphOp::Gradient,
+            MorphOp::TopHat,
+            MorphOp::BlackHat,
+        ] {
+            seq_pool.install(|| {
+                morphology_ex_into(src, &mut d_seq, op, &k_rect5, 1, &mut s_seq).unwrap()
+            });
+            par_pool.install(|| {
+                morphology_ex_into(src, &mut d_par, op, &k_rect5, 1, &mut s_par).unwrap()
+            });
+            assert_eq!(
+                d_par.data, d_seq.data,
+                "morphology_ex {op:?} {}ch mismatch",
+                src.channels
+            );
+        }
+    }
+
+    // 11. Verify uniform stripe sizing helper matches coarse ~num_threads partitioning.
     let uniform_cfg = ParallelConfig::new()
         .with_num_threads(4)
         .with_min_pixels(1)

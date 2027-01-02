@@ -1959,6 +1959,170 @@ pub(crate) fn lut_remap_u8_row(src: &[u8], dst: &mut [u8], lut: &[u8; 256]) {
     }
 }
 
+/// Scalar fallback: element-wise 3-way unsigned byte minimum `dst[i] = min(a[i], b[i], c[i])`.
+pub(crate) fn morph_min3_u8_row_scalar(a: &[u8], b: &[u8], c: &[u8], dst: &mut [u8]) {
+    let n = dst.len().min(a.len()).min(b.len()).min(c.len());
+    for (((d, &va), &vb), &vc) in dst[..n].iter_mut().zip(&a[..n]).zip(&b[..n]).zip(&c[..n]) {
+        *d = va.min(vb).min(vc);
+    }
+}
+
+/// Scalar fallback: element-wise 3-way unsigned byte maximum `dst[i] = max(a[i], b[i], c[i])`.
+pub(crate) fn morph_max3_u8_row_scalar(a: &[u8], b: &[u8], c: &[u8], dst: &mut [u8]) {
+    let n = dst.len().min(a.len()).min(b.len()).min(c.len());
+    for (((d, &va), &vb), &vc) in dst[..n].iter_mut().zip(&a[..n]).zip(&b[..n]).zip(&c[..n]) {
+        *d = va.max(vb).max(vc);
+    }
+}
+
+/// Scalar fallback: in-place unsigned byte minimum accumulate `dst[i] = dst[i].min(src[i])`.
+pub(crate) fn morph_min_acc_u8_row_scalar(dst: &mut [u8], src: &[u8]) {
+    let n = dst.len().min(src.len());
+    for (d, &s) in dst[..n].iter_mut().zip(&src[..n]) {
+        *d = (*d).min(s);
+    }
+}
+
+/// Scalar fallback: in-place unsigned byte maximum accumulate `dst[i] = dst[i].max(src[i])`.
+pub(crate) fn morph_max_acc_u8_row_scalar(dst: &mut [u8], src: &[u8]) {
+    let n = dst.len().min(src.len());
+    for (d, &s) in dst[..n].iter_mut().zip(&src[..n]) {
+        *d = (*d).max(s);
+    }
+}
+
+/// Dispatches 3-way unsigned byte minimum across AVX2, NEON, WASM SIMD128, or scalar (`0 LSB`).
+#[inline]
+pub(crate) fn morph_min3_u8_row(a: &[u8], b: &[u8], c: &[u8], dst: &mut [u8]) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: Runtime check confirmed AVX2 support on this CPU.
+            unsafe {
+                avx2::morph_min3_u8_row_avx2(a, b, c, dst);
+            }
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+    {
+        neon::morph_min3_u8_row_neon(a, b, c, dst);
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+    {
+        wasm::morph_min3_u8_row_wasm(a, b, c, dst);
+    }
+    #[cfg(any(
+        miri,
+        not(any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "wasm32", target_feature = "simd128"),
+        ))
+    ))]
+    {
+        morph_min3_u8_row_scalar(a, b, c, dst);
+    }
+}
+
+/// Dispatches 3-way unsigned byte maximum across AVX2, NEON, WASM SIMD128, or scalar (`0 LSB`).
+#[inline]
+pub(crate) fn morph_max3_u8_row(a: &[u8], b: &[u8], c: &[u8], dst: &mut [u8]) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: Runtime check confirmed AVX2 support on this CPU.
+            unsafe {
+                avx2::morph_max3_u8_row_avx2(a, b, c, dst);
+            }
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+    {
+        neon::morph_max3_u8_row_neon(a, b, c, dst);
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+    {
+        wasm::morph_max3_u8_row_wasm(a, b, c, dst);
+    }
+    #[cfg(any(
+        miri,
+        not(any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "wasm32", target_feature = "simd128"),
+        ))
+    ))]
+    {
+        morph_max3_u8_row_scalar(a, b, c, dst);
+    }
+}
+
+/// Dispatches in-place unsigned byte minimum accumulate across AVX2, NEON, WASM SIMD128, or scalar.
+#[inline]
+pub(crate) fn morph_min_acc_u8_row(dst: &mut [u8], src: &[u8]) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: Runtime check confirmed AVX2 support on this CPU.
+            unsafe {
+                avx2::morph_min_acc_u8_row_avx2(dst, src);
+            }
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+    {
+        neon::morph_min_acc_u8_row_neon(dst, src);
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+    {
+        wasm::morph_min_acc_u8_row_wasm(dst, src);
+    }
+    #[cfg(any(
+        miri,
+        not(any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "wasm32", target_feature = "simd128"),
+        ))
+    ))]
+    {
+        morph_min_acc_u8_row_scalar(dst, src);
+    }
+}
+
+/// Dispatches in-place unsigned byte maximum accumulate across AVX2, NEON, WASM SIMD128, or scalar.
+#[inline]
+pub(crate) fn morph_max_acc_u8_row(dst: &mut [u8], src: &[u8]) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: Runtime check confirmed AVX2 support on this CPU.
+            unsafe {
+                avx2::morph_max_acc_u8_row_avx2(dst, src);
+            }
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+    {
+        neon::morph_max_acc_u8_row_neon(dst, src);
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+    {
+        wasm::morph_max_acc_u8_row_wasm(dst, src);
+    }
+    #[cfg(any(
+        miri,
+        not(any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "wasm32", target_feature = "simd128"),
+        ))
+    ))]
+    {
+        morph_max_acc_u8_row_scalar(dst, src);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2765,6 +2929,45 @@ mod tests {
             lut_remap_u8_row_scalar(&src, &mut exp, &perm_lut);
             lut_remap_u8_row(&src, &mut got, &perm_lut);
             assert_eq!(got, exp, "lut_remap_u8_row mismatch at len={len}");
+        }
+    }
+
+    #[test]
+    fn morph_min_max_simd_kernels_match_scalar_bit_exact() {
+        for &len in TEST_LENGTHS {
+            let a = pattern_bytes(len, 11);
+            let b = pattern_bytes(len, 23);
+            let c = pattern_bytes(len, 37);
+
+            let mut exp_min3 = vec![0xAAu8; len];
+            let mut got_min3 = vec![0x55u8; len];
+            morph_min3_u8_row_scalar(&a, &b, &c, &mut exp_min3);
+            morph_min3_u8_row(&a, &b, &c, &mut got_min3);
+            assert_eq!(got_min3, exp_min3, "morph_min3 mismatch at len={len}");
+
+            let mut exp_max3 = vec![0xAAu8; len];
+            let mut got_max3 = vec![0x55u8; len];
+            morph_max3_u8_row_scalar(&a, &b, &c, &mut exp_max3);
+            morph_max3_u8_row(&a, &b, &c, &mut got_max3);
+            assert_eq!(got_max3, exp_max3, "morph_max3 mismatch at len={len}");
+
+            let mut exp_min_acc = a.clone();
+            let mut got_min_acc = a.clone();
+            morph_min_acc_u8_row_scalar(&mut exp_min_acc, &b);
+            morph_min_acc_u8_row(&mut got_min_acc, &b);
+            assert_eq!(
+                got_min_acc, exp_min_acc,
+                "morph_min_acc mismatch at len={len}"
+            );
+
+            let mut exp_max_acc = a.clone();
+            let mut got_max_acc = a.clone();
+            morph_max_acc_u8_row_scalar(&mut exp_max_acc, &b);
+            morph_max_acc_u8_row(&mut got_max_acc, &b);
+            assert_eq!(
+                got_max_acc, exp_max_acc,
+                "morph_max_acc mismatch at len={len}"
+            );
         }
     }
 }

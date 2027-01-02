@@ -11,10 +11,11 @@ use rustcv::error::RustCvError;
 use rustcv::imgproc::{
     apply_color_map, apply_color_map_into, box_blur, box_blur_into, calc_hist,
     calc_hist_channel_into, calc_hist_into, calc_hist_view, canny, canny_into, clahe, clahe_into,
-    equalize_hist, equalize_hist_into, gaussian_blur, gaussian_blur_into, get_rotation_matrix_2d,
-    letterbox, pyr_down, pyr_down_into, pyr_up, pyr_up_into, remap, resize, sharpen, sobel,
-    threshold, warp_affine, warp_perspective, BlurKernel, BorderMode, ColorMap, Interpolation,
-    ThresholdType,
+    dilate, dilate_into, equalize_hist, equalize_hist_into, erode, erode_into, gaussian_blur,
+    gaussian_blur_into, get_rotation_matrix_2d, get_structuring_element, letterbox, morphology_ex,
+    morphology_ex_into, pyr_down, pyr_down_into, pyr_up, pyr_up_into, remap, resize, sharpen,
+    sobel, threshold, warp_affine, warp_perspective, BlurKernel, BorderMode, ColorMap,
+    Interpolation, MorphOp, MorphShape, ThresholdType,
 };
 
 const PAD_SENTINEL: u8 = 0xA5;
@@ -875,4 +876,174 @@ fn golden_calc_hist_and_equalize_hist_match_f64_cdf_reference() {
             );
         }
     }
+}
+
+#[test]
+fn golden_morphology_erode_dilate_and_morphology_ex_match_bruteforce_reference() {
+    fn ref_erode_or_dilate_once(src: &Mat, kernel: &Mat, is_dilate: bool) -> Mat {
+        let ch = usize::from(src.channels);
+        let ax = kernel.cols / 2;
+        let ay = kernel.rows / 2;
+        let mut out = Mat::try_new(src.rows, src.cols, src.channels).unwrap();
+        for r in 0..src.rows {
+            let drow = out.row_bytes_mut(r);
+            for c in 0..src.cols {
+                for k in 0..ch {
+                    let mut best = if is_dilate { 0u8 } else { 255u8 };
+                    for ky in 0..kernel.rows {
+                        let krow = kernel.row_bytes(ky);
+                        let sr = (r + ky - ay).clamp(0, src.rows - 1);
+                        let srow = src.row_bytes(sr);
+                        for kx in 0..kernel.cols {
+                            if krow[kx as usize] != 0 {
+                                let sc = (c + kx - ax).clamp(0, src.cols - 1) as usize;
+                                let v = srow[sc * ch + k];
+                                best = if is_dilate { best.max(v) } else { best.min(v) };
+                            }
+                        }
+                    }
+                    drow[(c as usize) * ch + k] = best;
+                }
+            }
+        }
+        out
+    }
+
+    fn ref_iterate(src: &Mat, kernel: &Mat, is_dilate: bool, iterations: usize) -> Mat {
+        let mut cur = src.clone_packed();
+        for _ in 0..iterations {
+            cur = ref_erode_or_dilate_once(&cur, kernel, is_dilate);
+        }
+        cur
+    }
+
+    fn ref_sub(a: &Mat, b: &Mat) -> Mat {
+        let mut out = Mat::try_new(a.rows, a.cols, a.channels).unwrap();
+        for r in 0..a.rows {
+            for ((d, &pa), &pb) in out
+                .row_bytes_mut(r)
+                .iter_mut()
+                .zip(a.row_bytes(r))
+                .zip(b.row_bytes(r))
+            {
+                *d = pa.saturating_sub(pb);
+            }
+        }
+        out
+    }
+
+    // 1. Exact OpenCV structuring element masks
+    let rect3 = get_structuring_element(MorphShape::Rect, 3, 3).unwrap();
+    assert_eq!(rect3.data, vec![1u8; 9]);
+
+    let cross3 = get_structuring_element(MorphShape::Cross, 3, 3).unwrap();
+    assert_eq!(cross3.data, vec![0, 1, 0, 1, 1, 1, 0, 1, 0]);
+
+    let ellipse5 = get_structuring_element(MorphShape::Ellipse, 5, 5).unwrap();
+    assert_eq!(
+        ellipse5.data,
+        vec![
+            0, 0, 1, 0, 0, //
+            1, 1, 1, 1, 1, //
+            1, 1, 1, 1, 1, //
+            1, 1, 1, 1, 1, //
+            0, 0, 1, 0, 0,
+        ]
+    );
+    assert!(matches!(
+        get_structuring_element(MorphShape::Rect, 0, 3),
+        Err(RustCvError::InvalidDimensions(_))
+    ));
+
+    // 2. Verify erode/dilate/morphology_ex across 1/3/4ch, strided inputs, Rect/Cross/Ellipse/asymmetric
+    let kernels = [
+        ("rect3", rect3),
+        (
+            "rect5",
+            get_structuring_element(MorphShape::Rect, 5, 5).unwrap(),
+        ),
+        (
+            "rect2x4",
+            get_structuring_element(MorphShape::Rect, 2, 4).unwrap(),
+        ),
+        ("cross3", cross3),
+        ("ellipse5", ellipse5),
+    ];
+
+    let mut dst = Mat::empty();
+    let mut scratch = ScratchBuf::new();
+
+    for &ch in &[1u8, 3, 4] {
+        let src = make_strided_u8(19, 27, ch, 11);
+        for (kname, kernel) in &kernels {
+            for &iters in &[0usize, 1, 2] {
+                // Erode & Dilate
+                let e = erode(&src, kernel, iters).unwrap();
+                erode_into(&src, &mut dst, kernel, iters, &mut scratch).unwrap();
+                assert_eq!(max_abs_diff(&e, &dst), 0);
+                let ref_e = ref_iterate(&src, kernel, false, iters);
+                assert_eq!(
+                    max_abs_diff(&e, &ref_e),
+                    0,
+                    "erode mismatch ch={ch} {kname} iters={iters}"
+                );
+
+                let d = dilate(&src, kernel, iters).unwrap();
+                dilate_into(&src, &mut dst, kernel, iters, &mut scratch).unwrap();
+                assert_eq!(max_abs_diff(&d, &dst), 0);
+                let ref_d = ref_iterate(&src, kernel, true, iters);
+                assert_eq!(
+                    max_abs_diff(&d, &ref_d),
+                    0,
+                    "dilate mismatch ch={ch} {kname} iters={iters}"
+                );
+
+                // All 7 MorphOp variants
+                let ref_open = ref_iterate(&ref_e, kernel, true, iters);
+                let ref_close = ref_iterate(&ref_d, kernel, false, iters);
+                let ref_grad = ref_sub(&ref_d, &ref_e);
+                let ref_tophat = ref_sub(&src, &ref_open);
+                let ref_blackhat = ref_sub(&ref_close, &src);
+
+                for (op, expected) in [
+                    (MorphOp::Erode, &ref_e),
+                    (MorphOp::Dilate, &ref_d),
+                    (MorphOp::Open, &ref_open),
+                    (MorphOp::Close, &ref_close),
+                    (MorphOp::Gradient, &ref_grad),
+                    (MorphOp::TopHat, &ref_tophat),
+                    (MorphOp::BlackHat, &ref_blackhat),
+                ] {
+                    let actual = morphology_ex(&src, op, kernel, iters).unwrap();
+                    morphology_ex_into(&src, &mut dst, op, kernel, iters, &mut scratch).unwrap();
+                    assert_eq!(max_abs_diff(&actual, &dst), 0);
+                    assert_eq!(
+                        max_abs_diff(&actual, expected),
+                        0,
+                        "morphology_ex {op:?} mismatch ch={ch} {kname} iters={iters}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 3. Strong exception safety on invalid kernels (all-zero, 3ch, empty)
+    let src = make_strided_u8(8, 8, 3, 4);
+    let mut guarded = Mat::try_new(4, 4, 1).unwrap();
+    guarded.data.fill(0x5B);
+    let snap = guarded.data.clone();
+    let zero_k = Mat::try_new(3, 3, 1).unwrap();
+    let ch3_k = Mat::try_new(3, 3, 3).unwrap();
+    assert!(erode_into(&src, &mut guarded, &zero_k, 1, &mut scratch).is_err());
+    assert!(dilate_into(&src, &mut guarded, &ch3_k, 1, &mut scratch).is_err());
+    assert!(morphology_ex_into(
+        &src,
+        &mut guarded,
+        MorphOp::Open,
+        &Mat::empty(),
+        1,
+        &mut scratch
+    )
+    .is_err());
+    assert_eq!(guarded.data, snap);
 }

@@ -25,10 +25,11 @@ use std::arch::x86_64::*;
 use super::{
     bgr_to_bgra_row_scalar, bgr_to_gray_row_scalar, bgr_to_hsv_row_scalar, bgra_to_bgr_row_scalar,
     box_blur_div_u32_row_scalar, box_blur_slide_u32_row_scalar, box_blur_u32_recip,
-    gaussian_3tap_row_scalar, gaussian_5tap_row_scalar, pyr_down_horiz_row_ch1_scalar,
-    pyr_down_horiz_row_ch3_scalar, pyr_down_horiz_row_ch4_scalar, pyr_down_vert_u16_row_scalar,
-    pyr_up_horiz_row_ch1_scalar, pyr_up_horiz_row_ch3_scalar, pyr_up_horiz_row_ch4_scalar,
-    pyr_up_vert_even_u16_row_scalar, pyr_up_vert_odd_u16_row_scalar,
+    gaussian_3tap_row_scalar, gaussian_5tap_row_scalar, morph_max3_u8_row_scalar,
+    morph_max_acc_u8_row_scalar, morph_min3_u8_row_scalar, morph_min_acc_u8_row_scalar,
+    pyr_down_horiz_row_ch1_scalar, pyr_down_horiz_row_ch3_scalar, pyr_down_horiz_row_ch4_scalar,
+    pyr_down_vert_u16_row_scalar, pyr_up_horiz_row_ch1_scalar, pyr_up_horiz_row_ch3_scalar,
+    pyr_up_horiz_row_ch4_scalar, pyr_up_vert_even_u16_row_scalar, pyr_up_vert_odd_u16_row_scalar,
     resize_bilinear_horiz_2x_ch1_scalar, resize_bilinear_horiz_2x_ch3_scalar,
     resize_bilinear_horiz_2x_ch4_scalar, resize_bilinear_horiz_row_ch1_scalar,
     resize_bilinear_horiz_row_ch3_scalar, resize_bilinear_horiz_row_ch4_scalar,
@@ -2104,5 +2105,113 @@ pub(crate) unsafe fn warp_affine_bilinear_interior_ch4_avx2(
             step_x,
             step_y,
         );
+    }
+}
+
+/// AVX2 3-way unsigned byte minimum `dst[i] = min(a[i], b[i], c[i])`, 32 bytes / iter.
+///
+/// SAFETY: Caller must verify `std::arch::is_x86_feature_detected!("avx2")`.
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn morph_min3_u8_row_avx2(a: &[u8], b: &[u8], c: &[u8], dst: &mut [u8]) {
+    let n = dst.len().min(a.len()).min(b.len()).min(c.len());
+    let mut i = 0usize;
+    if n >= 32 {
+        let pa = a.as_ptr();
+        let pb = b.as_ptr();
+        let pc = c.as_ptr();
+        let dp = dst.as_mut_ptr();
+        while i + 32 <= n {
+            // SAFETY: `i + 32 <= n` guarantees 32 readable bytes in `a, b, c` and 32 writable bytes in `dst`.
+            unsafe {
+                let va = _mm256_loadu_si256(pa.add(i).cast::<__m256i>());
+                let vb = _mm256_loadu_si256(pb.add(i).cast::<__m256i>());
+                let vc = _mm256_loadu_si256(pc.add(i).cast::<__m256i>());
+                let m = _mm256_min_epu8(_mm256_min_epu8(va, vb), vc);
+                _mm256_storeu_si256(dp.add(i).cast::<__m256i>(), m);
+            }
+            i += 32;
+        }
+    }
+    if i < n {
+        morph_min3_u8_row_scalar(&a[i..n], &b[i..n], &c[i..n], &mut dst[i..n]);
+    }
+}
+
+/// AVX2 3-way unsigned byte maximum `dst[i] = max(a[i], b[i], c[i])`, 32 bytes / iter.
+///
+/// SAFETY: Caller must verify `std::arch::is_x86_feature_detected!("avx2")`.
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn morph_max3_u8_row_avx2(a: &[u8], b: &[u8], c: &[u8], dst: &mut [u8]) {
+    let n = dst.len().min(a.len()).min(b.len()).min(c.len());
+    let mut i = 0usize;
+    if n >= 32 {
+        let pa = a.as_ptr();
+        let pb = b.as_ptr();
+        let pc = c.as_ptr();
+        let dp = dst.as_mut_ptr();
+        while i + 32 <= n {
+            // SAFETY: `i + 32 <= n` guarantees 32 readable bytes in `a, b, c` and 32 writable bytes in `dst`.
+            unsafe {
+                let va = _mm256_loadu_si256(pa.add(i).cast::<__m256i>());
+                let vb = _mm256_loadu_si256(pb.add(i).cast::<__m256i>());
+                let vc = _mm256_loadu_si256(pc.add(i).cast::<__m256i>());
+                let m = _mm256_max_epu8(_mm256_max_epu8(va, vb), vc);
+                _mm256_storeu_si256(dp.add(i).cast::<__m256i>(), m);
+            }
+            i += 32;
+        }
+    }
+    if i < n {
+        morph_max3_u8_row_scalar(&a[i..n], &b[i..n], &c[i..n], &mut dst[i..n]);
+    }
+}
+
+/// AVX2 in-place unsigned byte minimum accumulate `dst[i] = dst[i].min(src[i])`, 32 bytes / iter.
+///
+/// SAFETY: Caller must verify `std::arch::is_x86_feature_detected!("avx2")`.
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn morph_min_acc_u8_row_avx2(dst: &mut [u8], src: &[u8]) {
+    let n = dst.len().min(src.len());
+    let mut i = 0usize;
+    if n >= 32 {
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        while i + 32 <= n {
+            // SAFETY: `i + 32 <= n` guarantees 32 readable/writable bytes in `dst` and `src`.
+            unsafe {
+                let vd = _mm256_loadu_si256(dp.add(i).cast::<__m256i>());
+                let vs = _mm256_loadu_si256(sp.add(i).cast::<__m256i>());
+                _mm256_storeu_si256(dp.add(i).cast::<__m256i>(), _mm256_min_epu8(vd, vs));
+            }
+            i += 32;
+        }
+    }
+    if i < n {
+        morph_min_acc_u8_row_scalar(&mut dst[i..n], &src[i..n]);
+    }
+}
+
+/// AVX2 in-place unsigned byte maximum accumulate `dst[i] = dst[i].max(src[i])`, 32 bytes / iter.
+///
+/// SAFETY: Caller must verify `std::arch::is_x86_feature_detected!("avx2")`.
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn morph_max_acc_u8_row_avx2(dst: &mut [u8], src: &[u8]) {
+    let n = dst.len().min(src.len());
+    let mut i = 0usize;
+    if n >= 32 {
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        while i + 32 <= n {
+            // SAFETY: `i + 32 <= n` guarantees 32 readable/writable bytes in `dst` and `src`.
+            unsafe {
+                let vd = _mm256_loadu_si256(dp.add(i).cast::<__m256i>());
+                let vs = _mm256_loadu_si256(sp.add(i).cast::<__m256i>());
+                _mm256_storeu_si256(dp.add(i).cast::<__m256i>(), _mm256_max_epu8(vd, vs));
+            }
+            i += 32;
+        }
+    }
+    if i < n {
+        morph_max_acc_u8_row_scalar(&mut dst[i..n], &src[i..n]);
     }
 }

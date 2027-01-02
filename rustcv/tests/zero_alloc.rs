@@ -11,12 +11,12 @@ use rustcv::core::pool::{AlignedMatPool, MatPool};
 use rustcv::imgproc::{
     apply_color_map_into, blob_from_image_into, box_blur_into, calc_hist_channel_into,
     calc_hist_into, calc_hist_view_channel_into, calc_hist_view_into, canny_into, circle,
-    clahe_into, cvt_color_into, equalize_hist_into, flip_into, gaussian_blur_into,
-    get_rotation_matrix_2d, letterbox_into, line, polylines, put_text, pyr_down_into, pyr_up_into,
-    rectangle, remap_into, resize_into, rotate_into, sharpen_into, sobel_into, threshold_into,
-    warp_affine_into, warp_perspective_into, BlobConfig, BlurKernel, BorderMode,
-    ColorConversionCode, ColorMap, FlipCode, Interpolation, Point, Rect, RotateCode, Scalar,
-    ThresholdType,
+    clahe_into, cvt_color_into, dilate_into, equalize_hist_into, erode_into, flip_into,
+    gaussian_blur_into, get_rotation_matrix_2d, get_structuring_element, letterbox_into, line,
+    morphology_ex_into, polylines, put_text, pyr_down_into, pyr_up_into, rectangle, remap_into,
+    resize_into, rotate_into, sharpen_into, sobel_into, threshold_into, warp_affine_into,
+    warp_perspective_into, BlobConfig, BlurKernel, BorderMode, ColorConversionCode, ColorMap,
+    FlipCode, Interpolation, MorphOp, MorphShape, Point, Rect, RotateCode, Scalar, ThresholdType,
 };
 
 struct CountingAllocator;
@@ -140,6 +140,8 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
 
     let affine = get_rotation_matrix_2d(48.0, 32.0, 15.0, 1.0);
     let homography = [1.0, 0.02, 0.0, -0.01, 1.0, 0.0, 0.0001, 0.0, 1.0];
+    let morph_rect5 = get_structuring_element(MorphShape::Rect, 5, 5).unwrap();
+    let morph_ellipse5 = get_structuring_element(MorphShape::Ellipse, 5, 5).unwrap();
 
     // Warm up destination buffer to cover 280x280x4 (exceeding resize X_TILE=128 & Y_TILE=256)
     // and scratch workspace to peak byte capacity.
@@ -200,6 +202,24 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
     pyr_down_into(&strided_bgr, &mut dst, &mut scratch).unwrap();
     pyr_up_into(&strided_bgr, &mut dst, &mut scratch).unwrap();
     equalize_hist_into(&strided_gray, &mut dst).unwrap();
+    morphology_ex_into(
+        &strided_bgr,
+        &mut dst,
+        MorphOp::Gradient,
+        &morph_rect5,
+        2,
+        &mut scratch,
+    )
+    .unwrap();
+    morphology_ex_into(
+        &strided_bgr,
+        &mut dst,
+        MorphOp::Open,
+        &morph_ellipse5,
+        1,
+        &mut scratch,
+    )
+    .unwrap();
     // Warm up fused AI blob dst buffer (160x160x3xF32 = 307_200 B)
     let mut blob_dst = Mat::empty();
     let yolov8_cfg = BlobConfig::yolov8(160, 160);
@@ -302,6 +322,28 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
         calc_hist_view_channel_into(&bgr_roi, 2, &mut hist).unwrap();
         std::hint::black_box(&hist);
         equalize_hist_into(&strided_gray, &mut dst).unwrap();
+
+        // v0.6.0 Wave 2: Morphology (separable Rect + arbitrary Ellipse, multi-iteration & compound ops)
+        erode_into(&strided_bgr, &mut dst, &morph_rect5, 2, &mut scratch).unwrap();
+        dilate_into(&strided_bgr, &mut dst, &morph_ellipse5, 1, &mut scratch).unwrap();
+        for op in [
+            MorphOp::Open,
+            MorphOp::Close,
+            MorphOp::Gradient,
+            MorphOp::TopHat,
+            MorphOp::BlackHat,
+        ] {
+            morphology_ex_into(&strided_bgr, &mut dst, op, &morph_rect5, 1, &mut scratch).unwrap();
+        }
+        morphology_ex_into(
+            &strided_gray,
+            &mut dst,
+            MorphOp::Gradient,
+            &morph_ellipse5,
+            1,
+            &mut scratch,
+        )
+        .unwrap();
 
         // v0.5.0 Stage 5: Fused AI / VLA blob preprocessing (CHW F32 + F16, Letterbox + Resize)
         blob_from_image_into(&strided_bgr, &mut blob_dst, &yolov8_cfg).unwrap();
@@ -524,6 +566,25 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
             equalize_hist_into(&gray, &mut dst).unwrap();
             pyr_down_into(&strided_bgr, &mut dst, &mut scratch).unwrap();
             pyr_up_into(&strided_bgr, &mut dst, &mut scratch).unwrap();
+            erode_into(&strided_bgr, &mut dst, &morph_rect5, 2, &mut scratch).unwrap();
+            morphology_ex_into(
+                &strided_bgr,
+                &mut dst,
+                MorphOp::Gradient,
+                &morph_rect5,
+                1,
+                &mut scratch,
+            )
+            .unwrap();
+            morphology_ex_into(
+                &strided_bgr,
+                &mut dst,
+                MorphOp::Open,
+                &morph_ellipse5,
+                1,
+                &mut scratch,
+            )
+            .unwrap();
             blob_from_image_into(&strided_bgr, &mut blob_dst, &yolov8_cfg).unwrap();
             blob_from_image_into(&strided_bgr, &mut blob_dst, &clip_f16_cfg).unwrap();
         });
@@ -612,6 +673,35 @@ fn steady_state_into_operators_and_drawing_perform_zero_heap_allocations() {
                 equalize_hist_into(&gray, &mut dst).unwrap();
                 pyr_down_into(&strided_bgr, &mut dst, &mut scratch).unwrap();
                 pyr_up_into(&strided_bgr, &mut dst, &mut scratch).unwrap();
+                erode_into(&strided_bgr, &mut dst, &morph_rect5, 2, &mut scratch).unwrap();
+                dilate_into(&strided_bgr, &mut dst, &morph_ellipse5, 1, &mut scratch).unwrap();
+                morphology_ex_into(
+                    &strided_bgr,
+                    &mut dst,
+                    MorphOp::Gradient,
+                    &morph_rect5,
+                    1,
+                    &mut scratch,
+                )
+                .unwrap();
+                morphology_ex_into(
+                    &strided_bgr,
+                    &mut dst,
+                    MorphOp::TopHat,
+                    &morph_rect5,
+                    1,
+                    &mut scratch,
+                )
+                .unwrap();
+                morphology_ex_into(
+                    &strided_bgr,
+                    &mut dst,
+                    MorphOp::BlackHat,
+                    &morph_ellipse5,
+                    1,
+                    &mut scratch,
+                )
+                .unwrap();
                 blob_from_image_into(&strided_bgr, &mut blob_dst, &yolov8_cfg).unwrap();
                 blob_from_image_into(&strided_bgr, &mut blob_dst, &clip_f16_cfg).unwrap();
             });

@@ -19,6 +19,7 @@ pub mod color;
 pub mod drawing;
 pub mod filter;
 pub mod hist;
+pub mod morphology;
 pub mod pyramid;
 pub mod resize;
 pub mod transform;
@@ -37,6 +38,10 @@ pub use filter::{
 pub use hist::{
     calc_hist, calc_hist_channel_into, calc_hist_into, calc_hist_view, calc_hist_view_channel_into,
     calc_hist_view_into, equalize_hist, equalize_hist_into,
+};
+pub use morphology::{
+    dilate, dilate_into, erode, erode_into, get_structuring_element, morphology_ex,
+    morphology_ex_into, MorphOp, MorphShape,
 };
 pub use pyramid::{pyr_down, pyr_down_into, pyr_up, pyr_up_into};
 pub use resize::{letterbox, letterbox_into, resize, resize_into, Interpolation, LetterboxInfo};

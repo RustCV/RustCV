@@ -28,16 +28,18 @@ use super::{
     bgr_to_bgra_row_scalar, bgr_to_gray_row_scalar, bgr_to_hsv_row_scalar, bgra_to_bgr_row_scalar,
     box_blur_div_u32_row_scalar, box_blur_slide_u32_row_scalar, box_blur_u32_recip,
     gaussian_3tap_row_scalar, gaussian_5tap_row_scalar, lut_remap_u8_row_scalar,
-    pyr_down_horiz_row_ch1_scalar, pyr_down_horiz_row_ch3_scalar, pyr_down_horiz_row_ch4_scalar,
-    pyr_down_vert_u16_row_scalar, pyr_up_horiz_row_ch1_scalar, pyr_up_horiz_row_ch3_scalar,
-    pyr_up_horiz_row_ch4_scalar, pyr_up_vert_even_u16_row_scalar, pyr_up_vert_odd_u16_row_scalar,
-    resize_bilinear_horiz_2x_ch1_scalar, resize_bilinear_horiz_2x_ch3_scalar,
-    resize_bilinear_horiz_2x_ch4_scalar, resize_bilinear_horiz_row_ch1_scalar,
-    resize_bilinear_horiz_row_ch3_scalar, resize_bilinear_horiz_row_ch4_scalar,
-    resize_bilinear_vert_u16_row_scalar, resize_bilinear_vert_u8_row_scalar,
-    sobel_3x3_interior_row_scalar, swap_rb_row_scalar, warp_affine_bilinear_interior_ch1_scalar,
-    warp_affine_bilinear_interior_ch3_scalar, warp_affine_bilinear_interior_ch4_scalar,
-    warp_affine_interior_bounds_valid, HSV_HALF_I32, HSV_HALF_U32, HSV_HDIV_LUT, HSV_SDIV_LUT,
+    morph_max3_u8_row_scalar, morph_max_acc_u8_row_scalar, morph_min3_u8_row_scalar,
+    morph_min_acc_u8_row_scalar, pyr_down_horiz_row_ch1_scalar, pyr_down_horiz_row_ch3_scalar,
+    pyr_down_horiz_row_ch4_scalar, pyr_down_vert_u16_row_scalar, pyr_up_horiz_row_ch1_scalar,
+    pyr_up_horiz_row_ch3_scalar, pyr_up_horiz_row_ch4_scalar, pyr_up_vert_even_u16_row_scalar,
+    pyr_up_vert_odd_u16_row_scalar, resize_bilinear_horiz_2x_ch1_scalar,
+    resize_bilinear_horiz_2x_ch3_scalar, resize_bilinear_horiz_2x_ch4_scalar,
+    resize_bilinear_horiz_row_ch1_scalar, resize_bilinear_horiz_row_ch3_scalar,
+    resize_bilinear_horiz_row_ch4_scalar, resize_bilinear_vert_u16_row_scalar,
+    resize_bilinear_vert_u8_row_scalar, sobel_3x3_interior_row_scalar, swap_rb_row_scalar,
+    warp_affine_bilinear_interior_ch1_scalar, warp_affine_bilinear_interior_ch3_scalar,
+    warp_affine_bilinear_interior_ch4_scalar, warp_affine_interior_bounds_valid, HSV_HALF_I32,
+    HSV_HALF_U32, HSV_HDIV_LUT, HSV_SDIV_LUT,
 };
 
 /// NEON `BGR <-> RGB` row swap using 16-pixel `vld3q_u8` / `vst3q_u8` (48 B / iter).
@@ -1995,5 +1997,141 @@ pub(crate) fn lut_remap_u8_row_neon(src: &[u8], dst: &mut [u8], lut: &[u8; 256])
 
     if i < n {
         lut_remap_u8_row_scalar(&src[i..n], &mut dst[i..n], lut);
+    }
+}
+
+/// NEON 3-way unsigned byte minimum `dst[i] = min(a[i], b[i], c[i])`, 32 bytes / iter.
+pub(crate) fn morph_min3_u8_row_neon(a: &[u8], b: &[u8], c: &[u8], dst: &mut [u8]) {
+    let n = dst.len().min(a.len()).min(b.len()).min(c.len());
+    let mut i = 0usize;
+    if n >= 16 {
+        let pa = a.as_ptr();
+        let pb = b.as_ptr();
+        let pc = c.as_ptr();
+        let dp = dst.as_mut_ptr();
+        // SAFETY: `i + 32 <= n` and `i + 16 <= n` guarantee readable bytes in `a, b, c` and
+        // writable bytes in `dst`.
+        unsafe {
+            while i + 32 <= n {
+                let m0 = vminq_u8(
+                    vminq_u8(vld1q_u8(pa.add(i)), vld1q_u8(pb.add(i))),
+                    vld1q_u8(pc.add(i)),
+                );
+                let m1 = vminq_u8(
+                    vminq_u8(vld1q_u8(pa.add(i + 16)), vld1q_u8(pb.add(i + 16))),
+                    vld1q_u8(pc.add(i + 16)),
+                );
+                vst1q_u8(dp.add(i), m0);
+                vst1q_u8(dp.add(i + 16), m1);
+                i += 32;
+            }
+            if i + 16 <= n {
+                let m = vminq_u8(
+                    vminq_u8(vld1q_u8(pa.add(i)), vld1q_u8(pb.add(i))),
+                    vld1q_u8(pc.add(i)),
+                );
+                vst1q_u8(dp.add(i), m);
+                i += 16;
+            }
+        }
+    }
+    if i < n {
+        morph_min3_u8_row_scalar(&a[i..n], &b[i..n], &c[i..n], &mut dst[i..n]);
+    }
+}
+
+/// NEON 3-way unsigned byte maximum `dst[i] = max(a[i], b[i], c[i])`, 32 bytes / iter.
+pub(crate) fn morph_max3_u8_row_neon(a: &[u8], b: &[u8], c: &[u8], dst: &mut [u8]) {
+    let n = dst.len().min(a.len()).min(b.len()).min(c.len());
+    let mut i = 0usize;
+    if n >= 16 {
+        let pa = a.as_ptr();
+        let pb = b.as_ptr();
+        let pc = c.as_ptr();
+        let dp = dst.as_mut_ptr();
+        // SAFETY: `i + 32 <= n` and `i + 16 <= n` guarantee readable bytes in `a, b, c` and
+        // writable bytes in `dst`.
+        unsafe {
+            while i + 32 <= n {
+                let m0 = vmaxq_u8(
+                    vmaxq_u8(vld1q_u8(pa.add(i)), vld1q_u8(pb.add(i))),
+                    vld1q_u8(pc.add(i)),
+                );
+                let m1 = vmaxq_u8(
+                    vmaxq_u8(vld1q_u8(pa.add(i + 16)), vld1q_u8(pb.add(i + 16))),
+                    vld1q_u8(pc.add(i + 16)),
+                );
+                vst1q_u8(dp.add(i), m0);
+                vst1q_u8(dp.add(i + 16), m1);
+                i += 32;
+            }
+            if i + 16 <= n {
+                let m = vmaxq_u8(
+                    vmaxq_u8(vld1q_u8(pa.add(i)), vld1q_u8(pb.add(i))),
+                    vld1q_u8(pc.add(i)),
+                );
+                vst1q_u8(dp.add(i), m);
+                i += 16;
+            }
+        }
+    }
+    if i < n {
+        morph_max3_u8_row_scalar(&a[i..n], &b[i..n], &c[i..n], &mut dst[i..n]);
+    }
+}
+
+/// NEON in-place unsigned byte minimum accumulate `dst[i] = dst[i].min(src[i])`, 32 bytes / iter.
+pub(crate) fn morph_min_acc_u8_row_neon(dst: &mut [u8], src: &[u8]) {
+    let n = dst.len().min(src.len());
+    let mut i = 0usize;
+    if n >= 16 {
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        // SAFETY: `i + 32 <= n` and `i + 16 <= n` guarantee readable/writable bytes in `dst`/`src`.
+        unsafe {
+            while i + 32 <= n {
+                let m0 = vminq_u8(vld1q_u8(dp.add(i)), vld1q_u8(sp.add(i)));
+                let m1 = vminq_u8(vld1q_u8(dp.add(i + 16)), vld1q_u8(sp.add(i + 16)));
+                vst1q_u8(dp.add(i), m0);
+                vst1q_u8(dp.add(i + 16), m1);
+                i += 32;
+            }
+            if i + 16 <= n {
+                let m = vminq_u8(vld1q_u8(dp.add(i)), vld1q_u8(sp.add(i)));
+                vst1q_u8(dp.add(i), m);
+                i += 16;
+            }
+        }
+    }
+    if i < n {
+        morph_min_acc_u8_row_scalar(&mut dst[i..n], &src[i..n]);
+    }
+}
+
+/// NEON in-place unsigned byte maximum accumulate `dst[i] = dst[i].max(src[i])`, 32 bytes / iter.
+pub(crate) fn morph_max_acc_u8_row_neon(dst: &mut [u8], src: &[u8]) {
+    let n = dst.len().min(src.len());
+    let mut i = 0usize;
+    if n >= 16 {
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        // SAFETY: `i + 32 <= n` and `i + 16 <= n` guarantee readable/writable bytes in `dst`/`src`.
+        unsafe {
+            while i + 32 <= n {
+                let m0 = vmaxq_u8(vld1q_u8(dp.add(i)), vld1q_u8(sp.add(i)));
+                let m1 = vmaxq_u8(vld1q_u8(dp.add(i + 16)), vld1q_u8(sp.add(i + 16)));
+                vst1q_u8(dp.add(i), m0);
+                vst1q_u8(dp.add(i + 16), m1);
+                i += 32;
+            }
+            if i + 16 <= n {
+                let m = vmaxq_u8(vld1q_u8(dp.add(i)), vld1q_u8(sp.add(i)));
+                vst1q_u8(dp.add(i), m);
+                i += 16;
+            }
+        }
+    }
+    if i < n {
+        morph_max_acc_u8_row_scalar(&mut dst[i..n], &src[i..n]);
     }
 }
