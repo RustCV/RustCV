@@ -138,6 +138,10 @@ pub struct UvcPayloadAssembler {
     ready: VecDeque<AssembledUvcFrame>,
     completed_frames: u64,
     dropped_frames: u64,
+    bulk_in_payload: bool,
+    bulk_payload_bytes: usize,
+    bulk_pending_eof: bool,
+    bulk_skip_payload: bool,
 }
 
 impl UvcPayloadAssembler {
@@ -153,7 +157,28 @@ impl UvcPayloadAssembler {
             ready: VecDeque::new(),
             completed_frames: 0,
             dropped_frames: 0,
+            bulk_in_payload: false,
+            bulk_payload_bytes: 0,
+            bulk_pending_eof: false,
+            bulk_skip_payload: false,
         }
+    }
+
+    /// Finalize the current Bulk payload transfer, emitting the frame if `EOF` was seen.
+    fn finish_bulk_payload(&mut self) {
+        if self.bulk_pending_eof {
+            self.finish_active_frame();
+        } else if self.bulk_skip_payload && self.active_fid.is_none() {
+            // A corrupt header before any active FID was tracked tainted the unnamed
+            // frame (and already bumped dropped_frames); clear it at payload end so
+            // the next valid payload is not silently poisoned.
+            self.active_error = false;
+            self.drop_counted = false;
+        }
+        self.bulk_in_payload = false;
+        self.bulk_payload_bytes = 0;
+        self.bulk_pending_eof = false;
+        self.bulk_skip_payload = false;
     }
 
     /// Finalize the currently buffered frame (if any) when a `FID` flip or `EOF` occurs.
@@ -258,6 +283,162 @@ impl UvcPayloadAssembler {
         Ok(self.ready.pop_front())
     }
 
+    /// Feed one USB Bulk-IN transfer buffer according to UVC Bulk payload framing rules.
+    ///
+    /// Unlike Isochronous packets, a single UVC Bulk payload (bounded by
+    /// `max_payload_transfer_size`) may span multiple USB transfers: only the first bytes of a
+    /// payload carry a UVC header, while subsequent transfers contain raw headerless continuation
+    /// bytes until a short packet (`transfer.len() < chunk_size`), a zero-length packet (ZLP), or
+    /// `max_payload_transfer_size` terminates the payload. An `EOF` flag seen in the payload header
+    /// is deferred until the payload actually terminates.
+    pub fn push_bulk_transfer(
+        &mut self,
+        transfer: &[u8],
+        chunk_size: usize,
+        max_payload_transfer_size: Option<usize>,
+    ) -> Result<Option<AssembledUvcFrame>> {
+        let limit = max_payload_transfer_size.filter(|&n| n > 0);
+        if transfer.is_empty() {
+            if self.bulk_in_payload {
+                self.finish_bulk_payload();
+            }
+            return Ok(self.ready.pop_front());
+        }
+
+        let is_short = chunk_size > 0 && transfer.len() < chunk_size;
+        let mut cursor = 0usize;
+        let mut first_err: Option<CameraError> = None;
+
+        while cursor < transfer.len() {
+            let avail = transfer.len() - cursor;
+            if !self.bulk_in_payload {
+                let take = limit.map_or(avail, |lim| avail.min(lim));
+                let segment = &transfer[cursor..cursor + take];
+                let (header, payload) = match parse_payload_header(segment) {
+                    Ok(parsed) => parsed,
+                    Err(err) => {
+                        self.taint_active_frame();
+                        cursor += take;
+                        let ended = limit.is_some_and(|lim| take >= lim)
+                            || (cursor == transfer.len() && is_short);
+                        if ended {
+                            if self.active_fid.is_none() {
+                                self.active_error = false;
+                                self.drop_counted = false;
+                            }
+                            self.bulk_in_payload = false;
+                            self.bulk_payload_bytes = 0;
+                            self.bulk_pending_eof = false;
+                            self.bulk_skip_payload = false;
+                        } else {
+                            self.bulk_in_payload = true;
+                            self.bulk_payload_bytes = take;
+                            self.bulk_pending_eof = false;
+                            self.bulk_skip_payload = true;
+                        }
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                        continue;
+                    }
+                };
+
+                match self.active_fid {
+                    Some(prev_fid) if prev_fid != header.fid => {
+                        self.finish_active_frame();
+                        self.active_fid = Some(header.fid);
+                        self.active_pts = header.pts;
+                    }
+                    None => {
+                        self.active_fid = Some(header.fid);
+                        self.active_pts = header.pts;
+                    }
+                    Some(_) => {
+                        if self.active_pts.is_none() {
+                            self.active_pts = header.pts;
+                        }
+                    }
+                }
+
+                let mut skip_rest = false;
+                if header.error {
+                    self.taint_active_frame();
+                } else if !self.active_error && !payload.is_empty() {
+                    if let Err(err) = self.append_payload_bytes(payload) {
+                        skip_rest = true;
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                }
+
+                cursor += take;
+                self.bulk_in_payload = true;
+                self.bulk_payload_bytes = take;
+                self.bulk_pending_eof = header.eof;
+                self.bulk_skip_payload = skip_rest;
+
+                let ended = limit.is_some_and(|lim| self.bulk_payload_bytes >= lim)
+                    || (cursor == transfer.len() && is_short);
+                if ended {
+                    self.finish_bulk_payload();
+                }
+            } else {
+                let take = limit.map_or(avail, |lim| {
+                    avail.min(lim.saturating_sub(self.bulk_payload_bytes))
+                });
+                if take == 0 {
+                    self.finish_bulk_payload();
+                    continue;
+                }
+                let slice = &transfer[cursor..cursor + take];
+                if !self.bulk_skip_payload && !self.active_error && !slice.is_empty() {
+                    if let Err(err) = self.append_payload_bytes(slice) {
+                        self.bulk_skip_payload = true;
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                }
+
+                cursor += take;
+                self.bulk_payload_bytes = self.bulk_payload_bytes.saturating_add(take);
+                let ended = limit.is_some_and(|lim| self.bulk_payload_bytes >= lim)
+                    || (cursor == transfer.len() && is_short);
+                if ended {
+                    self.finish_bulk_payload();
+                }
+            }
+        }
+
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(self.ready.pop_front())
+    }
+
+    /// Append frame payload bytes while enforcing `max_frame_bytes` and fallible allocation.
+    fn append_payload_bytes(&mut self, payload: &[u8]) -> Result<()> {
+        let new_len = self.buf.len().checked_add(payload.len());
+        if new_len.is_none_or(|n| n > self.max_frame_bytes) {
+            self.taint_active_frame();
+            return Err(CameraError::DecodeError(format!(
+                "UVC frame payload exceeds FrameDecodeLimits max_output_bytes ({})",
+                self.max_frame_bytes
+            )));
+        }
+        let target_len = new_len.unwrap_or(0);
+        if self.buf.capacity() < target_len {
+            let additional = target_len - self.buf.len();
+            self.buf.try_reserve_exact(additional).map_err(|_| {
+                self.taint_active_frame();
+                CameraError::BufferAllocationFailed
+            })?;
+        }
+        self.buf.extend_from_slice(payload);
+        Ok(())
+    }
+
     /// Pop any queued completed frame (for example when a FID transition and EOF occur in one packet).
     pub fn pop_ready(&mut self) -> Option<AssembledUvcFrame> {
         self.ready.pop_front()
@@ -271,6 +452,10 @@ impl UvcPayloadAssembler {
         self.drop_counted = false;
         self.buf.clear();
         self.ready.clear();
+        self.bulk_in_payload = false;
+        self.bulk_payload_bytes = 0;
+        self.bulk_pending_eof = false;
+        self.bulk_skip_payload = false;
     }
 
     /// Total frames dropped due to `ERR` flags or [`FrameDecodeLimits`] byte ceiling overflow.
@@ -416,5 +601,233 @@ mod tests {
         assert!(
             parse_payload_header(&[0x06, UVC_HEADER_PTS | UVC_HEADER_SCR, 1, 2, 3, 4]).is_err()
         );
+    }
+
+    #[test]
+    fn bulk_multi_transfer_continuation_reassembles_complete_frame() {
+        let mut asm = UvcPayloadAssembler::new(FrameDecodeLimits::default());
+        let chunk_size = 16usize;
+
+        // Payload 1 (no EOF): 16-byte full chunk starting with 2-byte UVC header + SOI/data.
+        let mut urb1 = vec![0x02, UVC_HEADER_EOH, 0xFF, 0xD8];
+        urb1.extend_from_slice(&[0xAA; 12]);
+        assert_eq!(urb1.len(), chunk_size);
+
+        // Continuation URB 2 (headerless, full chunk): pure JPEG scan bytes.
+        let urb2 = vec![0xBB; chunk_size];
+
+        // Short-packet URB 3 (headerless, < chunk_size): ends payload 1.
+        let urb3 = vec![0xCC, 0xDD];
+
+        // Final payload 2 (short packet, EOF=1) carrying EOI.
+        let urb4 = make_packet(UVC_HEADER_EOF, Some(42), None, &[0xFF, 0xD9]);
+        assert!(urb4.len() < chunk_size);
+
+        assert!(asm
+            .push_bulk_transfer(&urb1, chunk_size, Some(64))
+            .unwrap()
+            .is_none());
+        assert!(asm
+            .push_bulk_transfer(&urb2, chunk_size, Some(64))
+            .unwrap()
+            .is_none());
+        assert!(asm
+            .push_bulk_transfer(&urb3, chunk_size, Some(64))
+            .unwrap()
+            .is_none());
+        let frame = asm
+            .push_bulk_transfer(&urb4, chunk_size, Some(64))
+            .unwrap()
+            .expect("EOF completes multi-transfer bulk frame");
+
+        let mut expected = vec![0xFF, 0xD8];
+        expected.extend_from_slice(&[0xAA; 12]);
+        expected.extend_from_slice(&[0xBB; 16]);
+        expected.extend_from_slice(&[0xCC, 0xDD, 0xFF, 0xD9]);
+        assert_eq!(frame.data, expected);
+        assert_eq!(frame.pts, Some(42));
+        assert_eq!(asm.completed_frames(), 1);
+        assert_eq!(asm.dropped_frames(), 0);
+    }
+
+    #[test]
+    fn bulk_early_eof_waits_for_payload_end_before_finishing_frame() {
+        let mut asm = UvcPayloadAssembler::new(FrameDecodeLimits::default());
+        let chunk_size = 16usize;
+
+        // Many USB 3.0 UVC firmwares set EOF=1 in the header of the final multi-URB payload.
+        let mut urb1 = vec![0x02, UVC_HEADER_EOH | UVC_HEADER_EOF, 0xFF, 0xD8];
+        urb1.extend_from_slice(b"0123456789AB");
+        let urb2 = b"CDEFGHIJKLMNOPQR".to_vec(); // full 16-byte continuation
+        let urb3 = b"END\xFF\xD9".to_vec(); // short packet terminates payload
+
+        assert!(asm
+            .push_bulk_transfer(&urb1, chunk_size, Some(64))
+            .unwrap()
+            .is_none());
+        assert!(asm
+            .push_bulk_transfer(&urb2, chunk_size, Some(64))
+            .unwrap()
+            .is_none());
+        let frame = asm
+            .push_bulk_transfer(&urb3, chunk_size, Some(64))
+            .unwrap()
+            .expect("deferred EOF emits complete frame at short packet");
+
+        let mut expected = vec![0xFF, 0xD8];
+        expected.extend_from_slice(b"0123456789ABCDEFGHIJKLMNOPQREND\xFF\xD9");
+        assert_eq!(frame.data, expected);
+    }
+
+    #[test]
+    fn bulk_exact_chunk_size_payload_terminated_by_zlp() {
+        let mut asm = UvcPayloadAssembler::new(FrameDecodeLimits::default());
+        let chunk_size = 12usize;
+
+        // Frame 0 fills chunk_size exactly (6-byte PTS header + 6-byte payload < max_payload=64); ZLP ends it.
+        let urb1 = make_packet(UVC_HEADER_EOF, Some(1), None, b"123456");
+        assert_eq!(urb1.len(), chunk_size);
+        assert!(asm
+            .push_bulk_transfer(&urb1, chunk_size, Some(64))
+            .unwrap()
+            .is_none());
+
+        let f0 = asm
+            .push_bulk_transfer(&[], chunk_size, Some(64))
+            .unwrap()
+            .expect("ZLP finalizes exact chunk_size payload");
+        assert_eq!(f0.data, b"123456");
+        assert_eq!(f0.pts, Some(1));
+
+        // Frame 1 starts with a fresh header cleanly.
+        let urb3 = make_packet(UVC_HEADER_FID | UVC_HEADER_EOF, Some(2), None, b"OK");
+        let f1 = asm
+            .push_bulk_transfer(&urb3, chunk_size, Some(64))
+            .unwrap()
+            .expect("frame 1 parses header cleanly after ZLP");
+        assert_eq!(f1.data, b"OK");
+        assert_eq!(f1.pts, Some(2));
+        assert_eq!(f1.fid, 1);
+    }
+
+    #[test]
+    fn bulk_coalesced_payloads_split_at_max_payload_transfer_size() {
+        let mut asm = UvcPayloadAssembler::new(FrameDecodeLimits::default());
+        let max_payload = 20usize;
+        let chunk_size = 16usize;
+
+        // Payload 1 is exactly max_payload=20 bytes (6-byte PTS header + 14-byte payload):
+        // first 16 bytes fill URB 1, last 4 bytes coalesce with Payload 2 in short URB 2 (14 < 16).
+        let mut p1 = make_packet(UVC_HEADER_EOF, Some(10), None, b"AAAAAAAAAAAAAA"); // 6 + 14 = 20
+        assert_eq!(p1.len(), max_payload);
+        let p2 = make_packet(UVC_HEADER_FID | UVC_HEADER_EOF, Some(20), None, b"BBBB"); // 6 + 4 = 10
+
+        let urb1 = p1.split_off(16); // urb1 gets tail(4)
+        let mut coalesced = urb1;
+        coalesced.extend_from_slice(&p2); // 4 + 10 = 14 < chunk_size=16
+
+        assert!(asm
+            .push_bulk_transfer(&p1, chunk_size, Some(max_payload))
+            .unwrap()
+            .is_none());
+        let f0 = asm
+            .push_bulk_transfer(&coalesced, chunk_size, Some(max_payload))
+            .unwrap()
+            .expect("coalesced transfer splits payload 1 and emits frame 0");
+        assert_eq!(f0.data, b"AAAAAAAAAAAAAA");
+        assert_eq!(f0.pts, Some(10));
+
+        let f1 = asm
+            .pop_ready()
+            .expect("payload 2 in same transfer emits frame 1");
+        assert_eq!(f1.data, b"BBBB");
+        assert_eq!(f1.pts, Some(20));
+        assert_eq!(f1.fid, 1);
+    }
+
+    #[test]
+    fn bulk_mid_payload_corrupt_header_skips_until_short_packet_and_recovers() {
+        let mut asm = UvcPayloadAssembler::new(FrameDecodeLimits::default());
+        let chunk_size = 12usize;
+
+        // Corrupt full chunk (bHeaderLength=0xFF > len).
+        let corrupt = vec![0xFFu8; chunk_size];
+        assert!(asm
+            .push_bulk_transfer(&corrupt, chunk_size, Some(64))
+            .is_err());
+        assert_eq!(asm.dropped_frames(), 1);
+
+        // Headerless short tail of the same corrupt payload must be skipped cleanly without error.
+        let tail = vec![0x02, 0x00, 0xDE, 0xAD];
+        assert!(asm
+            .push_bulk_transfer(&tail, chunk_size, Some(64))
+            .unwrap()
+            .is_none());
+
+        // Next valid short payload (6-byte PTS header + 4-byte payload = 10 < 12) recovers cleanly.
+        let good = make_packet(UVC_HEADER_FID | UVC_HEADER_EOF, Some(99), None, b"SYNC");
+        assert!(good.len() < chunk_size);
+        let frame = asm
+            .push_bulk_transfer(&good, chunk_size, Some(64))
+            .unwrap()
+            .expect("valid frame after resync");
+        assert_eq!(frame.data, b"SYNC");
+        assert_eq!(frame.pts, Some(99));
+        assert_eq!(asm.completed_frames(), 1);
+        assert_eq!(asm.dropped_frames(), 1);
+    }
+
+    #[test]
+    fn bulk_continuation_enforces_max_output_bytes_ceiling() {
+        let limits = FrameDecodeLimits::default().with_max_output_bytes(8);
+        let mut asm = UvcPayloadAssembler::new(limits);
+        let chunk_size = 8usize;
+
+        // Header(2) + 6 bytes = 6 payload bytes (within 8).
+        let urb1 = make_packet(UVC_HEADER_EOF, None, None, b"123456");
+        assert_eq!(urb1.len(), chunk_size);
+        assert!(asm
+            .push_bulk_transfer(&urb1, chunk_size, Some(64))
+            .unwrap()
+            .is_none());
+
+        // Continuation adds 3 bytes -> 9 > 8 ceiling; short packet ends payload and drops once.
+        assert!(matches!(
+            asm.push_bulk_transfer(b"789", chunk_size, Some(64)),
+            Err(CameraError::DecodeError(_))
+        ));
+        assert_eq!(asm.dropped_frames(), 1);
+
+        // Next frame within ceiling succeeds.
+        let ok = make_packet(UVC_HEADER_FID | UVC_HEADER_EOF, None, None, b"OK");
+        let frame = asm
+            .push_bulk_transfer(&ok, chunk_size, Some(64))
+            .unwrap()
+            .expect("recovery frame within 8-byte cap");
+        assert_eq!(frame.data, b"OK");
+    }
+
+    #[test]
+    fn bulk_coalesced_error_still_drains_subsequent_valid_payload() {
+        let mut asm = UvcPayloadAssembler::new(FrameDecodeLimits::default());
+        let max_payload = 8usize;
+        let chunk_size = 32usize;
+
+        // First payload is corrupt (bHeaderLength=0xFF > 8); second valid payload follows immediately.
+        let mut coalesced = vec![0xFFu8; max_payload];
+        let valid = make_packet(UVC_HEADER_FID | UVC_HEADER_EOF, Some(77), None, b"OK"); // 6 + 2 = 8
+        coalesced.extend_from_slice(&valid);
+        assert!(coalesced.len() < chunk_size);
+
+        let err = asm.push_bulk_transfer(&coalesced, chunk_size, Some(max_payload));
+        assert!(matches!(err, Err(CameraError::DecodeError(_))));
+        assert_eq!(asm.dropped_frames(), 1);
+
+        let recovered = asm
+            .pop_ready()
+            .expect("valid second payload in coalesced transfer must not be dropped");
+        assert_eq!(recovered.data, b"OK");
+        assert_eq!(recovered.pts, Some(77));
+        assert_eq!(asm.completed_frames(), 1);
     }
 }

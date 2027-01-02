@@ -97,6 +97,7 @@ mod imp {
         clock_frequency_hz: u32,
         resolved: ResolvedConfig,
         max_payload_transfer_size: usize,
+        raw_max_payload_transfer_size: Option<usize>,
         decode_limits: FrameDecodeLimits,
         timeout: Option<Duration>,
     }
@@ -420,16 +421,30 @@ mod imp {
         });
     }
 
-    /// Background USB bulk-IN reader thread driving `nusb::transfer::Queue<RequestBuffer>`.
-    fn run_bulk_capture_loop(
+    /// Static configuration passed to the background USB bulk-IN reader thread.
+    struct BulkLoopConfig {
         vs_interface: Interface,
         endpoint: u8,
         chunk_size: usize,
+        max_payload_transfer_size: Option<usize>,
         clock_frequency_hz: u32,
         decode_limits: FrameDecodeLimits,
+    }
+
+    /// Background USB bulk-IN reader thread driving `nusb::transfer::Queue<RequestBuffer>`.
+    fn run_bulk_capture_loop(
+        cfg: BulkLoopConfig,
         stop_flag: Arc<AtomicBool>,
         slot: FrameSlot<UvcFrameItem>,
     ) {
+        let BulkLoopConfig {
+            vs_interface,
+            endpoint,
+            chunk_size,
+            max_payload_transfer_size,
+            clock_frequency_hz,
+            decode_limits,
+        } = cfg;
         let mut queue = vs_interface.bulk_in_queue(endpoint);
         for _ in 0..INFLIGHT_TRANSFERS {
             queue.submit(RequestBuffer::new(chunk_size));
@@ -451,7 +466,11 @@ mod imp {
                 Poll::Ready(completion) => match completion.status {
                     Ok(()) => {
                         let buf = completion.data;
-                        match assembler.push_packet(&buf) {
+                        match assembler.push_bulk_transfer(
+                            &buf,
+                            chunk_size,
+                            max_payload_transfer_size,
+                        ) {
                             Ok(Some(frame)) => {
                                 publish_assembled_frame(
                                     &slot,
@@ -470,7 +489,16 @@ mod imp {
                             }
                             Ok(None) => {}
                             Err(_) => {
-                                // Malformed or oversized packet dropped by assembler; keep streaming.
+                                // Malformed or oversized segment dropped by assembler; still drain
+                                // any valid frames completed earlier in the same coalesced transfer.
+                                while let Some(extra) = assembler.pop_ready() {
+                                    publish_assembled_frame(
+                                        &slot,
+                                        extra,
+                                        &mut sequence,
+                                        clock_frequency_hz,
+                                    );
+                                }
                             }
                         }
                         if !stop_flag.load(Ordering::Acquire) {
@@ -608,8 +636,13 @@ mod imp {
                 buffer_count: config.requested_buffer_count().max(1),
             };
 
-            let max_payload_transfer_size = if negotiated.dw_max_payload_transfer_size > 0 {
-                (negotiated.dw_max_payload_transfer_size as usize).clamp(512, MAX_BULK_CHUNK_BYTES)
+            let raw_max_payload_transfer_size = if negotiated.dw_max_payload_transfer_size > 0 {
+                Some(negotiated.dw_max_payload_transfer_size as usize)
+            } else {
+                None
+            };
+            let max_payload_transfer_size = if let Some(raw) = raw_max_payload_transfer_size {
+                raw.clamp(512, MAX_BULK_CHUNK_BYTES)
             } else {
                 DEFAULT_BULK_CHUNK_BYTES
             };
@@ -671,22 +704,19 @@ mod imp {
             let stop_flag = Arc::new(AtomicBool::new(false));
             let worker_stop = Arc::clone(&stop_flag);
             let worker_slot = self.slot.clone();
-            let worker_iface = opened.vs_interface.clone();
-            let clock_hz = opened.clock_frequency_hz;
-            let limits = opened.decode_limits;
+            let loop_cfg = BulkLoopConfig {
+                vs_interface: opened.vs_interface.clone(),
+                endpoint: ep.endpoint_address,
+                chunk_size,
+                max_payload_transfer_size: opened.raw_max_payload_transfer_size,
+                clock_frequency_hz: opened.clock_frequency_hz,
+                decode_limits: opened.decode_limits,
+            };
 
             let worker = thread::Builder::new()
                 .name("rustcv-uvc-rx".to_string())
                 .spawn(move || {
-                    run_bulk_capture_loop(
-                        worker_iface,
-                        ep.endpoint_address,
-                        chunk_size,
-                        clock_hz,
-                        limits,
-                        worker_stop,
-                        worker_slot,
-                    );
+                    run_bulk_capture_loop(loop_cfg, worker_stop, worker_slot);
                 })
                 .map_err(CameraError::Io)?;
 
