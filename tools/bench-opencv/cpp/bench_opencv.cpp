@@ -108,6 +108,19 @@ std::string json_escape(const std::string& input) {
     return out;
 }
 
+// Brief deterministic CPU clock ramp-up (~15 ms) matching `rustcv-runner` so OS schedulers
+// promote the freshly spawned process onto performance cores before timing benchmark #1.
+void warmup_cpu_clock() {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(15);
+    std::uint64_t acc = 0x9E3779B97F4A7C15ULL;
+    while (std::chrono::steady_clock::now() < deadline) {
+        for (int i = 0; i < 4096; ++i) {
+            acc = acc * 6364136223846793005ULL + 1442695040888963407ULL;
+        }
+        g_sink ^= acc;
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -132,6 +145,8 @@ int main(int argc, char** argv) {
 
     cv::setNumThreads(threads);
     const int active_threads = cv::getNumThreads();
+
+    warmup_cpu_clock();
 
     const std::pair<std::string, cv::Size> resolutions[2] = {
         {"640x480", cv::Size(640, 480)},

@@ -17,6 +17,7 @@ const RESOLUTIONS: [(&str, i32, i32); 2] = [("640x480", 640, 480), ("1280x720", 
 
 struct CliArgs {
     threads: usize,
+    auto_threads: bool,
     warmup: usize,
     iters: usize,
 }
@@ -28,6 +29,7 @@ impl Default for CliArgs {
             .unwrap_or(1);
         Self {
             threads: cpus,
+            auto_threads: true,
             warmup: 15,
             iters: 100,
         }
@@ -47,6 +49,7 @@ fn parse_args() -> Result<CliArgs> {
                     cfg.threads = std::thread::available_parallelism()
                         .map(usize::from)
                         .unwrap_or(1);
+                    cfg.auto_threads = true;
                 } else {
                     cfg.threads = raw.parse::<usize>().map_err(|_| {
                         RustCvError::InvalidDimensions(format!("invalid --threads value: {raw}"))
@@ -56,6 +59,7 @@ fn parse_args() -> Result<CliArgs> {
                             "--threads must be >= 1".into(),
                         ));
                     }
+                    cfg.auto_threads = false;
                 }
             }
             "--warmup" => {
@@ -159,9 +163,28 @@ fn measure<F: FnMut()>(
     }
 }
 
+/// Brief deterministic CPU clock ramp-up (~15 ms) so OS schedulers (e.g., macOS XNU) promote
+/// the freshly spawned benchmark process onto performance cores before timing benchmark #1.
+fn warmup_cpu_clock() {
+    let deadline = Instant::now() + std::time::Duration::from_millis(15);
+    let mut acc: u64 = 0x9E37_79B9_7F4A_7C15;
+    while Instant::now() < deadline {
+        for _ in 0..4096 {
+            acc = acc
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+        }
+        black_box(acc);
+    }
+}
+
 fn main() -> Result<()> {
     let args = parse_args()?;
-    set_parallel_config(ParallelConfig::new().with_num_threads(args.threads))?;
+    // Map `--threads auto` to production `num_threads = 0` (native GCD on macOS / auto pool).
+    let configured_threads = if args.auto_threads { 0 } else { args.threads };
+    set_parallel_config(ParallelConfig::new().with_num_threads(configured_threads))?;
+
+    warmup_cpu_clock();
 
     let mut results = Vec::new();
 
